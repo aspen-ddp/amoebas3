@@ -110,7 +110,8 @@ object Service:
       new Service(client, byte2uuid(bytes(IdKey)), new String(bytes(NameKey), UTF_8), root,
         ObjectAllocatorId(bytes(IndexAllocatorKey)), ObjectAllocatorId(bytes(DataAllocatorKey)), readDeadline)
 
-  private def treeNodeAllocator(client: AspenClient, allocator: ObjectAllocator): NodeAllocator =
+  /** The node allocator of a tree kept by amoebas3: nodes from `allocator`, of TreeNodeSize or the most it allows */
+  private[amoebas3] def treeNodeAllocator(client: AspenClient, allocator: ObjectAllocator): NodeAllocator =
     val nodeSize = NodeAllocator.fittingNodeSize(TreeNodeSize,
       NodeAllocator.nodeSizeLimit(allocator, TreeKind.KeyValueObjects))
     new NodeAllocator(client, List(allocator.allocatorId -> nodeSize))

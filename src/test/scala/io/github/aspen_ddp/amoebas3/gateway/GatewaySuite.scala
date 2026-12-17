@@ -1,0 +1,126 @@
+package io.github.aspen_ddp.amoebas3.gateway
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
+
+import java.util.UUID
+import scala.concurrent.Future
+
+class GatewaySuite extends AmoebaS3Suite:
+
+  private def entries(tree: TieredKeyValueList): Future[Int] =
+    tree.foldLeft(0)((n, contents) => n + contents.size)
+
+  private def config(id: UUID = UUID.randomUUID()): GatewayConfig = GatewayConfig("s3-test", id)
+
+  private val freeBucket = CleanupEntry(CleanupEntry.Entry.FreeBucket(
+    CleanupEntry.FreeBucket(stateObject = com.google.protobuf.ByteString.copyFrom(Array[Byte](1, 2, 3)))))
+
+  /** Queues `freeBucket` in `gateway`'s cleanup queue. The insert's DoesNotExist is no pin; the transaction holds
+    * nothing else, and a replay of it into a test's queue is harmless
+    */
+  private def queue(gateway: Gateway, dueMillis: Long): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: a queue entry under a fresh random key")
+      gateway.prepareQueue(freeBucket, dueMillis)
+
+  /** The state object's contents: its gateway id and executor pointer */
+  private def stateOf(gateway: Gateway): Future[(UUID, KeyValueObjectPointer)] =
+    client.read(gateway.stateObject).map: kvos =>
+      (byte2uuid(kvos.contents(Gateway.IdKey).value.bytes),
+        KeyValueObjectPointer(kvos.contents(Gateway.ExecutorKey).value.bytes))
+
+  private def registered(service: Service, id: UUID): Future[Option[KeyValueObjectPointer]] =
+    service.tree(ServiceTree.Gateways).get(Key(uuid2byte(id))).map(_.map(vs => KeyValueObjectPointer(vs.value.bytes)))
+
+  atest("first start registers the gateway with an empty queue and in-flight tree"):
+    val cfg = config()
+    for
+      service <- newService()
+      gateway <- Gateway.start(client, cfg)
+      inRegistry <- registered(service, cfg.gatewayId)
+      (stateId, _) <- stateOf(gateway)
+      queued <- entries(gateway.cleanupQueue())
+      inFlight <- entries(gateway.inFlight())
+    yield
+      gateway.id shouldBe cfg.gatewayId
+      gateway.config shouldBe cfg
+      gateway.service.id shouldBe service.id
+      inRegistry shouldBe Some(gateway.stateObject)
+      stateId shouldBe cfg.gatewayId
+      (queued, inFlight) shouldBe (0, 0)
+
+  atest("a restart loads the same state object and executor"):
+    val cfg = config()
+    for
+      service <- newService()
+      first <- Gateway.start(client, cfg)
+      (_, executorBefore) <- stateOf(first)
+      _ <- queue(first, 1000)
+      second <- Gateway.start(client, cfg)
+      (_, executorAfter) <- stateOf(second)
+      queued <- entries(second.cleanupQueue())
+      gateways <- entries(service.tree(ServiceTree.Gateways))
+    yield
+      second.stateObject shouldBe first.stateObject
+      executorAfter shouldBe executorBefore
+      queued shouldBe 1
+      gateways shouldBe 1
+
+  atest("two gateways of one service have separate state"):
+    for
+      service <- newService()
+      a <- Gateway.start(client, config())
+      b <- Gateway.start(client, config())
+      (_, executorA) <- stateOf(a)
+      (_, executorB) <- stateOf(b)
+      _ <- queue(a, 1000)
+      _ <- queue(a, 2000)
+      queuedA <- entries(a.cleanupQueue())
+      queuedB <- entries(b.cleanupQueue())
+      gateways <- entries(service.tree(ServiceTree.Gateways))
+    yield
+      a.stateObject should not be b.stateObject
+      executorA should not be executorB
+      (queuedA, queuedB) shouldBe (2, 0)
+      gateways shouldBe 2
+
+  atest("registration is pinned"):
+    for
+      _ <- newService()
+      _ <- audited: audit =>
+        Gateway.start(client, config()).map(_ => audit.built should not be empty)
+    yield
+      succeed
+
+  atest("lookup finds a started gateway by id"):
+    val cfg = config()
+    val deferred = config()
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, cfg)
+      notResumed <- Gateway.start(client, deferred, resume = false)
+    yield
+      Gateway.lookup(cfg.gatewayId) shouldBe Some(gateway)
+      Gateway.lookup(deferred.gatewayId) shouldBe Some(notResumed)
+      Gateway.lookup(UUID.randomUUID()) shouldBe None
+
+  atest("a queued entry is keyed by its due time, big-endian, then a UUID"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      _ <- queue(gateway, 5000)
+      _ <- queue(gateway, 256)
+      queued <- gateway.cleanupQueue().foldLeft(Map.empty[Key, ValueState])(_ ++ _)
+    yield
+      val due = queued.keys.toList.map(k => java.nio.ByteBuffer.wrap(k.bytes).getLong)
+      due.sorted shouldBe List(256L, 5000L)
+      queued.keys.map(_.bytes.length).toSet shouldBe Set(24)
+      queued.values.map(vs => CleanupEntry.parseFrom(vs.value.bytes)).toSet shouldBe Set(freeBucket)
