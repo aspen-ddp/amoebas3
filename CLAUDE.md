@@ -1,0 +1,53 @@
+## Project Overview
+
+amoeba-s3 is an S3-compatible object store whose data lives in Aspen. It implements the `StorageBackend` interface of
+the async-s3-server library on Aspen, and ships the `amoeba-s3` program that serves it. It is written in Scala 3.
+
+- `docs/superpowers/specs/2026-12-16-s3-server-design.md`: the design, the split between the two repositories, and the
+  chunks of work (A0-A9 here, L0-L11 in async-s3-server)
+- `../aspen/docs/potential_integrations/s3.md`: the data model on Aspen and the feature phases
+
+## Aspen
+- Aspen is a library here: `sbt publishLocal` in an Aspen checkout (normally `../aspen`) publishes its classes and its test
+  fixtures. **Rerun it after every Aspen change**, or this repository keeps building against the old jars
+- This is an ordinary user of Aspen, with no special access to its internals. If something needed is `private[aspen]`, it
+  has to become public API in Aspen. Do not put code in a package under `io.github.aspen_ddp.aspen`.
+  `AspenBoundarySuite` enforces this, and that neither Aspen's server nor the `aspen` program is used
+- Aspen's invariants apply to every transaction. Read its root `CLAUDE.md` first (the pin rule, one update per object per
+  transaction, storing the pointer of every object allocated), then its `client/CLAUDE.md` and `client/tkvl/CLAUDE.md`
+- Shared libraries (scaffeine, scribe, scopt, os-lib, netty) come with Aspen, in its versions. `build.sbt` lists only
+  what Aspen does not bring
+
+## async-s3-server
+- Also a library here, the same way: `sbt publishLocal` in `../async-s3-server`. **Rerun it after every change there**
+- Its `core` (HTTP abstraction, routing, SigV4, the `StorageBackend` interface) and `netty` (the server adapter) are
+  compile dependencies; its `testkit` is a test dependency only
+- `StorageBackendConformance` in the testkit is the behaviour every backend must have; the Aspen backend runs it
+- S3 behaviour is not changed for convenience: error codes, ETags and listing order are what clients depend on. Fixes to
+  the protocol belong in async-s3-server, not here
+
+## Layout
+Package root: `src/main/scala/io/github/aspen_ddp/amoebas3/`
+
+| Package | Holds |
+|---|---|
+| (root) | `AmoebaS3`, a placeholder until the backend arrives |
+
+`docs/superpowers/specs/` has the dated designs, `docs/superpowers/plans/` the implementation plans.
+
+## Building and Testing
+- `sbt test`, or `sbt 'testOnly *TestName -- -z "test substring"'` for one test
+- Tests run a whole Aspen system in memory with Aspen's fixtures (`IntegrationTestSuite`, `TestNetwork`, `LaggingStores`,
+  `PinAudit`), which come from its test jar
+- `DependenciesSuite` fails when either library is missing or was published without a class this build needs
+
+## Development Rules
+- Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability
+- Prefer indented if/then/else syntax. Avoid single lines e.g. "if a == 1 then value" unless it enhances readability
+- Use Scaffeine for caching and os-lib for filesystem operations
+- Concurrency is `scala.concurrent.Future` with an explicitly supplied `ExecutionContext`
+- Never buffer a request or response body whole: bodies stream with backpressure end to end
+- Crash-only: there is no clean shutdown process
+- Persisted formats are in `src/main/protobuf/amoebas3.proto`, which must not import Aspen's `codec.proto`. Aspen values in
+  them are bytes in the encodings Aspen defines. A type's UUID must never change
+- Aspen's `cmdline` toolkit (`CommandLineProgram`, `ClientSession`) is a work in progress; treat it as unstable
