@@ -106,6 +106,9 @@ are made once, here, before A2 to A7 build them.
   a type UUID that never changes, registered through an `AspenTypeProvider` the hosts load
 - A root update rewrites the host entry under its `KeyRevision`, so it collides with nothing but a write of that
   entry
+- The root manager's encoding names the tree's owner (a bucket's creation id, an object's or part's write id). A
+  missing host entry, a tombstone, or an entry of another owner reads as an empty tree, so a finalization action
+  pending for a tree whose key was since deleted or reused finishes without effect (refined in A2's design)
 - **A staged tree's root moves once**: from the in-flight entry (or part record) to the index entry, at commit.
   A root split's finalization action from staging may still be pending then. The root manager must therefore
   resolve its host at the time it runs: it records the in-flight entry's key and, finding that entry tombstoned,
