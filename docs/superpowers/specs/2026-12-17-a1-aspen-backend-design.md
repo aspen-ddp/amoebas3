@@ -1,6 +1,6 @@
 # A1: The Aspen backend's data model, write paths and their safety arguments
 
-Date: 2026-12-17. Status: draft for review. Chunk A1 of `2026-12-16-s3-server-design.md` (the parent design).
+Date: 2026-12-17. Status: approved. Chunk A1 of `2026-12-16-s3-server-design.md` (the parent design).
 
 Companion to `../aspen/docs/potential_integrations/s3.md` (the outline). Where this note and the outline differ, this
 note wins: it settles the outline's open questions and changes its data model in the places named below.
