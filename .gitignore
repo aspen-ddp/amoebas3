@@ -1,0 +1,36 @@
+.bsp/
+
+# Intellij
+.idea/
+
+# Scalatest
+.cache-tests
+
+# sbt
+.sbtopts
+.cache
+.history
+.lib/
+/lib/
+dist/*
+target/
+lib_managed/
+src_managed/
+project/boot/
+project/project/
+project/plugins/project/
+
+# Claude/AI
+Prompt.txt
+.mcp.json
+.claude
+CLAUDE.local.md
+
+# Local testing
+local/
+
+# Superpowers workflow
+.superpowers/
+
+# Python
+__pycache__/
