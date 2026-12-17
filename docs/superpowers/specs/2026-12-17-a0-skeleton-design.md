@@ -1,10 +1,10 @@
-# A0: amoeba-s3 skeleton
+# A0: amoebas3 skeleton
 
 Date: 2026-12-17. Status: approved. Chunk A0 of `2026-12-16-s3-server-design.md`.
 
 ## Intent
 
-An empty, building `amoeba-s3` sbt project wired to Aspen and async-s3-server, so that A2 onwards starts on code,
+An empty, building `amoebas3` sbt project wired to Aspen and async-s3-server, so that A2 onwards starts on code,
 not build setup.
 
 ## Goals
@@ -29,11 +29,11 @@ not build setup.
 ## Approaches
 
 Only one sensible way: mirror AmoebaFS's build, which is what the parent design asks for. A multi-project build was
-not considered; the parent design fixes amoeba-s3 as a single project.
+not considered; the parent design fixes amoebas3 as a single project.
 
 ## Design
 
-- `build.sbt`: organization `io.github.aspen-ddp`, name `amoeba-s3`, version `0.1-SNAPSHOT`. Dependencies:
+- `build.sbt`: organization `io.github.aspen-ddp`, name `amoebas3`, version `0.1-SNAPSHOT`. Dependencies:
   `aspen` 0.6-SNAPSHOT `compile->compile;test->test`; `async-s3-server-core` and `async-s3-server-netty` 0.1-SNAPSHOT;
   `async-s3-server-testkit` and scalatest in test scope. ScalaPB generation as in AmoebaFS (flat package)
 - `project/build.properties`, `project/plugins.sbt` (sbt-protoc), `project/protoc.sbt` (compilerplugin)

@@ -5,7 +5,7 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.util.matching.Regex
 
-/** Keeps amoeba-s3 an ordinary user of Aspen: it may use neither Aspen's server nor the `aspen` program, and may not put
+/** Keeps amoebas3 an ordinary user of Aspen: it may use neither Aspen's server nor the `aspen` program, and may not put
   * code in Aspen's packages to reach what is private to them. Comments are skipped.
   */
 class AspenBoundarySuite extends AnyFunSuite with Matchers:

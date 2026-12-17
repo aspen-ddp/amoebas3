@@ -1,7 +1,7 @@
 ## Project Overview
 
-amoeba-s3 is an S3-compatible object store whose data lives in Aspen. It implements the `StorageBackend` interface of
-the async-s3-server library on Aspen, and ships the `amoeba-s3` program that serves it. It is written in Scala 3.
+amoebas3 is an S3-compatible object store whose data lives in Aspen. It implements the `StorageBackend` interface of
+the async-s3-server library on Aspen, and ships the `amoebas3` program that serves it. It is written in Scala 3.
 
 - `docs/superpowers/specs/2026-12-16-s3-server-design.md`: the design, the split between the two repositories, and the
   chunks of work (A0-A9 here, L0-L11 in async-s3-server)

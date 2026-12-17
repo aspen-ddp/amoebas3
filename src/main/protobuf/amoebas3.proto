@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-// amoeba-s3's own persisted formats. Imports nothing from Aspen's codec.proto, which is Aspen's own.
+// amoebas3's own persisted formats. Imports nothing from Aspen's codec.proto, which is Aspen's own.
 // Aspen values (object pointers, TKVL roots) are bytes in the encodings Aspen defines for them.
 package io.github.aspen_ddp.amoebas3.codec;
 

@@ -36,7 +36,7 @@ are made once, here, before A2 to A7 build them.
 - Any transaction without a pin that is not provably replay safe
 - A read path that can return a state older than a write whose response was already sent
 - An S3 operation that waits for a background task (a PUT onto a tombstone, for instance)
-- Host-side code beyond the root manager (decision 6). Hosts load amoeba-s3's jar for its `RootManagerFactory`
+- Host-side code beyond the root manager (decision 6). Hosts load amoebas3's jar for its `RootManagerFactory`
   only: no custom finalization actions, no system durable tasks; all background work runs client side, in the
   gateway. If a later chunk finds a write path that needs more host-side code, that is a decision to bring back, not
   to take in the chunk
@@ -57,8 +57,8 @@ are made once, here, before A2 to A7 build them.
    progress.** Completion builds the object's tree from the parts' segments without copying data. An upload whose
    parts do not line up with segments becomes visible at once and is repacked into full segments by a background
    task (option 3 of the conversation)
-6. **Tree roots live in the entries that name the trees**, through amoeba-s3's own root manager, so Aspen hosts
-   load amoeba-s3's jar (`aspen host --load-jars`): TKVL split and join finalization actions run on the hosts and
+6. **Tree roots live in the entries that name the trees**, through amoebas3's own root manager, so Aspen hosts
+   load amoebas3's jar (`aspen host --load-jars`): TKVL split and join finalization actions run on the hosts and
    rebuild a tree's root manager from the host's type registry (`SplitFinalizationAction`,
    `JoinFinalizationAction`). This is the compelling reason for jars on hosts; AmoebaFS does the same
 
@@ -101,7 +101,7 @@ are made once, here, before A2 to A7 build them.
 - Every other tree's root is a field of a value stored under a key of another KV TKVL: a bucket's index and uploads
   roots in its registry value, an object's segment tree in its index entry, a part's tree in its part record or
   in-flight entry. Keys move between nodes when their tree splits or joins, so the host is found by looking the key
-  up in its tree, not by a fixed pointer. amoeba-s3 provides one `RootManager` and its `RootManagerFactory` for this
+  up in its tree, not by a fixed pointer. amoebas3 provides one `RootManager` and its `RootManagerFactory` for this
   ("root in an entry": the tree and key holding the value, and how to read and replace the root field in it), with
   a type UUID that never changes, registered through an `AspenTypeProvider` the hosts load
 - A root update rewrites the host entry under its `KeyRevision`, so it collides with nothing but a write of that
@@ -123,7 +123,7 @@ are made once, here, before A2 to A7 build them.
   deleting request's id). Content writes guard its state key (below); keeping it out of the registry keeps those
   guards off the registry nodes, so CreateBucket never collides with PUTs into other buckets (my call)
 - **Index tree**, one per bucket: a KV TKVL with ByteArray ordering (S3's UTF-8 byte order). Key: the object key.
-  Value (amoeba-s3's protobuf, never Aspen's `codec.proto`): one of
+  Value (amoebas3's protobuf, never Aspen's `codec.proto`): one of
   - a **tombstone**: the time of the delete (HLC timestamp)
   - an **object entry**: size, ETag, checksums, content headers, `x-amz-meta-*`, last-modified, owner, the **write
     id** of the request that wrote it (a UUID chosen per request, used to recognise retries), and the data:

@@ -6,11 +6,11 @@ val asyncS3Version = "0.1-SNAPSHOT"
 lazy val root = (project in file(".")).
   settings(
 
-    name         := "amoeba-s3",
+    name         := "amoebas3",
     version      := "0.1-SNAPSHOT",
     scalaVersion := "3.7.3",
     organization := "io.github.aspen-ddp",
-    homepage     := Some(url("https://github.com/aspen-ddp/amoeba-s3")),
+    homepage     := Some(url("https://github.com/aspen-ddp/amoebas3")),
 
     scalacOptions ++= Seq("-feature", "-deprecation"),
 

@@ -1,4 +1,4 @@
-# S3 Server: async-s3-server and amoeba-s3
+# S3 Server: async-s3-server and amoebas3
 
 Date: 2026-12-16. Status: approved.
 
@@ -13,14 +13,14 @@ rclone, restic, backup tools, data lake engines) can use Aspen without knowing a
 
 The S3 protocol is the bigger and riskier half of the work and has nothing to do with Aspen. It goes in its own
 library, `async-s3-server` (`../async-s3-server`), so that other Scala projects can put S3 in front of their own
-storage. The library is also independent of the HTTP server that carries its traffic. `amoeba-s3` (this repository)
+storage. The library is also independent of the HTTP server that carries its traffic. `amoebas3` (this repository)
 implements the library's storage interface on Aspen and ships the runnable server.
 
 ## Goals
 
 - `async-s3-server`: a Scala 3 library that implements the S3 protocol (the outline's Phase 1 feature list) over a
   pluggable storage backend and a pluggable HTTP server, with an in-memory backend and a Netty adapter included
-- `amoeba-s3`: an Aspen backend for that library, following the outline's data model, plus an `amoeba-s3` program
+- `amoebas3`: an Aspen backend for that library, following the outline's data model, plus an `amoebas3` program
   that serves it
 - The work is broken into small chunks (below), each ending in something tested, so it can be done one at a time
 - Phase 1 clients work: AWS CLI, boto3, rclone, restic, `mc`, s3fs, mountpoint-s3. `ceph/s3-tests` pass rate is
@@ -50,11 +50,11 @@ implements the library's storage interface on Aspen and ships the runnable serve
 
 - Scala 3.7.x, sbt, quiet syntax, matching Aspen and AmoebaFS conventions
 - Concurrency is `scala.concurrent.Future` with an explicitly supplied `ExecutionContext`
-- `amoeba-s3` is an ordinary Aspen application: public `client`/`common`/`compute`/`cmdline` API only, Aspen through
+- `amoebas3` is an ordinary Aspen application: public `client`/`common`/`compute`/`cmdline` API only, Aspen through
   `sbt publishLocal`, an `AspenBoundarySuite` like AmoebaFS's, its own protobuf formats that never import
   `codec.proto`. Read Aspen's root `CLAUDE.md`, `client/CLAUDE.md` and `client/tkvl/CLAUDE.md` before writing
   transactions
-- `amoeba-s3` gets `async-s3-server` the same way: `sbt publishLocal` there, rerun after every change
+- `amoebas3` gets `async-s3-server` the same way: `sbt publishLocal` there, rerun after every change
 - Aspen objects are capped at 8 MiB and one transaction may give a store at most 32 MiB, so large objects are chunked
   (outline: "Large object")
 
@@ -92,11 +92,11 @@ async-s3-server/              sbt multi-project build
              storage SPI, backend helpers, in-memory backend.  No HTTP-server dependency
   netty/     Netty adapter: S3Handler <-> Netty pipeline, backpressured bodies, a standalone in-memory server main
   testkit/   Backend conformance suite (a ScalaTest suite any backend runs against itself) and test helpers.
-             Published, so amoeba-s3 runs it against the Aspen backend
+             Published, so amoebas3 runs it against the Aspen backend
 
-amoeba-s3/                    single sbt project
+amoebas3/                    single sbt project
   Aspen backend implementing the storage SPI, its persisted formats, GC and cleanup tasks,
-  the amoeba-s3 program (Aspen client + Netty adapter + backend)
+  the amoebas3 program (Aspen client + Netty adapter + backend)
 ```
 
 Data flow: client -> Netty adapter -> `HttpRequest` -> core (route, authenticate, decode body, check preconditions)
@@ -137,7 +137,7 @@ questions (pin for a one-shot small PUT of a new key, whether a hit can be stale
 
 ## The chunks
 
-Each chunk is small enough for one plan and ends with passing tests. L = `async-s3-server`, A = `amoeba-s3`.
+Each chunk is small enough for one plan and ends with passing tests. L = `async-s3-server`, A = `amoebas3`.
 Order matters within each column; A1 may start any time, and A2 onwards needs L5.
 
 **Library**
@@ -185,7 +185,7 @@ Order matters within each column; A1 may start any time, and A2 onwards needs L5
 - **A6 Multipart.** Upload records keyed by `(uploadId, partNumber)`, completion linking chunks into the final
   manifest without rewriting them
 - **A7 GC and cleanup.** The GC queue and durable task with a grace period; cleanup of abandoned staging records
-- **A8 Program and validation.** The `amoeba-s3` program (Aspen client config, Netty adapter, credentials
+- **A8 Program and validation.** The `amoebas3` program (Aspen client config, Netty adapter, credentials
   management commands); the testkit conformance suite and `ceph/s3-tests` against a real Aspen system
 - **A9 Collision benchmarks.** Ever-increasing keys and concurrent part uploads (outline: "Collisions"); changes
   only if the numbers call for them
@@ -195,7 +195,7 @@ A sensible interleaving: L0-L5, then A0-A2 alongside L6-L9, then A3-A7, then L10
 ## Validation
 
 - Unit tests per chunk; the Netty adapter tested over real sockets
-- The testkit conformance suite run by every backend (in-memory in async-s3-server, Aspen in amoeba-s3 using Aspen's
+- The testkit conformance suite run by every backend (in-memory in async-s3-server, Aspen in amoebas3 using Aspen's
   `IntegrationTestSuite` / `TestNetwork` fixtures and `PinAudit`)
 - `ceph/s3-tests` from the local checkout, tracked as a pass list per phase. `../ceph/src/rgw` is the reference for
   how a mature server behaves where the AWS documentation is unclear
@@ -205,6 +205,6 @@ A sensible interleaving: L0-L5, then A0-A2 alongside L6-L9, then A3-A7, then L10
 - Package names, class names and file layout within each module (proposed: organization `io.github.aspen-ddp`,
   packages `io.github.aspen_ddp.asyncs3` and `io.github.aspen_ddp.amoebas3`)
 - The XML approach (JDK StAX or a small hand-written writer/parser; no heavyweight dependency)
-- Configuration format for the standalone and `amoeba-s3` servers
+- Configuration format for the standalone and `amoebas3` servers
 - Logging (scribe, as Aspen uses)
 - The exact Phase 1 subset of `ceph/s3-tests`
