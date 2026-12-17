@@ -14,7 +14,8 @@ the async-s3-server library on Aspen, and ships the `amoeba-s3` program that ser
   has to become public API in Aspen. Do not put code in a package under `io.github.aspen_ddp.aspen`.
   `AspenBoundarySuite` enforces this, and that neither Aspen's server nor the `aspen` program is used
 - Aspen's invariants apply to every transaction. Read its root `CLAUDE.md` first (the pin rule, one update per object per
-  transaction, storing the pointer of every object allocated), then its `client/CLAUDE.md` and `client/tkvl/CLAUDE.md`
+  transaction, storing the pointer of every object allocated), then `client/CLAUDE.md` and `client/tkvl/CLAUDE.md` under
+  its `src/main/scala/io/github/aspen_ddp/aspen/`
 - Shared libraries (scaffeine, scribe, scopt, os-lib, netty) come with Aspen, in its versions. `build.sbt` lists only
   what Aspen does not bring
 
