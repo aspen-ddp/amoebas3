@@ -33,6 +33,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebas3/`
 | Package | Holds |
 |---|---|
 | (root) | `AmoebaS3`, a placeholder until the backend arrives |
+| `credentials` | `AccessKeys` (the service's access-key tree) and `AspenCredentialProvider` (the library's `CredentialProvider` over it) |
 
 `docs/superpowers/specs/` has the dated designs, `docs/superpowers/plans/` the implementation plans.
 
