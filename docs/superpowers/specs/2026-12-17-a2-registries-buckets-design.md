@@ -1,6 +1,6 @@
 # A2: Services, registries and buckets
 
-Date: 2026-12-17. Status: draft for review. Chunk A2 of `2026-12-16-s3-server-design.md`; builds on the approved A1
+Date: 2026-12-17. Status: approved. Chunk A2 of `2026-12-16-s3-server-design.md`; builds on the approved A1
 note `2026-12-17-a1-aspen-backend-design.md` (A1 below), which this design follows and does not repeat.
 
 ## Intent
