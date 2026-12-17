@@ -111,7 +111,10 @@ class AccessKeys(service: Service):
   def get(id: String): Future[Option[AccessKeyRecord]] =
     service.tree(ServiceTree.AccessKeys).get(keyOf(id)).map(_.map(vs => AccessKeyRecord.parseFrom(vs.value.bytes)))
 
-  /** The record and its revision, for a write whose requirement on that revision catches a stale read */
+  /** The record and its revision, from a settled read: the writer decides on it even where it writes nothing (a key
+    * already in the wanted state, an absent one), and no requirement would catch a stale read there. The revision
+    * pins the write that follows
+    */
   private def readForWrite(id: String): Future[Option[(AccessKeyRecord, ObjectRevision)]] =
-    service.tree(ServiceTree.AccessKeys, settled = false).get(keyOf(id)).map:
+    service.tree(ServiceTree.AccessKeys).get(keyOf(id)).map:
       _.map(vs => (AccessKeyRecord.parseFrom(vs.value.bytes), vs.revision))
