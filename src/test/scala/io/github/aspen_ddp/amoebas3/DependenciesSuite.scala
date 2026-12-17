@@ -15,4 +15,4 @@ class DependenciesSuite extends AsyncFunSuite with BucketConformance:
   test("netty adapter, Aspen fixtures and this project's own classes are on the test classpath"):
     assert(classOf[NettyServer] != null)
     assert(classOf[IntegrationTestSuite] != null)
-    assert(AmoebaS3.Name == "amoebas3")
+    assert(classOf[service.Service] != null)

@@ -5,3 +5,69 @@ syntax = "proto3";
 package io.github.aspen_ddp.amoebas3.codec;
 
 option java_multiple_files = true;
+
+// An access key of a service, under its id in the service's access-key tree. The secret is stored as it is: SigV4
+// needs the secret itself
+message AccessKeyRecord {
+  string secret = 1;
+  int64 created_millis = 2;
+  bool disabled = 3;
+}
+
+// A bucket, under its name in the service's bucket registry
+message BucketRecord {
+  // The access key id that created the bucket
+  string owner = 1;
+  int64 created_millis = 2;
+  // Tells one bucket of a name from a later one of the same name (16 UUID bytes)
+  bytes creation_id = 3;
+  // ObjectAllocatorIds, recorded at creation so a change of the service's defaults never moves the bucket
+  bytes index_allocator = 4;
+  bytes data_allocator = 5;
+  // Encoded TKVL Roots of the bucket's object index and multipart uploads
+  bytes index_root = 6;
+  bytes uploads_root = 7;
+  // The pointer of the bucket's state object, whose value is a BucketState
+  bytes state_object = 8;
+}
+
+message BucketState {
+  message Live {}
+  // DeleteBucket's durable task runs; content writes fail OperationAborted
+  message Deleting {
+    bytes request_id = 1;
+  }
+
+  oneof state {
+    Live live = 1;
+    Deleting deleting = 2;
+  }
+}
+
+// The value of a key in a bucket's object index
+message IndexValue {
+  message Tombstone {
+    int64 deleted_millis = 1;
+  }
+  // A live object. Reserved for A3, which gives it its fields
+  message ObjectEntry {}
+
+  oneof value {
+    Tombstone tombstone = 1;
+    ObjectEntry entry = 2;
+  }
+}
+
+// An entry of a gateway's cleanup queue
+message CleanupEntry {
+  // Frees what a deleted bucket left: its trees and its state object
+  message FreeBucket {
+    bytes index_root = 1;
+    bytes uploads_root = 2;
+    bytes state_object = 3;
+  }
+
+  oneof entry {
+    FreeBucket free_bucket = 1;
+  }
+}

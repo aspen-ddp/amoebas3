@@ -26,7 +26,7 @@ lazy val root = (project in file(".")).
     ),
 
     Compile / PB.targets := Seq(
-      scalapb.gen(flatPackage = true) -> (Compile / sourceManaged).value
+      scalapb.gen(flatPackage = true, scala3Sources = true) -> (Compile / sourceManaged).value
     ),
 
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
