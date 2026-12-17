@@ -243,17 +243,20 @@ Every read inside a retry closure that decides "did my attempt commit" is a sett
   UploadPart) holds a shared key guard (`Transaction.guardKeys`) on the state key of the bucket's state object at
   the revision read. Guards do not collide with each other; they collide with a write of that key and with
   whole-object requests on the state object, which nothing but DeleteBucket makes
-- **DeleteBucket**, three transactions:
-  1. Mark the bucket "deleting" (rewrite the state key under its `KeyRevision`: pin). From its commit on, every
-     content write's guard fails, and requests reading the state answer `NoSuchBucket`
-  2. Scan the index tree (settled) for an object entry, and the uploads tree for upload records. If any: clear the
-     mark (pin: `KeyRevision`) and fail `BucketNotEmpty`. Uploads are discarded with the bucket (the library's
+- **DeleteBucket**: one transaction marks the bucket "deleting" (rewrite the state key under its `KeyRevision`: pin)
+  and enrolls a **bucket deletion** durable task in the gateway's executor. From its commit on, every content
+  write's guard fails, and requests reading the state answer `NoSuchBucket`. The request then waits for the task's
+  result. The task's steps:
+  1. Scan the index tree (settled) for an object entry. Uploads are discarded with the bucket (the library's
      contract), so only index entries refuse
-  3. Delete the registry key under its `KeyRevision` (pin), and queue **free bucket** (its trees and state object)
-     in the same transaction
-  - Retry at each step: the record's state (marked by this request's id, absent) tells whether the step committed
-  - A gateway that dies between 1 and 3 leaves a marked bucket: a later DeleteBucket or CreateBucket of the name
-    continues the deletion (my call)
+  2. If one is found: clear the mark (pin: `KeyRevision`); result `BucketNotEmpty`
+  3. Otherwise: delete the registry key under its `KeyRevision` (pin) and queue **free bucket** (its trees and state
+     object) in the same transaction; result success
+  - Retry of the marking transaction: the state key holds this request's id. Each task step is recorded done in the
+    task object, as every `SteppedDurableTask` step is
+  - A gateway that dies after marking resumes the task on restart and finishes it either way; the client got no
+    answer, so either outcome is acceptable. Until take-over exists (`Backlog.txt`), a dead gateway's deletion waits
+    for its restart, like the rest of its cleanup
 - **HeadBucket, ListBuckets, GetBucketLocation**: reads only
 
 ### Small PUT (inline or a single segment)
