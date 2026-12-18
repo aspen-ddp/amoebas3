@@ -98,22 +98,22 @@ class CleanupHandlers(gateway: Gateway):
       _ <- last(finish)(Frees.prepareFree(client, List(rootObject)))
     yield ()
 
-  /** `PurgeInFlight`: the in-flight key read on the write path. A tombstone is deleted under its revision in the
-    * transaction that ends the entry; anything else (absent, a live entry) ends the entry alone. Of another gateway:
-    * `OtherGateway`, the entry left
+  /** `PurgeInFlight`: a settled read of the in-flight key, as the entry may be dropped on what it finds. A tombstone
+    * is deleted under its revision (a write through the unsettled tree) in the transaction that ends the entry;
+    * anything else (absent, a live entry) ends the entry alone. Of another gateway: `OtherGateway`, the entry left
     */
   private def purgeInFlight(purge: CleanupEntry.PurgeInFlight, finish: Finish): Future[Unit] =
     val owner = decoded("gateway id", purge.gatewayId)(byte2uuid)
     if owner != gateway.id then
       throw OtherGateway(owner)
     val key = InFlightEntries.key(decoded("write id", purge.writeId)(byte2uuid))
-    val inFlight = gateway.inFlight(settled = false)
-    inFlight.get(key).flatMap: held =>
+    gateway.inFlight().get(key).flatMap: held =>
       val tombstone = held.filter(vs => InFlightEntries.parse(vs.value.bytes).value.isTombstone)
       last(finish):
         tombstone match
           case Some(vs) =>
-            inFlight.prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
+            gateway.inFlight(settled = false)
+              .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
           case None => Future.successful(0)
 
   /** A handler's last transaction: `stage` (answering how many writes it staged) and `prepareFinish`. Committed

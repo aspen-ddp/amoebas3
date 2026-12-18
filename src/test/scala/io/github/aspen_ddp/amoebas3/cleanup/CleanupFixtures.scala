@@ -7,7 +7,6 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, Value}
 
-import java.nio.ByteBuffer
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries */
@@ -27,7 +26,7 @@ trait CleanupFixtures:
   /** `gateway`'s cleanup queue: its entries with their due times, in queue order */
   def queued(gateway: Gateway)(using ExecutionContext): Future[List[(Long, CleanupEntry)]] =
     gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-      acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+      acc ++ contents.map((k, vs) => (Gateway.dueOf(k), CleanupEntry.parseFrom(vs.value.bytes)))
 
   /** The tree `root` heads. Walks each tier from its leftmost node along the links, so it finds every node once the
     * tree's splits are finalized

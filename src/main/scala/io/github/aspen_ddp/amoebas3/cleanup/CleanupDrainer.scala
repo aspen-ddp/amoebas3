@@ -6,7 +6,8 @@ import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.DaemonThreads
 
 import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor,
-  TimeUnit, TimeoutException}
+  TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -21,6 +22,9 @@ object CleanupDrainer:
     * handler keeps running, and its entry is not handled again until it ends
     */
   val HandlerLimit: FiniteDuration = 10.minutes
+
+  /** A handler not done within the drainer's `handlerLimit` */
+  private final case class HandlerOverdue() extends Exception("A cleanup handler is overdue")
 
   /** A drainer of `gateway`'s cleanup queue whose loop runs until the gateway stops */
   def start(gateway: Gateway, buckets: BucketRegistry,
@@ -44,7 +48,9 @@ object CleanupDrainer:
 /** The in-process drainer of one gateway's cleanup queue. Each pass (`drainOnce`) reads the queue from its lowest key
   * (settled) and handles every entry due by `clock`, in key order, at most `cleanupParallelism` at a time. An entry
   * whose handler fails, or that does not parse, or names another gateway, is left in the queue and skipped, in process
-  * only, for a backoff from `FirstBackoff` doubling to `MaxBackoff`: it never blocks the entries after it.
+  * only, for a backoff from `FirstBackoff` doubling to `MaxBackoff`: it never blocks the entries after it. A handler
+  * running past `handlerLimit` is given up on but keeps running, its entry excluded until it ends: one that never
+  * ends keeps its entry excluded until the process restarts.
   *
   * The loop (`start`) runs a pass, then waits until the earliest due time it saw or `cleanupPollInterval`, whichever
   * comes first, on a daemon thread of its own
@@ -83,18 +89,41 @@ final class CleanupDrainer private (gateway: Gateway,
     stopped = true
     scheduler.shutdownNow()
 
-  /** Handles every entry due now: reads the queue again until a read finds none due that is not skipped. Answers how
-    * many entries it removed. Fails only if a read of the queue fails
+  /** Handles every entry due now, with `cleanupParallelism` workers. A worker with nothing to handle reads the queue
+    * again (one read at a time, shared by the workers waiting for it), so a slow handler holds up only its own
+    * worker: the others go on with the entries after it. A worker ends once a read finds no entry due that is not
+    * skipped, running, or taken by this pass; the pass ends once every worker has, its handlers finished (or given
+    * up on, `handlerLimit`). Answers how many entries it removed. Fails, once its workers end, if a read of the
+    * queue failed
     */
   def drainOnce(): Future[Int] =
     val taken = TrieMap.empty[Key, Unit]
-    def round(removed: Int): Future[Int] =
-      readDue(taken).flatMap: entries =>
-        if entries.isEmpty || stopped then
-          Future.successful(removed)
-        else
-          handleAll(entries).flatMap(n => round(removed + n))
-    round(0)
+    val pending = new ConcurrentLinkedQueue[QueueEntry]()
+    // The read in progress, if any; guarded by `pending`
+    var reading: Option[Future[Boolean]] = None
+
+    // Whether a read found entries, which it adds to `pending`
+    def refill(): Future[Boolean] = pending.synchronized:
+      reading match
+        case Some(read) => read
+        case None =>
+          val read = readDue(taken).map: entries =>
+            entries.foreach(pending.add)
+            entries.nonEmpty
+          reading = Some(read)
+          read.onComplete(_ => pending.synchronized { reading = None })
+          read
+
+    def worker(removed: Int): Future[Int] =
+      if stopped then
+        Future.successful(removed)
+      else
+        Option(pending.poll()) match
+          case Some(q) => handleBounded(q).flatMap(ok => worker(if ok then removed + 1 else removed))
+          case None => refill().flatMap(found => if found then worker(removed) else Future.successful(removed))
+
+    val workers = List.fill(gateway.config.cleanupParallelism.max(1))(worker(0).transform(Success(_)))
+    Future.sequence(workers).map(outcomes => outcomes.map(_.get).sum)
 
   /** Up to `cleanupBatch` entries due now, from the queue's lowest key, past those `taken` by this pass already,
     * running, or skipped. Ends at the first key not due, recording its due time. A read that walked every due key
@@ -130,38 +159,40 @@ final class CleanupDrainer private (gateway: Gateway,
 
   private def backedOff(key: Key, now: Long): Boolean = backoffs.get(key).exists((next, _) => next > now)
 
-  /** Handles `entries`, at most `cleanupParallelism` at a time; answers how many it removed */
-  private def handleAll(entries: List[QueueEntry]): Future[Int] =
-    val pending = new ConcurrentLinkedQueue[QueueEntry]()
-    entries.foreach(pending.add)
-    def worker(removed: Int): Future[Int] =
-      Option(pending.poll()) match
-        case None => Future.successful(removed)
-        case Some(q) => handleBounded(q).flatMap(ok => worker(if ok then removed + 1 else removed))
-    Future.sequence(List.fill(gateway.config.cleanupParallelism.max(1))(worker(0))).map(_.sum)
-
   /** Handles `q`, waiting at most `handlerLimit`: answers whether its handler removed it; a failure is logged and
-    * skips the entry
+    * skips the entry. A handler still running past the limit is given up on, not stopped: its key stays `running`,
+    * excluded from every pass, until it ends (a handler that never ends keeps it excluded until the process restarts),
+    * and its outcome is recorded then
     */
   private def handleBounded(q: QueueEntry): Future[Boolean] =
     running.put(q.key, ())
+    val givenUp = new AtomicBoolean(false)
     val handled = Future.delegate(handlers.handle(CleanupHandlers.parse(q.bytes), Finish.Remove(q)))
-    handled.onComplete(_ => running.remove(q.key))
+    handled.onComplete: outcome =>
+      running.remove(q.key)
+      if givenUp.get then
+        outcome match
+          case Success(_) => backoffs.remove(q.key)
+          case Failure(err) => skip(q, err)
     within(handled).transform:
       case Success(_) =>
         backoffs.remove(q.key)
         Success(true)
+      case Failure(_: HandlerOverdue) =>
+        givenUp.set(true)
+        scribe.warn(s"Cleanup entry ${keyText(q.key)} of gateway ${gateway.id} is still being handled after " +
+          s"$handlerLimit: the pass goes on, and the entry is not taken again until its handler ends")
+        Success(false)
       case Failure(err) =>
         skip(q, err)
         Success(false)
 
-  /** `f`, or TimeoutException if it has not completed within `handlerLimit`. On a stopped drainer, `f` alone */
+  /** `f`, or HandlerOverdue if it has not completed within `handlerLimit`. On a stopped drainer, `f` alone */
   private def within(f: Future[Unit]): Future[Unit] =
     val bounded = Promise[Unit]()
     f.onComplete(bounded.tryComplete)
     try
-      val timeout = scheduler.schedule((() =>
-        bounded.tryFailure(new TimeoutException(s"Not handled within $handlerLimit"))): Runnable,
+      val timeout = scheduler.schedule((() => bounded.tryFailure(HandlerOverdue())): Runnable,
         handlerLimit.toNanos, TimeUnit.NANOSECONDS)
       f.onComplete(_ => timeout.cancel(false))
     catch case _: RejectedExecutionException => ()

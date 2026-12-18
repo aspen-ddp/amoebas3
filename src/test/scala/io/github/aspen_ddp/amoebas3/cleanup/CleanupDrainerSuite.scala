@@ -389,6 +389,32 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         freed should contain only true
         queue shouldBe empty
 
+  atest("a slow handler holds up only its own worker: the entries after it are drained meanwhile"):
+    audited: _ =>
+      val release = Promise[Unit]()
+      for
+        f <- setup(_.copy(cleanupBatch = 2))
+        pointers <- queueFreeData(f.gateway, (0 to 6).map(f.now - 10 + _))
+        held = new CleanupHandlers(f.gateway):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            if entry == freeData(List(pointers.head)) then release.future.flatMap(_ => super.handle(entry, finish))
+            else super.handle(entry, finish)
+        pass = f.drainer(handlers = Some(held)).drainOnce()
+        _ <- eventually("the entries after the held one are drained", 10.seconds):
+          queueKeys(f.gateway).map(_.size == 1)
+        doneWhileHeld = pass.isCompleted
+        liveWhileHeld <- provenDeleted(client, pointers.head)
+        _ = release.success(())
+        removed <- pass
+        freed <- allProvenDeleted(pointers)
+        queue <- queueKeys(f.gateway)
+      yield
+        doneWhileHeld shouldBe false
+        liveWhileHeld shouldBe false
+        removed shouldBe 7
+        freed should contain only true
+        queue shouldBe empty
+
   atest("a handler that does not complete does not hold up the pass"):
     audited: _ =>
       for
