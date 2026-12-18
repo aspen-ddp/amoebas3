@@ -17,7 +17,9 @@ import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
 import java.net.URI
+import java.nio.charset.StandardCharsets.UTF_8
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.security.MessageDigest
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -75,12 +77,13 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       server = Some(listening)
       (listening.port, credentials, started)
 
-  /** Sends `method path` signed as an SDK signs it, with an empty body */
-  private def send(port: Int, method: String, path: String, credentials: Credentials): Future[HttpResponse[String]] =
+  /** Sends `method path` signed as an SDK signs it, with `body` (empty by default) */
+  private def send(port: Int, method: String, path: String, credentials: Credentials,
+                   body: Array[Byte] = Array.emptyByteArray): Future[HttpResponse[String]] =
     val amzDate = AmzDate.format(Instant.now())
     val date = amzDate.take(8)
     val host = s"127.0.0.1:$port"
-    val payload = SigV4.EmptySha256
+    val payload = MessageDigest.getInstance("SHA-256").digest(body).map(b => f"${b & 0xFF}%02x").mkString
     val headers = Headers("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate)
     val signed = Seq("host", "x-amz-content-sha256", "x-amz-date")
     val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, "", headers, signed, payload)
@@ -90,7 +93,8 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
       s"SignedHeaders=${signed.mkString(";")}, Signature=$signature"
     val request = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
-      .method(method, HttpRequest.BodyPublishers.noBody())
+      .method(method,
+        if body.isEmpty then HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
       .header("x-amz-content-sha256", payload)
       .header("x-amz-date", amzDate)
       .header("Authorization", authorization)
@@ -166,6 +170,26 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     yield
       withClue(list.body())(list.statusCode() shouldBe 501)
       list.body() should include("<Code>NotImplemented</Code>")
+
+  atest("PUT, GET and DELETE of an object over SigV4"):
+    audited: _ =>
+      val content = "hello, small object"
+      val md5 = MessageDigest.getInstance("MD5").digest(content.getBytes(UTF_8)).map(b => f"${b & 0xFF}%02x").mkString
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/objects", credentials)
+        put <- send(port, "PUT", "/objects/some/key", credentials, content.getBytes(UTF_8))
+        got <- send(port, "GET", "/objects/some/key", credentials)
+        deleted <- send(port, "DELETE", "/objects/some/key", credentials)
+        gone <- send(port, "GET", "/objects/some/key", credentials)
+      yield
+        withClue(put.body())(put.statusCode() shouldBe 200)
+        put.headers().firstValue("ETag").orElse("") shouldBe s"\"$md5\""
+        got.statusCode() shouldBe 200
+        got.body() shouldBe content
+        deleted.statusCode() shouldBe 204
+        gone.statusCode() shouldBe 404
+        gone.body() should include("<Code>NoSuchKey</Code>")
 
   atest("DeleteBucket of a bucket holding an object answers 409 BucketNotEmpty; of an empty one 204"):
     val entry = Value(IndexValue().withEntry(IndexValue.ObjectEntry()).toByteArray)
