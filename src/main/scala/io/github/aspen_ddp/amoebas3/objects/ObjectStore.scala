@@ -1,0 +1,260 @@
+package io.github.aspen_ddp.amoebas3.objects
+
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
+
+import com.google.protobuf.ByteString
+
+import java.nio.ByteBuffer
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+
+object ObjectStore:
+  /** What a PUT's retry after TransactionOutcomeUnknown finds at its key */
+  enum PutRecognition:
+    /** The entry this PUT wrote: its attempt committed */
+    case Committed(info: ObjectInfo)
+    /** The state the attempt required: it did not commit, and the PUT tries again */
+    case NotCommitted
+    /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
+    case Unknowable
+
+  /** One buffer, read-only, then the end */
+  private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
+    private var served = !buffer.hasRemaining
+    private var cancelled = false
+
+    def read(): Future[Option[ByteBuffer]] = synchronized:
+      if cancelled then
+        Future.failed(StreamAborted("Stream cancelled"))
+      else if served then
+        Future.successful(None)
+      else
+        served = true
+        Future.successful(Some(buffer))
+
+    def cancel(): Unit = synchronized:
+      cancelled = true
+
+/** The objects of a service's buckets, of up to one segment each: up to `IndexEntries.InlineLimit` bytes in their
+  * index entry, beyond that in one data object (a segment) from the bucket's data allocator. Every read of a record,
+  * a state object or an index entry is settled; a segment, written once and never changed, is read ordinarily.
+  *
+  * Writes go into `gateway`'s cleanup queue: the segment of an object replaced, freed after the gateway's
+  * `dataGracePeriod` so that a GET which read the old entry can still serve it
+  */
+class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
+  import ObjectStore.*
+
+  private val client = gateway.service.client
+
+  private given ExecutionContext = client.clientContext
+
+  /** Stores the object `request` names, replacing any object or tombstone at its key: see `put(request, writeId)` */
+  def put(request: PutObjectRequest): Future[ObjectInfo] = put(request, UUID.randomUUID())
+
+  /** Stores the object, its entry marked with `writeId`. Fails NoSuchBucket, and NotImplemented for a precondition or
+    * an object larger than one segment; each of these cancels the body. The body is read whole, then its digests
+    * awaited, before the transaction, so a slow client never holds one open. A failed body or digest commits nothing;
+    * digests whose length differs from the request's fail IncompleteBody.
+    *
+    * One transaction holds the bucket live (`prepareGuardLive`), reads the key (settled), allocates the segment if the
+    * object is not inline, and writes the entry: over an entry or a tombstone requiring the key's revision as read (a
+    * pin), queuing free data for a replaced segment; at an absent key under DoesNotExist, replay safe because a key is
+    * absent only once the replay window of whatever deleted it has closed (A1). After TransactionOutcomeUnknown the
+    * retry reads the key: this write id is the PUT's commit; the state the attempt required means it did not commit;
+    * anything else fails InternalError, as the attempt may have committed and been overwritten
+    */
+  private[objects] def put(request: PutObjectRequest, writeId: UUID): Future[ObjectInfo] =
+    val accepted =
+      Future.delegate(buckets.get(request.bucket)).flatMap:
+        case None => Future.failed(S3Error.NoSuchBucket(request.bucket))
+        case Some(record) =>
+          if request.precondition.isDefined then
+            Future.failed(S3Error.NotImplemented("Conditional writes are not implemented"))
+          else
+            segmentSize(record).map: size =>
+              if request.length > size then
+                throw S3Error.NotImplemented(s"Objects larger than one segment ($size bytes) are not implemented yet")
+              record
+    accepted
+      .recoverWith:
+        case err =>
+          request.body.cancel()
+          Future.failed(err)
+      .flatMap: _ =>
+        for
+          bytes <- ByteStream.readAll(request.body, request.length).recover:
+            case _: BodyTooLarge => throw S3Error.IncompleteBody()
+          digests <- request.digests
+          _ =
+            if digests.length != request.length || bytes.length != request.length then
+              throw S3Error.IncompleteBody()
+          info <- write(request, bytes, digests, writeId)
+        yield
+          info
+
+  /** The transaction of `put` and its retry */
+  private def write(request: PutObjectRequest, bytes: Array[Byte], digests: BodyDigests,
+                    writeId: UUID): Future[ObjectInfo] =
+    val name = request.bucket
+    val key = IndexEntries.indexKey(request.key)
+    // The record and the key's revision the latest attempt read: what a retry recognises an uncommitted attempt by
+    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
+
+    def attempt(): Future[ObjectInfo] = client.transact: tx =>
+      given Transaction = tx
+      buckets.prepareGuardLive(name).flatMap: record =>
+        val written =
+          for
+            held <- buckets.indexTree(name, record).get(key)
+            _ = attempted = Some((record, held.map(_.revision)))
+            replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
+            data <- content(record, bytes)
+            entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
+              writeId, System.currentTimeMillis(), data)
+            insert = held match
+              case Some(vs) =>
+                TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requiredRevision = Some(vs.revision))
+              case None =>
+                tx.replaySafe("tombstones: a key is absent only after its replay window closed")
+                TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requireDoesNotExist = true)
+            _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
+            _ <- replaced.flatMap(segmentOf) match
+              case Some(segment) =>
+                val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
+                gateway.prepareQueueAll(List(freeData(segment) -> due))
+              case None => Future.unit
+          yield
+            IndexEntries.info(request.key, entry)
+        written.recoverWith:
+          case _: HostEntryGone => buckets.whyGone(name, Buckets.creationId(record)).flatMap(err => Future.failed(err))
+
+    val retry = StopRetrying.collisionRetry()
+
+    /** A write that finds the key or the tree changed since its read collided as an abort would: it tries again */
+    def onFailure(err: Throwable): Future[Unit] = err match
+      case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
+      case _ => retry.onFailure(err)
+
+    client.retryStrategy.retryUntilSuccessful(onFailure):
+      (retry.mayHaveCommitted, attempted) match
+        case (true, Some((record, required))) =>
+          recognisedPut(name, record, request.key, writeId, required).flatMap:
+            case PutRecognition.Committed(info) => Future.successful(info)
+            case PutRecognition.NotCommitted => attempt()
+            case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
+        case _ => attempt()
+
+  /** What a retry finds at `key` of the bucket `record` describes: the entry `writeId` marks; the state an attempt
+    * that required `required` (the key's revision, `None` for an absent key) found; or anything else (a settled read)
+    */
+  private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
+                                     required: Option[ObjectRevision]): Future[PutRecognition] =
+    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
+      held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+        case Some((IndexValue.Value.Entry(entry), _)) if IndexEntries.writeId(entry) == writeId =>
+          PutRecognition.Committed(IndexEntries.info(key, entry))
+        case found if found.map(_._2) == required => PutRecognition.NotCommitted
+        case _ => PutRecognition.Unknowable
+
+  /** The object, or the part or range `request` selects. Fails NoSuchBucket, NoSuchKey for an absent or deleted key,
+    * NotImplemented for a version, and as `select` and the library's rules for parts and ranges say
+    */
+  def get(request: GetObjectRequest): Future[ObjectData] =
+    refuseVersion(request.versionId):
+      readEntry(request.bucket, request.key).flatMap: entry =>
+        val info = IndexEntries.info(request.key, entry)
+        request.select(info) match
+          case Left(err) => Future.failed(err)
+          case Right(selected) =>
+            val range = request.partNumber match
+              case None => selected.map(within(_, info.size))
+              // An object not uploaded in parts is its own part 1; there is no empty range
+              case Some(1) =>
+                if info.size == 0 then
+                  throw S3Error.InvalidRange("partNumber=1", 0)
+                None
+              case Some(_) => throw S3Error.InvalidPart()
+            served(entry, range).map(buffer => ObjectData(info, range, BufferStream(buffer)))
+
+  /** The object's info. Fails NoSuchBucket, NoSuchKey for an absent or deleted key, NotImplemented for a version */
+  def head(request: HeadObjectRequest): Future[ObjectInfo] =
+    refuseVersion(request.versionId):
+      readEntry(request.bucket, request.key).map(IndexEntries.info(request.key, _))
+
+  /** The largest object the bucket holds in one segment: its data allocator's largest object, at most
+    * `IndexEntries.MaxSegmentSize`
+    */
+  def segmentSize(record: BucketRecord): Future[Int] =
+    dataAllocator(record).map: allocator =>
+      math.min(allocator.maxObjectSize.getOrElse(IndexEntries.MaxSegmentSize), IndexEntries.MaxSegmentSize)
+
+  private def dataAllocator(record: BucketRecord) =
+    client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
+
+  private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
+    if versionId.isDefined then
+      Future.failed(S3Error.NotImplemented("Versioning is not implemented"))
+    else
+      Future.delegate(f)
+
+  /** The entry at `key` (settled reads of the record and the key) */
+  private def readEntry(bucket: String, key: String): Future[IndexValue.ObjectEntry] =
+    buckets.get(bucket).flatMap:
+      case None => Future.failed(S3Error.NoSuchBucket(bucket))
+      case Some(record) =>
+        buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key)).map:
+          _.map(vs => IndexEntries.parse(vs.value.bytes).value) match
+            case Some(IndexValue.Value.Entry(entry)) => entry
+            case _ => throw S3Error.NoSuchKey(key)
+
+  private def within(range: ByteRange, size: Long): ByteRange =
+    if range.first < 0 || range.first > range.last || range.last >= size then
+      throw S3Error.InvalidRange(s"bytes=${range.first}-${range.last}", size)
+    range
+
+  /** The bytes of `range` (`None`: all of them), read-only */
+  private def served(entry: IndexValue.ObjectEntry, range: Option[ByteRange]): Future[ByteBuffer] =
+    val first = range.fold(0L)(_.first).toInt
+    val length = range.fold(entry.size)(_.length).toInt
+    entry.data match
+      case IndexValue.ObjectEntry.Data.Inline(bytes) =>
+        Future.successful(bytes.substring(first, first + length).asReadOnlyByteBuffer())
+      case IndexValue.ObjectEntry.Data.Segment(pointer) =>
+        client.read(DataObjectPointer(pointer.toByteArray)).map: segment =>
+          if segment.size != entry.size then
+            throw new IllegalStateException(s"A segment holds ${segment.size} bytes, its entry ${entry.size}")
+          segment.data.slice(first, length).asReadOnlyBuffer()
+      case IndexValue.ObjectEntry.Data.Empty =>
+        Future.failed(new IllegalStateException("An index entry holds no data"))
+
+  /** The entry's data: inline, or a new segment holding `bytes` */
+  private def content(record: BucketRecord, bytes: Array[Byte])(using Transaction)
+      : Future[IndexValue.ObjectEntry.Data] =
+    if bytes.length <= IndexEntries.InlineLimit then
+      Future.successful(IndexValue.ObjectEntry.Data.Inline(ByteString.copyFrom(bytes)))
+    else
+      for
+        allocator <- dataAllocator(record)
+        finalSegment <- SameAllocator(allocator).allocatorFor(bytes.length)
+        segment <- finalSegment.allocateDataObject(DataBuffer(bytes))
+      yield
+        IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
+
+  private def segmentOf(value: IndexValue): Option[DataObjectPointer] = value.value match
+    case IndexValue.Value.Entry(entry) => IndexEntries.segment(entry)
+    case _ => None
+
+  private def freeData(segment: DataObjectPointer): CleanupEntry =
+    CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(ByteString.copyFrom(segment.toArray)))))

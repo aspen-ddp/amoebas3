@@ -1,0 +1,487 @@
+package io.github.aspen_ddp.amoebas3.objects
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision, Value}
+
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.util.UUID
+import scala.concurrent.{Future, Promise}
+import scala.util.Random
+
+class ObjectStoreSuite extends AmoebaS3Suite:
+  import ObjectStore.PutRecognition
+
+  private val Bucket = "bucket-a"
+  private val Owner = "AKEY"
+
+  private var gateway: Option[Gateway] = None
+
+  override def subFixtureTeardown(): Unit =
+    gateway.foreach(_.stop())
+    gateway = None
+
+  /** What a test works with: a fresh service, its gateway, bucket registry and object store, and one bucket */
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
+    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+
+    /** The index value stored at `key`, from a settled read */
+    def stored(key: String): Future[Option[(IndexValue, ObjectRevision)]] =
+      record.flatMap: r =>
+        buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).map:
+          _.map(vs => (IndexEntries.parse(vs.value.bytes), vs.revision))
+
+    def entry(key: String): Future[IndexValue.ObjectEntry] =
+      stored(key).map:
+        case Some((IndexValue(IndexValue.Value.Entry(e), _), _)) => e
+        case other => fail(s"no object entry at $key: $other")
+
+    def keyCount: Future[Int] =
+      record.flatMap: r =>
+        buckets.indexTree(Bucket, r).foldLeft(0)((n, contents) => n + contents.size)
+
+    def queued: Future[List[(Long, CleanupEntry)]] =
+      gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
+        acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+
+    def freed: Future[List[(Long, Seq[DataObjectPointer])]] =
+      queued.map(_.collect:
+        case (due, CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) =>
+          (due, fd.segments.map(b => DataObjectPointer(b.toByteArray))))
+
+    /** Writes `value` at `key`, as a test only may: unguarded, under DoesNotExist alone */
+    def insert(key: String, value: IndexValue): Future[Unit] =
+      record.flatMap: r =>
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: an insert of a key absent until now")
+          buckets.indexTree(Bucket, r, settled = false)
+            .prepareUpdates(List(TKVLInsert(IndexEntries.indexKey(key), Value(value.toByteArray))), Nil)
+
+  private def setup(): Future[Fixture] =
+    for
+      service <- newService()
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      _ = gateway = Some(started)
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+    yield
+      Fixture(started, buckets, new ObjectStore(started, buckets))
+
+  private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+
+  private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 0xFF}%02x").mkString
+
+  private def bytesOf(n: Int, seed: Int = 1): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(seed).nextBytes(b)
+    b
+
+  /** A body that records whether it was cancelled */
+  private class RecordingStream(bytes: Array[Byte]) extends ByteStream:
+    private val inner = ByteStream(bytes)
+    @volatile var cancelled = false
+    def read(): Future[Option[ByteBuffer]] = inner.read()
+    def cancel(): Unit =
+      cancelled = true
+      inner.cancel()
+
+  private def putRequest(key: String, bytes: Array[Byte], metadata: ObjectMetadata = ObjectMetadata(),
+                         body: Option[ByteStream] = None): PutObjectRequest =
+    PutObjectRequest(Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, metadata)
+
+  private def readAll(body: ByteStream): Future[Array[Byte]] =
+    val out = new ByteArrayOutputStream()
+    def loop(): Future[Array[Byte]] =
+      body.read().flatMap:
+        case None => Future.successful(out.toByteArray)
+        case Some(buf) =>
+          buf.isReadOnly shouldBe true
+          val chunk = new Array[Byte](buf.remaining())
+          buf.get(chunk)
+          out.write(chunk)
+          loop()
+    loop()
+
+  private def getBytes(f: Fixture, key: String, range: Option[ByteRange] = None,
+                       partNumber: Option[Int] = None): Future[(ObjectData, Array[Byte])] =
+    for
+      data <- f.store.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+      bytes <- readAll(data.body)
+    yield
+      (data, bytes)
+
+  private def nextCommitReportedUnknown(): Future[Unit] =
+    waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(_ => true))
+
+  atest("objects of 0, 4096 and 4097 bytes and of the segment size round-trip; the first two are inline"):
+    audited: _ =>
+      for
+        f <- setup()
+        segmentSize <- f.record.flatMap(f.store.segmentSize)
+        sizes = List(0 -> true, 4096 -> true, 4097 -> false, segmentSize -> false)
+        results <- sizes.foldLeft(Future.successful(List.empty[Unit])): (prev, size) =>
+          prev.flatMap: acc =>
+            val (n, inline) = size
+            val bytes = bytesOf(n, n)
+            val key = s"object-$n"
+            for
+              info <- f.store.put(putRequest(key, bytes))
+              (data, read) <- getBytes(f, key)
+              head <- f.store.head(HeadObjectRequest(Bucket, key))
+              entry <- f.entry(key)
+            yield
+              withClue(s"$n bytes: "):
+                read shouldBe bytes
+                info.etag shouldBe hex(md5(bytes))
+                info.size shouldBe n
+                data.info shouldBe info
+                data.range shouldBe None
+                head shouldBe info
+                entry.data.isInline shouldBe inline
+                entry.data.isSegment shouldBe !inline
+              () :: acc
+      yield
+        segmentSize should be <= IndexEntries.MaxSegmentSize
+        results.size shouldBe 4
+
+  atest("a PUT of the segment size + 1 is NotImplemented, cancels its body and writes nothing"):
+    audited: _ =>
+      for
+        f <- setup()
+        segmentSize <- f.record.flatMap(f.store.segmentSize)
+        bytes = bytesOf(segmentSize + 1)
+        body = new RecordingStream(bytes)
+        err <- f.store.put(putRequest("big", bytes, body = Some(body))).failed
+        stored <- f.stored("big")
+        queue <- f.queued
+      yield
+        err shouldBe a [S3Error.NotImplemented]
+        body.cancelled shouldBe true
+        stored shouldBe None
+        queue shouldBe empty
+
+  atest("ranges: byte 4095 of a 4096-byte object, the last byte and a middle range of a segment object"):
+    audited: _ =>
+      for
+        f <- setup()
+        segmentSize <- f.record.flatMap(f.store.segmentSize)
+        small = bytesOf(4096, 1)
+        large = bytesOf(segmentSize, 2)
+        _ <- f.store.put(putRequest("small", small))
+        _ <- f.store.put(putRequest("large", large))
+        (smallData, smallByte) <- getBytes(f, "small", Some(ByteRange(4095, 4095)))
+        last = segmentSize - 1L
+        (lastData, lastByte) <- getBytes(f, "large", Some(ByteRange(last, last)))
+        middle = ByteRange(1000, segmentSize / 2L)
+        (middleData, middleBytes) <- getBytes(f, "large", Some(middle))
+      yield
+        smallData.range shouldBe Some(ByteRange(4095, 4095))
+        smallByte shouldBe Array(small(4095))
+        lastData.range shouldBe Some(ByteRange(last, last))
+        lastByte shouldBe Array(large(segmentSize - 1))
+        middleData.range shouldBe Some(middle)
+        middleBytes shouldBe large.slice(1000, segmentSize / 2 + 1)
+
+  atest("partNumber 1 is the whole object, 2 is InvalidPart; a range outside the object is InvalidRange"):
+    audited: _ =>
+      val bytes = bytesOf(10)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        (part1, read) <- getBytes(f, "k", partNumber = Some(1))
+        part2 <- f.store.get(GetObjectRequest(Bucket, "k", partNumber = Some(2))).failed
+        outside <- f.store.get(GetObjectRequest(Bucket, "k", _ => Right(Some(ByteRange(5, 10))))).failed
+        refused <- f.store.get(GetObjectRequest(Bucket, "k", _ => Left(S3Error.PreconditionFailed("If-Match")))).failed
+      yield
+        part1.range shouldBe None
+        read shouldBe bytes
+        part2 shouldBe a [S3Error.InvalidPart]
+        outside shouldBe S3Error.InvalidRange("bytes=5-10", 10)
+        refused shouldBe a [S3Error.PreconditionFailed]
+
+  atest("a zero-length object with partNumber 1 is InvalidRange"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("empty", Array.emptyByteArray))
+        err <- f.store.get(GetObjectRequest(Bucket, "empty", partNumber = Some(1))).failed
+      yield
+        err shouldBe a [S3Error.InvalidRange]
+
+  atest("an overwrite replaces bytes and metadata; segment over inline and inline over segment queue free data " +
+    "only for a replaced segment"):
+    audited: _ =>
+      val first = bytesOf(100, 1)
+      val second = bytesOf(4097, 2)
+      val third = bytesOf(10, 3)
+      val meta1 = ObjectMetadata(contentType = Some("text/plain"), user = Vector("a" -> "1"))
+      val meta2 = ObjectMetadata(contentType = Some("application/octet-stream"), user = Vector("b" -> "2"))
+      val meta3 = ObjectMetadata(cacheControl = Some("no-cache"))
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", first, meta1))
+        _ <- f.store.put(putRequest("k", second, meta2))
+        afterSegmentOverInline <- f.freed
+        (secondData, secondRead) <- getBytes(f, "k")
+        segment <- f.entry("k").map(IndexEntries.segment(_).get)
+        before = System.currentTimeMillis()
+        _ <- f.store.put(putRequest("k", third, meta3))
+        (thirdData, thirdRead) <- getBytes(f, "k")
+        afterInlineOverSegment <- f.freed
+        queue <- f.queued
+      yield
+        afterSegmentOverInline shouldBe empty
+        secondRead shouldBe second
+        secondData.info.metadata shouldBe meta2
+        thirdRead shouldBe third
+        thirdData.info.metadata shouldBe meta3
+        thirdData.info.etag shouldBe hex(md5(third))
+        afterInlineOverSegment.map(_._2) shouldBe List(Seq(segment))
+        afterInlineOverSegment.head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
+        queue.size shouldBe 1
+
+  atest("a PUT over a tombstone replaces it at once"):
+    audited: _ =>
+      val bytes = bytesOf(50)
+      for
+        f <- setup()
+        _ <- f.insert("k", IndexEntries.tombstone(UUID.randomUUID(), System.currentTimeMillis()))
+        _ <- f.store.put(putRequest("k", bytes))
+        (_, read) <- getBytes(f, "k")
+        queue <- f.queued
+      yield
+        read shouldBe bytes
+        queue shouldBe empty
+
+  atest("GET and HEAD of an absent key and of a tombstone are NoSuchKey; of a missing bucket NoSuchBucket"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.insert("gone", IndexEntries.tombstone(UUID.randomUUID(), System.currentTimeMillis()))
+        getAbsent <- f.store.get(GetObjectRequest(Bucket, "absent")).failed
+        headAbsent <- f.store.head(HeadObjectRequest(Bucket, "absent")).failed
+        getGone <- f.store.get(GetObjectRequest(Bucket, "gone")).failed
+        headGone <- f.store.head(HeadObjectRequest(Bucket, "gone")).failed
+        getNoBucket <- f.store.get(GetObjectRequest("no-bucket", "k")).failed
+        headNoBucket <- f.store.head(HeadObjectRequest("no-bucket", "k")).failed
+        putNoBucket <- f.store.put(putRequest("k", bytesOf(5)).copy(bucket = "no-bucket")).failed
+      yield
+        getAbsent shouldBe S3Error.NoSuchKey("absent")
+        headAbsent shouldBe S3Error.NoSuchKey("absent")
+        getGone shouldBe S3Error.NoSuchKey("gone")
+        headGone shouldBe S3Error.NoSuchKey("gone")
+        getNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
+        headNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
+        putNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
+
+  atest("a precondition is NotImplemented"):
+    audited: _ =>
+      val bytes = bytesOf(5)
+      val body = new RecordingStream(bytes)
+      for
+        f <- setup()
+        err <- f.store.put(putRequest("k", bytes, body = Some(body))
+          .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        versioned <- f.store.get(GetObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
+        versionedHead <- f.store.head(HeadObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
+        stored <- f.stored("k")
+      yield
+        err shouldBe a [S3Error.NotImplemented]
+        body.cancelled shouldBe true
+        versioned shouldBe a [S3Error.NotImplemented]
+        versionedHead shouldBe a [S3Error.NotImplemented]
+        stored shouldBe None
+
+  atest("a PUT whose digests fail or disagree with its length commits nothing"):
+    audited: _ =>
+      val original = bytesOf(20, 1)
+      val replacement = bytesOf(30, 2)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", original))
+        failed <- f.store.put(putRequest("k", replacement)
+          .copy(digests = Future.failed(S3Error.BadDigest()))).failed
+        short <- f.store.put(putRequest("k", replacement)
+          .copy(digests = Future.successful(BodyDigests(29, md5(replacement), None)))).failed
+        (_, read) <- getBytes(f, "k")
+      yield
+        failed shouldBe a [S3Error.BadDigest]
+        short shouldBe a [S3Error.IncompleteBody]
+        read shouldBe original
+
+  atest("a key with non-ASCII UTF-8 round-trips"):
+    audited: _ =>
+      val key = "pütöbject/𝄞"
+      val bytes = bytesOf(30)
+      for
+        f <- setup()
+        info <- f.store.put(putRequest(key, bytes))
+        (data, read) <- getBytes(f, key)
+        stored <- f.record.flatMap(r =>
+          f.buckets.indexTree(Bucket, r).get(io.github.aspen_ddp.aspen.common.objects.Key(key.getBytes(UTF_8))))
+      yield
+        info.key shouldBe key
+        data.info.key shouldBe key
+        read shouldBe bytes
+        stored should not be None
+
+  atest("two racing PUTs of one new key both succeed and one survives"):
+    audited: _ =>
+      val one = bytesOf(4097, 1)
+      val two = bytesOf(4097, 2)
+      for
+        f <- setup()
+        first = f.store.put(putRequest("k", one))
+        second = f.store.put(putRequest("k", two))
+        a <- first
+        b <- second
+        (_, read) <- getBytes(f, "k")
+        surviving <- f.entry("k").map(IndexEntries.segment(_).get)
+        freed <- f.freed
+      yield
+        a.etag shouldBe hex(md5(one))
+        b.etag shouldBe hex(md5(two))
+        Seq(one.toSeq, two.toSeq) should contain (read.toSeq)
+        freed.size shouldBe 1
+        freed.head._2.size shouldBe 1
+        freed.head._2.head should not be surviving
+
+  atest("a PUT into a bucket being deleted fails OperationAborted"):
+    audited: _ =>
+      for
+        f <- setup()
+        record <- f.record
+        (_, revision) <- f.buckets.readState(record)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          Buckets.prepareSetState(record, BucketDeletionTask.deleting(UUID.randomUUID()), revision)
+          Future.unit
+        err <- f.store.put(putRequest("k", bytesOf(5))).failed
+        stored <- f.stored("k")
+      yield
+        err shouldBe a [S3Error.OperationAborted]
+        stored shouldBe None
+
+  atest("a PUT whose bucket was deleted while it read its body fails NoSuchBucket"):
+    audited: _ =>
+      val bytes = bytesOf(5000)
+      val reading = Promise[Unit]()
+      val gate = Promise[Unit]()
+      val body = new ByteStream:
+        private val inner = ByteStream(bytes)
+        def read(): Future[Option[ByteBuffer]] =
+          reading.trySuccess(())
+          gate.future.flatMap(_ => inner.read())
+        def cancel(): Unit = inner.cancel()
+      for
+        f <- setup()
+        put = f.store.put(putRequest("k", bytes, body = Some(body)))
+        _ <- reading.future
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ = gate.success(())
+        err <- put.failed
+      yield
+        err shouldBe S3Error.NoSuchBucket(Bucket)
+
+  atest("a new-key PUT reported Unknown commits once"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val bytes = bytesOf(4097)
+      for
+        f <- setup()
+        _ <- nextCommitReportedUnknown()
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        count <- f.keyCount
+        queue <- f.queued
+        (_, read) <- getBytes(f, "k")
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        info.etag shouldBe hex(md5(bytes))
+        IndexEntries.writeId(entry) shouldBe writeId
+        count shouldBe 1
+        queue shouldBe empty
+        read shouldBe bytes
+
+  atest("an overwrite reported Unknown commits once"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val bytes = bytesOf(4097, 2)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097, 1)))
+        replaced <- f.entry("k").map(IndexEntries.segment(_).get)
+        _ <- nextCommitReportedUnknown()
+        _ <- f.store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        count <- f.keyCount
+        freed <- f.freed
+        (_, read) <- getBytes(f, "k")
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        IndexEntries.writeId(entry) shouldBe writeId
+        count shouldBe 1
+        freed.map(_._2) shouldBe List(Seq(replaced))
+        read shouldBe bytes
+
+  atest("recognisedPut: own write id Committed, the required state NotCommitted, another writer's entry Unknowable"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val other = UUID.randomUUID()
+      for
+        f <- setup()
+        record <- f.record
+        absent <- f.store.recognisedPut(Bucket, record, "k", writeId, None)
+        info <- f.store.put(putRequest("k", bytesOf(10)), writeId)
+        revision <- f.stored("k").map(_.get._2)
+        own <- f.store.recognisedPut(Bucket, record, "k", writeId, None)
+        required <- f.store.recognisedPut(Bucket, record, "k", other, Some(revision))
+        otherWriter <- f.store.recognisedPut(Bucket, record, "k", other, None)
+        _ <- f.insert("gone", IndexEntries.tombstone(UUID.randomUUID(), 1))
+        tombstoneRevision <- f.stored("gone").map(_.get._2)
+        tombstone <- f.store.recognisedPut(Bucket, record, "gone", writeId, Some(tombstoneRevision))
+        tombstoneAbsent <- f.store.recognisedPut(Bucket, record, "gone", writeId, None)
+      yield
+        absent shouldBe PutRecognition.NotCommitted
+        own shouldBe PutRecognition.Committed(info)
+        required shouldBe PutRecognition.NotCommitted
+        otherWriter shouldBe PutRecognition.Unknowable
+        tombstone shouldBe PutRecognition.NotCommitted
+        tombstoneAbsent shouldBe PutRecognition.Unknowable
+
+  atest("a put whose retry finds another writer's entry fails InternalError"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val others = bytesOf(4097, 2)
+      for
+        f <- setup()
+        // Between the attempt reported Unknown and its recognition, another request overwrites the key
+        store = new ObjectStore(f.gateway, f.buckets):
+          private var overwritten = false
+          override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String,
+                                                      writeId: UUID, required: Option[ObjectRevision]) =
+            val before =
+              if overwritten then Future.unit
+              else
+                overwritten = true
+                f.store.put(putRequest(key, others)).map(_ => ())
+            before.flatMap(_ => super.recognisedPut(name, record, key, writeId, required))
+        _ <- nextCommitReportedUnknown()
+        err <- store.put(putRequest("k", bytesOf(4097, 1)), writeId).failed
+        (_, read) <- getBytes(f, "k")
+      yield
+        err shouldBe a [S3Error.InternalError]
+        read shouldBe others

@@ -158,16 +158,14 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       waitedMillis should be >= 300L
       later.statusCode() shouldBe 200
 
-  atest("an object operation answers 501 NotImplemented"):
+  atest("an operation of a later chunk answers 501 NotImplemented"):
     for
       (port, credentials, _) <- serve(new AspenBackend(_))
       _ <- send(port, "PUT", "/http-bucket", credentials)
-      put <- send(port, "PUT", "/http-bucket/object", credentials)
-      get <- send(port, "GET", "/http-bucket/object", credentials)
+      list <- send(port, "GET", "/http-bucket", credentials)
     yield
-      withClue(put.body())(put.statusCode() shouldBe 501)
-      put.body() should include("<Code>NotImplemented</Code>")
-      get.statusCode() shouldBe 501
+      withClue(list.body())(list.statusCode() shouldBe 501)
+      list.body() should include("<Code>NotImplemented</Code>")
 
   atest("DeleteBucket of a bucket holding an object answers 409 BucketNotEmpty; of an empty one 204"):
     val entry = Value(IndexValue().withEntry(IndexValue.ObjectEntry()).toByteArray)

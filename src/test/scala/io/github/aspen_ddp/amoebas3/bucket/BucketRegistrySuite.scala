@@ -227,3 +227,20 @@ class BucketRegistrySuite extends AmoebaS3Suite:
       err <- buckets.list("AKEY").failed
     yield
       err shouldBe a [com.google.protobuf.InvalidProtocolBufferException]
+
+  atest("whyGone: no record or another creation NoSuchBucket, deleting OperationAborted, live InternalError"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a").map(_.get)
+      id = Buckets.creationId(record)
+      live <- buckets.whyGone("bucket-a", id)
+      other <- buckets.whyGone("bucket-a", UUID.randomUUID())
+      none <- buckets.whyGone("bucket-b", id)
+      _ <- setState(buckets, record, deleting)
+      marked <- buckets.whyGone("bucket-a", id)
+    yield
+      live shouldBe a [S3Error.InternalError]
+      other shouldBe S3Error.NoSuchBucket("bucket-a")
+      none shouldBe S3Error.NoSuchBucket("bucket-b")
+      marked shouldBe a [S3Error.OperationAborted]
