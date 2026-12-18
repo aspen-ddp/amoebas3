@@ -5,14 +5,46 @@ import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 
-import scala.concurrent.Future
-import scala.concurrent.duration.FiniteDuration
-import scala.util.{Failure, Success}
+import org.scalatest.{Failed, FutureOutcome, Outcome}
+
+import java.util.concurrent.{Executors, TimeUnit, TimeoutException}
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.{Failure, Success, Try}
 
 /** The base of amoebas3's suites that run a whole Aspen system in memory, with amoebas3's types on its hosts */
 abstract class AmoebaS3Suite extends IntegrationTestSuite:
 
   override def userTypeFactories: List[RegisteredTypeFactory] = StaticTypeRegistry.factories
+
+  /** How long a test may run (real time) before it fails, so that a hang fails its test rather than the run */
+  def testTimeout: FiniteDuration = 120.seconds
+
+  /** Runs each test with `testTimeout`: past it the test fails, and the fixture's teardown runs, while the test's
+    * future is left behind
+    */
+  override def withFixture(test: NoArgAsyncTest): FutureOutcome =
+    val limit = testTimeout
+    super.withFixture(new NoArgAsyncTest:
+      val configMap = test.configMap
+      val name = test.name
+      val scopes = test.scopes
+      val text = test.text
+      val tags = test.tags
+      val pos = test.pos
+      def apply(): FutureOutcome =
+        val outcome = Promise[Outcome]()
+        val timedOut: Runnable = () =>
+          outcome.trySuccess(Failed(new TimeoutException(s"The test did not complete within $limit")))
+        val timer = AmoebaS3Suite.timers.schedule(timedOut, limit.toMillis, TimeUnit.MILLISECONDS)
+        val run =
+          try test().toFuture
+          catch case err: Throwable => Future.successful(Failed(err))
+        val finished = (result: Try[Outcome]) =>
+          timer.cancel(false)
+          outcome.tryComplete(result)
+        run.onComplete(finished)(using ExecutionContext.parasitic)
+        new FutureOutcome(outcome.future))
 
   /** A new service named `name`, whose index and data objects both come from the radicle's pool */
   def newService(name: String = "s3-test"): Future[Service] =
@@ -42,3 +74,10 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
           withClue("unpinned transactions: ")(audit.unpinned shouldBe empty)
           Success(a)
         case failed: Failure[A] => failed
+
+object AmoebaS3Suite:
+  /** The timers of `testTimeout`, on a daemon thread of their own: a hang of the test's threads does not stop them */
+  private val timers = Executors.newSingleThreadScheduledExecutor: r =>
+    val t = new Thread(r, "amoebas3-test-timeout")
+    t.setDaemon(true)
+    t
