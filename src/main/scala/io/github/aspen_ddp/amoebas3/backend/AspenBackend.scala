@@ -27,9 +27,9 @@ object AspenBackend:
     case _ => S3Error.InternalError()
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
-  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, GET and HEAD of objects
-  * go to an ObjectStore. Every other operation fails NotImplemented until the chunk that brings it. Futures run on the
-  * client's context
+  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, GET, HEAD, DELETE and
+  * DeleteObjects of objects go to an ObjectStore. Every other operation fails NotImplemented until the chunk that
+  * brings it. Futures run on the client's context
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry) extends StorageBackend:
   import AspenBackend.*
@@ -68,10 +68,10 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry)
 
   def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
 
-  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = notImplemented("DeleteObject")
+  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
 
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    notImplemented("DeleteObjects")
+    answer(objects.deleteMany(request))
 
   def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = notImplemented("ListObjects")
 

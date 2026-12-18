@@ -538,3 +538,181 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         info.etag shouldBe hex(md5(bytes))
         IndexEntries.writeId(entry) shouldBe writeId
         read shouldBe bytes
+
+  private def purges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeTombstone)] =
+    queue.collect:
+      case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => (due, p)
+
+  private def tombstoneAt(f: Fixture, key: String): Future[IndexValue.Tombstone] =
+    f.stored(key).map:
+      case Some((IndexValue(IndexValue.Value.Tombstone(t), _), _)) => t
+      case other => fail(s"no tombstone at $key: $other")
+
+  atest("DELETE of an inline object writes a tombstone and queues its purge only"):
+    audited: _ =>
+      val deleteId = UUID.randomUUID()
+      val key = "pütöbject/𝄞"
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest(key, bytesOf(10)))
+        record <- f.record
+        before = System.currentTimeMillis()
+        result <- f.store.delete(DeleteObjectRequest(Bucket, key), deleteId)
+        tombstone <- tombstoneAt(f, key)
+        queue <- f.queued
+        get <- f.store.get(GetObjectRequest(Bucket, key)).failed
+      yield
+        result shouldBe DeleteResult()
+        IndexEntries.tombstone(deleteId, tombstone.deletedMillis).getTombstone shouldBe tombstone
+        tombstone.deletedMillis should be >= before
+        get shouldBe S3Error.NoSuchKey(key)
+        queue.size shouldBe 1
+        val (due, purge) = purges(queue).head
+        purge.bucket shouldBe Bucket
+        purge.creationId.toByteArray shouldBe record.creationId.toByteArray
+        purge.key.toByteArray shouldBe key.getBytes(UTF_8)
+        purge.deleteId shouldBe tombstone.deleteId
+        due should be >= before + IndexEntries.TombstonePurgeDelay.toMillis
+
+  atest("DELETE of a segment object also queues its FreeData"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097)))
+        segment <- f.entry("k").map(IndexEntries.segment(_).get)
+        before = System.currentTimeMillis()
+        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- tombstoneAt(f, "k")
+        queue <- f.queued
+        freed <- f.freed
+      yield
+        queue.size shouldBe 2
+        purges(queue).size shouldBe 1
+        freed.map(_._2) shouldBe List(Seq(segment))
+        freed.head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
+
+  atest("DELETE of an absent key, a tombstone, or with no bucket"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.insert("gone", IndexEntries.tombstone(UUID.randomUUID(), 1))
+        before <- f.stored("gone")
+        absent <- f.store.delete(DeleteObjectRequest(Bucket, "absent"))
+        gone <- f.store.delete(DeleteObjectRequest(Bucket, "gone"))
+        noBucket <- f.store.delete(DeleteObjectRequest("no-bucket", "k")).failed
+        after <- f.stored("gone")
+        absentAfter <- f.stored("absent")
+        queue <- f.queued
+      yield
+        absent shouldBe DeleteResult()
+        gone shouldBe DeleteResult()
+        noBucket shouldBe S3Error.NoSuchBucket("no-bucket")
+        after shouldBe before
+        absentAfter shouldBe None
+        queue shouldBe empty
+
+  atest("a versionId is NotImplemented"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10)))
+        err <- f.store.delete(DeleteObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
+        _ <- f.entry("k")
+      yield
+        err shouldBe a [S3Error.NotImplemented]
+
+  atest("a DELETE reported Unknown succeeds and queues once"):
+    audited: _ =>
+      val deleteId = UUID.randomUUID()
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10)))
+        _ <- nextCommitReportedUnknown()
+        result <- f.store.delete(DeleteObjectRequest(Bucket, "k"), deleteId)
+        tombstone <- tombstoneAt(f, "k")
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        result shouldBe DeleteResult()
+        IndexEntries.tombstone(deleteId, tombstone.deletedMillis).getTombstone shouldBe tombstone
+        queue.size shouldBe 1
+        purges(queue).size shouldBe 1
+
+  atest("a DELETE whose retry finds another request's live entry succeeds"):
+    audited: _ =>
+      val others = bytesOf(20, 2)
+      val recognitions = new AtomicInteger
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10, 1)))
+        // Between the attempt reported Unknown and its recognition, another request writes the key
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def stillHeld(name: String, record: BucketRecord, key: String,
+                                                  required: ObjectRevision) =
+            val before =
+              if recognitions.incrementAndGet() == 1 then f.store.put(putRequest(key, others)).map(_ => ())
+              else Future.unit
+            before.flatMap(_ => super.stillHeld(name, record, key, required))
+        _ <- nextCommitReportedUnknown()
+        result <- store.delete(DeleteObjectRequest(Bucket, "k"), UUID.randomUUID())
+        (_, read) <- getBytes(f, "k")
+      yield
+        recognitions.get shouldBe 1
+        result shouldBe DeleteResult()
+        read shouldBe others
+
+  atest("a bucket holding only tombstones deletes"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10)))
+        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        gone <- f.buckets.get(Bucket)
+      yield
+        gone shouldBe None
+
+  atest("deleteMany answers 50 mentions of one key with 50 successes, in order"):
+    audited: _ =>
+      val ids = Vector.fill(50)(ObjectIdentifier("k"))
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10)))
+        results <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids))
+        _ <- tombstoneAt(f, "k")
+        queue <- f.queued
+      yield
+        results shouldBe ids.map(_ -> Right(DeleteResult()))
+        queue.size shouldBe 1
+
+  atest("deleteMany with a versionId deletes nothing"):
+    audited: _ =>
+      val ids = Vector(ObjectIdentifier("a"), ObjectIdentifier("b", Some("v1")))
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("a", bytesOf(10)))
+        err <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids)).failed
+        noBucket <- f.store.deleteMany(DeleteObjectsRequest("no-bucket", Vector(ObjectIdentifier("a")))).failed
+        _ <- f.entry("a")
+      yield
+        err shouldBe a [S3Error.NotImplemented]
+        noBucket shouldBe S3Error.NoSuchBucket("no-bucket")
+
+  atest("a DELETE whose index write finds its live bucket's tree gone (a stale read) tries again and succeeds"):
+    audited: _ =>
+      val writes = new AtomicInteger
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10)))
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                  (using Transaction) =
+            if writes.incrementAndGet() == 1 then Future.failed(HostEntryGone(Buckets.registryKey(name)))
+            else super.indexWrite(name, record, insert)
+        result <- store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- tombstoneAt(f, "k")
+        queue <- f.queued
+      yield
+        writes.get shouldBe 2
+        result shouldBe DeleteResult()
+        queue.size shouldBe 1
