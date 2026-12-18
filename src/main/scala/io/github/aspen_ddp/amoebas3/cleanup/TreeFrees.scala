@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.objects.RootObjects
 import io.github.aspen_ddp.amoebas3.tree.RecordedRootManager
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, StopRetrying}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, WrongTreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, Value}
@@ -14,9 +14,14 @@ import scala.util.{Failure, Success}
   * before it is removed. A deletion interrupted at any point is finished by running it again: a callback may then run
   * again for an entry whose removal did not commit, and nodes already deleted are skipped.
   *
-  * Aspen's list deletions retry a callback's failure until it succeeds, unless it fails `StopRetrying`, which fails the
-  * deletion. A callback of `freeRecordedTree` must not fail `StopRetrying`: a KV list's deletion
-  * (`KeyValueListNode.deleteList`) never completes when one fails so for an entry past the list's first node.
+  * Aspen's list deletions retry a callback's failure, with backoff, until the callback succeeds; only a callback
+  * failing `StopRetrying` fails the deletion. `freeSegmentTree` turns every failure of its callback into a stop, so a
+  * segment whose free fails (`Frees.free` has already retried collisions) fails the call, to be run again later.
+  * `freeRecordedTree` cannot: its KV tree's list deletion (`KeyValueListNode.deleteList`) starts the deletion of the
+  * nodes past the first with `recurse`, which does not complete `allRightNodesDeleted` when a `deleteRight` fails, so
+  * a stop there would leave the call never completing. Its `onEntry` failures stay ordinary: an `onEntry` that keeps
+  * failing is retried without end, and the call can still never complete if a list node's read fails with an
+  * `InvalidObject` (which `deleteRight` turns into a stop). Both are Aspen's, to be fixed there.
   *
   * `deleteTree`'s last transaction, the root update, works over `RecordedRootManager`: it stages nothing, so it is
   * empty, and an empty transaction commits at once without being sent. No list deletion of our own is needed.
@@ -30,16 +35,24 @@ private[amoebas3] object TreeFrees:
   def freeSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer, segments: Boolean): Future[Unit] =
     deleteSegmentTree(client, rootObject, Option.when(segments)((_, value) => freeSegment(client, value)))
 
-  /** `freeSegmentTree` with `onEntry` as its callback: the seam of a test */
+  /** `freeSegmentTree` with `onEntry` as its callback, any failure of which (a throw included) fails the call: the
+    * seam of a test
+    */
   private[cleanup] def deleteSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer,
                                          onEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit] =
     given ExecutionContext = client.clientContext
-    RootObjects.tree(client, rootObject, None).deleteTree(onEntry).recoverWith:
+    val stopping = onEntry.map: f =>
+      (key: Key, value: Value) =>
+        Future.delegate(f(key, value)).recoverWith:
+          case err: StopRetrying => Future.failed(err)
+          case err => Future.failed(StopRetrying(err))
+    RootObjects.tree(client, rootObject, None).deleteTree(stopping).recoverWith:
       // A freed root object's tree reads as a gone KV tree, which the DataObjects tree refuses as of the wrong kind
       case err: WrongTreeKind =>
         client.readMetadata(rootObject).transform:
           case Failure(gone: InvalidObject) if gone.provesDeletion => Success(())
-          case _ => Failure(err)
+          case Failure(readErr) => Failure(readErr)
+          case Success(_) => Failure(err)
 
   /** Frees the segment a tree of segments' entry names */
   private[cleanup] def freeSegment(client: AspenClient, value: Value): Future[Unit] =

@@ -140,14 +140,15 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
         segments should contain only false
         nodes should contain only true
 
-  atest("freeSegmentTree resumes after an interruption"):
+  /** Runs `freeSegmentTree`'s deletion with a callback whose 3rd call fails with `failure` */
+  private def interrupted(failure: Throwable) =
     audited: _ =>
       val calls = new AtomicInteger(0)
       for
         (_, rootObject, tree) <- segmented()
-        failing = (k: Key, v: Value) =>
+        failing = (_: Key, v: Value) =>
           if calls.incrementAndGet() == 3 then
-            Future.failed(StopRetrying(new Exception("test: interrupted")))
+            Future.failed(failure)
           else
             TreeFrees.freeSegment(client, v)
         err <- TreeFrees.deleteSegmentTree(client, rootObject, Some(failing)).failed
@@ -160,6 +161,12 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
         partly.count(identity) shouldBe 2
         segments should contain only true
         nodes should contain only true
+
+  atest("freeSegmentTree resumes after an interruption"):
+    interrupted(StopRetrying(new Exception("test: interrupted")))
+
+  atest("freeSegmentTree fails, rather than retrying, when a segment's free fails"):
+    interrupted(new Exception("test: interrupted"))
 
   atest("freeSegmentTree of a freed root object does nothing"):
     audited: _ =>
