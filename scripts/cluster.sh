@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+#
+# An amoebas3 system on this machine: three real Aspen hosts on loopback, one storage device each, loading amoebas3's
+# jars, and one amoebas3 gateway serving S3 over them.
+#
+#   scripts/cluster.sh up [--key ID:SECRET ...]   wipe the cluster directory, build, start the hosts, create a pool,
+#                                                 the service "validation" and its keys, start gateway "validation";
+#                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout
+#   scripts/cluster.sh status                     which processes run, and the endpoint
+#   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
+#
+# A failure anywhere in "up" kills what it started and exits non-zero. Progress goes to stderr.
+#
+# Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen). Under the cluster
+# directory: host-X/ (each host's directory, logs in host-X/logs/host.log), host-X.out and gateway.out (process
+# output), build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml (the client
+# config for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml).
+#
+# The hosts run Aspen from the classpath its ./aspen launcher caches (from $ASPEN_DIR's compiled classes); amoebas3's
+# jars reach them through --load-jars. Ports: the hosts use 7750-7752, 7760-7762 and 7770-7772.
+set -euo pipefail
+
+repo_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
+[[ $dir == /* ]] || dir="$PWD/$dir"
+aspen_dir=${ASPEN_DIR:-$repo_root/../aspen}
+[[ $aspen_dir == /* ]] || aspen_dir="$PWD/$aspen_dir"
+
+client="$dir/aspen-client-config.yaml"
+hosts=(host-a host-b host-c)
+declare -A port=([host-a]=7750 [host-b]=7760 [host-c]=7770)
+jar_version=a8
+service=validation
+gateway=validation
+pool=validation-pool
+jars=()
+
+log() { echo "[cluster $(date +%T)] $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+# Runs a command, logged as $1 (which leaves secrets out), with its output appended to commands.log, which is printed
+# if it fails
+run_logged() {
+  echo "\$ $1" >> "$dir/commands.log"
+  shift
+  "$@" >> "$dir/commands.log" 2>&1 && return 0
+  local status=$?
+  grep -v '^WARNING: ' "$dir/commands.log" | tail -20 >&2
+  return $status
+}
+run_aspen() { run_logged "aspen $*" "$aspen_dir/aspen" "$@"; }
+run_amoebas3() { run_logged "amoebas3 $*" "$repo_root/amoebas3" "$@"; }
+
+java_bin() {
+  local j="${JAVA_HOME:+$JAVA_HOME/bin/java}"
+  [[ -x $j ]] || j=$(command -v java)
+  echo "$j"
+}
+
+pidfile() { echo "$dir/$1.pid"; }
+
+# A pid file's process, if it still runs and is one of this cluster's (its command line names the cluster directory),
+# so that a stale pid file never leads to killing an unrelated process that reused the pid
+cluster_pid() {
+  local pf; pf=$(pidfile "$1")
+  [[ -f $pf ]] || return 1
+  local pid; pid=$(cat "$pf")
+  [[ -r /proc/$pid/cmdline ]] || return 1
+  tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "$dir" || return 1
+  echo "$pid"
+}
+
+# Whether a process this run started still runs: right after the fork its command line is still this script's
+alive() { kill -0 "$(cat "$(pidfile "$1")")" 2> /dev/null; }
+
+kill_process() {
+  local name=$1 pid
+  if pid=$(cluster_pid "$name"); then
+    kill -9 "$pid" 2> /dev/null || true
+    while kill -0 "$pid" 2> /dev/null; do sleep 0.1; done
+    log "killed $name (pid $pid)"
+  fi
+  rm -f "$(pidfile "$name")"
+}
+
+cmd_down() {
+  kill_process gateway
+  local h
+  for h in "${hosts[@]}"; do kill_process "$h"; done
+}
+
+cmd_status() {
+  local name pid all=0
+  for name in "${hosts[@]}" gateway; do
+    if pid=$(cluster_pid "$name"); then
+      echo "$name: running (pid $pid)"
+    else
+      echo "$name: not running"
+      all=1
+    fi
+  done
+  if cluster_pid gateway > /dev/null && [[ -f $dir/endpoint ]]; then
+    echo "S3_ENDPOINT=$(cat "$dir/endpoint")"
+  fi
+  return $all
+}
+
+# The jars a host needs to load amoebas3's types: amoebas3's own, and every jar on amoebas3's runtime classpath that
+# Aspen's classpath lacks (async-s3-server's core and netty, the netty codecs they use). Aspen's jar is left out: the
+# hosts run Aspen itself.
+host_jars() {
+  local own
+  own=$(ls "$repo_root"/target/scala-*/amoebas3_*.jar 2> /dev/null | grep -v -- '-sources\|-javadoc' | head -1)
+  [[ -n $own ]] || die "sbt package made no amoebas3 jar under target/scala-*/"
+  echo "$own"
+  local aspen_names
+  aspen_names=$(tr ':' '\n' < "$aspen_dir/target/aspen-classpath" | xargs -n1 basename | sort -u)
+  local entry
+  tr ':' '\n' < "$repo_root/target/amoebas3-classpath" | while read -r entry; do
+    [[ $entry == *.jar ]] || continue
+    local name; name=$(basename "$entry")
+    [[ $name == aspen_3*.jar ]] && continue
+    grep -qxF -- "$name" <<< "$aspen_names" || echo "$entry"
+  done
+}
+
+install_jars() {
+  local target="$dir/$1/jars/$jar_version"
+  mkdir -p "$target"
+  cp "${jars[@]}" "$target/"
+}
+
+start_host() {
+  local h=$1
+  local cp; cp=$(cat "$aspen_dir/target/aspen-classpath")
+  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g -cp "$cp" \
+    io.github.aspen_ddp.aspen.cmdline.Main host --load-jars="$jar_version" "$dir/$h" >> "$dir/$h.out" 2>&1 &
+  echo $! > "$(pidfile "$h")"
+  disown
+  log "started $h (pid $!)"
+}
+
+wait_http() {
+  local h=$1 p=$(( ${port[$1]} + 1 ))
+  local i
+  for i in $(seq 1 120); do
+    curl -sf "http://127.0.0.1:$p/bootstrap" > /dev/null && return 0
+    alive "$h" || die "$h exited; see $dir/$h.out"
+    sleep 0.5
+  done
+  die "$h did not answer on its HTTP port $p within 60 s; see $dir/$h.out"
+}
+
+host_ports() {
+  local p=${port[$1]}
+  echo --data-port "$p" --http-port $(( p + 1 )) --store-transfer-port $(( p + 2 ))
+}
+
+start_gateway() {
+  local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
+  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g -cp "$cp" \
+    io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 "$service" "$gateway" \
+    > "$dir/gateway.out" 2>&1 &
+  echo $! > "$(pidfile gateway)"
+  disown
+  log "started gateway $gateway (pid $!)"
+
+  local i line
+  for i in $(seq 1 600); do
+    line=$(grep -m1 -E '^listening on .+:[0-9]+$' "$dir/gateway.out" || true)
+    if [[ -n $line ]]; then
+      echo "http://127.0.0.1:${line##*:}" > "$dir/endpoint"
+      return 0
+    fi
+    alive gateway || die "the gateway exited before listening; see $dir/gateway.out"
+    sleep 0.2
+  done
+  die "the gateway is not listening after 120 s; see $dir/gateway.out"
+}
+
+up_done=0
+up_cleanup() {
+  if (( up_done == 0 )); then
+    log "up failed: killing what it started"
+    cmd_down
+  fi
+}
+
+cmd_up() {
+  local keys=()
+  while (( $# > 0 )); do
+    case $1 in
+      --key)
+        (( $# >= 2 )) || die "--key needs ID:SECRET"
+        [[ $2 == ?*:?* ]] || die "--key needs ID:SECRET, not $2"
+        keys+=("$2")
+        shift 2
+        ;;
+      *) die "unknown argument to up: $1" ;;
+    esac
+  done
+  [[ -x $aspen_dir/aspen ]] || die "no Aspen launcher at $aspen_dir/aspen (set ASPEN_DIR)"
+  [[ $dir != / ]] || die "AMOEBAS3_CLUSTER_DIR must not be /"
+
+  trap up_cleanup EXIT
+  cmd_down
+  rm -rf "$dir"
+  mkdir -p "$dir"
+
+  log "building amoebas3 (sbt package)"
+  (cd "$repo_root" && sbt -batch package) > "$dir/build.log" 2>&1 || die "sbt package failed; see $dir/build.log"
+  # Make each launcher refresh its classpath cache
+  "$repo_root/amoebas3" --help > /dev/null 2>&1 || die "./amoebas3 --help failed"
+  "$aspen_dir/aspen" --help > /dev/null 2>&1 || die "$aspen_dir/aspen --help failed"
+  [[ -s $aspen_dir/target/aspen-classpath ]] || die "no classpath cache at $aspen_dir/target/aspen-classpath"
+  [[ -s $repo_root/target/amoebas3-classpath ]] || die "no classpath cache at $repo_root/target/amoebas3-classpath"
+
+  local host_jar_list
+  host_jar_list=$(host_jars)
+  mapfile -t jars <<< "$host_jar_list"
+  log "jars for the hosts: $(for j in "${jars[@]}"; do basename "$j"; done | tr '\n' ' ')"
+
+  log "bootstrapping host-a in $dir"
+  # shellcheck disable=SC2046
+  run_aspen bootstrap "$dir/host-a" host-a 127.0.0.1 replication 2 2 3 $(host_ports host-a) \
+    --output-client-config "$client" || die "bootstrap failed"
+  install_jars host-a
+  start_host host-a
+  wait_http host-a
+
+  local h
+  for h in host-b host-c; do
+    log "adding $h"
+    # shellcheck disable=SC2046
+    run_aspen add-host --config "$client" "$dir/$h" "$h" 127.0.0.1 $(host_ports "$h") \
+      || die "add-host $h failed"
+    install_jars "$h"
+    start_host "$h"
+    wait_http "$h"
+    mkdir -p "$dir/$h/storage-devices/dev0"
+    run_aspen create-storage-device --config "$client" "$dir/$h" dev0 bootstrap \
+      || die "create-storage-device $h failed"
+  done
+
+  log "creating $pool (replication, width 3, read 2, write 2) over the three devices"
+  run_aspen create-pool --config "$client" "$pool" replication 3 2 2 bootstrap || die "create-pool failed"
+
+  log "creating service $service"
+  run_amoebas3 service-create --config "$client" "$service" "$pool" || die "service-create failed"
+  local k
+  for k in "${keys[@]}"; do
+    run_logged "amoebas3 key-add $service ${k%%:*} <secret>" \
+      "$repo_root/amoebas3" key-add --config "$client" "$service" "${k%%:*}" "${k#*:}" \
+      || die "key-add ${k%%:*} failed"
+  done
+  (( ${#keys[@]} == 0 )) || log "added keys: $(for k in "${keys[@]}"; do printf '%s ' "${k%%:*}"; done)"
+
+  start_gateway
+  up_done=1
+  log "cluster is up; gateway output in $dir/gateway.out"
+  echo "S3_ENDPOINT=$(cat "$dir/endpoint")"
+}
+
+cmd=${1:-}
+shift || true
+case $cmd in
+  up) cmd_up "$@" ;;
+  down) cmd_down ;;
+  status) cmd_status ;;
+  *) echo "usage: $0 up [--key ID:SECRET ...] | status | down" >&2; exit 2 ;;
+esac

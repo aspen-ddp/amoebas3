@@ -10,8 +10,8 @@ Work in progress. Implemented so far:
 
 - Named services in Aspen, each with its access keys (the credentials SigV4 authenticates against), its gateways
   and its buckets
-- CreateBucket, HeadBucket, ListBuckets and DeleteBucket. Every object and multipart operation answers
-  `501 NotImplemented` until it arrives
+- Buckets, objects of any size (PUT, GET with ranges, HEAD, DELETE, DeleteObjects, ListObjects V1 and V2) and
+  multipart uploads, validated with ceph's s3-tests and client smoke tests on real Aspen hosts (below)
 
 The `amoebas3` program creates services, manages access keys and serves a gateway: see Running below.
 
@@ -56,6 +56,23 @@ amoebas3's types cannot run those actions, so every host of the system amoebas3 
 
 `<version>` may be a symlink such as `latest`, so a startup script can stay fixed while the link is repointed to the
 version loaded on the next start. The host finds amoebas3's types through `ServiceLoader` (`AmoebaS3TypeProvider`).
+
+## Validation on real hosts
+
+`sbt test` runs everything on Aspen's in-memory system. These scripts run amoebas3 on three real Aspen hosts on this
+machine; they need an Aspen checkout at `../aspen` (`ASPEN_DIR`) and async-s3-server at `../async-s3-server`
+(`ASYNC_S3_DIR`), whose s3-tests runner, pass list and client smoke scripts they use.
+
+```
+scripts/cluster.sh up --key my-id:my-secret   # three hosts, service and gateway "validation"; prints S3_ENDPOINT=...
+scripts/cluster.sh status
+scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
+scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
+scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
+```
+
+`scripts/s3-tests.sh` passes when every test of the library's Phase 1 pass list passes, except those listed in
+`scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason.
 
 ## Pool configuration
 

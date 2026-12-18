@@ -57,6 +57,24 @@ jars of what Aspen does not bring (async-s3-server's), or one fat jar; the host 
   `PinAudit`), which come from its test jar
 - `DependenciesSuite` fails when either library is missing or was published without a class this build needs
 
+## Validation on real hosts
+`sbt test` never leaves the JVM; these scripts run amoebas3 on three real Aspen hosts (processes on loopback) and are
+run by hand. They need `../aspen` (`$ASPEN_DIR`) compiled, and `../async-s3-server` (`$ASYNC_S3_DIR`) for its runner,
+keys and smoke scripts.
+- `scripts/cluster.sh up [--key ID:SECRET ...]` wipes `target/cluster` (`$AMOEBAS3_CLUSTER_DIR`), runs `sbt package`,
+  starts three hosts loading amoebas3's jars (`--load-jars=a8`), creates a pool over their devices, service
+  `validation` with the keys given, and gateway `validation`, and prints `S3_ENDPOINT=http://127.0.0.1:<port>`.
+  `status` shows what runs; `down` kills the gateway and the hosts, keeping their directories and logs. The cluster
+  can stay up for manual poking with `./amoebas3 ... --config target/cluster/aspen-client-config.yaml`
+- `scripts/s3-tests.sh [pytest args]` runs ceph's s3-tests through async-s3-server's `scripts/s3-tests/run.sh` against
+  such a cluster, which it takes down on exit; it fails if a test on the library's Phase 1 pass list does not pass,
+  unless the test is in `scripts/s3-tests/exceptions.txt`. The runner's output is in `$ASYNC_S3_DIR/target/s3-tests/`
+- `scripts/smoke.sh <client>` runs the library's smoke script for one client (`rclone`, `restic`, `mc`, ...) likewise;
+  exit 77 means the client is not installed
+- `scripts/s3-tests/exceptions.txt`: pass-listed tests that are known gaps of amoebas3 on real hosts, one
+  `node-id  # reason` per line. Each entry is a gap to close, not a convenience: a fix removes its line. An excepted test
+  that passes is reported as a warning, saying the list can shrink
+
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability
 - Prefer indented if/then/else syntax. Avoid single lines e.g. "if a == 1 then value" unless it enhances readability
