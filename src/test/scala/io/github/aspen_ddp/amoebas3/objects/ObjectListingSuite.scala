@@ -132,3 +132,73 @@ class ObjectListingSuite extends AmoebaS3Suite:
       err <- f.list().failed
     yield
       err shouldBe an[IllegalStateException]
+
+  // Inline objects of 4096 bytes: a 16 KiB index node holds about three, so 30 of them span about ten nodes
+  private val Big = 4096
+  private val spanning = (0 until 30).map(i => f"d/$i%02d")
+
+  private def putSpanning(f: Fixture): Future[Unit] =
+    for
+      _ <- f.put("a")
+      _ <- f.putAll(spanning, Big)
+      _ <- f.put("z")
+    yield ()
+
+  atest("a common prefix spanning many nodes is crossed by one seek"):
+    for
+      f <- setup()
+      _ <- putSpanning(f)
+      r <- f.list(delimiter = Some("/"))
+    yield
+      keys(r) shouldBe Vector("a", "z")
+      r.commonPrefixes shouldBe Vector("d/")
+      f.store.walkCount shouldBe 2
+      f.store.walks(1) shouldBe Listing.successorBytes("d/").toSeq
+
+  atest("a common prefix ending inside a node is walked through"):
+    for
+      f <- setup()
+      _ <- f.putAll(Seq("a", "d/1", "d/2", "e"))
+      r <- f.list(delimiter = Some("/"))
+    yield
+      keys(r) shouldBe Vector("a", "e")
+      r.commonPrefixes shouldBe Vector("d/")
+      f.store.walkCount shouldBe 1
+
+  atest("a page full at a large common prefix is truncated by the first key past it"):
+    for
+      f <- setup()
+      _ <- putSpanning(f)
+      full <- f.list(delimiter = Some("/"), maxKeys = 2)
+      walks = f.store.walkCount
+      rest <- f.list(delimiter = Some("/"), after = Some("d/"))
+    yield
+      keys(full) shouldBe Vector("a")
+      full.commonPrefixes shouldBe Vector("d/")
+      full.truncated shouldBe true
+      full.nextAfter shouldBe Some("d/")
+      walks shouldBe 2
+      keys(rest) shouldBe Vector("z")
+      rest.commonPrefixes shouldBe empty
+      rest.truncated shouldBe false
+
+  atest("after inside a large common prefix seeks past it at once"):
+    for
+      f <- setup()
+      _ <- putSpanning(f)
+      r <- f.list(delimiter = Some("/"), after = Some("d/05"))
+    yield
+      keys(r) shouldBe Vector("z")
+      r.commonPrefixes shouldBe empty
+      f.store.walkCount shouldBe 2
+
+  atest("a group ending in a multi-byte character seeks to the right key"):
+    for
+      f <- setup()
+      _ <- f.putAll((0 until 30).map(i => f"x\uE000$i%02d"), Big)
+      _ <- f.put("x\uE001")
+      r <- f.list(delimiter = Some("\uE000"))
+    yield
+      r.commonPrefixes shouldBe Vector("x\uE000")
+      keys(r) shouldBe Vector("x\uE001")
+      f.store.walkCount shouldBe 2
