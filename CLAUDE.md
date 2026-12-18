@@ -35,10 +35,10 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebas3/`
 | (root) | `StaticTypeRegistry` (every type amoebas3 registers with Aspen), `AmoebaS3TypeProvider` (exposes them to hosts) and `S3Errors` (a failure to its S3 error) |
 | `service` | `Service` (create, load by name; its root object and trees) and its errors |
 | `credentials` | `AccessKeys` (the service's access-key tree) and `AspenCredentialProvider` (the library's `CredentialProvider` over it) |
-| `gateway` | `Gateway` (register, load, state object, cleanup queue of `FreeBucket`, `PurgeTombstone` and `FreeData` entries, task executor; in process, the bucket deletions it runs and a memory of recently deleted buckets) and `GatewayConfig` |
+| `gateway` | `Gateway` (register, load, state object, `InFlightEntries` (the in-flight tree's entries: an upload's root object, or its tombstone), cleanup queue of `FreeBucket`, `PurgeTombstone`, `FreeData`, `FreeObject` and `PurgeInFlight` entries, task executor; in process, the bucket deletions it runs and a memory of recently deleted buckets) and `GatewayConfig` |
 | `tree` | `EntryRootManager` (a tree's root kept in an entry of another tree) and `RootField` |
 | `bucket` | `BucketRegistry` (create, get, list, delete; the bucket guard), `Buckets` (record and state layout), `BucketDeletionTask`; `delete` waits a bounded time, `whyGone` maps `HostEntryGone` on write paths |
-| `objects` | `IndexEntries` (the index entry format: tombstone or object entry, inline up to 4 KiB), `ObjectStore` (put, get, head, delete, delete many; objects up to one segment) and `FinalSegmentAllocator` (the allocator of an object's final segment) |
+| `objects` | objects of any size: inline, one segment, or a tree of segments in a root object. `IndexEntries` (the index entry format: tombstone or object entry, inline up to 4 KiB), `ObjectStore` (put, get, head, delete, delete many), `Staging` (a large PUT, staged across transactions), `SegmentStream` (a read of a range of segments, one ahead), `RootObjects` (the layout of a root object) and `FinalSegmentAllocator` (the allocator of an object's final segment) |
 | `backend` | `AspenBackend`, the library's `StorageBackend` over a gateway, and the error mapping to `S3Error` |
 
 Aspen hosts run amoebas3 code: `EntryRootManager`'s finalization actions execute on them. Every host must therefore be
