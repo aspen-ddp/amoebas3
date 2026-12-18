@@ -16,7 +16,7 @@ import com.github.blemale.scaffeine.Scaffeine
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.{RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.FiniteDuration
@@ -51,6 +51,14 @@ object Gateway:
 
   /** The ids of the gateways started or starting in this process */
   private val claimed = TrieMap.empty[UUID, Unit]
+
+  /** The due time, in milliseconds, of the cleanup queue's `key`: its first 8 bytes. A key of fewer is
+    * IllegalStateException
+    */
+  private[amoebas3] def dueOf(key: Key): Long =
+    if key.bytes.length < 8 then
+      throw new IllegalStateException(s"A cleanup queue key has ${key.bytes.length} bytes, fewer than 8")
+    ByteBuffer.wrap(key.bytes).getLong
 
   /** The gateway started in this process with this id */
   def lookup(id: UUID): Option[Gateway] = started.get(id)
@@ -189,6 +197,11 @@ final class Gateway private[gateway] (val service: Service,
     */
   @volatile private[amoebas3] var beforeDeletionCompletes: String => Future[Unit] = _ => Future.unit
 
+  /** What `stop` runs, in the order registered (`onStop`) */
+  private val stopActions = new ConcurrentLinkedQueue[() => Unit]()
+
+  @volatile private var stopped = false
+
   /** The timer of `within`. Its thread exits when no timeout is pending */
   private val timer =
     val t = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory(s"gateway-$id-timer"))
@@ -203,10 +216,25 @@ final class Gateway private[gateway] (val service: Service,
     * run on one executor object. There is no clean shutdown
     */
   private[amoebas3] def stop(): Unit =
+    stopped = true
     executor.shutdown()
     timer.shutdownNow()
+    // Whoever takes an action from the queue runs it: an `onStop` racing this runs its action once
+    Iterator.continually(stopActions.poll()).takeWhile(_ != null).foreach(runStopAction)
     started.remove(id, this)
     claimed.remove(id)
+
+  /** Has `stop` run `f`, as it ends the gateway in this process (what runs beside the gateway, such as its cleanup
+    * drainer, stops with it). On a stopped gateway, runs `f` at once
+    */
+  private[amoebas3] def onStop(f: () => Unit): Unit =
+    stopActions.add(f)
+    if stopped && stopActions.remove(f) then
+      runStopAction(f)
+
+  private def runStopAction(f: () => Unit): Unit =
+    try f()
+    catch case err: Exception => scribe.error(s"A stop action of gateway $id failed: $err", err)
 
   /** Records a bucket deletion running here, marked by the request `requestId`, until `completion` completes: by the
     * request, before its mark commits, and by the task when the executor creates it. A later call replaces the entry

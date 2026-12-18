@@ -11,7 +11,7 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.PutObjectRequest
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
+import io.github.aspen_ddp.aspen.client.tkvl.Root
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, Value}
 
 import java.security.MessageDigest
@@ -69,35 +69,6 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
     store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5, None)), Owner)).map(_ => ())
 
-  /** The tree `root` heads: its tier, every node of every tier, and its tier-0 entries. Walks each tier from its
-    * leftmost node along the links, so it finds every node once the tree's splits are finalized
-    */
-  private case class Walked(tier: Int, nodes: List[ObjectPointer], entries: List[(Key, Value)])
-
-  private def walk(root: Root): Future[Walked] =
-    val encoding = NodeEncoding(root.kind)
-    def tierList(link: Option[(Key, ObjectPointer)], acc: List[ListNode]): Future[List[ListNode]] =
-      link match
-        case None => Future.successful(acc.reverse)
-        case Some((minimum, pointer)) =>
-          encoding.read(client, pointer, minimum, root.ordering, "test walk").flatMap: node =>
-            tierList(node.link.map(l => (l.minimum, l.pointer)), node :: acc)
-    def descend(tier: Int, leftmost: ObjectPointer, nodes: List[ObjectPointer]): Future[Walked] =
-      tierList(Some((Key.AbsoluteMinimum, leftmost)), Nil).flatMap: list =>
-        val all = nodes ++ list.map(_.pointer)
-        if tier == 0 then
-          Future.successful(Walked(root.tier, all, list.flatMap(_.entries)))
-        else
-          val first = list.head
-          val down = first.get(Key.AbsoluteMinimum).getOrElse(first.entries.head._2)
-          descend(tier - 1, ObjectPointer(down.bytes), all)
-    root.orootObject match
-      case None => Future.successful(Walked(root.tier, Nil, Nil))
-      case Some(r) => descend(root.tier, r, Nil)
-
-  private def segmentTree(rootObject: KeyValueObjectPointer): Future[Walked] =
-    client.read(rootObject).flatMap(s => walk(Root(client, s.contents(RootObjects.TreeKey).value.bytes)))
-
   private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =
     Future.traverse(pointers.toList)(provenDeleted(client, _))
 
@@ -108,7 +79,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- put(f.store, "k", bytesOf(40 * Segment))
       _ <- waitForTransactionsToComplete()
       rootObject <- f.rootObject("k")
-      tree <- segmentTree(rootObject)
+      tree <- segmentTree(client, rootObject)
     yield
       (f, rootObject, tree)
 
@@ -193,7 +164,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- waitForTransactionsToComplete()
         record <- f.record
         recorded = record.indexRoot.toByteArray
-        tree <- walk(Root(client, recorded))
+        tree <- walk(client, Root(client, recorded))
         registry = f.gateway.service.tree(ServiceTree.Buckets, settled = false)
         registered <- registry.get(Buckets.registryKey(Bucket))
         _ <- client.transact: tx =>

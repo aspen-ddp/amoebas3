@@ -1,0 +1,427 @@
+package io.github.aspen_ddp.amoebas3.cleanup
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.uploads.RacingUploads
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+  DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+
+import com.google.protobuf.ByteString
+
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Random
+
+class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
+
+  private val Bucket = "bucket-a"
+  private val Owner = "AKEY"
+  /** Above the inline limit: an object of one `Segment` is one segment, of several a tree of segments */
+  private val Segment = 4096 + 1
+  /** A few entries to a node of a tree of segments, so 40 segments make a tree of several tiers */
+  private val NodeSize = 256
+  private val Grace = GatewayConfig("s3-test", UUID.randomUUID()).dataGracePeriod.toMillis
+
+  private var gateway: Option[Gateway] = None
+
+  override def subFixtureTeardown(): Unit =
+    gateway.foreach(_.stop())
+    gateway = None
+
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry):
+    val store = new SmallTreeStore(gateway, buckets, Segment, NodeSize)
+
+    /** The drainer's clock */
+    @volatile var now: Long = System.currentTimeMillis()
+
+    def drainer(handlers: Option[CleanupHandlers] = None,
+                handlerLimit: FiniteDuration = CleanupDrainer.HandlerLimit): CleanupDrainer =
+      CleanupDrainer.create(gateway, buckets, () => now, handlers, handlerLimit)
+
+    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+
+    def entry(key: String): Future[IndexValue.ObjectEntry] =
+      record.flatMap: r =>
+        buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).map: ovs =>
+          IndexEntries.parse(ovs.get.value.bytes).value.entry.getOrElse(fail(s"no object entry at $key"))
+
+    /** The root object of `key`'s tree of segments */
+    def rootObject(key: String): Future[KeyValueObjectPointer] =
+      entry(key).map: e =>
+        KeyValueObjectPointer(IndexEntries.tree(e).getOrElse(fail(s"$key is no tree")).rootObject.toByteArray)
+
+  private def setup(configure: GatewayConfig => GatewayConfig = identity): Future[Fixture] =
+    for
+      service <- newService()
+      started <- Gateway.start(client, configure(GatewayConfig("s3-test", UUID.randomUUID())))
+      _ = gateway = Some(started)
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+    yield
+      Fixture(started, buckets)
+
+  private def bytesOf(n: Int, seed: Int = 1): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(seed).nextBytes(b)
+    b
+
+  private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+
+  private def put(store: ObjectStore, key: String, bytes: Array[Byte]): Future[Unit] =
+    store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
+
+  private def freeData(segments: Seq[ObjectPointer]): CleanupEntry =
+    CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(segments.map(p => ByteString.copyFrom(p.toArray)))))
+
+  /** Allocates a data object for each due time, nothing referring to it but the `FreeData` queued with it, due then */
+  private def queueFreeData(g: Gateway, dues: Seq[Long]): Future[List[DataObjectPointer]] =
+    queueFrees(g, dues.map(1 -> _)).map(_.flatten)
+
+  /** For each (count, due time), `count` data objects allocated and one `FreeData` of them queued, due then */
+  private def queueFrees(g: Gateway, entries: Seq[(Int, Long)]): Future[List[List[DataObjectPointer]]] =
+    for
+      allocator <- client.getAllocator(g.service.dataAllocatorId)
+      pointers <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: objects queued for their free")
+        for
+          pointers <- Future.traverse(entries.toList)((n, _) => Future.traverse((1 to n).toList)(_ =>
+            allocator.allocateDataObject()))
+          _ <- g.prepareQueueAll(pointers.map(freeData).zip(entries.map(_._2)))
+        yield pointers
+    yield pointers
+
+  /** Queues `bytes` as they are, due at `due`; answers its key */
+  private def queueRaw(g: Gateway, due: Long, bytes: Array[Byte]): Future[Key] =
+    val key = Key(ByteBuffer.allocate(24).putLong(due).put(uuid2byte(UUID.randomUUID())).array())
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: a raw queue entry")
+      g.cleanupQueue(settled = false)
+        .prepareUpdates(List(TKVLInsert(key, Value(bytes), requireDoesNotExist = true)), Nil)
+        .map(_ => key)
+
+  /** The cleanup queue's keys, read without parsing the entries */
+  private def queueKeys(g: Gateway): Future[List[Key]] =
+    g.cleanupQueue().foldLeft(List.empty[Key])((acc, contents) => acc ++ contents.keys)
+
+  private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =
+    Future.traverse(pointers.toList)(provenDeleted(client, _))
+
+  /** A 40-segment object at "k", its splits finalized: its root object and its tree */
+  private def segmented(f: Fixture): Future[(KeyValueObjectPointer, Walked)] =
+    for
+      _ <- put(f.store, "k", bytesOf(40 * Segment))
+      _ <- waitForTransactionsToComplete()
+      rootObject <- f.rootObject("k")
+      tree <- segmentTree(client, rootObject)
+    yield
+      (rootObject, tree)
+
+  /** Waits (real time, up to `limit`) until `cond` holds */
+  private def eventually(what: String, limit: FiniteDuration)(cond: => Future[Boolean]): Future[Unit] =
+    val until = System.nanoTime() + limit.toNanos
+    def loop(): Future[Unit] =
+      cond.flatMap: holds =>
+        if holds then Future.unit
+        else if System.nanoTime() > until then Future.failed(new AssertionError(s"Never happened: $what"))
+        else client.after(20.millis).flatMap(_ => loop())
+    loop()
+
+  atest("FreeData frees its segments and removes the entry"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f.store, "k", bytesOf(Segment, 1))
+        old <- f.entry("k").map(e => IndexEntries.segment(e).getOrElse(fail("not one segment")))
+        _ <- put(f.store, "k", bytesOf(Segment, 2))
+        _ = f.now = System.currentTimeMillis()
+        queuedBefore <- queued(f.gateway)
+        drainer = f.drainer()
+        early <- drainer.drainOnce()
+        liveEarly <- provenDeleted(client, old)
+        _ = f.now += Grace
+        due <- drainer.drainOnce()
+        freed <- provenDeleted(client, old)
+        queue <- queued(f.gateway)
+      yield
+        queuedBefore.map(_._2) shouldBe List(freeData(List(old)))
+        early shouldBe 0
+        liveEarly shouldBe false
+        due shouldBe 1
+        freed shouldBe true
+        queue shouldBe empty
+
+  atest("FreeObject frees a large object's tree, segments and root object"):
+    audited: _ =>
+      for
+        f <- setup()
+        (rootObject, tree) <- segmented(f)
+        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ = f.now = System.currentTimeMillis() + Grace
+        removed <- f.drainer().drainOnce()
+        segments <- allProvenDeleted(tree.segments)
+        nodes <- allProvenDeleted(tree.nodes)
+        root <- provenDeleted(client, rootObject)
+        queue <- queued(f.gateway)
+      yield
+        tree.tier should be >= 2
+        // The FreeObject and the PUT's PurgeInFlight; the DELETE's PurgeTombstone has no handler yet
+        removed shouldBe 2
+        segments should contain only true
+        nodes should contain only true
+        root shouldBe true
+        queue.map(_._2.entry).filter(_.isFreeObject) shouldBe empty
+
+  atest("FreeTree frees an assembly's tree without the parts' segments"):
+    audited: _ =>
+      val raced = Promise[Unit]()
+      @volatile var reupload: () => Future[Unit] = () => Future.unit
+      def race(): Future[Unit] =
+        if raced.trySuccess(()) then reupload() else Future.unit
+      def partRequest(id: String, bytes: Array[Byte]) =
+        UploadPartRequest(Bucket, "k", id, 1, bytes.length, ByteStream(bytes),
+          Future.successful(BodyDigests(bytes.length, md5(bytes), None)))
+      for
+        f <- setup()
+        uploads = new RacingUploads(f.gateway, f.buckets, f.store, () => race())
+        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+        part <- uploads.uploadPart(partRequest(created.uploadId, bytesOf(30 * Segment, 1)))
+        _ = reupload = () => uploads.uploadPart(partRequest(created.uploadId, bytesOf(30 * Segment, 2))).map(_ => ())
+        queuedBefore <- queued(f.gateway)
+        err <- uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+          Vector(CompletedPart(1, part.etag)))).failed
+        _ <- waitForTransactionsToComplete()
+        added <- queued(f.gateway).map(_.filterNot(queuedBefore.contains))
+        assembled = added.collect { case (_, CleanupEntry(CleanupEntry.Entry.FreeTree(t), _)) =>
+          KeyValueObjectPointer(t.rootObject.toByteArray) }
+        tree <- segmentTree(client, assembled.head)
+        _ = f.now = System.currentTimeMillis()
+        removed <- f.drainer().drainOnce()
+        segments <- allProvenDeleted(tree.segments)
+        nodes <- allProvenDeleted(tree.nodes)
+        root <- provenDeleted(client, assembled.head)
+      yield
+        err shouldBe a [S3Error.InvalidPart]
+        assembled.size shouldBe 1
+        tree.nodes should not be empty
+        tree.entries.size shouldBe 30
+        removed shouldBe 1
+        segments should contain only false
+        nodes should contain only true
+        root shouldBe true
+
+  atest("PurgeInFlight removes the in-flight tombstone"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- segmented(f)
+        before <- f.gateway.inFlight().foldLeft(0)((n, contents) => n + contents.size)
+        _ = f.now = System.currentTimeMillis() + IndexEntries.TombstonePurgeDelay.toMillis
+        drainer = f.drainer()
+        purged <- drainer.drainOnce()
+        after <- f.gateway.inFlight().foldLeft(0)((n, contents) => n + contents.size)
+        // A PurgeInFlight whose key holds a live entry
+        writeId = UUID.randomUUID()
+        live = InFlightEntries.objectUpload(f.gateway.stateObject)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a live in-flight entry and a purge of it")
+          for
+            _ <- f.gateway.inFlight(settled = false).prepareUpdates(List(TKVLInsert(InFlightEntries.key(writeId),
+              Value(live.toByteArray), requireDoesNotExist = true)), Nil)
+            _ <- f.gateway.prepareQueue(InFlightEntries.purge(f.gateway.id, writeId), f.now)
+          yield ()
+        dropped <- drainer.drainOnce()
+        kept <- f.gateway.inFlight().get(InFlightEntries.key(writeId))
+        queue <- queued(f.gateway)
+      yield
+        before shouldBe 1
+        purged shouldBe 1
+        after shouldBe 0
+        dropped shouldBe 1
+        kept.map(vs => InFlightEntries.parse(vs.value.bytes)) shouldBe Some(live)
+        queue shouldBe empty
+
+  atest("entries are handled in due order and only when due"):
+    audited: _ =>
+      for
+        f <- setup(_.copy(cleanupParallelism = 1))
+        t = f.now
+        pointers <- queueFreeData(f.gateway, List(t + 1, t + 2, t + 3))
+        _ = f.now = t + 2
+        removed <- f.drainer().drainOnce()
+        freed <- allProvenDeleted(pointers)
+        queue <- queued(f.gateway)
+      yield
+        removed shouldBe 2
+        freed shouldBe List(true, true, false)
+        queue shouldBe List(t + 3 -> freeData(List(pointers(2))))
+
+  atest("more due entries than cleanupBatch are all drained in one pass"):
+    audited: _ =>
+      for
+        f <- setup(_.copy(cleanupBatch = 4))
+        pointers <- queueFreeData(f.gateway, (1 to 10).map(f.now - _))
+        removed <- f.drainer().drainOnce()
+        freed <- allProvenDeleted(pointers)
+        queue <- queued(f.gateway)
+      yield
+        removed shouldBe 10
+        freed should contain only true
+        queue shouldBe empty
+
+  atest("an unparsable entry is skipped and does not block the next"):
+    audited: _ =>
+      for
+        f <- setup()
+        t = f.now
+        bad <- queueRaw(f.gateway, t - 1, Array(0xff.toByte))
+        pointers <- queueFreeData(f.gateway, List(t))
+        drainer = f.drainer()
+        removed <- drainer.drainOnce()
+        freed <- provenDeleted(client, pointers.head)
+        keys <- queueKeys(f.gateway)
+        skipped = drainer.skipped
+        _ = f.now = t + 1000
+        again <- drainer.drainOnce()
+      yield
+        removed shouldBe 1
+        freed shouldBe true
+        keys shouldBe List(bad)
+        skipped shouldBe Map(bad -> (t + CleanupDrainer.FirstBackoff.toMillis))
+        again shouldBe 0
+        drainer.skipped shouldBe skipped
+
+  atest("a PurgeInFlight of another gateway is skipped"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a purge of another gateway's entry")
+          f.gateway.prepareQueue(InFlightEntries.purge(UUID.randomUUID(), UUID.randomUUID()), f.now)
+        drainer = f.drainer()
+        removed <- drainer.drainOnce()
+        keys <- queueKeys(f.gateway)
+      yield
+        removed shouldBe 0
+        keys.size shouldBe 1
+        drainer.skipped.keySet shouldBe keys.toSet
+
+  atest("unknown outcomes: the entry is handled again and ends removed"):
+    audited: _ =>
+      @volatile var firstPass = true
+      for
+        f <- setup()
+        (rootObject, tree) <- segmented(f)
+        // Replaced by an inline object: a FreeObject of the tree, and no tombstone
+        _ <- put(f.store, "k", bytesOf(100))
+        // Three FreeData of one segment, and one of more segments than a batch
+        data <- queueFrees(f.gateway, List(1, 1, 1, Frees.Batch + 5).map(_ -> f.now)).map(_.flatten)
+        _ <- waitForTransactionsToComplete()
+        _ = f.now = System.currentTimeMillis() + Grace
+        // Every transaction of the first pass is reported Unknown though it commits, but the rewrites of the tree's
+        // nodes, which Aspen's deleteTree retries itself, slowly
+        _ = net.reportCommitAsUnknown(txd => firstPass && !txd.requirements.exists(_.isInstanceOf[DataUpdate]),
+          count = Int.MaxValue)
+        drainer = f.drainer()
+        first <- drainer.drainOnce()
+        _ = firstPass = false
+        _ <- waitForTransactionsToComplete()
+        afterFirst <- queueKeys(f.gateway)
+        skippedFirst = drainer.skipped.keySet
+        _ = f.now += CleanupDrainer.FirstBackoff.toMillis
+        second <- drainer.drainOnce()
+        queue <- queueKeys(f.gateway)
+        freed <- allProvenDeleted(tree.segments ++ tree.nodes ++ data :+ rootObject)
+      yield
+        // Each entry's handling failed Unknown, so none counts as removed: those whose last transaction committed are
+        // gone, the others skipped
+        first shouldBe 0
+        afterFirst.toSet shouldBe skippedFirst
+        second shouldBe afterFirst.size
+        queue shouldBe empty
+        freed should contain only true
+
+  atest("a FreeObject interrupted and restarted completes"):
+    audited: _ =>
+      val calls = new AtomicInteger(0)
+      for
+        f <- setup()
+        (rootObject, tree) <- segmented(f)
+        _ <- put(f.store, "k", bytesOf(100))
+        _ = f.now = System.currentTimeMillis() + Grace
+        failing = new CleanupHandlers(f.gateway):
+          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean) =
+            TreeFrees.deleteSegmentTree(client, rootObject, Some: (_, v) =>
+              if calls.incrementAndGet() == 2 then Future.failed(new Exception("test: interrupted"))
+              else TreeFrees.freeSegment(client, v))
+        first <- f.drainer(handlers = Some(failing)).drainOnce()
+        partly <- allProvenDeleted(tree.segments)
+        _ = f.gateway.stop()
+        restarted <- Gateway.start(client, f.gateway.config)
+        _ = gateway = Some(restarted)
+        second <- CleanupDrainer.create(restarted, f.buckets, () => f.now + 5.minutes.toMillis).drainOnce()
+        freed <- allProvenDeleted(tree.segments ++ tree.nodes :+ rootObject)
+        queue <- queued(restarted)
+      yield
+        // The PUT's PurgeInFlight
+        first shouldBe 1
+        partly.count(identity) shouldBe 1
+        second shouldBe 1
+        freed should contain only true
+        queue shouldBe empty
+
+  atest("a handler that does not complete does not hold up the pass"):
+    audited: _ =>
+      for
+        f <- setup()
+        pointers <- queueFreeData(f.gateway, List(f.now - 1, f.now))
+        hanging = new CleanupHandlers(f.gateway):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            if entry == freeData(List(pointers.head)) then Promise[Unit]().future
+            else super.handle(entry, finish)
+        drainer = f.drainer(handlers = Some(hanging), handlerLimit = 1.second)
+        removed <- drainer.drainOnce()
+        _ = f.now += CleanupDrainer.MaxBackoff.toMillis
+        again <- drainer.drainOnce()
+        freed <- allProvenDeleted(pointers)
+      yield
+        removed shouldBe 1
+        // Still running: not handled again
+        again shouldBe 0
+        freed shouldBe List(false, true)
+
+  atest("the loop drains without drainOnce"):
+    audited: _ =>
+      for
+        f <- setup(_.copy(cleanupPollInterval = 100.millis))
+        _ = CleanupDrainer.start(f.gateway, f.buckets)
+        _ <- client.after(300.millis)
+        pointers <- queueFreeData(f.gateway, List(System.currentTimeMillis()))
+        _ <- eventually("the queue is drained", 10.seconds)(queueKeys(f.gateway).map(_.isEmpty))
+        freed <- provenDeleted(client, pointers.head)
+        _ = f.gateway.stop()
+        _ <- queueFreeData(f.gateway, List(System.currentTimeMillis()))
+        _ <- client.after(1.second)
+        left <- queueKeys(f.gateway)
+      yield
+        freed shouldBe true
+        left.size shouldBe 1

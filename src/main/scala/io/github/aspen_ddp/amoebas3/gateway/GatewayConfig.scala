@@ -17,6 +17,10 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   * @param deleteBucketWait how long a DeleteBucket request waits for the bucket's deletion before answering
   *                         ServiceUnavailable (a retry rejoins the deletion)
   * @param deletedBucketMemory how long a gateway remembers a bucket it deleted, to answer a retried DeleteBucket
+  * @param cleanupParallelism how many cleanup queue entries the gateway's drainer handles at once
+  * @param cleanupBatch how many due entries the drainer takes from each read of the cleanup queue
+  * @param cleanupPollInterval how long the drainer waits, at most, between passes over the cleanup queue
+  * @param inFlightSweepInterval how often the gateway's in-flight entries are swept for abandoned writes
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
@@ -24,4 +28,8 @@ final case class GatewayConfig(serviceName: String,
                                credentialCacheTtl: FiniteDuration = 10.seconds,
                                dataGracePeriod: FiniteDuration = 15.minutes,
                                deleteBucketWait: FiniteDuration = 30.seconds,
-                               deletedBucketMemory: FiniteDuration = 5.minutes)
+                               deletedBucketMemory: FiniteDuration = 5.minutes,
+                               cleanupParallelism: Int = 4,
+                               cleanupBatch: Int = 64,
+                               cleanupPollInterval: FiniteDuration = 5.seconds,
+                               inFlightSweepInterval: FiniteDuration = 1.minute)
