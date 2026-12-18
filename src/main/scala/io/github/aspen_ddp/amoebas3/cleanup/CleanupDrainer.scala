@@ -40,7 +40,7 @@ object CleanupDrainer:
              clock: () => Long = () => System.currentTimeMillis(),
              handlers: Option[CleanupHandlers] = None,
              handlerLimit: FiniteDuration = HandlerLimit): CleanupDrainer =
-    val drainer = new CleanupDrainer(gateway, buckets, clock, handlers.getOrElse(new CleanupHandlers(gateway)),
+    val drainer = new CleanupDrainer(gateway, buckets, clock, handlers.getOrElse(new CleanupHandlers(gateway, buckets)),
       handlerLimit)
     gateway.onStop(() => drainer.stop())
     drainer

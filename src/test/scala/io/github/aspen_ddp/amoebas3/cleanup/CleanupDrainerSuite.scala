@@ -182,8 +182,8 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         queue <- queued(f.gateway)
       yield
         tree.tier should be >= 2
-        // The FreeObject and the PUT's PurgeInFlight; the DELETE's PurgeTombstone has no handler yet
-        removed shouldBe 2
+        // The FreeObject, the PUT's PurgeInFlight and the DELETE's PurgeTombstone
+        removed shouldBe 3
         segments should contain only true
         nodes should contain only true
         root shouldBe true
@@ -368,7 +368,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         (rootObject, tree) <- segmented(f)
         _ <- put(f.store, "k", bytesOf(100))
         _ = f.now = System.currentTimeMillis() + Grace
-        failing = new CleanupHandlers(f.gateway):
+        failing = new CleanupHandlers(f.gateway, f.buckets):
           override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean) =
             TreeFrees.deleteSegmentTree(client, rootObject, Some: (_, v) =>
               if calls.incrementAndGet() == 2 then Future.failed(new Exception("test: interrupted"))
@@ -395,7 +395,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup(_.copy(cleanupBatch = 2))
         pointers <- queueFreeData(f.gateway, (0 to 6).map(f.now - 10 + _))
-        held = new CleanupHandlers(f.gateway):
+        held = new CleanupHandlers(f.gateway, f.buckets):
           override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
             if entry == freeData(List(pointers.head)) then release.future.flatMap(_ => super.handle(entry, finish))
             else super.handle(entry, finish)
@@ -420,7 +420,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup()
         pointers <- queueFreeData(f.gateway, List(f.now - 1, f.now))
-        hanging = new CleanupHandlers(f.gateway):
+        hanging = new CleanupHandlers(f.gateway, f.buckets):
           override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
             if entry == freeData(List(pointers.head)) then Promise[Unit]().future
             else super.handle(entry, finish)

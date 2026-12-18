@@ -1,8 +1,13 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.amoebas3.uploads.UploadRecords
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -50,7 +55,7 @@ object CleanupHandlers:
   * point (a crash, a failure, an unknown outcome) is finished by handling the entry again from the start; its last
   * transaction ends the entry (`Finish`). A handler that fails leaves its entry
   */
-class CleanupHandlers(gateway: Gateway):
+class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   import CleanupHandlers.*
 
   private val client = gateway.service.client
@@ -68,6 +73,7 @@ class CleanupHandlers(gateway: Gateway):
         case CleanupEntry.Entry.FreeTree(t) =>
           freeRooted(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), segments = false, finish)
         case CleanupEntry.Entry.PurgeInFlight(p) => purgeInFlight(p, finish)
+        case CleanupEntry.Entry.PurgeTombstone(p) => purgeTombstone(p, finish)
         case CleanupEntry.Entry.Empty => throw new IllegalStateException("A cleanup entry has no case set")
         case other => throw new NotImplementedError(s"No handler yet for $other")
 
@@ -115,6 +121,42 @@ class CleanupHandlers(gateway: Gateway):
             gateway.inFlight(settled = false)
               .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
           case None => Future.successful(0)
+
+  /** `PurgeTombstone`: a settled read of the bucket's record decides to drop the entry (the bucket is gone, or is
+    * another creation), and a settled read of the key whether it still holds this tombstone (an index tombstone with
+    * the entry's `delete_id`, or an `Ended` upload record whose `end_id` is it). If so, the delete goes through the
+    * unsettled tree under the revision the read answered, in the transaction that ends the entry: a stale decision
+    * fails rather than deletes something newer, and the entry is handled again. Anything else (absent, an object, a
+    * later tombstone with its own entry) ends the entry alone. A tree gone (`HostEntryGone`) ends it too, once a
+    * settled read of the record confirms it: otherwise the write path's read was stale, and the handler fails
+    */
+  private def purgeTombstone(purge: CleanupEntry.PurgeTombstone, finish: Finish): Future[Unit] =
+    val creationId = decoded("creation id", purge.creationId)(byte2uuid)
+    val deleteId = decoded("delete id", purge.deleteId)(byte2uuid)
+    val key = Key(purge.key.toByteArray)
+    def ours(vs: ValueState): Boolean =
+      if purge.uploads then
+        UploadRecords.parse(vs.value.bytes).value.ended.exists(e => byte2uuid(e.endId.toByteArray) == deleteId)
+      else
+        IndexEntries.parse(vs.value.bytes).value.tombstone.exists(t => byte2uuid(t.deleteId.toByteArray) == deleteId)
+    def tree(record: BucketRecord, settled: Boolean) =
+      if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled)
+      else buckets.indexTree(purge.bucket, record, settled)
+    buckets.get(purge.bucket).flatMap:
+      case Some(record) if Buckets.creationId(record) == creationId =>
+        tree(record, settled = true).get(key).flatMap: held =>
+          held.filter(ours) match
+            case None => last(finish)(Future.successful(0))
+            case Some(vs) =>
+              last(finish):
+                tree(record, settled = false)
+                  .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
+              .recoverWith:
+                case _: HostEntryGone =>
+                  buckets.whyGone(purge.bucket, creationId).flatMap:
+                    case Some(_) => last(finish)(Future.successful(0))
+                    case None => Future.failed(StaleWritePath())
+      case _ => last(finish)(Future.successful(0))
 
   /** A handler's last transaction: `stage` (answering how many writes it staged) and `prepareFinish`. Committed
     * unless it holds nothing (nothing staged, and `Nested`), aborted on any failure, which fails the handler: a

@@ -1,0 +1,279 @@
+package io.github.aspen_ddp.amoebas3.cleanup
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+  CreateUploadRequest, DeleteObjectRequest, ListObjectsRequest, PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
+
+import java.security.MessageDigest
+import java.util.UUID
+import scala.concurrent.Future
+
+class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
+
+  private val Bucket = "bucket-a"
+  private val Owner = "AKEY"
+  private val Delay = IndexEntries.TombstonePurgeDelay.toMillis
+
+  private var gateway: Option[Gateway] = None
+
+  override def subFixtureTeardown(): Unit =
+    gateway.foreach(_.stop())
+    gateway = None
+
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry):
+    val store = new ObjectStore(gateway, buckets)
+    val uploads = new Uploads(gateway, buckets, store)
+
+    @volatile var now: Long = System.currentTimeMillis()
+
+    def drainer(): CleanupDrainer = CleanupDrainer.create(gateway, buckets, () => now)
+
+    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+
+    def indexValue(key: String): Future[Option[Array[Byte]]] =
+      record.flatMap(r => buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).map(_.map(_.value.bytes)))
+
+    def uploadsKeys: Future[List[Key]] =
+      record.flatMap: r =>
+        buckets.uploadsTree(Bucket, r).foldLeft(List.empty[Key])((acc, contents) => acc ++ contents.keys)
+
+    def listed: Future[List[String]] =
+      store.list(ListObjectsRequest(Bucket)).map(_.objects.map(_.key).toList)
+
+    /** The queue's purges of tombstones */
+    def purges: Future[List[CleanupEntry.PurgeTombstone]] =
+      queued(gateway).map(_.collect { case (_, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => p })
+
+  private def setup(): Future[Fixture] =
+    for
+      service <- newService()
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      _ = gateway = Some(started)
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+    yield Fixture(started, buckets)
+
+  private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+
+  private def put(f: Fixture, key: String, bytes: Array[Byte]): Future[Unit] =
+    f.store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
+
+  private def delete(f: Fixture, key: String): Future[Unit] =
+    f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+
+  /** The queue holds only purges of tombstones after the in-flight and data cleanups are drained */
+  private def drainOthers(f: Fixture): Future[Int] =
+    f.now = System.currentTimeMillis() + Delay
+    f.drainer().drainOnce()
+
+  atest("a deleted object's tombstone is purged"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- put(f, "other", Array[Byte](2))
+        _ <- delete(f, "k")
+        listedBefore <- f.listed
+        before <- f.indexValue("k")
+        queuedPurges <- f.purges
+        _ = f.now = System.currentTimeMillis()
+        early <- f.drainer().drainOnce()
+        stillThere <- f.indexValue("k")
+        _ = f.now += Delay
+        _ <- f.drainer().drainOnce()
+        after <- f.indexValue("k")
+        listedAfter <- f.listed
+        queue <- queued(f.gateway)
+      yield
+        before should not be empty
+        queuedPurges.size shouldBe 1
+        early should be < 2
+        stillThere should not be empty
+        after shouldBe None
+        listedAfter shouldBe listedBefore
+        listedAfter shouldBe List("other")
+        queue shouldBe empty
+
+  atest("a tombstone replaced by a PUT is left and the entry dropped"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        _ <- put(f, "k", Array[Byte](2))
+        _ <- drainOthers(f)
+        value <- f.indexValue("k")
+        listed <- f.listed
+        queue <- queued(f.gateway)
+      yield
+        value should not be empty
+        listed shouldBe List("k")
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("a later tombstone (deleted again) is left for its own entry"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        _ <- Future.unit
+        firstDue = System.currentTimeMillis() + Delay
+        _ <- put(f, "k", Array[Byte](2))
+        _ <- delete(f, "k")
+        both <- f.purges
+        // Only the first entry is due
+        _ = f.now = firstDue
+        drainer = f.drainer()
+        _ <- drainer.drainOnce()
+        afterFirst <- f.indexValue("k")
+        remaining <- f.purges
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- drainer.drainOnce()
+        afterSecond <- f.indexValue("k")
+        queue <- queued(f.gateway)
+      yield
+        both.size shouldBe 2
+        afterFirst should not be empty
+        remaining.size shouldBe 1
+        afterSecond shouldBe None
+        queue shouldBe empty
+
+  atest("the bucket deleted: the entry is dropped"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        record <- f.record
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        gone <- f.buckets.get(Bucket)
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- f.drainer().drainOnce()
+        queue <- queued(f.gateway)
+      yield
+        gone shouldBe None
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("the bucket deleted and recreated: the entry is dropped and the new bucket's key untouched"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        old <- queued(f.gateway).map(_.filter(_._2.entry.isPurgeTombstone))
+        // Leaves the bucket's own entries in the queue; the purge is made by hand below
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.create(Bucket, Owner)
+        _ <- put(f, "k", Array[Byte](9))
+        _ <- delete(f, "k")
+        tombstone <- f.indexValue("k")
+        // Only the old entry (of the older creation) is due: it must not remove the new tombstone
+        _ = f.now = old.head._1
+        drainer = f.drainer()
+        _ <- drainer.drainOnce()
+        mid <- f.indexValue("k")
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- drainer.drainOnce()
+        queue <- queued(f.gateway)
+        after <- f.indexValue("k")
+      yield
+        old.size shouldBe 1
+        tombstone should not be empty
+        mid.map(_.toSeq) shouldBe tombstone.map(_.toSeq)
+        // The new bucket's own tombstone purged by its own entry
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+        after shouldBe None
+
+  atest("an aborted upload's record tombstone is purged"):
+    audited: _ =>
+      for
+        f <- setup()
+        info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        before <- f.uploadsKeys
+        queuedPurges <- f.purges
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- f.drainer().drainOnce()
+        after <- f.uploadsKeys
+        queue <- queued(f.gateway)
+      yield
+        before.size shouldBe 1
+        queuedPurges.map(_.uploads) shouldBe List(true)
+        after shouldBe empty
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("a completed upload's record tombstone is purged"):
+    audited: _ =>
+      val bytes = Array[Byte](1, 2, 3)
+      for
+        f <- setup()
+        info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+        part <- f.uploads.uploadPart(UploadPartRequest(Bucket, "k", info.uploadId, 1, bytes.length,
+          ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5(bytes), None))))
+        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", info.uploadId,
+          Vector(CompletedPart(1, part.etag))))
+        keysBefore <- f.uploadsKeys
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- f.drainer().drainOnce()
+        queue <- queued(f.gateway)
+        // The remainder (no handler yet) keeps the part records; the upload's record itself is gone
+        keysAfter <- f.uploadsKeys
+      yield
+        keysBefore should contain (UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get))
+        keysAfter should not contain UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get)
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("an unknown outcome on the purge transaction: the entry ends removed and the key absent"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        _ <- waitForTransactionsToComplete()
+        _ = f.now = System.currentTimeMillis() + Delay
+        // The purge commits, its outcome reported Unknown
+        _ = net.reportCommitAsUnknown(txd => !txd.requirements.exists(_.isInstanceOf[DataUpdate]), count = 1)
+        drainer = f.drainer()
+        _ <- drainer.drainOnce()
+        _ <- waitForTransactionsToComplete()
+        value <- f.indexValue("k")
+        _ = f.now += CleanupDrainer.FirstBackoff.toMillis
+        second <- drainer.drainOnce()
+        queue <- queued(f.gateway)
+      yield
+        value shouldBe None
+        second shouldBe 0
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("a key already absent: the next pass drops the entry"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        record <- f.record
+        key = IndexEntries.indexKey("k")
+        held <- f.buckets.indexTree(Bucket, record).get(key)
+        // The tombstone removed alone (as an earlier, unrecognised pass left it)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a tombstone removed by hand")
+          f.buckets.indexTree(Bucket, record, settled = false)
+            .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> held.get.revision))
+        _ = f.now = System.currentTimeMillis() + Delay
+        removed <- f.drainer().drainOnce()
+        queue <- queued(f.gateway)
+      yield
+        removed should be >= 1
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
