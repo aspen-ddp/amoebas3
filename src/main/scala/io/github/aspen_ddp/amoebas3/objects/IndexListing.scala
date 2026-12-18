@@ -16,11 +16,11 @@ import scala.util.{Failure, Success, Try}
 object IndexListing:
 
   /** The page `pager` builds from `tree`'s entries. `tree` is settled by the caller. `walkStarted` is told the key
-    * each walk of the tree starts at. When the pager skips a common prefix and the node at hand ends inside it, the
-    * walk stops and a new one starts past the prefix, so a prefix spanning many nodes costs one descent; one that
-    * ends inside the node is walked through, its keys being in memory already. Fails with the first value that does
-    * not parse: the walk swallows a failing callback, so the callback records the failure and stops the walk instead
-    * of throwing
+    * each walk of the tree starts at. The first walk starts at `pager.startBytes`, past the group of `after` if it
+    * falls in one. When the pager skips a common prefix and the node at hand ends inside it, the walk stops and a new
+    * one starts past the prefix, so a prefix spanning many nodes costs one descent; one that ends inside the node is
+    * walked through, its keys being in memory already. Fails with the first value that does not parse: the walk
+    * swallows a failing callback, so the callback records the failure and stops the walk instead of throwing
     */
   def page(tree: TieredKeyValueList, pager: Listing.Pager[IndexValue.ObjectEntry],
            walkStarted: Array[Byte] => Unit = _ => ())
@@ -28,6 +28,30 @@ object IndexListing:
     var stop = false
     var seek: Option[Array[Byte]] = None
     var failure: Option[Throwable] = None
+    // The greatest key of the node last asked about (the walk hands every key of a node with the same instance), and
+    // the UTF-8 of the group last asked about: each computed once, not once per key skipped
+    var lastOf: Option[(KeyValueListNode, Option[Key])] = None
+    var groupBytes: Option[(String, Array[Byte])] = None
+
+    def greatest(node: KeyValueListNode): Option[Key] =
+      lastOf match
+        case Some((n, last)) if n eq node => last
+        case _ =>
+          val last = node.contents.keys.maxOption(using node.ordering)
+          lastOf = Some((node, last))
+          last
+
+    def bytesOf(group: String): Array[Byte] =
+      groupBytes match
+        case Some((g, bytes)) if g == group => bytes
+        case _ =>
+          val bytes = group.getBytes(UTF_8)
+          groupBytes = Some((group, bytes))
+          bytes
+
+    // Whether the greatest key `node` holds starts with `group`: every key after the one at hand is then inside it
+    def endsInside(node: KeyValueListNode, group: String): Boolean =
+      greatest(node).exists(_.bytes.startsWith(bytesOf(group)))
 
     def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
       Try(IndexEntries.parse(vs.value.bytes)) match
@@ -59,9 +83,4 @@ object IndexListing:
     if pager.done then
       Future.successful(pager.result)
     else
-      walk(pager.start.getBytes(UTF_8))
-
-  /** Whether the greatest key `node` holds starts with `group`: every key after the one at hand is then inside it */
-  private def endsInside(node: KeyValueListNode, group: String): Boolean =
-    node.contents.keys.maxOption(using node.ordering).exists: last =>
-      last.bytes.startsWith(group.getBytes(UTF_8))
+      walk(pager.startBytes)

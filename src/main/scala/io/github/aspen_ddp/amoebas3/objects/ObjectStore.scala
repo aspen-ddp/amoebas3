@@ -375,7 +375,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     buckets.get(request.bucket).flatMap:
       case None => Future.failed(S3Error.NoSuchBucket(request.bucket))
       case Some(record) =>
-        val pager = Listing.pager[IndexValue.ObjectEntry](request.prefix, request.delimiter, request.after,
+        val pager = Listing.Pager[IndexValue.ObjectEntry](request.prefix, request.delimiter, request.after,
           request.maxKeys)
         IndexListing.page(buckets.indexTree(request.bucket, record, deadlinePerRead = true), pager, listWalkStarted).map: page =>
           val objects = page.items.collect:

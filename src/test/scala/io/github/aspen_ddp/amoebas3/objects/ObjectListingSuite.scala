@@ -178,6 +178,9 @@ class ObjectListingSuite extends AmoebaS3Suite:
       full.truncated shouldBe true
       full.nextAfter shouldBe Some("d/")
       walks shouldBe 2
+      // The continuation starts past d/ at once
+      f.store.walkCount - walks shouldBe 1
+      f.store.walks(walks) shouldBe Listing.successorBytes("d/").toSeq
       keys(rest) shouldBe Vector("z")
       rest.commonPrefixes shouldBe empty
       rest.truncated shouldBe false
@@ -190,7 +193,8 @@ class ObjectListingSuite extends AmoebaS3Suite:
     yield
       keys(r) shouldBe Vector("z")
       r.commonPrefixes shouldBe empty
-      f.store.walkCount shouldBe 2
+      f.store.walkCount shouldBe 1
+      f.store.walks(0) shouldBe Listing.successorBytes("d/").toSeq
 
   atest("a group ending in a multi-byte character seeks to the right key"):
     for
@@ -202,3 +206,18 @@ class ObjectListingSuite extends AmoebaS3Suite:
       r.commonPrefixes shouldBe Vector("x\uE000")
       keys(r) shouldBe Vector("x\uE001")
       f.store.walkCount shouldBe 2
+
+  atest("a run of tombstones spanning several index nodes is stepped over"):
+    // Keys of about 1000 bytes: a 16 KiB node holds about 15 of their tombstones, so 60 span at least four nodes
+    val long = (0 until 60).map(i => f"b$i%02d" + "x" * 1000)
+    for
+      f <- setup()
+      _ <- f.putAll(Seq("a") ++ long ++ Seq("c"))
+      _ <- f.deleteAll(long)
+      all <- f.list()
+      after <- f.list(after = Some("a"), maxKeys = 1)
+    yield
+      keys(all) shouldBe Vector("a", "c")
+      all.truncated shouldBe false
+      keys(after) shouldBe Vector("c")
+      after.truncated shouldBe false

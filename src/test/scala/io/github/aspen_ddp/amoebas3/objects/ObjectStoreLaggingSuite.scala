@@ -170,6 +170,23 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         answered shouldBe a [S3Error.ServiceUnavailable]
         info.size shouldBe 4
 
+  atest("a listing under an undecided PUT past the read deadline is ServiceUnavailable"):
+    audited: _ =>
+      for
+        (store, backend) <- setup(300.millis)
+        _ <- store.put(putRequest("a", "old"))
+        _ <- waitForTransactionsToComplete()
+        release <- undecided(store.put(putRequest("b", "held")).map(_ => ()))
+        err <- store.list(ListObjectsRequest(Bucket)).failed
+        answered <- backend.listObjects(ListObjectsRequest(Bucket)).failed
+        _ = release()
+        _ <- waitForTransactionsToComplete()
+        listed <- store.list(ListObjectsRequest(Bucket))
+      yield
+        err shouldBe a [ReadTimeout]
+        answered shouldBe a [S3Error.ServiceUnavailable]
+        listed.objects.map(_.key) shouldBe Vector("a", "b")
+
   /** A listing of the bucket started while `write` is undecided: whether it waited for the write, and its keys */
   private def listUnder(store: ObjectStore, write: => Future[Unit]): Future[(Boolean, Vector[String])] =
     for
