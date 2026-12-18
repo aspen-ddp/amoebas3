@@ -70,11 +70,13 @@ machine; they need an Aspen checkout at `../aspen` (`ASPEN_DIR`) and async-s3-se
 (`ASYNC_S3_DIR`), whose s3-tests runner, pass list and client smoke scripts they use.
 
 ```
-scripts/cluster.sh up --key my-id:my-secret   # three hosts, service and gateway "validation"; prints S3_ENDPOINT=...
+scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF data pools, service and gateway;
+                                              # prints S3_ENDPOINT=...
 scripts/cluster.sh status
 scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
 scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
+scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 
 `scripts/s3-tests.sh` passes when every test of the library's Phase 1 pass list passes, except those listed in

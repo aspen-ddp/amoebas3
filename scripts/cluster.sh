@@ -3,8 +3,9 @@
 # An amoebas3 system on this machine: three real Aspen hosts on loopback, one storage device each, loading amoebas3's
 # jars, and one amoebas3 gateway serving S3 over them.
 #
-#   scripts/cluster.sh up [--key ID:SECRET ...]   wipe the cluster directory, build, start the hosts, create a pool,
-#                                                 the service "validation" and its keys, start gateway "validation";
+#   scripts/cluster.sh up [--segment-count N] [--key ID:SECRET ...]
+#                                                 wipe the cluster directory, build, start the hosts, create the pools
+#                                                 (metadata, and FSIF object data), the service "validation" and its keys, start gateway "validation";
 #                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout
 #   scripts/cluster.sh status                     which processes run, and the endpoint
 #   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
@@ -33,6 +34,8 @@ jar_version=a8
 service=validation
 gateway=validation
 pool=validation-pool
+data_pool=validation-data
+segment_count=4096
 jars=()
 
 log() { echo "[cluster $(date +%T)] $*" >&2; }
@@ -99,6 +102,7 @@ cmd_status() {
       all=1
     fi
   done
+  echo "pools: $pool (metadata), $data_pool (object data, FSIF)"
   if cluster_pid gateway > /dev/null && [[ -f $dir/endpoint ]]; then
     echo "S3_ENDPOINT=$(cat "$dir/endpoint")"
   fi
@@ -190,6 +194,11 @@ cmd_up() {
   local keys=()
   while (( $# > 0 )); do
     case $1 in
+      --segment-count)
+        (( $# >= 2 )) && [[ $2 =~ ^[1-9][0-9]*$ ]] || die "--segment-count needs a positive number"
+        segment_count=$2
+        shift 2
+        ;;
       --key)
         (( $# >= 2 )) || die "--key needs ID:SECRET"
         [[ $2 == ?*:?* ]] || die "--key needs ID:SECRET, not $2"
@@ -245,8 +254,14 @@ cmd_up() {
   log "creating $pool (replication, width 3, read 2, write 2) over the three devices"
   run_aspen create-pool --config "$client" "$pool" replication 3 2 2 bootstrap || die "create-pool failed"
 
+  log "creating $data_pool (random-access-reed-solomon, width 3, read 2, write 2, FSIF,
+      $segment_count slots, objects up to 8 MiB)"
+  run_aspen create-pool --config "$client" "$data_pool" random-access-reed-solomon 3 2 2 bootstrap --backend fsif \
+    --max-object-size 8388608 --segment-count "$segment_count" || die "create-pool $data_pool failed"
+
   log "creating service $service"
-  run_amoebas3 service-create --config "$client" "$service" "$pool" || die "service-create failed"
+  run_amoebas3 service-create --config "$client" --data-allocator "$data_pool" "$service" "$pool" \
+    || die "service-create failed"
   local k
   for k in "${keys[@]}"; do
     run_logged "amoebas3 key-add $service ${k%%:*} <secret>" \
@@ -267,5 +282,5 @@ case $cmd in
   up) cmd_up "$@" ;;
   down) cmd_down ;;
   status) cmd_status ;;
-  *) echo "usage: $0 up [--key ID:SECRET ...] | status | down" >&2; exit 2 ;;
+  *) echo "usage: $0 up [--segment-count N] [--key ID:SECRET ...] | status | down" >&2; exit 2 ;;
 esac
