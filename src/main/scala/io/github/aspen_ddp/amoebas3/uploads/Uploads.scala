@@ -1,16 +1,15 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
-import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, WriteRetries}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.time.Instant
@@ -62,7 +61,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
       buckets.prepareGuardLive(name).flatMap: record =>
         attempted = Some(record)
         tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-        guarded(name, record):
+        buckets.answeringGone(name, record):
           uploadsWrite(name, record, List(TKVLInsert(key, value, requireDoesNotExist = true)))
         .map(_ => info)
 
@@ -70,7 +69,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
       case None => Future.successful(None)
       case Some(record) => buckets.uploadsTree(name, record).get(key).map(_.map(_ => info))
 
-    retried(recognise)(attempt)
+    WriteRetries.retried(client)(recognise)(attempt)
 
   /** Ends the upload `r` names: see `abort(r, endId)` */
   def abort(r: AbortUploadRequest): Future[Unit] = abort(r, UUID.randomUUID())
@@ -101,7 +100,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
             val cleanups = List(
               UploadRecords.purge(name, record, key, endId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis),
               UploadRecords.remainder(name, record, id, Set.empty) -> now)
-            guarded(name, record):
+            buckets.answeringGone(name, record):
               for
                 _ <- uploadsWrite(name, record, List(insert))
                 _ <- gateway.prepareQueueAll(cleanups)
@@ -115,7 +114,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
             case _ => None
       case _ => Future.successful(None)
 
-    retried(recognise)(attempt)
+    WriteRetries.retried(client)(recognise)(attempt)
 
   /** A page of the upload's parts, in part-number order, from `r.afterPart + 1`: a settled read of the upload record
     * (NoSuchUpload unless `Live`), then a settled walk of its part records, each node read with its own deadline,
@@ -176,40 +175,3 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
     buckets.get(name).flatMap:
       case None => Future.failed(S3Error.NoSuchBucket(name))
       case Some(record) => f(record)
-
-  /** `write`, a tree found gone (HostEntryGone) answered by `BucketRegistry.whyGone`, or StaleWritePath if the bucket
-    * is live (its record was read stale), which tries again
-    */
-  private def guarded[T](name: String, record: BucketRecord)(write: => Future[T]): Future[T] =
-    Future.delegate(write).recoverWith:
-      case _: HostEntryGone =>
-        buckets.whyGone(name, Buckets.creationId(record)).flatMap: why =>
-          Future.failed(why.getOrElse(ObjectStore.StaleWritePath()))
-
-  /** `attempt` until it succeeds, as `Staging`'s: aborts, a write that found its key or tree changed since its read,
-    * a collision creating a tree's first node and a live bucket's tree found gone try again. After
-    * TransactionOutcomeUnknown or KeyAlreadyExists (the attempt's own insert, replayed), `recognise` comes first: the
-    * result of the attempt that committed, or `None` if it did not, and `attempt` runs again. Anything else, a failure
-    * of `recognise` included, ends the request
-    */
-  private def retried[T](recognise: () => Future[Option[T]])(attempt: () => Future[T]): Future[T] =
-    // Whether an attempt since the last recognition may have committed
-    @volatile var mayHaveCommitted = false
-
-    def onFailure(err: Throwable): Future[Unit] = err match
-      case _: TransactionOutcomeUnknown | _: KeyAlreadyExists =>
-        mayHaveCommitted = true
-        Future.unit
-      case _: TransactionAborted | _: ObjectStore.StaleWritePath => Future.unit
-      case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
-      case _ => Future.failed(StopRetrying(err))
-
-    client.retryStrategy.retryUntilSuccessful(onFailure):
-      if mayHaveCommitted then
-        recognise().flatMap:
-          case Some(result) => Future.successful(result)
-          case None =>
-            mayHaveCommitted = false
-            attempt()
-      else
-        attempt()

@@ -52,15 +52,19 @@ class UploadsSuite extends AmoebaS3Suite:
 
     /** Inserts part records `numbers` of upload `id` directly, as UploadPart (Task 3) will */
     def insertParts(id: String, numbers: Seq[Int]): Future[Unit] =
+      insertRaw(id, numbers.map: n =>
+        val part = PartRecord(size = n.toLong, md5 = ByteString.copyFrom(Array.fill[Byte](16)(n.toByte)),
+          lastModifiedMillis = 1000L * n, writeId = ByteString.copyFrom(uuid2byte(UUID.randomUUID())))
+        n -> part.toByteArray)
+
+    /** Inserts the values `parts` at part keys of upload `id` */
+    def insertRaw(id: String, parts: Seq[(Int, Array[Byte])]): Future[Unit] =
       record.flatMap: r =>
         client.transact: tx =>
           given Transaction = tx
           tx.replaySafe("test: part records of a live upload")
-          val inserts = numbers.toList.map: n =>
-            val part = PartRecord(size = n.toLong, md5 = ByteString.copyFrom(Array.fill[Byte](16)(n.toByte)),
-              lastModifiedMillis = 1000L * n, writeId = ByteString.copyFrom(uuid2byte(UUID.randomUUID())))
-            TKVLInsert(UploadKeys.partKey(UploadKeys.parseId(id).get, n), Value(part.toByteArray),
-              requireDoesNotExist = true)
+          val inserts = parts.toList.map: (n, bytes) =>
+            TKVLInsert(UploadKeys.partKey(UploadKeys.parseId(id).get, n), Value(bytes), requireDoesNotExist = true)
           buckets.uploadsTree(Bucket, r, settled = false).prepareUpdates(inserts, Nil)
 
   private def setup(): Future[Fixture] =
@@ -287,3 +291,18 @@ class UploadsSuite extends AmoebaS3Suite:
         none shouldBe ListPartsResult(info, Vector.empty, truncated = false)
         past.parts shouldBe empty
         others.parts.map(_.partNumber) shouldBe Vector(1, 4)
+
+  atest("listParts fails IllegalStateException on a part record that does not parse"):
+    audited: _ =>
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        _ <- f.insertParts(info.uploadId, Seq(1))
+        // A truncated varint: no protobuf message parses from it
+        _ <- f.insertRaw(info.uploadId, Seq(2 -> Array[Byte](0x08, 0xFF.toByte)))
+        failure <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId)).failed
+        // The record past a page is read too, to know the page is truncated
+        pastPage <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 1)).failed
+      yield
+        failure shouldBe an [IllegalStateException]
+        pastPage shouldBe an [IllegalStateException]

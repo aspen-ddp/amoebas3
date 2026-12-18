@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.bucket
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, PerReadSettledReader, RootField}
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
@@ -19,6 +19,11 @@ import java.util.UUID
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
+
+/** A write found its bucket's tree gone while the bucket is live: its ordinary read of the record was stale, and it
+  * may try again
+  */
+private[amoebas3] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
   * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
@@ -210,6 +215,15 @@ class BucketRegistry(service: Service):
           if state.state.isDeleting then Some(S3Error.OperationAborted())
           else None
       case _ => Future.successful(Some(S3Error.NoSuchBucket(name)))
+
+  /** `write` into the trees of the bucket `name` that `record` describes, a tree found gone (HostEntryGone)
+    * answered by `whyGone`: NoSuchBucket or OperationAborted, or StaleWritePath if the bucket is live
+    */
+  def answeringGone[T](name: String, record: BucketRecord)(write: => Future[T]): Future[T] =
+    Future.delegate(write).recoverWith:
+      case _: HostEntryGone =>
+        whyGone(name, creationId(record)).flatMap: why =>
+          Future.failed(why.getOrElse(StaleWritePath()))
 
   /** The bucket's object index. Settled, its reads (the record's included) go through
     * `settledReaderBy(readDeadline.fromNow)`, one deadline for them all, or with `deadlinePerRead` through a

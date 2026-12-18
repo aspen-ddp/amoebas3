@@ -4,17 +4,15 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, StagingState,
   TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{ObjectInfo, PutObjectRequest}
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction,
-  TransactionAborted, TransactionOutcomeUnknown}
-import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, Root, TKVLInsert, TreeKind}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert, TreeKind}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Delete, KeyAlreadyExists,
-  KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Delete, KeyValueObjectPointer, ObjectRevision,
+  Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
@@ -89,7 +87,7 @@ object Staging:
   *
   * Every transaction retries aborts, collisions and the requirement failures of a race as A3's PUT does, and after
   * TransactionOutcomeUnknown or KeyAlreadyExists (an insert finding the upload's own key) first recognises whether an
-  * attempt committed (`retried`): the start by a settled read
+  * attempt committed (`WriteRetries.retried`): the start by a settled read
   * of the in-flight entry (this upload's, naming the root object to use), a step by a settled read of its offset in
   * the tree, the commit by `ObjectStore.stagingCommitted` (the Staging key gone). The commit recognised answers the
   * info its attempt computed, even if the key was overwritten since. A commit whose recognition read fails ends the
@@ -173,7 +171,7 @@ private[objects] final class Staging(store: ObjectStore,
           gateway.inFlight().get(inFlightKey).map(_.map(vs => InFlightEntries.parse(vs.value.bytes) -> vs.revision))
         def failedTombstone(entry: InFlightEntry): Boolean = entry.value.tombstone.exists(!_.committed)
         val recognise = () => held().map(_.collect { case (entry, _) if failedTombstone(entry) => () })
-        retried(recognise): () =>
+        WriteRetries.retried(client)(recognise): () =>
           held().flatMap:
             case Some((InFlightEntry(InFlightEntry.Value.Object(_), _), revision)) =>
               client.transact: tx =>
@@ -221,7 +219,7 @@ private[objects] final class Staging(store: ObjectStore,
           case Some(InFlightEntry.Value.Object(upload)) => Some(KeyValueObjectPointer(upload.rootObject.toByteArray))
           case Some(other) =>
             throw new IllegalStateException(s"The in-flight entry of upload $writeId is $other before its start")
-    retried(recognise): () =>
+    WriteRetries.retried(client)(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -251,7 +249,7 @@ private[objects] final class Staging(store: ObjectStore,
     val recognise = () =>
       RootObjects.tree(client, rootObject, Some(client.settledReaderBy(store.readDeadline.fromNow)))
         .get(RootObjects.offsetKey(offset)).map(_.map(_ => ()))
-    retried(recognise): () =>
+    WriteRetries.retried(client)(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -282,7 +280,7 @@ private[objects] final class Staging(store: ObjectStore,
               Future.failed(S3Error.NoSuchBucket(name))
             else
               Future.unit
-          val written =
+          buckets.answeringGone(name, live):
             for
               _ <- sameBucket
               held <- buckets.indexTree(name, live).get(key)
@@ -314,10 +312,6 @@ private[objects] final class Staging(store: ObjectStore,
               _ = attempted = Some(info)
             yield
               info
-          written.recoverWith:
-            case _: HostEntryGone =>
-              buckets.whyGone(name, Buckets.creationId(live)).flatMap: why =>
-                Future.failed(why.getOrElse(ObjectStore.StaleWritePath()))
 
     for
       stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
@@ -335,40 +329,7 @@ private[objects] final class Staging(store: ObjectStore,
                 Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
           case Success(false) => Success(None)
           case Failure(err) => Failure(CommitOutcomeUnreadable(err))
-      info <- retried(recognise)(() => attempt(stagingRevision, inFlightRevision))
+      info <- WriteRetries.retried(client)(recognise)(() => attempt(stagingRevision, inFlightRevision))
     yield
       store.staged(lastOffset)
       info
-
-  /** `attempt` until it succeeds. Aborts try again; so do the failures of a write that found the tree changed since
-    * its read, a collision creating a tree's first node, and a live bucket's tree found gone (a stale read), as an
-    * abort would. After TransactionOutcomeUnknown or KeyAlreadyExists (which may be the attempt's own write),
-    * `recognise` comes first: the result of the attempt that committed, or `None` if it did not, and `attempt` runs
-    * again. Anything else, a failure of `recognise` included, ends the PUT
-    */
-  private def retried[T](recognise: () => Future[Option[T]])(attempt: () => Future[T]): Future[T] =
-    // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed
-    @volatile var mayHaveCommitted = false
-
-    def onFailure(err: Throwable): Future[Unit] = err match
-      case _: TransactionOutcomeUnknown =>
-        mayHaveCommitted = true
-        Future.unit
-      // A key found where an insert required none may be the attempt's own write, as a replay after an Unknown
-      // outcome finds it: an upload's keys have this one writer, so recognition decides
-      case _: KeyAlreadyExists =>
-        mayHaveCommitted = true
-        Future.unit
-      case _: TransactionAborted | _: ObjectStore.StaleWritePath => Future.unit
-      case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
-      case _ => Future.failed(StopRetrying(err))
-
-    client.retryStrategy.retryUntilSuccessful(onFailure):
-      if mayHaveCommitted then
-        recognise().flatMap:
-          case Some(result) => Future.successful(result)
-          case None =>
-            mayHaveCommitted = false
-            attempt()
-      else
-        attempt()

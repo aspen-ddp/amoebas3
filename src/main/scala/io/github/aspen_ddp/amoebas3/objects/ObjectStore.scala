@@ -1,11 +1,10 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.S3Errors
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
-import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -38,9 +37,6 @@ object ObjectStore:
     case NotCommitted
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
     case Unknowable
-
-  /** A write found its bucket's tree gone while the bucket is live: its ordinary read of the record was stale */
-  private[amoebas3] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
@@ -131,7 +127,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     def attempt(): Future[ObjectInfo] = client.transact: tx =>
       given Transaction = tx
       buckets.prepareGuardLive(name).flatMap: record =>
-        val written =
+        buckets.answeringGone(name, record):
           for
             held <- buckets.indexTree(name, record).get(key)
             _ = attempted = Some((record, held.map(_.revision)))
@@ -153,10 +149,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                 gateway.prepareQueueAll(cleanups.map(_ -> due))
           yield
             IndexEntries.info(request.key, entry)
-        written.recoverWith:
-          case _: HostEntryGone =>
-            buckets.whyGone(name, Buckets.creationId(record)).flatMap: why =>
-              Future.failed(why.getOrElse(StaleWritePath()))
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -254,18 +246,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         buckets.get(name).flatMap:
           case None => Future.failed(S3Error.NoSuchBucket(name))
           case Some(record) =>
-            val deleted = buckets.indexTree(name, record).get(key).flatMap: held =>
-              held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
-                case Some((IndexValue.Value.Entry(entry), revision)) =>
-                  attempted = Some((record, revision))
-                  tombstone(name, record, request.key, entry, revision, deleteId)
-                case _ => Future.unit
-            deleted
-              .recoverWith:
-                case _: HostEntryGone =>
-                  buckets.whyGone(name, Buckets.creationId(record)).flatMap: why =>
-                    Future.failed(why.getOrElse(StaleWritePath()))
-              .map(_ => DeleteResult())
+            val deleted = buckets.answeringGone(name, record):
+              buckets.indexTree(name, record).get(key).flatMap: held =>
+                held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+                  case Some((IndexValue.Value.Entry(entry), revision)) =>
+                    attempted = Some((record, revision))
+                    tombstone(name, record, request.key, entry, revision, deleteId)
+                  case _ => Future.unit
+            deleted.map(_ => DeleteResult())
 
       // Whether an attempt since the last recognition ended TransactionOutcomeUnknown, as in `write`
       @volatile var mayHaveCommitted = false
