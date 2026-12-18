@@ -28,8 +28,8 @@ object Report:
   /** Per concurrency: medians over the repeats of hot and control, the ratio, retries per op and the verdict */
   def table(points: Seq[Point]): String =
     val header = f"${"conc"}%5s ${"hot keys/s"}%12s ${"ctl keys/s"}%12s ${"ratio"}%8s ${"hot p50"}%9s " +
-      f"${"hot p99"}%9s ${"ctl p50"}%9s ${"ctl p99"}%9s ${"hot retry/op"}%13s ${"ctl retry/op"}%13s ${"hot other/op"}%13s " +
-      f"${"fail"}%6s"
+      f"${"hot p99"}%9s ${"ctl p50"}%9s ${"ctl p99"}%9s ${"hot retry/op"}%13s ${"ctl retry/op"}%13s " +
+      f"${"hot other/op"}%13s ${"fail"}%6s"
     val rows = byConcurrency(points).map: (c, hot, ctl) =>
       val ratio =
         if hot.nonEmpty && ctl.nonEmpty then pct(median(hot.map(_.keysPerSecond)), median(ctl.map(_.keysPerSecond)))

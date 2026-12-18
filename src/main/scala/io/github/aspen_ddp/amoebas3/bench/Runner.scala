@@ -12,7 +12,8 @@ import scala.util.{Failure, Success, Try}
 
 final case class BenchSettings(concurrency: List[Int] = List(1, 2, 4, 8, 16, 32, 64),
                                warmup: FiniteDuration = 5.seconds, duration: FiniteDuration = 30.seconds,
-                               repeat: Int = 3, gateways: Int = 1, out: os.Path = os.pwd / "target" / "bench")
+                               repeat: Int = 3, gateways: Int = 1, out: os.Path = os.pwd / "target" / "bench",
+                               inFlightGrace: FiniteDuration = 60.seconds)
 
 /** One side of a point: `op(writer)` is one operation of writer `writer` (0 until concurrency) */
 trait Variant:
@@ -50,13 +51,18 @@ final case class Point(pattern: String, variant: String, gateways: Int, concurre
   *
   * Operations completing before `warmup` ends are not counted; the counters are snapshotted at the start and end of
   * the measured window. Writers stop issuing at `warmup + duration` and the point waits for the operations in flight,
-  * which are not counted if they end after the window. A point is invalid when failures exceed 1% of the operations
-  * (it stops at that moment) or no operation completed.
+  * which are not counted if they end after the window; those still in flight `inFlightGrace` after it make the
+  * point invalid ("operations still in flight") and it completes without them. A point is invalid when failures
+  * exceed 1% of the operations (checked at its end, and from `MinSample` operations on it stops at that moment) or no
+  * operation completed.
   *
   * The caller (the bench command) alternates the variants per repeat: hot 1, control 1, hot 2, control 2, ... so that
   * drift of the cluster over a run falls on both alike. That loop is not here: `point` is one run of one variant.
   */
 object Runner:
+  /** Operations (and failures) seen before the failure rate may stop a point early */
+  val MinSample = 100
+
   def point(pattern: String, variant: Variant, gateways: Int, concurrency: Int, run: Int,
             settings: BenchSettings)(using ExecutionContext): Future[Point] =
     val scheduler = Executors.newSingleThreadScheduledExecutor(r =>
@@ -88,6 +94,7 @@ object Runner:
     val endNanos = new AtomicLong(0L)
     val active = new AtomicInteger(concurrency)
     val latencies = Array.fill(concurrency)(new ArrayBuffer[Long]())
+    val closed = new AtomicBoolean(false)
     val done = Promise[Unit]()
 
     def takeStart(): Unit =
@@ -100,15 +107,30 @@ object Runner:
     scheduler.schedule((() => takeStart()): Runnable, settings.warmup.toNanos, TimeUnit.NANOSECONDS)
     scheduler.schedule((() => takeEnd()): Runnable, (windowEnd - t0), TimeUnit.NANOSECONDS)
 
+    // Operations still in flight a grace period after the window (or after an early stop) end the point
+    def armGrace(delayNanos: Long): Unit =
+      scheduler.schedule((() => abandon()): Runnable, delayNanos, TimeUnit.NANOSECONDS)
+
+    def abandon(): Unit =
+      if active.get() > 0 then
+        invalid.compareAndSet(None, Some(s"operations still in flight ${settings.inFlightGrace} after the window"))
+        stopped.set(true)
+        takeStart()
+        takeEnd()
+        closed.set(true)
+        done.trySuccess(())
+
+    armGrace(windowEnd - t0 + settings.inFlightGrace.toNanos)
+
     def writerStopped(): Unit =
       if active.decrementAndGet() == 0 then
         takeStart() // a point that ended before the warm-up did
         takeEnd()
-        done.success(())
+        done.trySuccess(())
 
     def stopAll(reason: Option[String]): Unit =
       reason.foreach(r => invalid.compareAndSet(None, Some(r)))
-      stopped.set(true)
+      if !stopped.getAndSet(true) then armGrace(settings.inFlightGrace.toNanos)
       takeStart()
       takeEnd()
 
@@ -120,7 +142,7 @@ object Runner:
         val f = Try(variant.op(writer)).fold(Future.failed, identity)
         f.onComplete: result =>
           val ended = System.nanoTime()
-          val counted = ended >= measureStart && ended < windowEnd
+          val counted = ended >= measureStart && ended < windowEnd && !closed.get()
           result match
             case Success(0L) =>
               writerStopped()
@@ -136,7 +158,7 @@ object Runner:
               if counted then failures.incrementAndGet()
               val fails = totalFailures.get()
               val all = fails + totalOps.get()
-              if fails * 100 > all then
+              if all >= MinSample && fails * 100 > all then
                 stopAll(Some(s"$fails of $all operations failed (more than 1%)"))
               issue(writer)
 
@@ -148,7 +170,10 @@ object Runner:
       val seconds = math.max(0L, endNanos.get() - measureStart).toDouble / 1e9
       val sorted = latencies.iterator.flatMap(_.iterator).toArray
       java.util.Arrays.sort(sorted)
-      val reason = invalid.get().orElse(if ops.get() == 0 then Some("no operation completed") else None)
+      val fails = totalFailures.get()
+      val all = fails + totalOps.get()
+      val rate = if fails * 100 > all then Some(s"$fails of $all operations failed (more than 1%)") else None
+      val reason = invalid.get().orElse(rate).orElse(if ops.get() == 0 then Some("no operation completed") else None)
       Point(pattern, variant.name, gateways, concurrency, run, ops.get(), keys.get(), failures.get(), seconds,
         percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason)
 

@@ -45,10 +45,35 @@ class RunnerSuite extends AnyFunSuite:
   test("a point whose failures exceed 1% is invalid"):
     val v = Fake("hot", _ => after(5.millis)(Future.failed(new RuntimeException("boom"))))
     val started = System.nanoTime()
-    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(2.seconds, 10.seconds)), 20.seconds)
+    val p = Await.result(Runner.point("p1", v, 1, 8, 1, settings(2.seconds, 10.seconds)), 20.seconds)
     val elapsed = (System.nanoTime() - started) / 1e9
     assert(p.invalid.isDefined)
     assert(elapsed < 1.0, s"took $elapsed s")
+
+  test("one failure among 1000 successes is valid, and 1 in 20 is not"):
+    def run(failEvery: Int): Point =
+      val n = new java.util.concurrent.atomic.AtomicInteger()
+      val v = Fake("hot", _ =>
+        if n.incrementAndGet() % failEvery == 0 then Future.failed(new RuntimeException("boom"))
+        else Future.successful(1L))
+      val s = settings(0.millis, 300.millis)
+      Await.result(Runner.point("p1", v, 1, 4, 1, s), 10.seconds)
+    val one = new java.util.concurrent.atomic.AtomicInteger()
+    val v = Fake("hot", _ =>
+      if one.incrementAndGet() == 1 then Future.failed(new RuntimeException("cold start"))
+      else Future.successful(1L))
+    val ok = Await.result(Runner.point("p1", v, 1, 4, 1, settings(0.millis, 200.millis)), 10.seconds)
+    assert(ok.ops > 1000, s"ops = ${ok.ops}")
+    assert(ok.invalid.isEmpty, ok.invalid)
+    assert(run(20).invalid.isDefined)
+
+  test("an operation that never completes ends the point, invalid, after the grace period"):
+    val v = Fake("hot", _ => Promise[Long]().future)
+    val s = settings(0.millis, 100.millis).copy(inFlightGrace = 200.millis)
+    val started = System.nanoTime()
+    val p = Await.result(Runner.point("p1", v, 1, 2, 1, s), 10.seconds)
+    assert((System.nanoTime() - started) / 1e9 < 2.0)
+    assert(p.invalid.exists(_.contains("in flight")), p.invalid)
 
   test("a point in which no operation completed is invalid"):
     val v = Fake("hot", _ => Future.successful(0L))
