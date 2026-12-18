@@ -1,0 +1,369 @@
+package io.github.aspen_ddp.amoebas3.cmdline
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
+import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, GatewayRunning, InFlightEntries,
+  Liveness, OtherProcess}
+import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.service.NoSuchService
+import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.{ByteStream, Headers}
+import io.github.aspen_ddp.asyncs3.storage.{GetObjectRequest, PutObjectRequest}
+import io.github.aspen_ddp.aspen.client.Transaction
+
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.net.{BindException, InetAddress, InetSocketAddress, ServerSocket, Socket, URI}
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
+import scala.jdk.FutureConverters.*
+import scala.util.{Random, Try}
+
+/** `Serve.start` on the in-memory system. A second process serving the same gateway is a gateway of
+  * `OtherProcess`; an `exit` records its calls. Timings: lower bounds as the rules give them, upper bounds with a
+  * margin for a loaded machine
+  */
+class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
+  private val ServiceName = "s3-test"
+  private val Name = "gw-a"
+  private val Host = "127.0.0.1"
+  private val Region = "us-east-1"
+  private val Bucket = "bucket-a"
+  private val Owner = "AKEY"
+  /** Above the inline limit, so an object of several is staged across transactions */
+  private val Segment = 4096 + 1
+  private val NodeSize = 256
+  private val AmzDate = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
+
+  /** What a test started, closed and stopped as it ends */
+  private val servers = new ConcurrentLinkedQueue[Serving]()
+  private val gateways = new ConcurrentLinkedQueue[Gateway]()
+  private val sockets = new ConcurrentLinkedQueue[AutoCloseable]()
+
+  override def subFixtureTeardown(): Unit =
+    // A test may have closed a server already (a killed process), which a second close fails
+    Iterator.continually(servers.poll()).takeWhile(_ != null).foreach: s =>
+      Try(s.server.close())
+      gateways.add(s.gateway)
+    Iterator.continually(gateways.poll()).takeWhile(_ != null).foreach(_.stop())
+    Iterator.continually(sockets.poll()).takeWhile(_ != null).foreach(_.close())
+
+  /** An `exit` that records when it was first called, with what, and how many times */
+  private class Exits extends (String => Unit):
+    val first = Promise[(Long, String)]()
+    val calls = new AtomicInteger(0)
+    def apply(message: String): Unit =
+      calls.incrementAndGet()
+      first.trySuccess((System.nanoTime(), message))
+
+  /** The out stream of a start, and what was printed to it */
+  private class Out:
+    private val bytes = new ByteArrayOutputStream()
+    val stream = new PrintStream(bytes, true, UTF_8)
+    def text: String = bytes.toString(UTF_8)
+
+  /** `cleanupPoll`: how often a running drainer passes over the queue */
+  private def options(interval: FiniteDuration, force: Boolean = false, port: Int = 0,
+                      serviceName: String = ServiceName, cleanupPoll: FiniteDuration = 5.seconds): ServeOptions =
+    ServeOptions(serviceName, Name, host = Host, port = port, force = force,
+      gateway = _.copy(stampInterval = interval, cleanupPollInterval = cleanupPoll))
+
+  /** `Serve.start`, the gateway started by `startGateway` if given (a second process's), else by `Gateway.start` */
+  private def serve(o: ServeOptions,
+                    exit: String => Unit = Exits(),
+                    out: Out = Out(),
+                    startGateway: Option[GatewayConfig => Future[Gateway]] = None): Future[Serving] =
+    val started = startGateway match
+      case Some(f) =>
+        Serve.start(client, o, out.stream, exit, (c: GatewayConfig) => f(c).map(g => {gateways.add(g); g}))
+      case None => Serve.start(client, o, out.stream, exit)
+    started.map: s =>
+      servers.add(s)
+      s
+
+  /** A second process's start of the gateway `running` serves */
+  private def secondProcess(running: Gateway): Option[GatewayConfig => Future[Gateway]] =
+    Some(config => OtherProcess.of(running, config))
+
+  private def millisBetween(from: Long, to: Long): Long = (to - from) / 1000000
+
+  private def sleep(millis: Long): Future[Unit] = client.after(math.max(millis, 0).millis)
+
+  /** Waits (real time, up to `limit`) until `cond` holds */
+  private def eventually(what: String, limit: FiniteDuration)(cond: => Future[Boolean]): Future[Unit] =
+    val until = System.nanoTime() + limit.toNanos
+    def attempt(): Future[Unit] =
+      cond.flatMap: holds =>
+        if holds then Future.unit
+        else if System.nanoTime() > until then Future.failed(new AssertionError(s"$what: not within $limit"))
+        else sleep(50).flatMap(_ => attempt())
+    attempt()
+
+  /** Whether something listens on `port` of the test host */
+  private def listening(port: Int): Boolean =
+    val s = new Socket()
+    try Try(s.connect(new InetSocketAddress(Host, port), 1000)).isSuccess
+    finally s.close()
+
+  private def freePort(): Int =
+    val s = new ServerSocket(0, 50, InetAddress.getByName(Host))
+    try s.getLocalPort
+    finally s.close()
+
+  private def bytesOf(n: Int): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(1).nextBytes(b)
+    b
+
+  /** Sends `method path` signed as an SDK signs it, with `body` */
+  private def send(port: Int, method: String, path: String, credentials: Credentials,
+                   body: Array[Byte] = Array.emptyByteArray): Future[HttpResponse[String]] =
+    val amzDate = AmzDate.format(Instant.now())
+    val date = amzDate.take(8)
+    val host = s"$Host:$port"
+    val payload = SigV4.sha256Hex(body)
+    val headers = Headers("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate)
+    val signed = Seq("host", "x-amz-content-sha256", "x-amz-date")
+    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, SigV4.canonicalQuery("").get,
+      headers, signed, payload)
+    val scope = SigV4.scope(date, Region, "s3")
+    val signature = SigV4.signature(SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3"),
+      SigV4.stringToSign(amzDate, scope, canonical))
+    val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
+      s"SignedHeaders=${signed.mkString(";")}, Signature=$signature"
+    val request = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
+      .method(method,
+        if body.isEmpty then HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
+      .header("x-amz-content-sha256", payload)
+      .header("x-amz-date", amzDate)
+      .header("Authorization", authorization)
+      .build()
+    val http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+    sockets.add(http)
+    http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).asScala
+
+  /** A body serving two segments, then waiting for `gate`; `reading` completes once it waits */
+  private class PausingStream(bytes: Array[Byte]) extends ByteStream:
+    val reading = Promise[Unit]()
+    val gate = Promise[Unit]()
+    private val inner = ByteStream(bytes.grouped(Segment).toSeq*)
+    private val reads = new AtomicLong(0)
+    def read(): Future[Option[ByteBuffer]] =
+      if reads.incrementAndGet() <= 2 then
+        inner.read()
+      else
+        reading.trySuccess(())
+        gate.future.flatMap(_ => inner.read())
+    def cancel(): Unit = inner.cancel()
+
+  private def putRequest(key: String, bytes: Array[Byte], body: ByteStream): PutObjectRequest =
+    val md5 = MessageDigest.getInstance("MD5").digest(bytes)
+    PutObjectRequest(Bucket, key, bytes.length, body, Future.successful(BodyDigests(bytes.length, md5, None)), Owner)
+
+  /** How many entries of the in-flight tree of `gateway` are live (a running write's, not a tombstone) */
+  private def liveEntries(gateway: Gateway): Future[Int] =
+    gateway.inFlight().foldLeft(0): (n, contents) =>
+      n + contents.values.count(vs => !InFlightEntries.parse(vs.value.bytes).value.isTombstone)
+
+  atest("serve answers requests before its background work starts"):
+    for
+      service <- newService()
+      credentials <- new AccessKeys(service).create()
+      serving <- serve(options(1.second))
+      port = serving.server.port
+      made <- send(port, "PUT", s"/$Bucket", credentials)
+      put <- send(port, "PUT", s"/$Bucket/k", credentials, "hello".getBytes(UTF_8))
+      got <- send(port, "GET", s"/$Bucket/k", credentials)
+      early = serving.settled.isCompleted
+      _ <- serving.settled
+    yield
+      made.statusCode shouldBe 200
+      put.statusCode shouldBe 200
+      got.statusCode shouldBe 200
+      got.body shouldBe "hello"
+      early shouldBe false
+
+  atest("the drainer and tasks start only after the settle period"):
+    for
+      _ <- newService()
+      // A running drainer would pass within the wait below
+      serving <- serve(options(1.second, cleanupPoll = 100.millis))
+      g = serving.gateway
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a purge of no entry, due at once")
+        g.prepareQueue(InFlightEntries.purge(g.id, UUID.randomUUID()), System.currentTimeMillis())
+      _ <- sleep(500)
+      before <- queued(g)
+      early = serving.settled.isCompleted
+      _ <- serving.settled
+      _ <- eventually("the queue drained", 10.seconds)(queued(g).map(_.isEmpty))
+    yield
+      early shouldBe false
+      before.size shouldBe 1
+
+  atest("a write of the first process survives a forced start of the second"):
+    val aExits = Exits()
+    val bExits = Exits()
+    val bytes = bytesOf(5 * Segment)
+    val body = PausingStream(bytes)
+    for
+      service <- newService()
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+      a <- serve(options(300.millis), aExits)
+      _ <- a.settled
+      writing = new SmallTreeStore(a.gateway, buckets, Segment, NodeSize).put(putRequest("k", bytes, body))
+      _ <- body.reading.future
+      // B's drainer passes soon after its own start
+      b <- serve(options(1.second, force = true, cleanupPoll = 100.millis), bExits,
+        startGateway = secondProcess(a.gateway))
+      _ <- b.liveness
+      stampedAt = System.nanoTime()
+      (exitedAt, _) <- aExits.first.future
+      held <- liveEntries(a.gateway)
+      _ = body.gate.success(())
+      _ <- writing
+      bSettledEarly = b.settled.isCompleted
+      _ <- b.settled
+      // B's drainer and sweep run now: the object stays whole
+      _ <- sleep(500)
+      read <- new ObjectStore(b.gateway, buckets).get(GetObjectRequest(Bucket, "k"))
+        .flatMap(d => ByteStream.readAll(d.body, 16 << 20))
+    yield
+      millisBetween(stampedAt, exitedAt) should be <= 1000L
+      held shouldBe 1
+      bSettledEarly shouldBe false
+      read.sameElements(bytes) shouldBe true
+      aExits.calls.get shouldBe 1
+      bExits.calls.get shouldBe 0
+
+  atest("a non-forced start of a running gateway is refused and exits"):
+    val aExits = Exits()
+    val bExits = Exits()
+    for
+      service <- newService()
+      a <- serve(options(300.millis), aExits)
+      _ <- a.liveness
+      b <- serve(options(300.millis), bExits, startGateway = secondProcess(a.gateway))
+      err <- b.liveness.failed
+      (_, message) <- bExits.first.future
+      before <- Liveness.read(service, a.gateway.stateObject)
+      _ <- sleep(700)
+      after <- Liveness.read(service, a.gateway.stateObject)
+    yield
+      err shouldBe GatewayRunning(a.gateway.id)
+      message should include("--force")
+      message should include(Name)
+      bExits.calls.get shouldBe 1
+      b.settled.isCompleted shouldBe false
+      aExits.calls.get shouldBe 0
+      // B never stamped, so the stamp still moving is A's
+      after.map(_._2) should not be before.map(_._2)
+
+  atest("a restart over a still stamp serves at once"):
+    val exits = Exits()
+    for
+      service <- newService()
+      credentials <- new AccessKeys(service).create()
+      a <- serve(options(1.second))
+      _ <- a.liveness
+      // Killed: its stamp stops moving
+      _ = a.server.close()
+      _ = a.gateway.stop()
+      t0 = System.nanoTime()
+      b <- serve(options(1.second), exits)
+      made <- send(b.server.port, "PUT", s"/$Bucket", credentials)
+      servedBeforeStamp = !b.liveness.isCompleted
+      _ <- b.liveness
+      stampedAt = System.nanoTime()
+      settledEarly = b.settled.isCompleted
+      _ <- b.settled
+    yield
+      made.statusCode shouldBe 200
+      servedBeforeStamp shouldBe true
+      // The watch: two intervals
+      millisBetween(t0, stampedAt) should be >= 2000L
+      settledEarly shouldBe false
+      exits.calls.get shouldBe 0
+      b.gateway.id shouldBe a.gateway.id
+
+  atest("a missing service fails before binding"):
+    val exits = Exits()
+    val out = Out()
+    val port = freePort()
+    for
+      err <- serve(options(300.millis, port = port, serviceName = "no-such-service"), exits, out).failed
+    yield
+      err shouldBe NoSuchService("no-such-service")
+      out.text shouldBe ""
+      listening(port) shouldBe false
+      exits.calls.get shouldBe 0
+
+  atest("a port in use fails before stamping"):
+    val aExits = Exits()
+    val bExits = Exits()
+    val out = Out()
+    val taken = new ServerSocket(0, 50, InetAddress.getByName(Host))
+    sockets.add(taken)
+    val bStopped = Promise[Unit]()
+    for
+      _ <- newService()
+      running <- serve(options(300.millis), aExits)
+      _ <- running.liveness
+      second = (config: GatewayConfig) =>
+        OtherProcess.of(running.gateway, config).map: g =>
+          g.onStop(() => bStopped.trySuccess(()))
+          g
+      err <- serve(options(300.millis, force = true, port = taken.getLocalPort), bExits, out, Some(second)).failed
+      // A forced stamp would have made A exit within its interval
+      _ <- sleep(700)
+    yield
+      err shouldBe a[BindException]
+      out.text shouldBe ""
+      bStopped.isCompleted shouldBe true
+      bExits.calls.get shouldBe 0
+      aExits.calls.get shouldBe 0
+
+  atest("the listening line names the bound port"):
+    val out = Out()
+    for
+      _ <- newService()
+      serving <- serve(options(300.millis), out = out)
+    yield
+      serving.server.port should not be 0
+      out.text shouldBe s"listening on $Host:${serving.server.port}${System.lineSeparator}"
+
+  atest("a start that loses the name's first registration resolves the name again"):
+    val calls = new AtomicInteger(0)
+    val winner = Promise[UUID]()
+    // The first start finds the name registered meanwhile by another process's first start
+    val racing: GatewayConfig => Future[Gateway] = config =>
+      if calls.incrementAndGet() == 1 then
+        val other = config.copy(gatewayId = UUID.randomUUID())
+        Gateway.start(client, other, resume = false).flatMap: g =>
+          g.stop()
+          winner.success(g.id)
+          Gateway.start(client, config, resume = false)
+      else
+        Gateway.start(client, config, resume = false)
+    for
+      service <- newService()
+      serving <- serve(options(300.millis), startGateway = Some(racing))
+      id <- winner.future
+      registered <- GatewayNames.lookup(service, Name)
+    yield
+      calls.get shouldBe 2
+      serving.gateway.id shouldBe id
+      registered shouldBe Some(id)
