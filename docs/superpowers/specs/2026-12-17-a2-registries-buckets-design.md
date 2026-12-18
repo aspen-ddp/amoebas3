@@ -251,3 +251,8 @@ Constraints A2's code relies on, or leaves open, that later chunks must keep:
 - **DeleteBucket has no time bound yet.** A failing step of `BucketDeletionTask` retries forever, and the inspect
   step's emptiness scan runs under a single 10 s read deadline however large the index is. A3 must bound how long
   the request waits for the task, and the scan
+- **TKVL scans swallow callback failures.** Aspen's `TieredKeyValueList.foreach` (and its range and fold variants)
+  logs a callback that throws or returns a failed future and carries on with the next key; only a failed read fails
+  the walk. A scan must not parse or validate inside its callback and expect a throw to fail the call: collect the
+  raw values and decide after the walk (as `BucketRegistry.list` does), or record the outcome in a variable the
+  callback sets (as `BucketDeletionTask`'s emptiness scan does, counting an unparsable value as an entry)
