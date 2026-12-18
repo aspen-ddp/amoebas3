@@ -6,8 +6,8 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightE
   UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects}
-import io.github.aspen_ddp.asyncs3.body.BodyDigests
-import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
+import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
@@ -18,6 +18,7 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
@@ -37,7 +38,7 @@ class CompleteSuite extends AmoebaS3Suite:
     gateway = None
 
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore, uploads: Uploads,
-                             dataAllocations: AtomicInteger):
+                             dataAllocations: AtomicInteger, segmentReads: AtomicInteger):
     def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
 
     /** The uploads tree's entries, from a settled walk */
@@ -71,9 +72,12 @@ class CompleteSuite extends AmoebaS3Suite:
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
         acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
 
-  /** Segments of `Segment` bytes, counting the uses of the data allocator; an assembly of `batch` pointers a step */
+  /** Segments of `Segment` bytes, counting the uses of the data allocator and the segment reads; an assembly of
+    * `batch` pointers a step
+    */
   private def setup(beforeCommit: () => Future[Unit] = () => Future.unit, batch: Int = 100): Future[Fixture] =
     val dataAllocations = new AtomicInteger(0)
+    val segmentReads = new AtomicInteger(0)
     for
       service <- newService()
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
@@ -86,10 +90,14 @@ class CompleteSuite extends AmoebaS3Suite:
         override private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
           dataAllocations.incrementAndGet()
           super.dataAllocator(record)
+        override private[amoebas3] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                                   segmentBytes: Int): Future[ByteBuffer] =
+          segmentReads.incrementAndGet()
+          super.readSegment(pointer, offset, length, segmentBytes)
       val uploads = new Uploads(started, buckets, objects):
         override private[uploads] def completeRead(): Future[Unit] = beforeCommit()
         override private[uploads] def assemblyBatch: Int = batch
-      Fixture(started, buckets, objects, uploads, dataAllocations)
+      Fixture(started, buckets, objects, uploads, dataAllocations, segmentReads)
 
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
@@ -662,3 +670,147 @@ class CompleteSuite extends AmoebaS3Suite:
         entries shouldBe expected
         got.info shouldBe done
         body.toSeq shouldBe bytes.flatten
+
+  // GET of multipart objects
+
+  private val timer = Executors.newSingleThreadScheduledExecutor: r =>
+    val t = new Thread(r, "complete-suite-timer")
+    t.setDaemon(true)
+    t
+
+  private def pause(millis: Long): Future[Unit] =
+    val p = Promise[Unit]()
+    timer.schedule((() => p.success(())): Runnable, millis, TimeUnit.MILLISECONDS)
+    p.future
+
+  private def get(f: Fixture, key: String, range: Option[ByteRange] = None,
+                  partNumber: Option[Int] = None): Future[ObjectData] =
+    f.objects.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+
+  private def readAll(data: ObjectData): Future[Array[Byte]] = ByteStream.readAll(data.body, 16 << 20)
+
+  /** A completed upload of `key` in parts of the sizes given, part n of seed n, each with a CRC32C checksum (not a
+    * real one) of four bytes n; answers the object, the parts' infos and bytes
+    */
+  private def completedWithChecksums(f: Fixture, key: String, sizes: Int*)
+      : Future[(ObjectInfo, Vector[PartInfo], Vector[Array[Byte]])] =
+    val bytes = sizes.zipWithIndex.map((size, i) => bytesOf(size, i + 1)).toVector
+    for
+      info <- f.uploads.create(createRequest(key).copy(checksumAlgorithm = Some(ChecksumAlgorithm.CRC32C)))
+      parts <- Future.sequence(bytes.zipWithIndex.map: (b, i) =>
+        val crc = Array.fill[Byte](4)((i + 1).toByte)
+        val digests = BodyDigests(b.length, md5(b), Some(ChecksumAlgorithm.CRC32C -> crc))
+        f.uploads.uploadPart(partRequest(key, info.uploadId, i + 1, b).copy(digests = Future.successful(digests))))
+      done <- f.uploads.complete(completeRequest(key, info.uploadId, parts*))
+    yield
+      (done, parts, bytes)
+
+  // Unaligned parts: segments at 0, 1, ... 5 MiB of the first part (the last of 1000 bytes), then the second's from
+  // 5 MiB + 1000, then the third's single segment
+  private val Unaligned = Seq(MiB5 + 1000, MiB5 + 1000, 1000)
+
+  atest("GET whole, ranges from a segment boundary, from a part boundary, across both, and the last byte"):
+    audited: _ =>
+      val second = MiB5 + 1000L
+      val size = 2 * second + 1000
+      val ranges = List(
+        "from a segment boundary" -> ByteRange(Segment, Segment + 5000L),
+        "the short segment ending the first part" -> ByteRange(MiB5.toLong, second - 1),
+        "from a part boundary" -> ByteRange(second, second + Segment + 10L),
+        "across a segment and a part boundary" -> ByteRange(MiB5 - 10L, second + 10L),
+        "inside the short segment, to the next part's second segment" -> ByteRange(MiB5 + 10L, second + Segment + 1L),
+        "into the last part" -> ByteRange(2 * second - 5, size - 2),
+        "the first byte" -> ByteRange(0, 0),
+        "the last byte" -> ByteRange(size - 1, size - 1))
+      for
+        f <- setup()
+        (done, _, bytes) <- completedWithChecksums(f, "k", Unaligned*)
+        whole <- get(f, "k")
+        wholeBytes <- readAll(whole)
+        results <- Future.sequence(ranges.map: (name, range) =>
+          get(f, "k", Some(range)).flatMap(d => readAll(d).map(b => (name, range, d.range, b))))
+      yield
+        val all = bytes.flatten.toArray
+        done.size shouldBe size
+        whole.info shouldBe done
+        whole.range shouldBe None
+        whole.partChecksum shouldBe None
+        wholeBytes.toSeq shouldBe all.toSeq
+        results.foreach: (name, range, served, read) =>
+          withClue(s"$name: "):
+            served shouldBe Some(range)
+            read.toSeq shouldBe all.slice(range.first.toInt, range.last.toInt + 1).toSeq
+        succeed
+
+  atest("every partNumber serves its part's bytes and checksum; partNumber past the count fails InvalidPart"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, parts, bytes) <- completedWithChecksums(f, "k", Unaligned*)
+        served <- Future.sequence((1 to 3).map(n => get(f, "k", partNumber = Some(n)).flatMap(d =>
+          readAll(d).map(d -> _))))
+        past <- get(f, "k", partNumber = Some(4)).failed
+      yield
+        val offsets = bytes.scanLeft(0L)(_ + _.length)
+        served.zipWithIndex.foreach:
+          case ((data, read), i) =>
+            withClue(s"part ${i + 1}: "):
+              data.info shouldBe done
+              data.range shouldBe Some(ByteRange(offsets(i), offsets(i + 1) - 1))
+              data.partChecksum shouldBe parts(i).checksum
+              data.partChecksum should not be empty
+              read.toSeq shouldBe bytes(i).toSeq
+        past shouldBe a [S3Error.InvalidPart]
+
+  atest("HEAD and a listing report the -N etag and partsCount"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, _, bytes) <- completedWithChecksums(f, "k", Unaligned*)
+        head <- f.objects.head(HeadObjectRequest(Bucket, "k"))
+        listed <- f.objects.list(ListObjectsRequest(Bucket))
+      yield
+        done.etag shouldBe multipartEtag(bytes*)
+        done.partsCount shouldBe Some(3)
+        head shouldBe done
+        listed.objects shouldBe Vector(done)
+
+  atest("partNumber serves its part"):
+    audited: _ =>
+      for
+        f <- setup()
+        (id, parts, bytes, _) <- uploaded(f, "k", MiB5, MiB5, 1000)
+        done <- f.uploads.complete(completeRequest("k", id, parts*))
+        stored <- f.entry("k")
+        served <- Future.sequence((1 to 3).map(n => get(f, "k", partNumber = Some(n)).flatMap(d =>
+          readAll(d).map(d -> _))))
+        past <- get(f, "k", partNumber = Some(4)).failed
+      yield
+        stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).map(_.uniform) shouldBe Some(true)
+        val offsets = bytes.scanLeft(0L)(_ + _.length)
+        served.zipWithIndex.foreach:
+          case ((data, read), i) =>
+            withClue(s"part ${i + 1}: "):
+              data.info shouldBe done
+              data.range shouldBe Some(ByteRange(offsets(i), offsets(i + 1) - 1))
+              data.partChecksum shouldBe None
+              read.toSeq shouldBe bytes(i).toSeq
+        past shouldBe a [S3Error.InvalidPart]
+
+  atest("a cancelled GET of a non-uniform object reads no further segments"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- completedWithChecksums(f, "k", Unaligned*)
+        _ = f.segmentReads.set(0)
+        data <- get(f, "k")
+        first <- data.body.read()
+        _ = data.body.cancel()
+        readsAtCancel = f.segmentReads.get
+        _ <- pause(300)
+        err <- data.body.read().failed
+      yield
+        first.map(_.remaining()) shouldBe Some(Segment)
+        readsAtCancel should be <= 2
+        f.segmentReads.get shouldBe readsAtCancel
+        err shouldBe a [StreamAborted]

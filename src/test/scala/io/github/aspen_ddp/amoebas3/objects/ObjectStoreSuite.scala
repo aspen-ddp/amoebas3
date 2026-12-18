@@ -740,8 +740,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest("large", bytes))
         reads = new java.util.concurrent.ConcurrentLinkedQueue[(Int, Int, Int)]
         store = new ObjectStore(f.gateway, f.buckets):
-          override private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
-                                                    segmentBytes: Int): Future[ByteBuffer] =
+          override private[amoebas3] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                                     segmentBytes: Int): Future[ByteBuffer] =
             reads.add((offset, length, segmentBytes))
             super.readSegment(pointer, offset, length, segmentBytes)
         data <- store.get(GetObjectRequest(Bucket, "large", _ => Right(Some(ByteRange(1000, 1999)))))

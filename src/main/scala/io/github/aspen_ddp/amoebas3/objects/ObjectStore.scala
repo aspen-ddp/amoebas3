@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.uploads.PartTables
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -370,15 +371,35 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         request.select(info) match
           case Left(err) => Future.failed(err)
           case Right(selected) =>
-            val range = request.partNumber match
-              case None => selected.map(within(_, info.size))
-              // An object not uploaded in parts is its own part 1; there is no empty range
-              case Some(1) =>
-                if info.size == 0 then
-                  throw S3Error.InvalidRange("partNumber=1", 0)
-                None
-              case Some(_) => throw S3Error.InvalidPart()
-            served(entry, range).map(body => ObjectData(info, range, body))
+            val part = request.partNumber match
+              case None => Future.successful((selected.map(within(_, info.size)), None))
+              case Some(n) => partOf(entry, n)
+            part.flatMap: (range, partChecksum) =>
+              served(entry, range).map(body => ObjectData(info, range, body, partChecksum))
+
+  /** The range of `entry`'s part `n`, and its checksum: from the part table of a multipart object; an object not
+    * uploaded in parts is its own part 1, served whole. InvalidPart past the parts, InvalidRange for an empty part
+    */
+  private def partOf(entry: IndexValue.ObjectEntry, n: Int): Future[(Option[ByteRange], Option[Checksum])] =
+    IndexEntries.partTable(entry) match
+      case None =>
+        if n != 1 then
+          Future.failed(S3Error.InvalidPart())
+        else if entry.size == 0 then
+          Future.failed(S3Error.InvalidRange("partNumber=1", 0))
+        else
+          Future.successful((None, None))
+      case Some(pointer) =>
+        // Written once at Complete: an ordinary read
+        client.read(pointer).map: state =>
+          val parts = PartTables.decode(state.data.getByteArray)
+          if n < 1 || n > parts.size then
+            throw S3Error.InvalidPart()
+          val first = parts.take(n - 1).map(_._1).sum
+          val (size, checksum) = parts(n - 1)
+          if size == 0 then
+            throw S3Error.InvalidRange(s"partNumber=$n", entry.size)
+          (Some(ByteRange(first, first + size - 1)), checksum)
 
   /** The object's info. Fails NoSuchBucket, NoSuchKey for an absent or deleted key, NotImplemented for a version */
   def head(request: HeadObjectRequest): Future[ObjectInfo] =
@@ -448,13 +469,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case IndexValue.ObjectEntry.Data.Segment(pointer) =>
         readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
           .map(BufferStream(_))
-      case IndexValue.ObjectEntry.Data.Tree(t) if !t.uniform =>
-        Future.failed(new IllegalStateException("A tree of segments of several sizes is not supported"))
       case IndexValue.ObjectEntry.Data.Tree(t) =>
         val rootObject = KeyValueObjectPointer(t.rootObject.toByteArray)
         // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes
         def openTree() = RootObjects.tree(client, rootObject, Some(client.settledReaderBy(readDeadline.fromNow)))
-        Future.successful(SegmentStream(this, openTree, t.segmentSize, entry.size, first, first + length - 1))
+        val layout =
+          if t.uniform then SegmentStream.Uniform(openTree, t.segmentSize, entry.size)
+          else SegmentStream.NonUniform(openTree, entry.size)
+        Future.successful(SegmentStream(this, layout, first, first + length - 1))
       case IndexValue.ObjectEntry.Data.Empty =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
 
@@ -462,8 +484,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * range is the whole segment; else a range read, or, where the object's IDA does not support range reads, a whole
     * read cut. A segment of another size is `IllegalStateException`. Read-only. A seam: tests watch the reads
     */
-  private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
-                                   segmentBytes: Int): Future[ByteBuffer] =
+  private[amoebas3] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                    segmentBytes: Int): Future[ByteBuffer] =
     def whole(): Future[ByteBuffer] =
       client.read(pointer).map: segment =>
         if segment.size != segmentBytes then

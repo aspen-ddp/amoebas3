@@ -80,8 +80,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
     val issued = new AtomicInteger(0)
     val consumed = new AtomicInteger(0)
     val mostAhead = new AtomicInteger(0)
-    override private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
-                                              segmentBytes: Int): Future[ByteBuffer] =
+    override private[amoebas3] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                               segmentBytes: Int): Future[ByteBuffer] =
       val ahead = issued.incrementAndGet() - consumed.get
       mostAhead.accumulateAndGet(ahead, math.max)
       super.readSegment(pointer, offset, length, segmentBytes)
@@ -1066,24 +1066,60 @@ class LargeObjectSuite extends AmoebaS3Suite:
         added.size shouldBe 1
         inFlightPurges(added).size shouldBe 1
 
-  atest("a tree of segments not of one size fails GET with IllegalStateException"):
+  atest("a tree of segments read as not of one size serves the same bytes, whole and by range; a key removed from " +
+    "it fails the stream with IllegalStateException"):
     audited: _ =>
-      val bytes = bytesOf(3 * Segment)
+      val bytes = bytesOf(3 * Segment + 7)
+      val range = ByteRange(Segment - 3L, 3L * Segment + 2)
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytes))
         record <- f.record
         held <- f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
+        entry = IndexEntries.parse(held.get.value.bytes).getEntry
+        tree = IndexEntries.tree(entry).get
         _ <- client.transact: tx =>
           given Transaction = tx
-          val entry = IndexEntries.parse(held.get.value.bytes).getEntry
-          val tree = IndexEntries.tree(entry).get.withUniform(false)
-          val value = Value(IndexValue().withEntry(entry.withTree(tree)).toByteArray)
+          val value = Value(IndexValue().withEntry(entry.withTree(tree.withUniform(false))).toByteArray)
           f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(List(
             TKVLInsert(IndexEntries.indexKey("k"), value, requiredRevision = Some(held.get.revision))), Nil)
-        err <- get(f, "k").failed
+        whole <- get(f, "k").flatMap(d => readAll(d.body))
+        ranged <- get(f, "k", Some(range)).flatMap(d => readAll(d.body))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: removes a tree entry")
+          RootObjects.tree(client, rootObjectOf(tree), None).delete(RootObjects.offsetKey(2L * Segment))
+        failure <- get(f, "k").flatMap(d => readAll(d.body)).failed
       yield
-        err shouldBe a [IllegalStateException]
+        whole shouldBe bytes
+        ranged shouldBe bytes.slice(range.first.toInt, range.last.toInt + 1)
+        failure shouldBe a [IllegalStateException]
+
+  atest("a tree of segments of many nodes read as not of one size serves the same bytes, whole and by range"):
+    audited: _ =>
+      val segment = 4096 + 1
+      val bytes = bytesOf(40 * segment + 9, 8)
+      val range = ByteRange(5L * segment + 17, 33L * segment + 3)
+      for
+        f <- setup(nodeSize = 256, segment = segment)
+        _ <- f.store.put(putRequest("k", bytes))
+        _ <- finishTransactions()
+        record <- f.record
+        held <- f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
+        entry = IndexEntries.parse(held.get.value.bytes).getEntry
+        tree = IndexEntries.tree(entry).get
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          val value = Value(IndexValue().withEntry(entry.withTree(tree.withUniform(false))).toByteArray)
+          f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(List(
+            TKVLInsert(IndexEntries.indexKey("k"), value, requiredRevision = Some(held.get.revision))), Nil)
+        nodes <- RootObjects.tree(client, rootObjectOf(tree), Some(client.settledReader)).foldLeft(0)((n, _) => n + 1)
+        whole <- get(f, "k").flatMap(d => readAll(d.body))
+        ranged <- get(f, "k", Some(range)).flatMap(d => readAll(d.body))
+      yield
+        nodes should be > 5
+        whole.toSeq shouldBe bytes.toSeq
+        ranged.toSeq shouldBe bytes.slice(range.first.toInt, range.last.toInt + 1).toSeq
 
   atest("ranged GETs over a Reed-Solomon pool read the segment whole and cut it: single-segment and large"):
     audited: _ =>
