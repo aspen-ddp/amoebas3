@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.duration.*
 import scala.util.{Failure, Random, Success}
 
 class BucketRegistrySuite extends AmoebaS3Suite:
@@ -132,6 +133,21 @@ class BucketRegistrySuite extends AmoebaS3Suite:
       found <- buckets.get("bucket-b")
     yield
       found shouldBe None
+
+  atest("an index tree reading with a deadline per read outlives the read deadline; a settled one does not"):
+    for
+      service <- newService()
+      buckets = new BucketRegistry(withReadDeadline(service, 300.millis))
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a").map(_.get)
+      perRead = buckets.indexTree("bucket-a", record, deadlinePerRead = true)
+      shared = buckets.indexTree("bucket-a", record)
+      _ <- client.after(400.millis)
+      found <- perRead.get(objectKey("absent"))
+      expired <- shared.get(objectKey("absent")).failed
+    yield
+      found shouldBe None
+      expired shouldBe a[io.github.aspen_ddp.aspen.client.ReadTimeout]
 
   atest("prepareGuardLive: a test write guarded on a live bucket commits"):
     for

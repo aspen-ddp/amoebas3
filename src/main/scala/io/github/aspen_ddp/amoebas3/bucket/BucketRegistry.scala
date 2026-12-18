@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.bucket
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, RootField}
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
@@ -212,21 +212,26 @@ class BucketRegistry(service: Service):
       case _ => Future.successful(Some(S3Error.NoSuchBucket(name)))
 
   /** The bucket's object index. Settled, its reads (the record's included) go through
-    * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`. The tree is the one `record` owns:
+    * `settledReaderBy(readDeadline.fromNow)`, one deadline for them all, or with `deadlinePerRead` through a
+    * `PerReadSettledReader`, each read waiting up to `readDeadline` (for walks, which read many nodes); write paths
+    * take `settled = false`. The tree is the one `record` owns:
     * once the bucket is deleted or its name reused, it reads as empty and fails every write with HostEntryGone
     */
-  def indexTree(name: String, record: BucketRecord, settled: Boolean = true): TieredKeyValueList =
-    hostedTree(name, record, RootField.BucketIndex, settled)
+  def indexTree(name: String, record: BucketRecord, settled: Boolean = true,
+                deadlinePerRead: Boolean = false): TieredKeyValueList =
+    hostedTree(name, record, RootField.BucketIndex, settled, deadlinePerRead)
 
   /** The bucket's multipart uploads, as `indexTree` */
   def uploadsTree(name: String, record: BucketRecord, settled: Boolean = true): TieredKeyValueList =
     hostedTree(name, record, RootField.BucketUploads, settled)
 
-  private def hostedTree(name: String, record: BucketRecord, field: RootField, settled: Boolean): TieredKeyValueList =
-    val host = service.tree(ServiceTree.Buckets, settled).rootManager
+  private def hostedTree(name: String, record: BucketRecord, field: RootField, settled: Boolean,
+                         deadlinePerRead: Boolean = false): TieredKeyValueList =
+    val host = service.tree(ServiceTree.Buckets, settled, deadlinePerRead).rootManager
     val readWith =
-      if settled then Some(client.settledReaderBy(service.readDeadline.fromNow))
-      else None
+      if !settled then None
+      else if deadlinePerRead then Some(new PerReadSettledReader(client, service.readDeadline))
+      else Some(client.settledReaderBy(service.readDeadline.fromNow))
     new TieredKeyValueList(client,
       new EntryRootManager(client, host, registryKey(name), field, creationId(record), TierCache.default(), readWith))
 

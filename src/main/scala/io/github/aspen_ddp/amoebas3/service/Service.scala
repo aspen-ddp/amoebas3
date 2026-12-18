@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.service
 
+import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, TierCache, TieredKeyValueList,
   TreeKind}
@@ -129,11 +130,13 @@ final class Service(val client: AspenClient,
   def indexAllocator: Future[ObjectAllocator] = client.getAllocator(indexAllocatorId)
 
   /** One of the service's trees. A settled tree reads through `settledReaderBy(readDeadline.fromNow)`, the deadline
-    * starting now, for reads whose result no later transaction checks. Write paths take `settled = false`: their
-    * requirements catch a stale read
+    * starting now, for reads whose result no later transaction checks; with `deadlinePerRead`, through a
+    * `PerReadSettledReader`, each read waiting up to `readDeadline` (for walks, which read many nodes). Write paths
+    * take `settled = false`: their requirements catch a stale read
     */
-  def tree(t: ServiceTree, settled: Boolean = true): TieredKeyValueList =
+  def tree(t: ServiceTree, settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
     val readWith =
-      if settled then Some(client.settledReaderBy(readDeadline.fromNow))
-      else None
+      if !settled then None
+      else if deadlinePerRead then Some(new PerReadSettledReader(client, readDeadline))
+      else Some(client.settledReaderBy(readDeadline.fromNow))
     new TieredKeyValueList(client, new KVObjectRootManager(client, t.key, root, TierCache.default(), readWith))

@@ -75,7 +75,10 @@ In `io.github.aspen_ddp.asyncs3.storage.Listing` (names are the builder's):
 ## amoebas3: `ObjectStore.list` (or a `Listings` object in `objects`)
 
 - Settled read of the bucket record; `NoSuchBucket` if absent. A bucket being deleted lists as `get` does today
-- The index tree, settled (`buckets.indexTree(name, record)`: one read deadline for the whole page)
+- The index tree, settled. (amended, final review) Each node read gets its own read deadline
+  (`buckets.indexTree(name, record, deadlinePerRead = true)`, through `PerReadSettledReader`): one deadline for the
+  whole page could fail a large page with the same 503 on every retry, and `GatewayConfig.readDeadline` is documented
+  as the wait of each settled read
 - A loop of walks. Each walk is `foreachFrom(seekKey, fn, stopWhen)`, starting at the pager's `start`:
   - `fn` must tell a tombstone from an entry during the walk (tombstones are not offered), so it parses, but never
     throws: per the A2 note on swallowed callback failures, it parses inside a `Try`, and a value that does not
