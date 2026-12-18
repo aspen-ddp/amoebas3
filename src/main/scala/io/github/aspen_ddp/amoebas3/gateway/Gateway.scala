@@ -18,10 +18,15 @@ import scala.concurrent.{ExecutionContext, Future}
 case class GatewayStateMismatch(id: UUID, stateObject: KeyValueObjectPointer)
   extends Exception(s"Gateway $id is registered with the state object ${stateObject.id} of another gateway")
 
+/** A task of the gateway `id` found it not started in this process. The task stays enrolled, for the gateway's next
+  * start to resume
+  */
+case class GatewayNotStarted(id: UUID) extends Exception(s"Gateway $id is not started in this process")
+
 object Gateway:
   // The state object's fixed keys
   private[gateway] val IdKey = Key(1)
-  private[gateway] val ExecutorKey = Key(2)
+  private[amoebas3] val ExecutorKey = Key(2)
   private val CleanupQueueKey = Key(3)
   private val InFlightKey = Key(4)
 
@@ -121,6 +126,14 @@ final class Gateway private[gateway] (val service: Service,
   import Gateway.*
 
   val id: UUID = config.gatewayId
+
+  /** Ends the gateway in this process as a crash would: its executor stops the tasks it runs, which stay enrolled, and
+    * `lookup` no longer finds it, so a task enrolled after this does not run here. For tests, which restart a gateway
+    * within one process: two executors must never run on one executor object. There is no clean shutdown
+    */
+  private[amoebas3] def stop(): Unit =
+    executor.shutdown()
+    started.remove(id, this)
 
   /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
   def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)

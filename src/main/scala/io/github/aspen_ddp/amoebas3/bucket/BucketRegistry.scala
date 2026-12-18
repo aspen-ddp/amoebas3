@@ -1,11 +1,12 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
@@ -89,6 +90,51 @@ class BucketRegistry(service: Service):
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
           // Deleted since the attempt found it: the name is free again
           case None => create(name, owner)
+
+  /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
+    * there is no bucket of the name, BucketNotEmpty if it holds an object, and OperationAborted while another request
+    * deletes it.
+    *
+    * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin), and enrolls a
+    * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task. The mark comes
+    * before any step removes the record: the bucket guard covers only the state key. A mark reported
+    * TransactionOutcomeUnknown is settled by the executor, which re-reads the task object and runs the task if the
+    * transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark
+    */
+  def delete(name: String, gateway: Gateway): Future[Unit] =
+    val requestId = UUID.randomUUID()
+
+    /** The task's completion, once the mark committed */
+    def mark(): Future[Future[Option[AnyRef]]] =
+      get(name).flatMap:
+        case None => Future.failed(S3Error.NoSuchBucket(name))
+        case Some(record) =>
+          readState(record).flatMap: (state, revision) =>
+            state.state match
+              case BucketState.State.Live(_) =>
+                val tx = client.newTransaction()
+                given Transaction = tx
+                prepareSetState(record, BucketDeletionTask.deleting(requestId), revision)
+                val prepared = Future.delegate(BucketDeletionTask.prepare(gateway, name, record, requestId))
+                prepared.failed.foreach(err => tx.abort(err))
+                for
+                  completion <- prepared
+                  _ <- tx.commit().recover:
+                    case _: TransactionOutcomeUnknown => ()
+                yield
+                  completion
+              // Another request's mark. This request's own is never found here: an attempt whose mark committed
+              // completes with its task
+              case BucketState.State.Deleting(_) =>
+                Future.failed(S3Error.OperationAborted())
+              case BucketState.State.Empty =>
+                Future.failed(new IllegalStateException(s"The state object of bucket $name holds no state"))
+
+    client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
+      mark().flatten
+    .flatMap:
+      case Some(refused: Throwable) => Future.failed(refused)
+      case _ => Future.unit
 
   /** The bucket the record holding `creationId` under `name` describes, if there is one: the post-state of a create
     * that chose `creationId`

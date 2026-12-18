@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3
 
+import io.github.aspen_ddp.amoebas3.bucket.BucketDeletionTask
 import io.github.aspen_ddp.amoebas3.tree.EntryRootManager
 import io.github.aspen_ddp.aspen.client.AspenTypeProvider
 import org.scalatest.funsuite.AnyFunSuite
@@ -19,3 +20,7 @@ class TypeProviderSuite extends AnyFunSuite with Matchers:
     factories should contain (EntryRootManager)
     EntryRootManager.typeUUID shouldBe UUID.fromString("f4c3164c-0e9a-418a-835c-3139992c14e9")
     factories.map(_.typeUUID).distinct should have size factories.size
+
+  test("StaticTypeRegistry lists BucketDeletionTask with its fixed UUID"):
+    StaticTypeRegistry.factories should contain (BucketDeletionTask)
+    BucketDeletionTask.typeUUID shouldBe UUID.fromString("bda18159-2b84-4901-9934-c2d3fea930f3")

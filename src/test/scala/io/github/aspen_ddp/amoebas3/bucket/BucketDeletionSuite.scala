@@ -1,0 +1,238 @@
+package io.github.aspen_ddp.amoebas3.bucket
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
+
+import com.google.protobuf.ByteString
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
+import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
+import scala.util.{Failure, Success}
+
+class BucketDeletionSuite extends AmoebaS3Suite:
+
+  private def objectKey(s: String): Key = Key(s.getBytes(UTF_8))
+
+  private val tombstone = Value(IndexValue().withTombstone(IndexValue.Tombstone(deletedMillis = 1)).toByteArray)
+  private val entry = Value(IndexValue().withEntry(IndexValue.ObjectEntry()).toByteArray)
+
+  private def config(id: UUID = UUID.randomUUID()): GatewayConfig = GatewayConfig("s3-test", id)
+
+  /** A new service, a gateway of it and its bucket registry */
+  private def setup(): Future[(Gateway, BucketRegistry)] =
+    for
+      service <- newService()
+      gateway <- Gateway.start(client, config())
+    yield
+      (gateway, new BucketRegistry(service))
+
+  /** A content write guarded on the bucket: the guard, then an insert of `key` with `value` into its index tree. The
+    * first into a bucket creates the tree's node, a pin; a later one inserts under DoesNotExist alone, which a test's
+    * keys, never deleted, make replay safe (A3's writes carry their own pin)
+    */
+  private def guardedWrite(buckets: BucketRegistry, name: String, key: String, value: Value): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: an insert of a key that is never deleted")
+      for
+        record <- buckets.prepareGuardLive(name)
+        _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(TKVLInsert(objectKey(key), value)), Nil)
+      yield ()
+
+  private def queued(gateway: Gateway): Future[List[(Long, CleanupEntry)]] =
+    gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
+      acc ++ contents.map((k, vs) => (java.nio.ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+
+  private def freeBucket(record: BucketRecord): CleanupEntry =
+    CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
+      indexRoot = record.indexRoot, uploadsRoot = record.uploadsRoot, stateObject = record.stateObject)))
+
+  /** Waits (real time, up to 30 s) until `cond` holds */
+  private def eventually(what: String)(cond: => Future[Boolean]): Future[Unit] =
+    val until = System.nanoTime() + 30_000_000_000L
+    def loop(): Future[Unit] =
+      cond.flatMap: holds =>
+        if holds then Future.unit
+        else if System.nanoTime() > until then Future.failed(new AssertionError(s"Never happened: $what"))
+        else client.after(20.millis).flatMap(_ => loop())
+    loop()
+
+  /** Whether some task object listed by the executor object still holds a task */
+  private def taskPending(executorObject: KeyValueObjectPointer): Future[Boolean] =
+    client.read(executorObject).flatMap: kvos =>
+      Future.sequence(kvos.contents.values.toList.map: vs =>
+        client.read(KeyValueObjectPointer(vs.value.bytes)).map(_.contents.contains(SimpleTaskExecutor.TaskTypeKey)))
+    .map(_.contains(true))
+
+  atest("deleting an empty bucket removes it and queues one FreeBucket entry"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      before = System.currentTimeMillis()
+      _ <- buckets.delete("bucket-a", gateway)
+      after = System.currentTimeMillis()
+      gone <- buckets.get("bucket-a")
+      listed <- buckets.list("AKEY")
+      queue <- queued(gateway)
+    yield
+      gone shouldBe None
+      listed shouldBe empty
+      queue.map(_._2) shouldBe List(freeBucket(record.get))
+      queue.head._1 should (be >= before and be <= after)
+
+  atest("a bucket holding only tombstones deletes"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- guardedWrite(buckets, "bucket-a", "one", tombstone)
+      _ <- guardedWrite(buckets, "bucket-a", "two", tombstone)
+      _ <- buckets.delete("bucket-a", gateway)
+      gone <- buckets.get("bucket-a")
+      queue <- queued(gateway)
+    yield
+      gone shouldBe None
+      queue.size shouldBe 1
+
+  atest("a bucket holding an entry refuses BucketNotEmpty and is live again"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- guardedWrite(buckets, "bucket-a", "deleted", tombstone)
+      _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+      err <- buckets.delete("bucket-a", gateway).failed
+      record <- buckets.get("bucket-a")
+      (state, _) <- buckets.readState(record.get)
+      queue <- queued(gateway)
+      // Live: a guarded write commits again
+      _ <- guardedWrite(buckets, "bucket-a", "another", entry)
+    yield
+      err shouldBe S3Error.BucketNotEmpty("bucket-a")
+      record should not be None
+      state.state.isLive shouldBe true
+      queue shouldBe empty
+
+  atest("a second delete while deleting fails OperationAborted"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      // Another request's mark, whose task is not running
+      (_, revision) <- buckets.readState(record.get)
+      other = BucketState().withDeleting(BucketState.Deleting(ByteString.copyFrom(uuid2byte(UUID.randomUUID()))))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Buckets.prepareSetState(record.get, other, revision)
+        Future.unit
+      err <- buckets.delete("bucket-a", gateway).failed
+      still <- buckets.get("bucket-a")
+      (state, _) <- buckets.readState(record.get)
+    yield
+      err shouldBe a [S3Error.OperationAborted]
+      still shouldBe record
+      state shouldBe other
+
+  atest("deleting an unknown bucket fails NoSuchBucket"):
+    for
+      (gateway, buckets) <- setup()
+      err <- buckets.delete("bucket-a", gateway).failed
+    yield
+      err shouldBe S3Error.NoSuchBucket("bucket-a")
+
+  atest("the name can be created again after delete"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      first <- buckets.get("bucket-a")
+      _ <- buckets.delete("bucket-a", gateway)
+      _ <- buckets.create("bucket-a", "BKEY")
+      second <- buckets.get("bucket-a")
+      (state, _) <- buckets.readState(second.get)
+      _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+    yield
+      second.get.owner shouldBe "BKEY"
+      Buckets.creationId(second.get) should not be Buckets.creationId(first.get)
+      second.get.stateObject should not be first.get.stateObject
+      state.state.isLive shouldBe true
+
+  atest("a gateway restarted after the mark finishes the deletion exactly once"):
+    val cfg = config()
+    for
+      service <- newService()
+      buckets = new BucketRegistry(service)
+      first <- Gateway.start(client, cfg)
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      // The process ends: the executor stops and the gateway is gone from lookup. The mark commits and enrolls the
+      // task, which finds no gateway to run in
+      _ = first.stop()
+      err <- buckets.delete("bucket-a", first).failed
+      second <- Gateway.start(client, cfg, resume = false)
+      executorObject <- client.read(second.stateObject).map(kvos =>
+        KeyValueObjectPointer(kvos.contents(Gateway.ExecutorKey).value.bytes))
+      pendingBefore <- taskPending(executorObject)
+      recordBefore <- buckets.get("bucket-a")
+      (stateBefore, _) <- buckets.readState(record.get)
+      queueBefore <- queued(second)
+      _ = second.executor.resumeTasks()
+      _ <- eventually("the resumed task completes")(taskPending(executorObject).map(!_))
+      recordAfter <- buckets.get("bucket-a")
+      queueAfter <- queued(second)
+    yield
+      err shouldBe GatewayNotStarted(cfg.gatewayId)
+      withClue("before resumeTasks: ")(
+        (pendingBefore, recordBefore, stateBefore.state.isDeleting, queueBefore) shouldBe (true, record, true, Nil))
+      recordAfter shouldBe None
+      queueAfter.map(_._2) shouldBe List(freeBucket(record.get))
+
+  atest("a guarded write racing the delete: never both succeed"):
+    for
+      (gateway, buckets) <- setup()
+      names = (0 until 20).map(i => f"bucket-$i%02d").toList
+      _ <- names.foldLeft(Future.unit)((prev, name) => prev.flatMap(_ => buckets.create(name, "AKEY").map(_ => ())))
+      outcomes <- names.zipWithIndex.foldLeft(Future.successful(List.empty[(String, Boolean, Boolean)])):
+        case (prev, (name, i)) => prev.flatMap: acc =>
+          val write = guardedWrite(buckets, name, "object", entry).transform(Success(_))
+          // Started together, the mark wins: the write reads more before it commits. Starting the delete 1-3 ms later
+          // lets the write win: both orders are run
+          val delete = client.after((i % 4).millis).flatMap(_ => buckets.delete(name, gateway)).transform(Success(_))
+          for
+            w <- write
+            d <- delete
+            record <- buckets.get(name)
+          yield
+            d match
+              case Failure(err) => err shouldBe S3Error.BucketNotEmpty(name)
+              case Success(_) =>
+            // Whichever won, the registry agrees: the bucket is gone exactly when the delete succeeded
+            record.isEmpty shouldBe d.isSuccess
+            (name, w.isSuccess, d.isSuccess) :: acc
+      queue <- queued(gateway)
+    yield
+      outcomes.foreach: (name, wrote, deleted) =>
+        withClue(s"$name: ")((wrote, deleted) should (be ((true, false)) or be ((false, true))))
+      queue.size shouldBe outcomes.count(_._3)
+
+  atest("every transaction is pinned"):
+    audited: audit =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("empty", "AKEY")
+        _ <- buckets.create("tombstones", "AKEY")
+        _ <- buckets.create("full", "AKEY")
+        _ <- guardedWrite(buckets, "tombstones", "deleted", tombstone)
+        _ <- guardedWrite(buckets, "full", "object", entry)
+        _ <- buckets.delete("empty", gateway)
+        _ <- buckets.delete("tombstones", gateway)
+        _ <- buckets.delete("full", gateway).failed
+      yield
+        audit.built should not be empty
