@@ -4,7 +4,9 @@ Backlog
 Failure detection of down gateways, and take-over of their cleanup
   Each amoebas3 gateway has a UUID and a state object holding its own cleanup queue and the tree of durable tasks
   it is running (A1 design note). A gateway that goes down for good leaves both behind: tombstones it queued are
-  never purged and data it queued is never freed, and its durable tasks never finish.
+  never purged and data it queued is never freed, and its durable tasks never finish. Its in-flight tree (A4) is
+  left too: the staged data of uploads and assemblies it was running when it went down is never freed. A7 drains
+  only a gateway's own queue and in-flight tree, from that gateway.
   Needed: a way for the other gateways to notice that a gateway is down (e.g. a heartbeat in its state object that
   stops moving), and to take over its queue and tasks safely while a merely slow gateway may still be running them
   (the task types must then allow two processes to run one task, as SimpleTaskExecutor.takeOverTasksEvery requires).
