@@ -533,3 +533,26 @@ class UploadsSuite extends AmoebaS3Suite:
         second.truncated shouldBe false
         middle.parts shouldBe Vector(parts(2))
         middle.truncated shouldBe true
+
+  atest("two concurrent uploads of one part number both succeed; one remains and the other's segment is queued"):
+    audited: _ =>
+      val ids = Vector(UUID.randomUUID(), UUID.randomUUID())
+      val bodies = Vector(bytesOf(100, 1), bytesOf(200, 2))
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        queuedBefore <- f.queued
+        answered <- Future.sequence(ids.indices.map(i =>
+          f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bodies(i)), ids(i))))
+        stored <- f.partRecord(info.uploadId, 1).map(_.get)
+        queue <- f.queued
+        freed = queue.filterNot(queuedBefore.contains).flatMap(_._2.entry.freeData).flatMap(_.segments)
+        freedBytes <- Future.sequence(freed.map(b => client.read(DataObjectPointer(b.toByteArray))
+          .map(_.data.getByteArray.toSeq)))
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+      yield
+        answered.map(_.size) shouldBe Vector(100L, 200L)
+        val kept = ids.indexOf(byte2uuid(stored.writeId.toByteArray))
+        kept should be >= 0
+        listed.parts shouldBe Vector(answered(kept))
+        freedBytes shouldBe List(bodies(1 - kept).toSeq)

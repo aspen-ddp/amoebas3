@@ -27,15 +27,6 @@ object Uploads:
   /** The highest part number S3 allows */
   val MaxPartNumber = 10000
 
-  /** What a part's retry after TransactionOutcomeUnknown finds at its key */
-  private enum PartRecognition:
-    /** The record this request wrote: its attempt committed */
-    case Committed(part: PartRecord)
-    /** The state the attempt required: it did not commit, and the request tries again */
-    case NotCommitted
-    /** Another record: the attempt may have committed and been replaced, and must not be redone */
-    case Unknowable
-
 /** The multipart uploads of a service's buckets, in each bucket's uploads tree (`UploadKeys`, `UploadRecords`).
   * Every read of a bucket record, an upload record or a part record is settled.
   *
@@ -140,12 +131,12 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
     *
     * A part of up to one segment is read whole, then its digests awaited (IncompleteBody when their length is not
     * `r.length`), and `Multipart.partChecksum` decides its checksum, or InvalidRequest. Then one transaction, retried
-    * as `WriteRetries` says (another request may write the part's key: KeyAlreadyExists tries again), allocates its
-    * segment (none for 0 bytes; parts are never inline) through `FinalSegmentAllocator` and makes the part commit
-    * (`partCommit`). An attempt after the first reads the upload record again: an upload ended meanwhile fails
-    * NoSuchUpload. After TransactionOutcomeUnknown a settled read of the part record decides: this write id, the
-    * attempt committed; the state the attempt required, it did not; anything else (the part uploaded again by another
-    * request) fails InternalError
+    * as `WriteRetries` says, allocates its segment (none for 0 bytes; parts are never inline) through
+    * `FinalSegmentAllocator` and makes the part commit (`partCommit`). An attempt after the first reads the upload
+    * record again: an upload ended meanwhile fails NoSuchUpload. After TransactionOutcomeUnknown or KeyAlreadyExists a
+    * settled read of the part record decides: this write id, the attempt committed; anything else, the request tries
+    * again. Another record means either the attempt did not commit, or it did and another upload of the part number
+    * replaced it, queuing its data: either way the part is written again, as the latest upload of its number
     */
   private[uploads] def uploadPart(r: UploadPartRequest, writeId: UUID): Future[PartInfo] =
     val accepted =
@@ -185,8 +176,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
     val key = UploadKeys.partKey(id, r.partNumber)
     // What the next attempt starts from; after the first, the upload record is read again
     @volatile var known: Option[(BucketRecord, ObjectRevision)] = Some(read)
-    // The record and the part key's revision the latest attempt read: what a retry recognises an uncommitted attempt by
-    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
+    // The bucket record the latest attempt wrote through: what a retry reads the part key through
+    @volatile var attempted: Option[BucketRecord] = None
 
     def upload(): Future[(BucketRecord, ObjectRevision)] = known match
       case Some(first) =>
@@ -218,34 +209,20 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
               lastModifiedMillis = System.currentTimeMillis(),
               writeId = ByteString.copyFrom(uuid2byte(writeId)),
               data = data)
-            required <- partCommit(name, record, r.key, id, r.partNumber, uploadRevision, part, Nil)
-            _ = attempted = Some((record, required))
+            _ = attempted = Some(record)
+            _ <- partCommit(name, record, r.key, id, r.partNumber, uploadRevision, part, Nil)
           yield
             part
 
     def recognise(): Future[Option[PartRecord]] = attempted match
       case None => Future.successful(None)
-      case Some((record, required)) =>
-        recognisedPart(name, record, key, writeId, required).map:
-          case PartRecognition.Committed(part) => Some(part)
-          case PartRecognition.NotCommitted => None
-          case PartRecognition.Unknowable => throw S3Error.InternalError()
+      case Some(record) =>
+        buckets.uploadsTree(name, record).get(key).map:
+          _.map(vs => UploadRecords.parsePart(vs.value.bytes)).filter(p => byte2uuid(p.writeId.toByteArray) == writeId)
 
-    WriteRetries.retried(client, ownKeys = false)(recognise)(attempt)
+    WriteRetries.retried(client)(recognise)(attempt)
 
-  /** What a retry finds at the part key `key`: the record `writeId` marks; the state an attempt that required
-    * `required` (the key's revision, `None` for an absent key) found; or anything else (a settled read)
-    */
-  private def recognisedPart(name: String, record: BucketRecord, key: Key, writeId: UUID,
-                             required: Option[ObjectRevision]): Future[PartRecognition] =
-    buckets.uploadsTree(name, record).get(key).map: held =>
-      held.map(vs => (UploadRecords.parsePart(vs.value.bytes), vs.revision)) match
-        case Some((part, _)) if byte2uuid(part.writeId.toByteArray) == writeId => PartRecognition.Committed(part)
-        case found if found.map(_._2) == required => PartRecognition.NotCommitted
-        case _ => PartRecognition.Unknowable
-
-  /** The part commit, staged into `tx`, which its caller opened and may stage more into: answers the part key's
-    * revision as read (`None`: absent), the state the commit requires.
+  /** The part commit, staged into `tx`, which its caller opened and may stage more into.
     *
     * It holds the bucket live (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the
     * one `record` describes, whose allocators the part's data came from) and, in one `prepareUpdates` on the uploads
@@ -257,7 +234,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
     */
   private[uploads] def partCommit(name: String, record: BucketRecord, key: String, id: UUID, partNumber: Int,
                                   uploadRevision: ObjectRevision, part: PartRecord,
-                                  cleanups: List[(CleanupEntry, Long)])(using tx: Transaction): Future[Option[ObjectRevision]] =
+                                  cleanups: List[(CleanupEntry, Long)])
+                                 (using tx: Transaction): Future[Unit] =
     val partKey = UploadKeys.partKey(id, partNumber)
     buckets.prepareGuardLive(name).flatMap: live =>
       if Buckets.creationId(live) != Buckets.creationId(record) then
@@ -279,8 +257,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
             _ <- (freed ++ cleanups) match
               case Nil => Future.unit
               case all => gateway.prepareQueueAll(all)
-          yield
-            held.map(_.revision)
+          yield ()
 
   /** The cleanups that free a part's data: FreeData for a segment, FreeObject for a root object, none for 0 bytes */
   private def partDataCleanup(part: PartRecord): List[CleanupEntry] = part.data match
