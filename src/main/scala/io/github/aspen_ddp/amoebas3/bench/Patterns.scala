@@ -1,0 +1,282 @@
+package io.github.aspen_ddp.amoebas3.bench
+
+import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.client.AspenClient
+
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicIntegerArray, AtomicLong}
+import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+import scala.util.{Failure, Random, Success}
+
+/** The bench's sizes: `small` (rising-keys), `part` (one-upload), `queue` (queue: above the inline limit, so each
+  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (delete-objects' prefilled keys),
+  * `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the queue pattern overwrites)
+  */
+final case class Sizes(small: Int = 1024, part: Int = 1 << 20, queue: Int = 64 << 10, large: Int = 32 << 20,
+                       keys: Int = 20000, deleteBatch: Int = 1000, queueKeys: Int = 1000)
+
+/** A random body of `size` bytes, sent as chunks of 64 KiB; its digests computed once */
+private[bench] final class Payload(size: Int):
+  private val chunks: Seq[Array[Byte]] =
+    val bytes = new Array[Byte](size)
+    Random.nextBytes(bytes)
+    bytes.grouped(Payload.Chunk).toSeq
+  val digests: Future[BodyDigests] =
+    val md5 = MessageDigest.getInstance("MD5")
+    chunks.foreach(md5.update)
+    Future.successful(BodyDigests(size.toLong, md5.digest(), None))
+  def length: Long = size.toLong
+  def body(): ByteStream = ByteStream(chunks*)
+
+private[bench] object Payload:
+  val Chunk: Int = 64 * 1024
+  private val bySize = TrieMap.empty[Int, Payload]
+  /** The one shared payload of `size` bytes */
+  def of(size: Int): Payload = bySize.getOrElseUpdate(size, new Payload(size))
+
+/** What a point's variant runs: one operation of writer `writer`, and what the point does after its last */
+private[bench] trait Workload:
+  def op(writer: Int): Future[Long]
+  def finish(): Future[Unit] = Future.unit
+
+/** A point's surroundings: its gateways and its bucket */
+private[bench] final case class PointContext(gateways: BenchGateways, bucket: String, concurrency: Int):
+  def backend(writer: Int) = gateways.backend(writer)
+
+/** One side of a pattern. Each point (`setup`) starts its own gateways (`gatewayCount`, a drainer or none), creates
+  * a fresh bucket `bench-<pattern>-<8 hex>` and builds its workload by `workload`; `teardown` finishes the workload,
+  * waits (with a drainer, at most `drainBound`) until the gateways' queues hold no entry that frees data, so a point
+  * leaks none, and stops the gateways. Once a gateway's liveness exited, operations fail with the reason
+  */
+private[bench] final class BenchVariant(val name: String,
+                                        pattern: String,
+                                        client: AspenClient,
+                                        serviceName: String,
+                                        gatewayCount: Int,
+                                        drainer: Boolean,
+                                        tuning: GatewayConfig => GatewayConfig,
+                                        drainBound: FiniteDuration,
+                                        workload: PointContext => Future[Workload]) extends Variant:
+  private given ExecutionContext = client.clientContext
+
+  private final class Running(val context: PointContext, val workload: Future[Workload]):
+    val tornDown = new AtomicBoolean(false)
+
+  @volatile private var running: Option[Running] = None
+
+  /** The last point's gateways and bucket */
+  def gateways: BenchGateways = running.get.context.gateways
+  def bucket: String = running.get.context.bucket
+
+  def setup(concurrency: Int): Future[Unit] =
+    val gateways = new BenchGateways(client, serviceName, gatewayCount, drainer, tuning)
+    val bucket = s"bench-$pattern-${UUID.randomUUID().toString.take(8)}"
+    val context = PointContext(gateways, bucket, concurrency)
+    val built =
+      for
+        _ <- gateways.start()
+        _ <- gateways.backend(0).createBucket(CreateBucketRequest(bucket, Patterns.Owner))
+        w <- workload(context)
+      yield w
+    running = Some(Running(context, built))
+    built.map(_ => ())
+
+  def op(writer: Int): Future[Long] =
+    val r = running.get
+    r.context.gateways.exitReason match
+      case Some(reason) => Future.failed(BenchGatewayExited(reason))
+      case None => r.workload.flatMap(_.op(writer))
+
+  /** Waits for the gateways' data frees; a bound hit is warned of on stderr */
+  private def drained(gateways: BenchGateways): Future[Unit] =
+    gateways.drained(drainBound).map: left =>
+      if left > 0 then
+        System.err.println(s"warning: bench point $pattern ($name) stops its gateways with $left data-freeing " +
+          s"cleanup entries left after $drainBound: their data is not freed")
+
+  def teardown(): Future[Unit] =
+    running match
+      case Some(r) if !r.tornDown.getAndSet(true) =>
+        r.workload.flatMap(_.finish())
+          .recover:
+            case err => scribe.warn(s"A bench point of $pattern ($name) did not finish cleanly: $err")
+          .flatMap(_ => if drainer then drained(r.context.gateways) else Future.unit)
+          .map(_ => r.context.gateways.stop())
+      case _ => Future.unit
+
+/** The bench's five patterns, each a pair of variants (hot, control) differing only in spreading their writes */
+object Patterns:
+  val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "large-puts")
+
+  /** The owner of the bench's buckets and objects */
+  val Owner = "amoebas3-bench"
+
+  /** The writers of delete-objects' prefill */
+  val PrefillWriters = 64
+
+  /** How long a point's teardown waits, at most, for its gateways' data frees */
+  val DrainBound: FiniteDuration = 60.seconds
+
+  /** The concurrency the control of `name` runs at for a hot concurrency `c`: delete-objects' single DELETEs run
+    * 16 × c (DeleteObjects deletes 16 keys at once), so both have the same transactions in flight
+    */
+  def controlConcurrency(name: String, c: Int): Int =
+    if name == "delete-objects" then 16 * c else c
+
+  /** (hot, control) of the pattern `name`. `gateways` applies to rising-keys and one-upload; `partLimit` is the
+    * part number at which one-upload starts a new upload (the largest S3 allows, unless a test lowers it). `tuning`
+    * adjusts the gateways' configuration and `drainBound` bounds a teardown's wait for data frees (tests shorten
+    * both)
+    */
+  def apply(name: String, client: AspenClient, serviceName: String, gateways: Int, sizes: Sizes = Sizes(),
+            partLimit: Int = 10000, tuning: GatewayConfig => GatewayConfig = identity,
+            drainBound: FiniteDuration = DrainBound): (Variant, Variant) =
+    given ExecutionContext = client.clientContext
+    def variant(side: String, count: Int, drainer: Boolean)(w: PointContext => Future[Workload]): Variant =
+      new BenchVariant(side, name, client, serviceName, count, drainer, tuning, drainBound, w)
+    def both(count: (Int, Int), drainer: (Boolean, Boolean))(hot: PointContext => Future[Workload],
+                                                              control: PointContext => Future[Workload]) =
+      (variant("hot", count._1, drainer._1)(hot), variant("control", count._2, drainer._2)(control))
+    def ready(w: Workload): Future[Workload] = Future.successful(w)
+
+    name match
+      case "rising-keys" =>
+        val payload = Payload.of(sizes.small)
+        both((gateways, gateways), (true, true))(
+          ctx =>
+            val counter = new AtomicLong()
+            ready(w => put(ctx, w, f"log/${counter.getAndIncrement()}%016d", payload)),
+          ctx => ready(w => put(ctx, w, UUID.randomUUID().toString, payload)))
+      case "one-upload" =>
+        val payload = Payload.of(sizes.part)
+        both((gateways, gateways), (true, true))(
+          ctx =>
+            val shared = new RollingUpload(ctx, "upload", partLimit)
+            shared.start().map(_ => uploadWorkload(ctx, payload, List(shared), _ => shared)),
+          ctx =>
+            val own = (0 until ctx.concurrency).map(w => new RollingUpload(ctx, f"upload-$w%02d", partLimit))
+            Future.traverse(own)(_.start()).map(_ => uploadWorkload(ctx, payload, own.toList, own(_))))
+      case "queue" =>
+        val payload = Payload.of(sizes.queue)
+        def overwrite(ctx: PointContext): Future[Workload] =
+          ready(w => put(ctx, w, f"k${Random.nextInt(sizes.queueKeys)}%04d", payload))
+        both((1, 1), (true, false))(overwrite, overwrite)
+      case "delete-objects" =>
+        val payload = Payload.of(sizes.small)
+        both((1, 1), (true, true))(
+          ctx => prefill(ctx, sizes.keys, payload).map(keys => w => deleteBatch(ctx, w, keys, sizes.deleteBatch)),
+          ctx => prefill(ctx, sizes.keys, payload).map(keys => w => deleteOne(ctx, w, keys)))
+      case "large-puts" =>
+        val payload = Payload.of(sizes.large)
+        def puts(ctx: PointContext): Future[Workload] =
+          val counts = new AtomicIntegerArray(ctx.concurrency)
+          ready(w => put(ctx, w, f"w$w%02d-${counts.getAndIncrement(w) % 4}", payload))
+        both((1, 4), (true, true))(puts, puts)
+      case other =>
+        throw new IllegalArgumentException(s"No bench pattern $other (patterns: ${names.mkString(", ")})")
+
+  private def put(ctx: PointContext, writer: Int, key: String, payload: Payload)
+                 (using ExecutionContext): Future[Long] =
+    ctx.backend(writer)
+      .putObject(PutObjectRequest(ctx.bucket, key, payload.length, payload.body(), payload.digests, Owner))
+      .map(_ => 1L)
+
+  /** `PrefillWriters` writers PUT `n` objects of `payload` at random keys; the keys, in the order written */
+  private def prefill(ctx: PointContext, n: Int, payload: Payload)
+                     (using ExecutionContext): Future[ConcurrentLinkedQueue[String]] =
+    val keys = new ConcurrentLinkedQueue[String]()
+    val next = new AtomicInteger(0)
+    def writer(w: Int): Future[Unit] =
+      if next.getAndIncrement() < n then
+        val key = UUID.randomUUID().toString
+        put(ctx, w, key, payload).flatMap: _ =>
+          keys.add(key)
+          writer(w)
+      else
+        Future.unit
+    Future.traverse((0 until PrefillWriters).toList)(writer).map(_ => keys)
+
+  private def take(keys: ConcurrentLinkedQueue[String], n: Int): Vector[String] =
+    Iterator.continually(keys.poll()).take(n).takeWhile(_ != null).toVector
+
+  /** DeleteObjects of the next `n` keys; the keys it deleted. One key refused fails the operation */
+  private def deleteBatch(ctx: PointContext, writer: Int, keys: ConcurrentLinkedQueue[String], n: Int)
+                         (using ExecutionContext): Future[Long] =
+    val batch = take(keys, n)
+    if batch.isEmpty then
+      Future.successful(0L)
+    else
+      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(ctx.bucket, batch.map(ObjectIdentifier(_))))
+        .flatMap: results =>
+          results.collectFirst { case (id, Left(err)) => (id, err) } match
+            case Some((id, err)) => Future.failed(new IllegalStateException(s"DeleteObjects refused ${id.key}: $err"))
+            case None => Future.successful(results.size.toLong)
+
+  private def deleteOne(ctx: PointContext, writer: Int, keys: ConcurrentLinkedQueue[String])
+                       (using ExecutionContext): Future[Long] =
+    Option(keys.poll()) match
+      case None => Future.successful(0L)
+      case Some(key) => ctx.backend(writer).deleteObject(DeleteObjectRequest(ctx.bucket, key)).map(_ => 1L)
+
+  /** UploadPart of `payload` into the upload `of(writer)` gives; `finish` aborts every upload of `all` */
+  private def uploadWorkload(ctx: PointContext, payload: Payload, all: List[RollingUpload],
+                             of: Int => RollingUpload)(using ExecutionContext): Workload =
+    new Workload:
+      def op(writer: Int): Future[Long] =
+        of(writer).nextPart().flatMap: (uploadId, part) =>
+          ctx.backend(writer).uploadPart(UploadPartRequest(ctx.bucket, of(writer).key, uploadId, part,
+            payload.length, payload.body(), payload.digests)).map(_ => 1L)
+      override def finish(): Future[Unit] =
+        Future.traverse(all)(_.abortAll()).map(_ => ())
+
+  /** The uploads of `key`, one at a time: each takes part numbers 1 to `partLimit`, then a new one is created */
+  private final class RollingUpload(ctx: PointContext, val key: String, partLimit: Int)(using ExecutionContext):
+    private final class Upload(val id: String):
+      val next = new AtomicInteger(0)
+
+    /** Every upload created, for `abortAll` */
+    private val created = new ConcurrentLinkedQueue[Future[Upload]]()
+    @volatile private var current: Future[Upload] = Future.never
+
+    private def create(): Future[Upload] =
+      ctx.backend(0).createMultipartUpload(CreateUploadRequest(ctx.bucket, key, Owner)).map(u => Upload(u.uploadId))
+
+    /** Replaces `seen` with a new upload, unless another caller already did */
+    private def roll(seen: Future[Upload]): Unit = synchronized:
+      if current eq seen then
+        current = create()
+        created.add(current)
+
+    def start(): Future[Unit] =
+      roll(current)
+      current.map(_ => ())
+
+    /** The upload and part number of the next part. A failed creation fails this, and the next call tries again */
+    def nextPart(): Future[(String, Int)] =
+      val seen = current
+      seen.transformWith:
+        case Success(u) =>
+          val n = u.next.incrementAndGet()
+          if n <= partLimit then
+            Future.successful((u.id, n))
+          else
+            roll(seen)
+            nextPart()
+        case Failure(err) =>
+          roll(seen)
+          Future.failed(err)
+
+    def abortAll(): Future[Unit] =
+      Future.traverse(created.asScala.toList): f =>
+        f.transformWith:
+          case Success(u) => ctx.backend(0).abortMultipartUpload(AbortUploadRequest(ctx.bucket, key, u.id))
+          case Failure(_) => Future.unit
+      .map(_ => ())
