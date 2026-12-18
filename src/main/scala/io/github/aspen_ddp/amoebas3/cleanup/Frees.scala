@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.{AbortAfterCommit, AspenClient, InvalidObject, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ObjectRefcount}
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -17,7 +17,7 @@ private[amoebas3] object Frees:
     */
   def prepareFree(client: AspenClient, pointers: Seq[ObjectPointer])(using tx: Transaction): Future[Int] =
     given ExecutionContext = client.clientContext
-    val distinct = pointers.groupBy(_.id).values.map(_.head).toList
+    val distinct = pointers.distinctBy(_.id).toList
     Future.traverse(distinct): p =>
       client.readMetadata(p).map(Some(_)).recover:
         case err: InvalidObject if err.provesDeletion => None
@@ -29,13 +29,14 @@ private[amoebas3] object Frees:
 
   /** Frees `pointers`, `batch` of them to a transaction, each batch committed only if it staged something. A batch
     * that collides (another free, or another change of an object's refcount) or whose outcome is unknown is read and
-    * tried again, as an object it freed reads as freed
+    * tried again, as an object it freed reads as freed. Any other failure (a read failing without proof of deletion,
+    * a timeout) is not retried: it fails the future, and the batches before it stay freed
     */
   def free(client: AspenClient, pointers: Seq[ObjectPointer], batch: Int = Batch): Future[Unit] =
     given ExecutionContext = client.clientContext
     pointers.grouped(batch).foldLeft(Future.unit): (done, group) =>
       done.flatMap: _ =>
-        client.retryStrategy.retryUntilSuccessful:
+        client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
           val tx = client.newTransaction()
           prepareFree(client, group)(using tx).flatMap: staged =>
             if staged == 0 then
@@ -44,5 +45,6 @@ private[amoebas3] object Frees:
             else
               tx.commit().map(_ => ())
           .recoverWith: err =>
-            tx.abort(err)
+            // Once commit has begun the transaction cannot abort; the failure stays the commit's own
+            try tx.abort(err) catch case _: AbortAfterCommit => ()
             Future.failed(err)
