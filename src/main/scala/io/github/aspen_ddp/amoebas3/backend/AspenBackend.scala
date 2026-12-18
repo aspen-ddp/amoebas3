@@ -1,9 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, NoSuchAccessKey}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNotStarted, GatewayStateMismatch}
-import io.github.aspen_ddp.amoebas3.service.{NoSuchService, ServiceNameTaken}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNotStarted}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
@@ -23,8 +21,7 @@ object AspenBackend:
     case _: ReadTimeout => S3Error.ServiceUnavailable()
     case _: GatewayNotStarted => S3Error.ServiceUnavailable()
     case _: HostEntryGone => S3Error.OperationAborted()
-    case _: ServiceNameTaken | _: NoSuchService | _: AccessKeyExists | _: NoSuchAccessKey | _: GatewayStateMismatch =>
-      S3Error.InternalError()
+    // ServiceNameTaken, NoSuchService, AccessKeyExists, NoSuchAccessKey and GatewayStateMismatch among them
     case _ => S3Error.InternalError()
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the

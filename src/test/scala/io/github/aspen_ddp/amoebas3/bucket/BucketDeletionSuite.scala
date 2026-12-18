@@ -88,7 +88,9 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       gone shouldBe None
       listed shouldBe empty
       queue.map(_._2) shouldBe List(freeBucket(record.get))
-      queue.head._1 should (be >= before and be <= after)
+      // Due once a settled read in flight when the record went has passed its deadline
+      queue.head._1 should (be >= before + BucketDeletionTask.FreeBucketDelay.toMillis
+        and be <= after + BucketDeletionTask.FreeBucketDelay.toMillis)
 
   atest("a bucket holding only tombstones deletes"):
     for
@@ -120,6 +122,25 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       record should not be None
       state.state.isLive shouldBe true
       queue shouldBe empty
+
+  // Not a tombstone, so not known to be deleted: a value of no kind (as a later chunk's kind reads to an earlier
+  // gateway) and one that does not parse both count as an object
+  private val oddValues = List(
+    "of no kind" -> Value(IndexValue().toByteArray),
+    "that does not parse" -> Value(Array[Byte](-1, -1, -1)))
+
+  for (what, value) <- oddValues do
+    atest(s"a bucket holding an index value $what refuses BucketNotEmpty"):
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- guardedWrite(buckets, "bucket-a", "odd", value)
+        err <- buckets.delete("bucket-a", gateway).failed
+        record <- buckets.get("bucket-a")
+        (state, _) <- buckets.readState(record.get)
+      yield
+        err shouldBe S3Error.BucketNotEmpty("bucket-a")
+        state.state.isLive shouldBe true
 
   atest("a second delete while deleting fails OperationAborted"):
     for

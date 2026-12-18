@@ -18,6 +18,8 @@ import com.google.protobuf.ByteString
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Try
 
 /** DeleteBucket's second half, enrolled in the gateway's task executor by the transaction that marks the bucket
   * deleting (`BucketRegistry.delete`). Its state: the gateway's id, the bucket's name and creation id, and the id of
@@ -30,12 +32,20 @@ import scala.concurrent.Future
   *     content write either committed before it, and the scan sees it, or fails on the state key (the bucket guard)
   *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
   *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
-  *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due now
+  *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due
+  *     `FreeBucketDelay` from now
   *
   * Hosts load the type with the rest of `StaticTypeRegistry` but never run it: only a gateway's executor enrolls it
   */
 object BucketDeletionTask extends DurableTaskFactory:
   val typeUUID: UUID = UUID.fromString("bda18159-2b84-4901-9934-c2d3fea930f3")
+
+  /** How long after the record's removal its FreeBucket entry falls due. A drainer frees the bucket's state object and
+    * trees, and `BucketRegistry.prepareGuardLive` reads the record, then the state object: a settled read in flight
+    * when the record went (its deadline is 10 s) may still read them. Freeing waits past any such read, so a drainer
+    * that honours due times is safe by construction
+    */
+  val FreeBucketDelay: FiniteDuration = 60.seconds
 
   // The task's state keys
   private val GatewayKey = "gateway"
@@ -101,13 +111,17 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
       _.map(vs => (BucketRecord.parseFrom(vs.value.bytes), vs.revision))
         .filter((record, _) => record.creationId.toByteArray.sameElements(state(CreationKey)))
 
+  /** Only a tombstone is known not to be an object: a value of no kind, or one that does not parse, counts as one */
+  private def isTombstone(vs: ValueState): Boolean =
+    Try(IndexValue.parseFrom(vs.value.bytes)).toOption.exists(_.value.isTombstone)
+
   private def inspect(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     ownRecord(state).flatMap:
       case None => Future.successful(Gone)
       case Some((record, _)) =>
         @volatile var found = false
         def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
-          if IndexValue.parseFrom(vs.value.bytes).value.isEntry then
+          if !isTombstone(vs) then
             found = true
           Future.unit
         // Built here: a settled tree's read deadline starts when it is built
@@ -141,7 +155,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
         for
           _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
             deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))
-          _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)), System.currentTimeMillis())
+          _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)),
+            System.currentTimeMillis() + FreeBucketDelay.toMillis)
         yield ()
 
   override def resultFromState(state: State): Option[AnyRef] =

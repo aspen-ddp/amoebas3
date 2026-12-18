@@ -185,9 +185,11 @@ Persisted formats go in `src/main/protobuf/amoebas3.proto`. Type UUIDs are fixed
      scan is real so A3 needs no change)
   2. found: rewrite the state key to `live` (pin); result `BucketNotEmpty`
   3. none: delete the registry key under its `KeyRevision` (pin) and insert a **free bucket** entry into the
-     gateway's cleanup queue (its trees and state object); result success
-  - Retry of the marking transaction: the state key holds this request's id. A request for a bucket already
-    `deleting` (another request's id) answers `OperationAborted`
+     gateway's cleanup queue (its trees and state object), due `FreeBucketDelay` (60 s) later; result success
+  - Retry of the marking transaction: the state key holds this request's id. A retry that finds it (the executor's
+    follow-up read after an unknown outcome failed) answers `ServiceUnavailable`: the task is enrolled and runs when
+    the gateway next resumes its tasks. A request for a bucket already `deleting` (another request's id) answers
+    `OperationAborted`
   - The deletion task's type (a `DurableTaskFactory`) is in `StaticTypeRegistry`; hosts load it with the rest but
     never run it
 
@@ -229,3 +231,23 @@ as every push does
 - Class and package names, protobuf layouts, fixed key values in the service root and state objects
 - How the conformance suite is wired (shared or per-test system)
 - The access key id and secret alphabet details (AWS style)
+
+## Carried to later chunks
+
+Constraints A2's code relies on, or leaves open, that later chunks must keep:
+
+- **Mapping HostEntryGone on write paths (A3+).** A write into a bucket tree that fails `HostEntryGone` maps it after
+  a settled re-read of the bucket's record: no record -> `NoSuchBucket`, a record whose state is `deleting` ->
+  `OperationAborted`. `AspenBackend.toS3Error`'s direct `HostEntryGone` -> `OperationAborted` is a fallback only
+- **Two roots of one registry leaf in one transaction.** One transaction cannot update two roots held in the same
+  registry leaf (e.g. a bucket's index and uploads roots, both in its record): the second `stageRoot` fails
+  `MultipleDataUpdatesToObject`, on every retry
+- **FreeBucket due times.** The cleanup-queue drainer must honour an entry's due time. `BucketDeletionTask` queues
+  FreeBucket `FreeBucketDelay` (60 s) after the record's removal, past any settled read in flight (deadline 10 s)
+  that may still read the bucket's state object or trees (`prepareGuardLive` reads the record, then the state object);
+  a drainer that frees early breaks that
+- **The test helper `guardedWrite`.** `BucketDeletionSuite.guardedWrite` declares its transaction `replaySafe`, which
+  holds only for the test's never-deleted keys. Real write paths must not copy it: they carry their own pin
+- **DeleteBucket has no time bound yet.** A failing step of `BucketDeletionTask` retries forever, and the inspect
+  step's emptiness scan runs under a single 10 s read deadline however large the index is. A3 must bound how long
+  the request waits for the task, and the scan

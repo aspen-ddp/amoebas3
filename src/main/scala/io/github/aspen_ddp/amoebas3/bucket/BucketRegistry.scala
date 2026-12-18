@@ -99,7 +99,9 @@ class BucketRegistry(service: Service):
     * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task. The mark comes
     * before any step removes the record: the bucket guard covers only the state key. A mark reported
     * TransactionOutcomeUnknown is settled by the executor, which re-reads the task object and runs the task if the
-    * transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark
+    * transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark. If
+    * that re-read fails, the retry may find this request's own mark: the task is enrolled and runs when the gateway
+    * next resumes its tasks, and the request fails ServiceUnavailable
     */
   def delete(name: String, gateway: Gateway): Future[Unit] =
     val requestId = UUID.randomUUID()
@@ -123,8 +125,12 @@ class BucketRegistry(service: Service):
                     case _: TransactionOutcomeUnknown => ()
                 yield
                   completion
-              // Another request's mark. This request's own is never found here: an attempt whose mark committed
-              // completes with its task
+              // This request's own mark: an attempt reported TransactionOutcomeUnknown whose follow-up read of the
+              // task object failed, so its task's future failed as if the commit had. The task is enrolled and runs
+              // when the gateway next resumes its tasks; this request cannot wait for it
+              case BucketState.State.Deleting(_) if state == BucketDeletionTask.deleting(requestId) =>
+                Future.failed(S3Error.ServiceUnavailable())
+              // Another request's mark
               case BucketState.State.Deleting(_) =>
                 Future.failed(S3Error.OperationAborted())
               case BucketState.State.Empty =>

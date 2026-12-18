@@ -38,16 +38,25 @@ class AspenBackendHttpSuite extends AmoebaS3Suite:
 
   private val http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
 
-  /** A service, a gateway of it, an access key, and a server whose backend is `backendOf(gateway)` */
-  private def serve(backendOf: Gateway => AspenBackend): Future[(Int, Credentials, Gateway)] =
+  /** `s` with a read deadline of 1 ns: every settled read through it starts past its deadline, so it fails ReadTimeout at once.
+    * The narrowest way to make a read time out that the lockstep fixtures allow
+    */
+  private def late(s: Service): Service =
+    new Service(client, s.id, s.name, s.root, s.indexAllocatorId, s.dataAllocatorId, 1.nanosecond)
+
+  /** A service, a gateway of it, an access key, and a server whose backend is `backendOf(gateway)` and whose
+    * credential provider reads the keys through `keysThrough(service)`
+    */
+  private def serve(backendOf: Gateway => AspenBackend,
+                    keysThrough: Service => Service = identity): Future[(Int, Credentials, Gateway)] =
     for
       service <- newService()
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
-      keys = new AccessKeys(service)
-      credentials <- keys.create()
+      credentials <- new AccessKeys(service).create()
     yield
       gateway = Some(started)
-      val handler = new S3Handler(S3Config(region = Region), new AspenCredentialProvider(keys), backendOf(started))(
+      val provider = new AspenCredentialProvider(new AccessKeys(keysThrough(service)))
+      val handler = new S3Handler(S3Config(region = Region), provider, backendOf(started))(
         using executionContext)
       val listening = NettyServer.start(handler)(using executionContext)
       server = Some(listening)
@@ -98,13 +107,9 @@ class AspenBackendHttpSuite extends AmoebaS3Suite:
       refused.body() should include("<Code>InvalidAccessKeyId</Code>")
       listed.body() should not include "http-bucket"
 
-  // Every settled read of this backend's metadata starts past its deadline, so it fails ReadTimeout at once: the
-  // narrowest way to make a read time out that the lockstep fixtures allow
+  // Every settled read of this backend's metadata starts past its deadline
   atest("a settled read past its deadline answers 503"):
-    def expired(gateway: Gateway): AspenBackend =
-      val s = gateway.service
-      val late = new Service(client, s.id, s.name, s.root, s.indexAllocatorId, s.dataAllocatorId, 1.nanosecond)
-      new AspenBackend(gateway, new BucketRegistry(late))
+    def expired(gateway: Gateway): AspenBackend = new AspenBackend(gateway, new BucketRegistry(late(gateway.service)))
     for
       (port, credentials, _) <- serve(expired)
       listed <- send(port, "GET", "/", credentials)
@@ -113,3 +118,12 @@ class AspenBackendHttpSuite extends AmoebaS3Suite:
       listed.statusCode() shouldBe 503
       listed.body() should include("<Code>ServiceUnavailable</Code>")
       head.statusCode() shouldBe 503
+
+  // Authentication runs before the backend: its key lookup, on a cache miss a settled read, past its deadline
+  atest("an access-key lookup past its deadline answers 503"):
+    for
+      (port, credentials, _) <- serve(new AspenBackend(_), keysThrough = late)
+      listed <- send(port, "GET", "/", credentials)
+    yield
+      listed.statusCode() shouldBe 503
+      listed.body() should include("<Code>ServiceUnavailable</Code>")

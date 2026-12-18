@@ -26,7 +26,7 @@ object AccessKeys:
   private val random = new SecureRandom()
 
   private def randomString(alphabet: String, length: Int): String =
-    String(Array.fill(length)(alphabet.charAt(random.nextInt(alphabet.length)))) 
+    String(Array.fill(length)(alphabet.charAt(random.nextInt(alphabet.length))))
 
 /** The access keys of a service, in its access-key tree under the key id (UTF-8). Key changes are rare, so every write
   * is pinned by the revision of what it changes: an add by that of the node it inserts into, the others by that of

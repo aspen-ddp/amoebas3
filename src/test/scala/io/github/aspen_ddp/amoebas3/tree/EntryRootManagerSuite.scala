@@ -230,20 +230,24 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
     yield
       succeed
 
+  // The new record names the old tree's root (tier and node) under its own owner id: a pending split's action that
+  // took it for its own would rewrite that root with the one it makes
   atest("a host entry recreated with a new owner before a pending split runs is left untouched"):
     val newOwner = UUID.randomUUID()
     for
       (service, owner) <- bucket()
       _ <- insert(indexTree(service, owner), 0, 300, batch = 300)
-      rec <- record(service, newOwner)
+      oldRoot <- storedRoot(service).map(_.get._2)
+      fresh <- record(service, newOwner)
+      rec = fresh.withIndexRoot(ByteString.copyFrom(oldRoot.encode()))
       _ <- putHost(service, rec.toByteArray)
       _ <- settle()
-      stored <- storedRoot(service)
+      stored <- registry(service).get(hostKey)
+      _ = assert(oldRoot.orootObject.isDefined)
+      _ = stored.map(vs => BucketRecord.parseFrom(vs.value.bytes)) shouldBe Some(rec)
       _ <- expectEmpty(manager(service, owner))
-      walked <- indexTree(service, newOwner).foldLeft(0)((n, contents) => n + contents.size)
     yield
-      stored.map(s => (s._1, s._2.tier, s._2.orootObject)) shouldBe Some((newOwner, 0, None))
-      walked shouldBe 0
+      succeed
 
   atest("root updates are pinned"):
     for
