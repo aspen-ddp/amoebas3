@@ -54,8 +54,11 @@ class AdminSuite extends AmoebaS3Suite:
       listed <- Admin.listKeys(client, ServiceName)
       secret = "Secret access key: (\\S+)".r.findFirstMatchIn(created).get.group(1)
     yield
-      listed.linesIterator.toList.take(2) shouldBe List("AKEY enabled", "BKEY enabled")
-      listed.linesIterator.size shouldBe 3
+      // The generated id is random, so it may sort anywhere; the added ones keep their order
+      val lines = listed.linesIterator.toList
+      lines.size shouldBe 3
+      lines.filter(l => l.startsWith("AKEY") || l.startsWith("BKEY")) shouldBe List("AKEY enabled", "BKEY enabled")
+      lines shouldBe lines.sorted
       listed should not include "s3cret-of-b-unique"
       listed should not include "s3cret-of-a-unique"
       listed should not include secret
