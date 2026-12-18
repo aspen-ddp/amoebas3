@@ -6,8 +6,9 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 /** A gateway's configuration.
   *
   * @param serviceName the service the gateway serves
-  * @param gatewayId the gateway's identity. Two processes must never run with the same one: they would share one cleanup
-  *                  queue and task executor, and nothing detects it
+  * @param gatewayId the gateway's identity. Two processes must never run with the same one: they would share one
+  *                  cleanup queue and task executor. Gateway.start refuses a second start within a process and a
+  *                  racing first registration, but cannot tell when another process runs a registered gateway
   * @param readDeadline how long each settled read of metadata waits before failing ReadTimeout
   * @param credentialCacheTtl how long a looked-up access key is cached, which bounds how long a disabled or removed
   *                           key keeps working on this gateway

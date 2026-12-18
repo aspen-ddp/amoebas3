@@ -13,6 +13,7 @@ import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
 import com.google.protobuf.ByteString
 
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.Future
@@ -46,12 +47,13 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       tx.replaySafe("test: an insert of a key that is never deleted")
       for
         record <- buckets.prepareGuardLive(name)
-        _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(TKVLInsert(objectKey(key), value)), Nil)
+        _ <- buckets.indexTree(name, record, settled = false)
+          .prepareUpdates(List(TKVLInsert(objectKey(key), value)), Nil)
       yield ()
 
   private def queued(gateway: Gateway): Future[List[(Long, CleanupEntry)]] =
     gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-      acc ++ contents.map((k, vs) => (java.nio.ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+      acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
 
   private def freeBucket(record: BucketRecord): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(

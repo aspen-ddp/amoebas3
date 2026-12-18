@@ -114,7 +114,8 @@ object Gateway:
     * Pinned by that insert, which requires the revision of the registry node it goes into (`prepareSetPinned`). An
     * insert finding the id taken fails GatewayAlreadyStarted: the settled read before it found the id free, so another
     * process registered it meanwhile (a retry after this call's own TransactionOutcomeUnknown finds the registration
-    * in that read, and loads it). The executor is opened only after the commit: `SimpleTaskExecutor` reads its object, which does not exist before
+    * in that read, and loads it). The executor is opened only after the commit: `SimpleTaskExecutor` reads its
+    * object, which does not exist before
     */
   private def register(service: Service,
                        allocator: ObjectAllocator,

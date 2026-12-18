@@ -36,14 +36,16 @@ class BucketRegistrySuite extends AmoebaS3Suite:
         Future.unit
     yield ()
 
-  private val deleting = BucketState().withDeleting(BucketState.Deleting(requestId = ByteString.copyFrom(Array[Byte](1))))
+  private val deleting =
+    BucketState().withDeleting(BucketState.Deleting(requestId = ByteString.copyFrom(Array[Byte](1))))
 
   /** A content write guarded on the bucket: the guard, then an insert of `key` into its index tree */
   private def prepareGuardedWrite(buckets: BucketRegistry, name: String, key: String)
                                  (using tx: Transaction): Future[Unit] =
     for
       record <- buckets.prepareGuardLive(name)
-      _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(TKVLInsert(objectKey(key), tombstone)), Nil)
+      _ <- buckets.indexTree(name, record, settled = false)
+        .prepareUpdates(List(TKVLInsert(objectKey(key), tombstone)), Nil)
     yield ()
 
   atest("create then get returns the record with owner and creation time"):

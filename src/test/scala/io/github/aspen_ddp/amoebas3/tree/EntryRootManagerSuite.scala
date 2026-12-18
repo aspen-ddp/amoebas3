@@ -142,7 +142,8 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       stored <- storedRoot(service)
       fresh = indexTree(service, owner)
       found <- (0 until 2000).foldLeft(Future.successful(0)): (prev, i) =>
-        prev.flatMap(n => fresh.get(key(i)).map(o => if o.exists(_.value.bytes.sameElements(value(i).bytes)) then n + 1 else n))
+        prev.flatMap: n =>
+          fresh.get(key(i)).map(o => if o.exists(_.value.bytes.sameElements(value(i).bytes)) then n + 1 else n)
       walked <- fresh.foldLeft(0)((n, contents) => n + contents.size)
     yield
       stored.map(_._1) shouldBe Some(owner)
