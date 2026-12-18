@@ -8,7 +8,8 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
@@ -16,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.mutable.ArrayBuffer
@@ -44,6 +46,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
       committed.accumulateAndGet(offset + Segment, math.max)
 
     // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
+    @volatile var deadline: Option[FiniteDuration] = None
+    override private[objects] def readDeadline: FiniteDuration = deadline.getOrElse(super.readDeadline)
     val issued = new AtomicInteger(0)
     val consumed = new AtomicInteger(0)
     val mostAhead = new AtomicInteger(0)
@@ -504,3 +508,90 @@ class LargeObjectSuite extends AmoebaS3Suite:
         first.map(_.remaining()) shouldBe Some(Segment)
         second.map(_.remaining()) shouldBe Some(Segment)
         failure shouldBe a [InvalidObject]
+
+  atest("a GET whose consumer pauses longer than the read deadline between segments is served whole"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment + 7)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        _ = f.store.deadline = Some(300.millis)
+        data <- get(f, "k")
+        out = new ByteArrayOutputStream()
+        _ <-
+          def loop(): Future[Unit] =
+            data.body.read().flatMap:
+              case None => Future.unit
+              case Some(buf) =>
+                val chunk = new Array[Byte](buf.remaining())
+                buf.get(chunk)
+                out.write(chunk)
+                pause(700).flatMap(_ => loop())
+          loop()
+      yield
+        out.toByteArray shouldBe bytes
+
+  atest("a read issued before the previous one completed fails IllegalStateException; a read pending at cancel " +
+    "fails StreamAborted"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        data <- get(f, "k")
+        one = data.body.read()
+        two = data.body.read()
+        _ = data.body.cancel()
+        twoErr <- two.failed
+        _ <- one.transform(r => scala.util.Success(r))
+        later <- data.body.read().failed
+      yield
+        twoErr shouldBe a [IllegalStateException]
+        later shouldBe a [StreamAborted]
+
+  atest("a read pending when the stream is cancelled fails StreamAborted"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        data <- get(f, "k")
+        pending = data.body.read()
+        _ = data.body.cancel()
+        err <- pending.failed
+      yield
+        err shouldBe a [StreamAborted]
+
+  atest("a tree missing a segment's key fails the stream with IllegalStateException"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        t <- f.treeOf("k")
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: removes a tree entry")
+          RootObjects.tree(client, rootObjectOf(t), None).delete(RootObjects.offsetKey(2L * Segment))
+        data <- get(f, "k")
+        failure <- readAll(data.body).failed
+      yield
+        failure shouldBe a [IllegalStateException]
+
+  atest("a segment whose size disagrees with the layout fails the stream with IllegalStateException"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        t <- f.treeOf("k")
+        pointer <- RootObjects.tree(client, rootObjectOf(t), Some(client.settledReader))
+          .get(RootObjects.offsetKey(Segment.toLong)).map(v => DataObjectPointer(v.get.bytes))
+        state <- client.read(pointer)
+        _ <- client.transact: tx =>
+          tx.overwrite(pointer, state.revision, DataBuffer(bytesOf(Segment - 1)))
+          Future.unit
+        data <- get(f, "k")
+        failure <- readAll(data.body).failed
+      yield
+        failure shouldBe a [IllegalStateException]

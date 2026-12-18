@@ -731,7 +731,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         result shouldBe DeleteResult()
         queue.size shouldBe 1
 
-  atest("a range of a single-segment object is read with readRange"):
+  atest("a range of a single-segment object is asked of readSegment as that range, the whole as the whole"):
     audited: _ =>
       for
         f <- setup()

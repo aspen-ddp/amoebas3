@@ -23,6 +23,7 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Success
 
 object ObjectStore:
@@ -188,6 +189,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                  (using Transaction): Future[Unit] =
     buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
+
+  /** How long a settled read of metadata may take. A seam: tests shorten it */
+  private[objects] def readDeadline: FiniteDuration = gateway.service.readDeadline
 
   /** The preferred node size of the trees of segments, lowered to what the index allocator allows. A seam: tests
     * reach several tiers with few segments
@@ -395,7 +399,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     range
 
   /** The bytes of `range` (`None`: all of them), read-only. A tree of segments is served segment by segment, one
-    * ahead, from a settled tree opened for this request
+    * ahead, from a settled tree opened for each segment
     */
   private def served(entry: IndexValue.ObjectEntry, range: Option[ByteRange]): Future[ByteStream] =
     val first = range.fold(0L)(_.first)
@@ -408,9 +412,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
           .map(BufferStream(_))
       case IndexValue.ObjectEntry.Data.Tree(t) =>
-        val tree = RootObjects.tree(client, KeyValueObjectPointer(t.rootObject.toByteArray),
-          Some(client.settledReaderBy(gateway.service.readDeadline.fromNow)))
-        Future.successful(SegmentStream(this, tree, t.segmentSize, entry.size, first, first + length - 1))
+        val rootObject = KeyValueObjectPointer(t.rootObject.toByteArray)
+        // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes
+        def openTree() = RootObjects.tree(client, rootObject, Some(client.settledReaderBy(readDeadline.fromNow)))
+        Future.successful(SegmentStream(this, openTree, t.segmentSize, entry.size, first, first + length - 1))
       case IndexValue.ObjectEntry.Data.Empty =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
 
