@@ -1,0 +1,265 @@
+package io.github.aspen_ddp.amoebas3.tree
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, NoCache, Root, TieredKeyValueList, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, Value}
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+
+import com.google.protobuf.ByteString
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+
+/** EntryRootManager over a bucket-shaped fixture: a BucketRecord under a key of the service's bucket registry, whose
+  * index tree has small nodes so that splits come quickly. Its finalization actions run on the test network's hosts,
+  * which load amoebas3's types (AmoebaS3Suite)
+  */
+class EntryRootManagerSuite extends AmoebaS3Suite:
+
+  /** The index tree's node size: small, so a few thousand keys make several tiers */
+  private val NodeSize = 512
+
+  private val hostKey = Key("bucket".getBytes(UTF_8))
+
+  private def key(i: Int): Key = Key(f"key-$i%05d".getBytes(UTF_8))
+  private def value(i: Int): Value = Value(f"value-$i%05d".getBytes(UTF_8))
+
+  /** Fails if `f` has not completed within `d`: a finalization action retrying forever never lets the test network
+    * settle
+    */
+  private def within[A](d: FiniteDuration)(f: Future[A]): Future[A] =
+    val p = Promise[A]()
+    val timer = new java.util.Timer(true)
+    timer.schedule(new java.util.TimerTask:
+      def run(): Unit = p.tryFailure(new AssertionError(s"not complete within $d")), d.toMillis)
+    f.onComplete: r =>
+      timer.cancel()
+      p.tryComplete(r)
+    p.future
+
+  private def settle(): Future[Unit] = within(120.seconds)(waitForTransactionsToComplete())
+
+  private def registry(service: Service): TieredKeyValueList = service.tree(ServiceTree.Buckets, settled = false)
+
+  /** A record of `owner` whose index and uploads trees are empty, with NodeSize nodes from the service's allocator */
+  private def record(service: Service, owner: UUID): Future[BucketRecord] =
+    service.indexAllocator.map: alloc =>
+      val root = ByteString.copyFrom(
+        Root(0, ByteArrayKeyOrdering, None, new NodeAllocator(client, List(alloc.allocatorId -> NodeSize))).encode())
+      BucketRecord(owner = "owner", creationId = ByteString.copyFrom(uuid2byte(owner)), indexRoot = root,
+        uploadsRoot = root)
+
+  /** Stores `value` under hostKey: a test write, replay safe since it leaves the same value however often it runs */
+  private def putHost(service: Service, value: Array[Byte]): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: rewrites the host entry with a fixed value")
+      registry(service).prepareUpdates(List(TKVLInsert(hostKey, Value(value))), Nil)
+
+  private def deleteHost(service: Service): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      registry(service).prepareUpdates(Nil, List(hostKey))
+
+  /** A service holding a fresh record under hostKey, and its owner id */
+  private def bucket(): Future[(Service, UUID)] =
+    val owner = UUID.randomUUID()
+    for
+      service <- newService()
+      rec <- record(service, owner)
+      _ <- putHost(service, rec.toByteArray)
+    yield
+      (service, owner)
+
+  private def manager(service: Service, owner: UUID): EntryRootManager =
+    new EntryRootManager(client, registry(service).rootManager, hostKey, RootField.BucketIndex, owner, NoCache)
+
+  private def indexTree(service: Service, owner: UUID): TieredKeyValueList =
+    new TieredKeyValueList(client, manager(service, owner))
+
+  /** Inserts keys `from until to`, `batch` keys per transaction. New keys only: replay safe */
+  private def insert(tree: TieredKeyValueList, from: Int, to: Int, batch: Int = 50): Future[Unit] =
+    (from until to).grouped(batch).foldLeft(Future.unit): (prev, group) =>
+      prev.flatMap: _ =>
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: inserts of keys no other write touches")
+          tree.prepareUpdates(group.map(i => TKVLInsert(key(i), value(i))).toList, Nil)
+
+  private def delete(tree: TieredKeyValueList, from: Int, to: Int, batch: Int = 50): Future[Unit] =
+    (from until to).grouped(batch).foldLeft(Future.unit): (prev, group) =>
+      prev.flatMap: _ =>
+        client.transact: tx =>
+          given Transaction = tx
+          tree.prepareUpdates(Nil, group.map(key).toList)
+
+  /** The index root as the record holds it now */
+  private def storedRoot(service: Service): Future[Option[(UUID, Root)]] =
+    registry(service).get(hostKey).map(_.flatMap(vs => RootField.BucketIndex.read(vs.value, client)))
+
+  private def expectEmpty(rm: EntryRootManager): Future[Unit] =
+    for
+      (tier, _, onode) <- rm.getFreshRootNode()
+      (cachedTier, _, cachedNode) <- rm.getRootNode()
+      found <- new TieredKeyValueList(client, rm).get(key(1))
+    yield
+      (tier, onode, cachedTier, cachedNode, found) shouldBe (0, None, 0, None, None)
+
+  /** On a gone host, a root update fails HostEntryGone, and the initial node's creation stages nothing */
+  private def expectNoWrites(rm: EntryRootManager): Future[Unit] =
+    val update = client.newTransaction()
+    val create = client.newTransaction()
+    for
+      failed <- rm.prepareRootUpdate(1, None)(using update).failed
+      _ <- rm.createInitialNode(Map(key(1) -> value(1)))(using create)
+    yield
+      failed shouldBe a [HostEntryGone]
+      create.isEmpty shouldBe true
+
+  atest("inserts split the hosted tree several tiers deep and the record's root follows"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 2000)
+      _ <- settle()
+      stored <- storedRoot(service)
+      fresh = indexTree(service, owner)
+      found <- (0 until 2000).foldLeft(Future.successful(0)): (prev, i) =>
+        prev.flatMap(n => fresh.get(key(i)).map(o => if o.exists(_.value.bytes.sameElements(value(i).bytes)) then n + 1 else n))
+      walked <- fresh.foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      stored.map(_._1) shouldBe Some(owner)
+      assert(stored.get._2.tier >= 2)
+      (found, walked) shouldBe (2000, 2000)
+
+  // Ignored: deleting every key of this tier-2 tree never settles. The suspected Aspen TKVL root-reduction bug: a join
+  // finalization action reduces the root from tier 2 straight to tier 0, then another action retries forever. It
+  // reproduces with Aspen's own KVObjectRootManager (the Aspen reproduction below); un-ignore both once Aspen is fixed
+  ignore("deletes join it back down"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 2000)
+      _ <- settle()
+      before <- storedRoot(service)
+      _ = assert(before.get._2.tier >= 2)
+      _ <- delete(indexTree(service, owner), 0, 2000)
+      _ <- settle()
+      after <- storedRoot(service)
+      walked <- indexTree(service, owner).foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      after.map(_._2.tier) shouldBe Some(0)
+      walked shouldBe 0
+
+  atest("a missing host entry reads as an empty tree"):
+    for
+      service <- newService()
+      rm = manager(service, UUID.randomUUID())
+      _ <- expectEmpty(rm)
+      _ <- expectNoWrites(rm)
+    yield
+      succeed
+
+  atest("a tombstone host reads as an empty tree"):
+    val tombstone = IndexValue(IndexValue.Value.Tombstone(IndexValue.Tombstone(System.currentTimeMillis())))
+    for
+      service <- newService()
+      _ <- putHost(service, tombstone.toByteArray)
+      rm = manager(service, UUID.randomUUID())
+      _ <- expectEmpty(rm)
+      _ <- expectNoWrites(rm)
+    yield
+      succeed
+
+  atest("an entry of another owner reads as an empty tree"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 100)
+      _ <- settle()
+      rm = manager(service, UUID.randomUUID())
+      _ <- expectEmpty(rm)
+      _ <- expectNoWrites(rm)
+      // The owner's tree is untouched
+      found <- indexTree(service, owner).get(key(1))
+    yield
+      found.map(_.value.bytes.toList) shouldBe Some(value(1).bytes.toList)
+
+  atest("a host entry deleted with a split pending leaves no finalization action retrying"):
+    for
+      (service, owner) <- bucket()
+      // One batch of many keys into the empty tree: a chain of nodes, each after the first indexed by a pending split
+      _ <- insert(indexTree(service, owner), 0, 300, batch = 300)
+      _ <- deleteHost(service)
+      _ <- settle()
+      _ <- expectEmpty(manager(service, owner))
+    yield
+      succeed
+
+  atest("a host entry recreated with a new owner before a pending split runs is left untouched"):
+    val newOwner = UUID.randomUUID()
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 300, batch = 300)
+      rec <- record(service, newOwner)
+      _ <- putHost(service, rec.toByteArray)
+      _ <- settle()
+      stored <- storedRoot(service)
+      _ <- expectEmpty(manager(service, owner))
+      walked <- indexTree(service, newOwner).foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      stored.map(s => (s._1, s._2.tier, s._2.orootObject)) shouldBe Some((newOwner, 0, None))
+      walked shouldBe 0
+
+  atest("root updates are pinned"):
+    for
+      (service, owner) <- bucket()
+      tree = indexTree(service, owner)
+      _ <- audited: _ =>
+        for
+          // The initial node's creation (a chain, whose splits create a new root) and nothing else: not replay safe
+          _ <- client.transact: tx =>
+            given Transaction = tx
+            tree.prepareUpdates((0 until 300).map(i => TKVLInsert(key(i), value(i))).toList, Nil)
+          _ <- settle()
+        yield ()
+      stored <- storedRoot(service)
+    yield
+      assert(stored.get._2.tier >= 1)
+
+  atest("encode and the factory round-trip"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 100)
+      rm = manager(service, owner)
+      decoded = EntryRootManager.createRootManager(client, rm.encode())
+      (tier, _, onode) <- rm.getFreshRootNode()
+      (dtier, _, donode) <- decoded.getFreshRootNode()
+    yield
+      decoded.typeId shouldBe rm.typeId
+      decoded.encode().toList shouldBe rm.encode().toList
+      (dtier, donode.map(_.pointer)) shouldBe (tier, onode.map(_.pointer))
+
+  // Ignored: the Aspen bug "deletes join it back down" hits, with Aspen's own root manager. Un-ignore once fixed
+  ignore("Aspen reproduction: KVObjectRootManager joins after deleting a tier-2 tree"):
+    for
+      service <- newService()
+      alloc <- service.indexAllocator
+      tx = client.newTransaction()
+      _ = tx.replaySafe("test: a new tree under a key nothing else writes")
+      frm <- KVObjectRootManager.createNewTree(client, service.root, Key(99), ByteArrayKeyOrdering,
+        new NodeAllocator(client, List(alloc.allocatorId -> NodeSize)), Map())(using tx)
+      _ <- tx.commit()
+      rm <- frm
+      tree = new TieredKeyValueList(client, rm)
+      _ <- insert(tree, 0, 2000)
+      _ <- settle()
+      (before, _, _) <- rm.getFreshRootNode()
+      _ = assert(before >= 2)
+      _ <- delete(tree, 0, 2000)
+      _ <- settle()
+      (after, _, _) <- rm.getFreshRootNode()
+    yield
+      after shouldBe 0

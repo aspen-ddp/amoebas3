@@ -11,7 +11,7 @@ import scala.util.{Failure, Success}
 /** The base of amoebas3's suites that run a whole Aspen system in memory, with amoebas3's types on its hosts */
 abstract class AmoebaS3Suite extends IntegrationTestSuite:
 
-  override def userTypeFactories: List[RegisteredTypeFactory] = Nil
+  override def userTypeFactories: List[RegisteredTypeFactory] = StaticTypeRegistry.factories
 
   /** A new service named `name`, whose index and data objects both come from the radicle's pool */
   def newService(name: String = "s3-test"): Future[Service] =
