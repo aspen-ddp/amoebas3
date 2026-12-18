@@ -3,17 +3,18 @@ package io.github.aspen_ddp.amoebas3.backend
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.storage.StorageBackend
-import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, ListingConformance, ObjectConformance}
+import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, ListingConformance, MultipartConformance,
+  ObjectConformance}
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
 
-/** The library's bucket, object and listing conformance tests against AspenBackend, on a fresh Aspen system, service and
-  * gateway per test, every transaction audited for its pin
+/** The library's bucket, object, listing and multipart conformance tests against AspenBackend, on a fresh Aspen
+  * system, service and gateway per test, every transaction audited for its pin
   */
 class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with ObjectConformance
-  with ListingConformance:
+  with ListingConformance with MultipartConformance:
   private var gateway: Option[Gateway] = None
   private var current: Option[StorageBackend] = None
 

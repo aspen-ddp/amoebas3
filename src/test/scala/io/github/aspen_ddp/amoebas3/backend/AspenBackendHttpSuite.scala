@@ -106,11 +106,12 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
   private val Chunk = 64 * 1024
 
   /** `method path` signed as an SDK signs it, `extra` headers signed with it. With `chunked`, the body is `Some` bytes
-    * sent as aws-chunked with every chunk signed (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), else the plain signed body
+    * sent as aws-chunked with every chunk signed (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), else the plain signed body.
+    * `query` is the raw query string, already URL-encoded, without its `?`
     */
   private def sendBytes(port: Int, method: String, path: String, credentials: Credentials,
                         body: Option[Array[Byte]] = None, chunked: Boolean = false,
-                        extra: Seq[(String, String)] = Nil): Future[HttpResponse[Array[Byte]]] =
+                        extra: Seq[(String, String)] = Nil, query: String = ""): Future[HttpResponse[Array[Byte]]] =
     val amzDate = AmzDate.format(Instant.now())
     val date = amzDate.take(8)
     val host = s"127.0.0.1:$port"
@@ -125,7 +126,8 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     val all = Seq("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate) ++ chunkedHeaders ++ extra
     val headers = Headers(all*)
     val signed = all.map(_._1).sorted
-    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, "", headers, signed, payload)
+    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, SigV4.canonicalQuery(query).get,
+      headers, signed, payload)
     val scope = SigV4.scope(date, Region, "s3")
     val signingKey = SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3")
     val seed = SigV4.signature(signingKey, SigV4.stringToSign(amzDate, scope, canonical))
@@ -148,7 +150,8 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         Some(out.toByteArray)
       else
         body
-    val builder = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
+    val target = s"http://$host$path${if query.isEmpty then "" else "?" + query}"
+    val builder = HttpRequest.newBuilder(URI.create(target))
       .method(method, sent.filter(_.nonEmpty).fold(HttpRequest.BodyPublishers.noBody())(
         HttpRequest.BodyPublishers.ofByteArray))
       .header("Authorization", authorization)
@@ -342,3 +345,60 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         sixteen.body().toSeq shouldBe bytes.slice(8388600, 8388616).toSeq
         whole.statusCode() shouldBe 200
         whole.body().toSeq shouldBe bytes.toSeq
+
+  // Real 8 MiB segments: each part is its own segment, so a range across a part boundary crosses segments
+  atest("a multipart upload of two 5 MiB aws-chunked parts and a 1 MiB part, then a ranged GET across a part " +
+    "boundary and GET partNumber=2"):
+    audited: _ =>
+      val mib = 1024 * 1024
+      val random = new scala.util.Random(13)
+      val parts = Seq(5 * mib, 5 * mib, mib).map: size =>
+        val bytes = new Array[Byte](size)
+        random.nextBytes(bytes)
+        bytes
+      val whole = parts.reduce(_ ++ _)
+      def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+      def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 0xFF}%02x").mkString
+      val multipartHex = s"${hex(md5(parts.map(md5).reduce(_ ++ _)))}-3"
+      val multipartEtag = s"\"$multipartHex\""
+      val uploadIdIn = "<UploadId>(.*)</UploadId>".r
+      def text(response: HttpResponse[Array[Byte]]): String = new String(response.body(), UTF_8)
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/multi", credentials)
+        created <- sendBytes(port, "POST", "/multi/key", credentials, query = "uploads")
+        uploadId = uploadIdIn.findFirstMatchIn(text(created)).map(_.group(1)).getOrElse(fail(text(created)))
+        uploaded <- parts.zipWithIndex.foldLeft(Future.successful(Vector.empty[HttpResponse[Array[Byte]]])):
+          case (prev, (bytes, i)) =>
+            prev.flatMap: done =>
+              sendBytes(port, "PUT", "/multi/key", credentials, Some(bytes), chunked = true,
+                query = s"partNumber=${i + 1}&uploadId=$uploadId").map(done :+ _)
+        etags = uploaded.map(_.headers().firstValue("ETag").orElse(""))
+        completion = etags.zipWithIndex.map((etag, i) =>
+          s"<Part><PartNumber>${i + 1}</PartNumber><ETag>$etag</ETag></Part>").mkString(
+          "<CompleteMultipartUpload>", "", "</CompleteMultipartUpload>")
+        completed <- sendBytes(port, "POST", "/multi/key", credentials, Some(completion.getBytes(UTF_8)),
+          query = s"uploadId=$uploadId")
+        head <- sendBytes(port, "HEAD", "/multi/key", credentials)
+        across <- sendBytes(port, "GET", "/multi/key", credentials,
+          extra = Seq("range" -> s"bytes=${5 * mib - 8}-${5 * mib + 7}"))
+        second <- sendBytes(port, "GET", "/multi/key", credentials, query = "partNumber=2")
+        got <- sendBytes(port, "GET", "/multi/key", credentials)
+      yield
+        withClue(text(created))(created.statusCode() shouldBe 200)
+        uploaded.foreach(response => withClue(text(response))(response.statusCode() shouldBe 200))
+        etags shouldBe parts.map(bytes => s"\"${hex(md5(bytes))}\"")
+        withClue(text(completed)):
+          completed.statusCode() shouldBe 200
+          text(completed) should include(multipartHex)
+        head.headers().firstValue("ETag").orElse("") shouldBe multipartEtag
+        head.headers().firstValue("Content-Length").orElse("") shouldBe whole.length.toString
+        across.statusCode() shouldBe 206
+        across.body().toSeq shouldBe whole.slice(5 * mib - 8, 5 * mib + 8).toSeq
+        withClue(text(second))(second.statusCode() shouldBe 206)
+        second.headers().firstValue("x-amz-mp-parts-count").orElse("") shouldBe "3"
+        second.headers().firstValue("Content-Range").orElse("") shouldBe
+          s"bytes ${5 * mib}-${10 * mib - 1}/${whole.length}"
+        second.body().toSeq shouldBe parts(1).toSeq
+        got.statusCode() shouldBe 200
+        got.body().toSeq shouldBe whole.toSeq
