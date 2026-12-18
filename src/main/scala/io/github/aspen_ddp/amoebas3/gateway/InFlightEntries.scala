@@ -19,6 +19,10 @@ object InFlightEntries:
   def tombstone(millis: Long, committed: Boolean): InFlightEntry =
     InFlightEntry(InFlightEntry.Value.Tombstone(InFlightEntry.Tombstone(millis, committed)))
 
+  /** A CompleteMultipartUpload's assembly, building its object tree in `rootObject` */
+  def assembly(rootObject: KeyValueObjectPointer): InFlightEntry =
+    InFlightEntry(InFlightEntry.Value.Assembly(InFlightEntry.Assembly(ByteString.copyFrom(rootObject.toArray))))
+
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer value is never
     * "absent"
     */

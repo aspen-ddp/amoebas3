@@ -87,6 +87,9 @@ message StagingState {
   bytes write_id = 4;
   bytes gateway_id = 5;
   int64 started_millis = 6;
+  // Set when the upload is a part of a multipart upload: the upload's id (hex, as the client sees it) and the part
+  string upload_id = 7;
+  int32 part_number = 8;
 }
 
 // The value of a key in a gateway's in-flight tree, under the write id
@@ -101,9 +104,15 @@ message InFlightEntry {
     // The commit's tombstone, as opposed to the failure transaction's
     bool committed = 2;
   }
+  // A CompleteMultipartUpload building an object tree
+  message Assembly {
+    // The encoded KeyValueObjectPointer of the assembly's root object
+    bytes root_object = 1;
+  }
   oneof value {
     ObjectUpload object = 1;
     Tombstone tombstone = 2;
+    Assembly assembly = 3;
   }
 }
 
@@ -135,7 +144,12 @@ message IndexValue {
       // The content in several segments, kept by a root object
       TreeData tree = 10;
     }
-    // 11 to 19 are left for A6 (multipart)
+    // Set for a multipart object (the number of its parts): the ETag is hex(md5) + "-" + parts_count, md5 being the
+    // MD5 of the parts' MD5s
+    int32 parts_count = 11;
+    // The encoded DataObjectPointer of the object's part table (a PartTable)
+    bytes part_table = 12;
+    // 13 to 19 are left
   }
 
   oneof value {
@@ -158,6 +172,8 @@ message CleanupEntry {
     bytes creation_id = 2;
     bytes key = 3;
     bytes delete_id = 4;
+    // false: the bucket's object index; true: its uploads tree
+    bool uploads = 5;
   }
   // Frees data segments (encoded DataObjectPointers) that no entry refers to any more
   message FreeData {
@@ -174,11 +190,83 @@ message CleanupEntry {
     bytes write_id = 2;
   }
 
+  // Frees a tree of segments whose root object nothing refers to: its nodes, then the root object (no segments)
+  message FreeTree {
+    bytes root_object = 1;
+  }
+  // Deletes the part records of an ended upload and frees what they hold
+  message FreeUploadRemainder {
+    string bucket = 1;
+    bytes creation_id = 2;
+    bytes upload_id = 3;
+    // A bitmap: bit n-1 (of byte (n-1)/8, least significant first) is set for a part n whose segments the completed
+    // object took
+    bytes taken = 4;
+  }
+
   oneof entry {
     FreeBucket free_bucket = 1;
     PurgeTombstone purge_tombstone = 2;
     FreeData free_data = 3;
     FreeObject free_object = 4;
     PurgeInFlight purge_in_flight = 5;
+    FreeTree free_tree = 6;
+    FreeUploadRemainder free_upload_remainder = 7;
   }
+}
+
+enum ChecksumKind {
+  CHECKSUM_KIND_UNSET = 0;
+  FULL_OBJECT = 1;
+  COMPOSITE = 2;
+}
+
+// The value of an upload's key in a bucket's uploads tree
+message UploadRecord {
+  message Live {
+    int64 initiated_millis = 1;
+    string owner = 2;
+    Metadata metadata = 3;
+    // The checksum algorithm's name, or empty
+    string checksum_algorithm = 4;
+    ChecksumKind checksum_type = 5;
+  }
+  // The tombstone of a completed or aborted upload
+  message Ended {
+    int64 ended_millis = 1;
+    // The id of the Complete or Abort request that ended it (16 UUID bytes)
+    bytes end_id = 2;
+    bool completed = 3;
+  }
+  oneof value {
+    Live live = 1;
+    Ended ended = 2;
+  }
+}
+
+// The value of a part's key in a bucket's uploads tree
+message PartRecord {
+  int64 size = 1;
+  // 16 bytes
+  bytes md5 = 2;
+  optional Checksum checksum = 3;
+  int64 last_modified_millis = 4;
+  // Chosen per UploadPart request (16 UUID bytes)
+  bytes write_id = 5;
+  // Neither for a part of 0 bytes
+  oneof data {
+    // The encoded DataObjectPointer of its one segment
+    bytes segment = 6;
+    // The encoded KeyValueObjectPointer of the root object of its tree of segments
+    bytes tree = 7;
+  }
+}
+
+// The part table of a multipart object: one entry per part, in order
+message PartTable {
+  message Part {
+    int64 size = 1;
+    optional Checksum checksum = 2;
+  }
+  repeated Part parts = 1;
 }

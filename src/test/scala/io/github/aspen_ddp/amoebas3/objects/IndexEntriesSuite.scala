@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, TreeData}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
-import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectMetadata}
+import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectMetadata, PartInfo, UploadInfo}
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -75,12 +75,12 @@ class IndexEntriesSuite extends AnyFunSuite:
     val segment = new DataObjectPointer(ObjectId(new UUID(3, 1)), PoolId(new UUID(2, 0)), new Array[Byte](40))
     val segmentBytes = ByteString.copyFrom(segment.toArray)
     IndexEntries.dataCleanup(entryWith(IndexValue.ObjectEntry.Data.Segment(segmentBytes))) match
-      case Some(CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) => assert(fd.segments == Seq(segmentBytes))
+      case List(CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) => assert(fd.segments == Seq(segmentBytes))
       case other => fail(s"not FreeData: $other")
     val root = ByteString.copyFrom(kvPointer(7).toArray)
     val tree = TreeData(rootObject = root, segmentSize = 1024, uniform = true)
     IndexEntries.dataCleanup(entryWith(IndexValue.ObjectEntry.Data.Tree(tree))) match
-      case Some(CleanupEntry(CleanupEntry.Entry.FreeObject(fo), _)) => assert(fo.rootObject == root)
+      case List(CleanupEntry(CleanupEntry.Entry.FreeObject(fo), _)) => assert(fo.rootObject == root)
       case other => fail(s"not FreeObject: $other")
 
   test("an entry with tree data round-trips its root object, segment size and uniform flag"):
@@ -96,3 +96,44 @@ class IndexEntriesSuite extends AnyFunSuite:
     assert(tree.uniform)
     assert(IndexEntries.segment(parsed).isEmpty)
     assert(IndexEntries.tree(entryWith(inline)).isEmpty)
+
+  private def multipart(data: IndexValue.ObjectEntry.Data = inline) =
+    val table = new DataObjectPointer(ObjectId(new UUID(5, 1)), PoolId(new UUID(2, 0)), new Array[Byte](40))
+    val partMd5s = Seq("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    val parts = partMd5s.zipWithIndex.map((e, i) => PartInfo(i + 1, e, 5L << 20, Instant.EPOCH))
+    val etag = "0123456789abcdef0123456789abcdef-2"
+    val checksum = Checksum(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32.encode(Array[Byte](1, 2, 3, 4)),
+      ChecksumType.Composite)
+    val completion = Completion(parts.toVector, 10L << 20, etag, Some(checksum))
+    val upload = UploadInfo("k", "id", Instant.EPOCH, "owner2", ObjectMetadata(contentType = Some("a/b")))
+    (IndexEntries.multipartEntry("k", completion, upload, UUID.randomUUID(), 77L, data, table), table, checksum)
+
+  test("a multipart entry's info has the -N etag, partsCount and a composite checksum"):
+    val (entry, table, checksum) = multipart()
+    val parsed = IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray) match
+      case IndexValue(IndexValue.Value.Entry(e), _) => e
+      case other => fail(s"not an entry: $other")
+    val info = IndexEntries.info("k", parsed)
+    assert(info.etag == "0123456789abcdef0123456789abcdef-2")
+    assert(info.partsCount.contains(2))
+    assert(info.size == 10L << 20)
+    assert(info.owner == "owner2")
+    assert(info.lastModified == Instant.ofEpochMilli(77L))
+    assert(info.metadata.contentType.contains("a/b"))
+    assert(info.checksum.contains(checksum))
+    assert(IndexEntries.partTable(parsed).contains(table))
+    assert(IndexEntries.info("k", entryWith(inline)).partsCount.isEmpty)
+    assert(IndexEntries.partTable(entryWith(inline)).isEmpty)
+
+  test("dataCleanup of a multipart entry frees its part table too"):
+    val (entry, table, _) = multipart()
+    val tableBytes = ByteString.copyFrom(table.toArray)
+    IndexEntries.dataCleanup(entry) match
+      case List(CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) => assert(fd.segments == Seq(tableBytes))
+      case other => fail(s"not only the table: $other")
+    val segment = ByteString.copyFromUtf8("seg")
+    val (withSegment, _, _) = multipart(IndexValue.ObjectEntry.Data.Segment(segment))
+    IndexEntries.dataCleanup(withSegment).map(_.entry) match
+      case List(CleanupEntry.Entry.FreeData(a), CleanupEntry.Entry.FreeData(b)) =>
+        assert(a.segments == Seq(segment) && b.segments == Seq(tableBytes))
+      case other => fail(s"not segment then table: $other")

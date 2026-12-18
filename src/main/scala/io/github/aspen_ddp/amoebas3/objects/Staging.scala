@@ -307,9 +307,9 @@ private[objects] final class Staging(store: ObjectStore,
               finished = TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(inFlightRevision))
               _ <- gateway.inFlight(settled = false).prepareUpdates(List(finished), Nil)
               purge = InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis)
-              freed = replaced.flatMap(store.dataCleanupOf)
+              freed = store.dataCleanupOf(replaced)
                 .map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
-              _ <- gateway.prepareQueueAll(purge :: freed.toList)
+              _ <- gateway.prepareQueueAll(purge :: freed)
               info = IndexEntries.info(request.key, entry)
               _ = attempted = Some(info)
             yield
