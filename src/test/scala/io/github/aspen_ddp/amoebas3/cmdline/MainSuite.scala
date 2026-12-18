@@ -1,0 +1,69 @@
+package io.github.aspen_ddp.amoebas3.cmdline
+
+import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+import java.util.UUID
+import scala.concurrent.duration.DurationInt
+
+/** The program's parsing, through its own parser: no system is started */
+class MainSuite extends AnyFunSuite with Matchers:
+  private def parse(args: String*): Option[AmoebaS3Args] =
+    Main.buildParser.parse(args, Main.emptyArgs)
+
+  test("serve parses its positional arguments and every flag into ServeOptions and GatewayConfig"):
+    val c = parse("serve", "--host", "127.0.0.1", "--port", "9100", "--region", "eu-1", "--public-endpoint",
+      "https://s3.example.com", "--force", "--stamp-interval", "2s", "--read-deadline", "3s",
+      "--credential-cache-ttl", "4s", "--data-grace-period", "5 minutes", "--delete-bucket-wait", "6s",
+      "--deleted-bucket-memory", "7 minutes", "--cleanup-parallelism", "8", "--cleanup-batch", "9",
+      "--cleanup-poll-interval", "500ms", "--in-flight-sweep-interval", "2 minutes", "svc", "gw-1").get
+    val o = c.serveOptions
+    (o.serviceName, o.gatewayName, o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe
+      (("svc", "gw-1", "127.0.0.1", 9100, "eu-1", Some("https://s3.example.com"), true))
+    o.gateway(GatewayConfig("svc", UUID.randomUUID())) should matchPattern:
+      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2)
+        if d3 == 3.seconds && d4 == 4.seconds && d5 == 5.minutes && d6 == 6.seconds && d7 == 7.minutes &&
+          d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds =>
+
+  test("serve defaults"):
+    val o = parse("serve", "svc", "gw").get.serveOptions
+    (o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe (("0.0.0.0", 9000, "us-east-1", None, false))
+    val id = UUID.randomUUID()
+    o.gateway(GatewayConfig("svc", id)) shouldBe GatewayConfig("svc", id)
+
+  test("serve refuses --port 70000, a negative or infinite duration, and a missing gateway name"):
+    parse("serve", "--port", "70000", "svc", "gw") shouldBe None
+    parse("serve", "--port", "-1", "svc", "gw") shouldBe None
+    parse("serve", "--stamp-interval", "-5s", "svc", "gw") shouldBe None
+    parse("serve", "--read-deadline", "0s", "svc", "gw") shouldBe None
+    parse("serve", "--read-deadline", "Inf", "svc", "gw") shouldBe None
+    parse("serve", "--cleanup-poll-interval", "soon", "svc", "gw") shouldBe None
+    parse("serve", "--cleanup-batch", "0", "svc", "gw") shouldBe None
+    parse("serve", "svc") shouldBe None
+
+  test("key-add takes service, id and secret"):
+    val c = parse("key-add", "svc", "AKID", "s3cret").get
+    (c.mode, c.service, c.keyId, c.secret) shouldBe (("key-add", "svc", "AKID", "s3cret"))
+    parse("key-add", "svc", "AKID") shouldBe None
+
+  test("the other commands parse their arguments"):
+    val c = parse("service-create", "--data-allocator", "d", "svc", "pool").get
+    (c.service, c.allocator, c.dataAllocator) shouldBe (("svc", "pool", Some("d")))
+    parse("service-list").get.mode shouldBe "service-list"
+    for name <- List("key-create", "key-list", "gateway-list") do
+      parse(name, "svc").get.service shouldBe "svc"
+    for name <- List("key-disable", "key-enable", "key-remove") do
+      parse(name, "svc", "AKID").get.keyId shouldBe "AKID"
+
+  test("the commands are these ten, in this order"):
+    Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "key-create", "key-add",
+      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list")
+
+  test("every command has a description in --help"):
+    val help = Main.helpRequest(Seq("--help")).get
+    Main.Commands.foreach: command =>
+      command.description should not be empty
+      help should include(command.name)
+      help should include(command.description)
+      Main.helpRequest(Seq(command.name, "--help")).get should include(command.description)

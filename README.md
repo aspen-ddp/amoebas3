@@ -13,12 +13,36 @@ Work in progress. Implemented so far:
 - CreateBucket, HeadBucket, ListBuckets and DeleteBucket. Every object and multipart operation answers
   `501 NotImplemented` until it arrives
 
-The `amoebas3` program, which will create services, manage access keys and serve a gateway, is still to come.
+The `amoebas3` program creates services, manages access keys and serves a gateway: see Running below.
 
 ## Building
 
 Aspen and async-s3-server are not yet published to a public repository. Run `sbt publishLocal` in a checkout of each
 (normally `../aspen` and `../async-s3-server`), then `sbt test` here.
+
+## Running
+
+`./amoebas3` is the program (it exports its classpath from sbt the first time). Every command finds the Aspen system
+through a client config, as Aspen's own commands do (`--config`, `--system`, `--bootstrap-host`). `./amoebas3 --help`
+lists the commands, `./amoebas3 <command> --help` their options.
+
+```
+./amoebas3 service-create my-service <pool>          # metadata (and data) in a storage pool or allocation group
+./amoebas3 key-create my-service                     # prints a generated access key id and secret
+./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
+./amoebas3 gateway-list my-service                   # name, id, age of the stamp, cleanup queue length
+```
+
+`key-add`, `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys; `service-list`
+lists services. A gateway is named on its first `serve`, which registers the name; later starts load it.
+
+A gateway has one process at a time. It writes a liveness stamp (`--stamp-interval`, 5 s by default), and a starting
+`serve` first watches the stamp for twice the longer of its own and the recorded interval: if it changes, the gateway
+runs elsewhere and `serve` exits. It then takes the stamp and waits a settle period (three times the longer of the
+intervals) before starting the gateway's background work (cleanup, the in-flight sweep), so a restarted gateway never
+treats the writes of the process it replaces as abandoned. It answers requests during both. A process that cannot
+keep its stamp exits. After a crash the watch is skipped with `--force`, which takes the stamp at once: use it only
+when the previous process is certainly gone, since two processes running one gateway corrupt its queues.
 
 ## Deploying: amoebas3's jar on the Aspen hosts
 

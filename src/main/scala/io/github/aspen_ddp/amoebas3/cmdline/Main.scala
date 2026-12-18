@@ -1,0 +1,197 @@
+package io.github.aspen_ddp.amoebas3.cmdline
+
+import io.github.aspen_ddp.amoebas3.StaticTypeRegistry
+import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
+import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
+import io.github.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging}
+import scopt.OptionDef
+
+import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.util.{Failure, Success, Try}
+
+/** The `amoebas3` command line program */
+object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
+
+  def emptyArgs: AmoebaS3Args = AmoebaS3Args()
+
+  /** A finite, positive duration such as `500ms`, `5s` or `15 minutes` */
+  private given durationRead: scopt.Read[FiniteDuration] = scopt.Read.reads: text =>
+    Try(Duration(text)) match
+      case Success(d: FiniteDuration) if d.length > 0 => d
+      case Success(_) => throw IllegalArgumentException(s"'$text' is not a finite, positive duration")
+      case Failure(_) => throw IllegalArgumentException(s"'$text' is not a duration (such as 5s or 15 minutes)")
+
+  private def nonEmpty(what: String)(x: String): Either[String, Unit] =
+    if x.nonEmpty then Right(()) else Left(s"$what must not be empty")
+
+  private def serviceArg(p: ArgParser): OptionDef[?, AmoebaS3Args] =
+    p.arg[String]("<service>").text("Name of the service").
+      action((x, c) => c.copy(service = x)).
+      validate(nonEmpty("Service name"))
+
+  private def keyIdArg(p: ArgParser): OptionDef[?, AmoebaS3Args] =
+    p.arg[String]("<key-id>").text("Access key id").
+      action((x, c) => c.copy(keyId = x)).
+      validate(nonEmpty("Access key id"))
+
+  private def serveArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    import p.*
+
+    def durationOption(name: String, use: String)
+                      (set: (GatewayConfig, FiniteDuration) => GatewayConfig): OptionDef[?, AmoebaS3Args] =
+      opt[FiniteDuration](name).valueName("<duration>").text(use).
+        action((x, c) => c.copy(gateway = c.gateway.andThen(set(_, x))))
+
+    def countOption(name: String, use: String)
+                   (set: (GatewayConfig, Int) => GatewayConfig): OptionDef[?, AmoebaS3Args] =
+      opt[Int](name).valueName("<count>").text(use).
+        validate(x => if x > 0 then success else failure(s"--$name must be positive")).
+        action((x, c) => c.copy(gateway = c.gateway.andThen(set(_, x))))
+
+    val d = GatewayConfig("", new java.util.UUID(0, 0))
+
+    clientArgs(p) ::: List(
+      networkCacheDirOption(p,
+        "Directory in which to cache network lookups across restarts. It must not be shared by two amoebas3 processes"),
+
+      opt[String]("host").valueName("<host>").text("Address to listen on. Default: 0.0.0.0").
+        action((x, c) => c.copy(host = x)),
+      opt[Int]("port").valueName("<port>").text("Port to listen on, 0 for any free one. Default: 9000").
+        validate(x => if x >= 0 && x <= 65535 then success else failure("--port must be between 0 and 65535")).
+        action((x, c) => c.copy(port = x)),
+      opt[String]("region").valueName("<region>").text("Region SigV4 requests are signed for. Default: us-east-1").
+        action((x, c) => c.copy(region = x)),
+      opt[String]("public-endpoint").valueName("<url>").
+        text("Endpoint clients reach the gateway by, when it differs from host and port. Default: none").
+        action((x, c) => c.copy(publicEndpoint = Some(x))),
+      opt[Unit]("force").
+        text("Take the gateway's liveness stamp at once, without watching it first. Only when the process that last " +
+          "ran the gateway is certainly gone: two processes running one gateway corrupt its queues").
+        action((_, c) => c.copy(force = true)),
+
+      durationOption("stamp-interval", s"How often the liveness stamp is written. Default: ${d.stampInterval}"):
+        (g, x) => g.copy(stampInterval = x),
+      durationOption("read-deadline", s"How long each read of metadata may wait. Default: ${d.readDeadline}"):
+        (g, x) => g.copy(readDeadline = x),
+      durationOption("credential-cache-ttl",
+        s"How long a looked-up access key is cached, which bounds how long a disabled key keeps working. " +
+          s"Default: ${d.credentialCacheTtl}"):
+        (g, x) => g.copy(credentialCacheTtl = x),
+      durationOption("data-grace-period",
+        s"How long a replaced or deleted object's data is kept before it is freed. The same on every gateway of a " +
+          s"service. Default: ${d.dataGracePeriod}"):
+        (g, x) => g.copy(dataGracePeriod = x),
+      durationOption("delete-bucket-wait",
+        s"How long DeleteBucket waits for the deletion before answering ServiceUnavailable. " +
+          s"Default: ${d.deleteBucketWait}"):
+        (g, x) => g.copy(deleteBucketWait = x),
+      durationOption("deleted-bucket-memory",
+        s"How long a deleted bucket is remembered, to answer a retried DeleteBucket. " +
+          s"Default: ${d.deletedBucketMemory}"):
+        (g, x) => g.copy(deletedBucketMemory = x),
+      countOption("cleanup-parallelism",
+        s"How many cleanup queue entries are handled at once. Default: ${d.cleanupParallelism}"):
+        (g, x) => g.copy(cleanupParallelism = x),
+      countOption("cleanup-batch",
+        s"How many due entries each read of the cleanup queue takes. Default: ${d.cleanupBatch}"):
+        (g, x) => g.copy(cleanupBatch = x),
+      durationOption("cleanup-poll-interval",
+        s"The longest wait between passes over the cleanup queue. Default: ${d.cleanupPollInterval}"):
+        (g, x) => g.copy(cleanupPollInterval = x),
+      durationOption("in-flight-sweep-interval",
+        s"How often in-flight entries are swept for abandoned writes. Default: ${d.inFlightSweepInterval}"):
+        (g, x) => g.copy(inFlightSweepInterval = x),
+
+      serviceArg(p),
+      arg[String]("<gateway-name>").
+        text("Name of the gateway, registered on its first start. Letters, digits, '.', '_' and '-', up to 64").
+        action((x, c) => c.copy(gatewayName = x)).
+        validate(nonEmpty("Gateway name")),
+    )
+
+  private def serviceCreateArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    import p.*
+    clientArgs(p) ::: List(
+      opt[String]("data-allocator").valueName("<allocator>").
+        text("Storage pool or allocation group (name or UUID) for object data. Default: <allocator>").
+        action((x, c) => c.copy(dataAllocator = Some(x))),
+      arg[String]("<service>").text("Name of the new service").
+        action((x, c) => c.copy(service = x)).
+        validate(nonEmpty("Service name")),
+      arg[String]("<allocator>").
+        text("Storage pool or allocation group (name or UUID) for the service's metadata, and for object data " +
+          "unless --data-allocator says otherwise").
+        action((x, c) => c.copy(allocator = x)),
+    )
+
+  private def serviceArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    clientArgs(p) ::: List(serviceArg(p))
+
+  private def keyArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    clientArgs(p) ::: List(serviceArg(p), keyIdArg(p))
+
+  private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    keyArgs(p) ::: List(
+      p.arg[String]("<secret>").text("Secret access key").
+        action((x, c) => c.copy(secret = x)).
+        validate(nonEmpty("Secret")))
+
+  override protected def unconfirmedMessage: String =
+    "Could not confirm that all messages left this process."
+
+  val Commands: List[Command[AmoebaS3Args]] = List(
+    Command("serve", "Serves a gateway of a service over S3", serveArgs, serve),
+    Command("service-create", "Creates a service", serviceCreateArgs,
+      c => admin(c)(Admin.createService(_, c.service, c.allocator, c.dataAllocator))),
+    Command("service-list", "Lists the services", clientArgs, c => admin(c)(Admin.listServices)),
+    Command("key-create", "Creates an access key with a generated id and secret, and prints them", serviceArgs,
+      c => admin(c)(Admin.createKey(_, c.service))),
+    Command("key-add", "Adds an access key of a given id and secret", keyAddArgs,
+      c => admin(c)(Admin.addKey(_, c.service, c.keyId, c.secret))),
+    Command("key-disable", "Disables an access key", keyArgs,
+      c => admin(c)(Admin.setKeyEnabled(_, c.service, c.keyId, false))),
+    Command("key-enable", "Enables an access key", keyArgs,
+      c => admin(c)(Admin.setKeyEnabled(_, c.service, c.keyId, true))),
+    Command("key-remove", "Removes an access key", keyArgs,
+      c => admin(c)(Admin.removeKey(_, c.service, c.keyId))),
+    Command("key-list", "Lists the access keys of a service", serviceArgs,
+      c => admin(c)(Admin.listKeys(_, c.service))),
+    Command("gateway-list", "Lists the gateways of a service, with their stamps and queues", serviceArgs,
+      c => admin(c)(Admin.listGateways(_, c.service))),
+  )
+
+  /** Runs `command` against the system and prints the text it yields, or its failure */
+  private def admin(c: AmoebaS3Args)(command: AspenClient => Future[String]): Int =
+    configureLogging()
+    val (client, network, _) = createAspenClient(c.session, c.client.networkCacheDir, StaticTypeRegistry.factories)
+    network.startIoThread(client)
+    awaitAndReport(command(client)):
+      case Success(text) => if text.nonEmpty then println(text)
+      case Failure(err) => println(s"Error: ${err.getMessage}")
+
+  /** Serves until the process is killed. The wait for `Serve.start` is bounded by 6 read deadlines (at least 30 s):
+    * it resolves a name, starts the gateway and binds, each read bounded by the deadline. Everything after the
+    * listener binds (the stamp, the settle period) is in the background, and ends the process through `Serve.halt`
+    */
+  private def serve(c: AmoebaS3Args): Int =
+    configureLogging()
+    val options = c.serveOptions
+    val (client, network, _) = createAspenClient(c.session, c.client.networkCacheDir, StaticTypeRegistry.factories)
+    network.startIoThread(client)
+    val readDeadline = options.gateway(GatewayConfig("", new java.util.UUID(0, 0))).readDeadline
+    val bound = (readDeadline * 6).max(Duration(30, SECONDS))
+    val started = Serve.start(client, options, System.out, Serve.halt)
+    val failure = Try(Await.ready(started, bound)) match
+      case Failure(err) => Some(err)
+      case Success(f) => f.value.get.failed.toOption
+    failure match
+      case Some(err) =>
+        println(s"Error: ${err.getMessage}")
+        1
+      case None =>
+        // Every worker thread is a daemon thread: blocking here keeps the process alive
+        Thread.currentThread.join()
+        0
