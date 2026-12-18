@@ -4,7 +4,8 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, NoCache, Root, TieredKeyValueList, TKVLInsert}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, LruTierCache, NoCache, Root,
+  TierCache, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
@@ -194,6 +195,26 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       _ <- expectNoWrites(service, rm)
     yield
       succeed
+
+  // An anyRoot cache keeps an empty root: the default one keeps only roots of tier 1 and up, gone or not
+  atest("a gone tree is not cached: the entry written later is read through the same manager"):
+    val owner = UUID.randomUUID()
+    for
+      service <- newService()
+      cached = new EntryRootManager(client, registry(service).rootManager, hostKey, RootField.BucketIndex, owner,
+        new LruTierCache(TierCache.DefaultNodesPerTier, anyRoot = true))
+      (goneTier, _, goneNode) <- cached.getRootNode()
+      goneRead <- new TieredKeyValueList(client, cached).get(key(1))
+      rec <- record(service, owner)
+      _ <- putHost(service, rec.toByteArray)
+      _ <- insert(indexTree(service, owner), 0, 10)
+      _ <- settle()
+      (_, _, node) <- cached.getRootNode()
+      found <- new TieredKeyValueList(client, cached).get(key(1))
+    yield
+      (goneTier, goneNode, goneRead) shouldBe (0, None, None)
+      node should not be empty
+      found.map(_.value.bytes.toList) shouldBe Some(value(1).bytes.toList)
 
   atest("a tombstone host reads as an empty tree"):
     val tombstone = IndexValue(IndexValue.Value.Tombstone(IndexValue.Tombstone(System.currentTimeMillis())))
