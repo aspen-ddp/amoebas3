@@ -11,20 +11,16 @@ import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, Transaction}
-import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, ObjectRevision,
-  Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.ByteString
 
 import java.time.Instant
 import java.util.UUID
-import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success, Try}
 
 object Uploads:
   /** The highest part number S3 allows */
@@ -593,31 +589,11 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   private[uploads] def listWalkStarted(from: Array[Byte]): Unit = ()
 
   /** The part records of the upload `id`, in part-number order from `first`, with their revisions: a settled walk,
-    * each node read with its own deadline, stopping once `enough` holds of the number found. Fails
-    * IllegalStateException for a part record that does not parse
+    * each node read with its own deadline (`UploadRecords.walkParts`)
     */
   private def walkParts(name: String, record: BucketRecord, id: UUID, first: Int)
                        (enough: Int => Boolean): Future[Vector[(Int, PartRecord, ObjectRevision)]] =
-    val end = UploadKeys.partsEnd(id)
-    val found = ArrayBuffer.empty[(Int, PartRecord, ObjectRevision)]
-    @volatile var past = false
-    // The walk logs and skips a callback's failure, so the callback keeps it for after the walk
-    @volatile var unreadable: Option[Throwable] = None
-
-    def visit(key: Key, vs: ValueState): Future[Unit] =
-      if ByteArrayKeyOrdering.compare(key, end) >= 0 then
-        past = true
-      else
-        Try(UploadRecords.parsePart(vs.value.bytes)) match
-          case Success(part) => found += ((UploadKeys.partNumberOf(key), part, vs.revision))
-          case Failure(err) => unreadable = Some(err)
-      Future.unit
-
-    buckets.uploadsTree(name, record, deadlinePerRead = true).foreachFrom(UploadKeys.partKey(id, first),
-      (_, key, vs) => visit(key, vs), () => past || unreadable.isDefined || enough(found.size))
-    .map: _ =>
-      unreadable.foreach(err => throw err)
-      found.toVector
+    UploadRecords.walkParts(buckets.uploadsTree(name, record, deadlinePerRead = true), id, first)(enough)
 
   /** The live upload `uploadId` of `key` in the bucket `record` describes: its id, what S3 reports of it, and its
     * record's revision (a settled read). NoSuchUpload for an id that is not one, an absent record or an `Ended` one

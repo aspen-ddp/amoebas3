@@ -195,8 +195,9 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
       @volatile var firstPass = true
       for
         f <- setup(Small)
-        (id, _, _) <- uploaded(f, Seq.fill(70)(Small))
-        objects <- partObjects(f, id, 70)
+        // Part 1 a tree of segments, whose free runs again on the next pass
+        (id, _, _) <- uploaded(f, (10 * Small) +: Seq.fill(70)(Small))
+        objects <- partObjects(f, id, 71)
         _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", id))
         _ <- waitForTransactionsToComplete()
         // The remainder is due at once; the upload record's purge is not
@@ -211,10 +212,11 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         between <- f.remainders
         _ = f.now += CleanupDrainer.FirstBackoff.toMillis
         _ <- drainer.drainOnce()
-        records <- partRecords(f, id, 70)
-        freed <- allProvenDeleted(objects.flatMap(_.segments))
+        records <- partRecords(f, id, 71)
+        freed <- allProvenDeleted(objects.flatMap(o => o.segments ++ o.nodes ++ o.root))
         queue <- f.remainders
       yield
+        objects(0).nodes should not be empty
         first shouldBe 0
         between.size shouldBe 1
         records.flatten shouldBe empty

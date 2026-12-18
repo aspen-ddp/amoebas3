@@ -10,14 +10,12 @@ import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyValueObjectPointer,
-  ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
-import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success, Try}
+import scala.util.{Failure, Success}
 
 /** An entry of a gateway's cleanup queue as read: its key (whose first 8 bytes are its due time, `due`), the key's
   * revision, under which only it may be deleted, and its value
@@ -181,14 +179,14 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     */
   def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish,
                 walk: TieredKeyValueList): Future[Unit] =
-    partRecords(walk, uploadId, PartsBatch + 1).flatMap: found =>
+    UploadRecords.walkParts(walk, uploadId, 1)(_ > PartsBatch).flatMap: found =>
       val batch = found.take(PartsBatch)
       val isLast = found.size <= PartsBatch
-      val trees = batch.flatMap: (key, part, _) =>
-        part.data.tree.map(root => (KeyValueObjectPointer(root.toByteArray), !taken(UploadKeys.partNumberOf(key))))
-      val own = batch.flatMap: (key, part, _) =>
+      val trees = batch.flatMap: (n, part, _) =>
+        part.data.tree.map(root => (KeyValueObjectPointer(root.toByteArray), !taken(n)))
+      val own = batch.flatMap: (n, part, _) =>
         part.data match
-          case PartRecord.Data.Segment(segment) if !taken(UploadKeys.partNumberOf(key)) =>
+          case PartRecord.Data.Segment(segment) if !taken(n) =>
             Some(DataObjectPointer(segment.toByteArray))
           case PartRecord.Data.Tree(root) => Some(KeyValueObjectPointer(root.toByteArray))
           case _ => None
@@ -201,38 +199,16 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
             freed <- Frees.prepareFree(client, own)
             _ <-
               if batch.isEmpty then Future.unit
-              else tree.prepareUpdates(Nil, Nil, deletesAtRevision = batch.toList.map((key, _, rev) => key -> rev))
+              else tree.prepareUpdates(Nil, Nil, deletesAtRevision = batch.toList.map((n, _, rev) => UploadKeys.partKey(uploadId, n) -> rev))
           yield freed + batch.size
         _ <- if isLast then Future.unit else freeParts(tree, uploadId, taken, finish, walk)
       yield ()
 
-  /** `freeParts` walking `tree` itself */
+  /** `freeParts` walking `tree` itself. With `Finish.Remove`, finding no records left ends the entry without a
+    * write, so `tree` must then be settled
+    */
   def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish): Future[Unit] =
     freeParts(tree, uploadId, taken, finish, tree)
-
-  /** The first `limit` part records of the upload `uploadId` in `tree`, in part-number order, with their keys and
-    * revisions. A record that does not parse fails it as `IllegalStateException`
-    */
-  private def partRecords(tree: TieredKeyValueList, uploadId: UUID,
-                          limit: Int): Future[Vector[(Key, PartRecord, ObjectRevision)]] =
-    val end = UploadKeys.partsEnd(uploadId)
-    val found = ArrayBuffer.empty[(Key, PartRecord, ObjectRevision)]
-    @volatile var past = false
-    // The walk logs and skips a callback's failure, so the callback keeps it for after the walk
-    @volatile var unreadable: Option[Throwable] = None
-    def visit(key: Key, vs: ValueState): Future[Unit] =
-      if ByteArrayKeyOrdering.compare(key, end) >= 0 then
-        past = true
-      else if found.size < limit then
-        Try(UploadRecords.parsePart(vs.value.bytes)) match
-          case Success(part) => found += ((key, part, vs.revision))
-          case Failure(err) => unreadable = Some(err)
-      Future.unit
-    tree.foreachFrom(UploadKeys.partsStart(uploadId), (_, key, vs) => visit(key, vs),
-      () => past || unreadable.isDefined || found.size >= limit)
-    .map: _ =>
-      unreadable.foreach(err => throw err)
-      found.toVector
 
   /** `work` in the bucket `name`, if it is live and of the creation `creationId`, as a settled read of its record
     * finds it. Otherwise the entry is ended alone: the bucket's own cleanup frees what it held. A tree found gone

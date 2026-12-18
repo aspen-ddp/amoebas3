@@ -5,11 +5,16 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEn
 import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
 import io.github.aspen_ddp.asyncs3.storage.{ChecksumType, ObjectMetadata, PartInfo, UploadInfo}
-import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
 import java.time.Instant
 import java.util.UUID
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success, Try}
 
 /** The formats of the values in a bucket's uploads tree, and the cleanups of what they hold */
 object UploadRecords:
@@ -62,6 +67,34 @@ object UploadRecords:
     try PartRecord.parseFrom(bytes)
     catch case e: InvalidProtocolBufferException =>
       throw new IllegalStateException("A part record does not parse", e)
+
+  /** The part records of the upload `id` in `tree`, in part-number order from `first`, with their revisions, stopping
+    * once `enough` holds of the number found (which may then exceed it by what one node held). Fails
+    * IllegalStateException for a part record that does not parse
+    */
+  def walkParts(tree: TieredKeyValueList, id: UUID, first: Int)
+               (enough: Int => Boolean): Future[Vector[(Int, PartRecord, ObjectRevision)]] =
+    given ExecutionContext = tree.client.clientContext
+    val end = UploadKeys.partsEnd(id)
+    val found = ArrayBuffer.empty[(Int, PartRecord, ObjectRevision)]
+    @volatile var past = false
+    // The walk logs and skips a callback's failure, so the callback keeps it for after the walk
+    @volatile var unreadable: Option[Throwable] = None
+
+    def visit(key: Key, vs: ValueState): Future[Unit] =
+      if ByteArrayKeyOrdering.compare(key, end) >= 0 then
+        past = true
+      else
+        Try(parsePart(vs.value.bytes)) match
+          case Success(part) => found += ((UploadKeys.partNumberOf(key), part, vs.revision))
+          case Failure(err) => unreadable = Some(err)
+      Future.unit
+
+    tree.foreachFrom(UploadKeys.partKey(id, first), (_, key, vs) => visit(key, vs),
+      () => past || unreadable.isDefined || enough(found.size))
+    .map: _ =>
+      unreadable.foreach(err => throw err)
+      found.toVector
 
   def partInfo(number: Int, p: PartRecord): PartInfo =
     PartInfo(
