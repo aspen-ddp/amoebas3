@@ -189,7 +189,7 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       case Success(f) => f.value.get.failed.toOption
     failure match
       case Some(err) =>
-        println(s"Error: ${err.getMessage}")
+        Console.err.println(s"Error: ${err.getMessage}")
         1
       case None =>
         // Every worker thread is a daemon thread: blocking here keeps the process alive
