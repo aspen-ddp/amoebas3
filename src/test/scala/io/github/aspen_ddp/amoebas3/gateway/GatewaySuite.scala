@@ -5,12 +5,16 @@ import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
+import com.google.protobuf.ByteString
+
+import java.nio.ByteBuffer
 import java.util.UUID
 import scala.concurrent.Future
+import scala.util.Success
 
 class GatewaySuite extends AmoebaS3Suite:
 
@@ -20,7 +24,7 @@ class GatewaySuite extends AmoebaS3Suite:
   private def config(id: UUID = UUID.randomUUID()): GatewayConfig = GatewayConfig("s3-test", id)
 
   private val freeBucket = CleanupEntry(CleanupEntry.Entry.FreeBucket(
-    CleanupEntry.FreeBucket(stateObject = com.google.protobuf.ByteString.copyFrom(Array[Byte](1, 2, 3)))))
+    CleanupEntry.FreeBucket(stateObject = ByteString.copyFrom(Array[Byte](1, 2, 3)))))
 
   /** Queues `freeBucket` in `gateway`'s cleanup queue. The insert's DoesNotExist is no pin; the transaction holds
     * nothing else, and a replay of it into a test's queue is harmless
@@ -64,6 +68,8 @@ class GatewaySuite extends AmoebaS3Suite:
       first <- Gateway.start(client, cfg)
       (_, executorBefore) <- stateOf(first)
       _ <- queue(first, 1000)
+      // The first process ends: one gateway never runs twice
+      _ = first.stop()
       second <- Gateway.start(client, cfg)
       (_, executorAfter) <- stateOf(second)
       queued <- entries(second.cleanupQueue())
@@ -120,7 +126,44 @@ class GatewaySuite extends AmoebaS3Suite:
       _ <- queue(gateway, 256)
       queued <- gateway.cleanupQueue().foldLeft(Map.empty[Key, ValueState])(_ ++ _)
     yield
-      val due = queued.keys.toList.map(k => java.nio.ByteBuffer.wrap(k.bytes).getLong)
+      val due = queued.keys.toList.map(k => ByteBuffer.wrap(k.bytes).getLong)
       due.sorted shouldBe List(256L, 5000L)
       queued.keys.map(_.bytes.length).toSet shouldBe Set(24)
       queued.values.map(vs => CleanupEntry.parseFrom(vs.value.bytes)).toSet shouldBe Set(freeBucket)
+
+  atest("a gateway started in this process cannot start again until it stops"):
+    val cfg = config()
+    for
+      _ <- newService()
+      // Two first starts at once: exactly one registers and starts
+      outcomes <- Future.sequence(List.fill(2)(Gateway.start(client, cfg).transform(Success(_))))
+      again <- Gateway.start(client, cfg).failed
+      first = outcomes.flatMap(_.toOption).head
+      _ = first.stop()
+      restarted <- Gateway.start(client, cfg)
+    yield
+      outcomes.count(_.isSuccess) shouldBe 1
+      outcomes.flatMap(_.failed.toOption) shouldBe List(GatewayAlreadyStarted(cfg.gatewayId))
+      again shouldBe GatewayAlreadyStarted(cfg.gatewayId)
+      restarted.stateObject shouldBe first.stateObject
+
+  atest("a registered state object lacking its keys fails GatewayStateMalformed"):
+    val cfg = config()
+    for
+      service <- newService()
+      allocator <- service.indexAllocator
+      // Registered by hand: the registry entry names an empty object
+      empty <- client.transact: tx =>
+        given Transaction = tx
+        for
+          obj <- allocator.allocateKeyValueObject(Map())
+          _ <- service.tree(ServiceTree.Gateways, settled = false)
+            .prepareSetPinned(Key(uuid2byte(cfg.gatewayId)), Value(obj.toArray), PutRequirement.MustNotExist)
+        yield obj
+      err <- Gateway.start(client, cfg).failed
+      // The failed start does not hold the id: a second start fails the same way
+      again <- Gateway.start(client, cfg).failed
+    yield
+      err shouldBe GatewayStateMalformed(cfg.gatewayId, empty)
+      again shouldBe err
+      Gateway.lookup(cfg.gatewayId) shouldBe None

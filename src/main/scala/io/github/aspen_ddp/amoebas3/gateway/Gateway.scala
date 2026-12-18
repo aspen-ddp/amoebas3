@@ -5,7 +5,8 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
   TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer,
+  Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
@@ -17,6 +18,15 @@ import scala.concurrent.{ExecutionContext, Future}
 /** The gateway registry maps a gateway's id to a state object that belongs to another gateway */
 case class GatewayStateMismatch(id: UUID, stateObject: KeyValueObjectPointer)
   extends Exception(s"Gateway $id is registered with the state object ${stateObject.id} of another gateway")
+
+/** The gateway's state object lacks the keys every state object holds */
+case class GatewayStateMalformed(id: UUID, stateObject: KeyValueObjectPointer)
+  extends Exception(s"The state object ${stateObject.id} of gateway $id lacks its id or executor")
+
+/** The gateway is already started: in this process, or by another process registering it at the same time. Two
+  * processes must never run one gateway: their executors would run on one executor object
+  */
+case class GatewayAlreadyStarted(id: UUID) extends Exception(s"Gateway $id is already started")
 
 /** A task of the gateway `id` found it not started in this process. The task stays enrolled, for the gateway's next
   * start to resume
@@ -33,27 +43,41 @@ object Gateway:
   /** The gateways started in this process, by id: task factories find their gateway here */
   private val started = TrieMap.empty[UUID, Gateway]
 
+  /** The ids of the gateways started or starting in this process */
+  private val claimed = TrieMap.empty[UUID, Unit]
+
   /** The gateway started in this process with this id */
   def lookup(id: UUID): Option[Gateway] = started.get(id)
 
   /** Starts the gateway `config` names: loads its service, registers the gateway in it on its first start or loads
     * its state on a later one, opens its task executor, and records it for `lookup`. Only then, and only with
     * `resume`, does the executor resume its pending tasks, whose factories find the gateway through `lookup`. With
-    * `resume` false the caller calls `executor.resumeTasks()` when it chooses
+    * `resume` false the caller calls `executor.resumeTasks()` when it chooses. Fails GatewayAlreadyStarted if the
+    * gateway is started or starting in this process, or another process registers it meanwhile
     */
   def start(client: AspenClient, config: GatewayConfig, resume: Boolean = true): Future[Gateway] =
     given ExecutionContext = client.clientContext
-    for
-      service <- Service.load(client, config.serviceName, config.readDeadline)
-      allocator <- service.indexAllocator
-      (stateObject, executorObject) <- registerOrLoad(service, allocator, config.gatewayId)
-      executor <- SimpleTaskExecutor(client, allocator, executorObject, resume = false)
-    yield
-      val gateway = new Gateway(service, config, stateObject, executor)
-      started.put(gateway.id, gateway)
-      if resume then
-        executor.resumeTasks()
-      gateway
+    val id = config.gatewayId
+    if claimed.putIfAbsent(id, ()).isDefined then
+      Future.failed(GatewayAlreadyStarted(id))
+    else
+      val starting =
+        for
+          service <- Service.load(client, config.serviceName, config.readDeadline)
+          allocator <- service.indexAllocator
+          (stateObject, executorObject) <- registerOrLoad(service, allocator, id)
+          executor <- SimpleTaskExecutor(client, allocator, executorObject, resume = false)
+        yield
+          val gateway = new Gateway(service, config, stateObject, executor)
+          started.put(id, gateway)
+          if resume then
+            executor.resumeTasks()
+          gateway
+      // Released before the failure reaches the caller, who may start the gateway again at once
+      starting.transform: outcome =>
+        if outcome.isFailure then
+          claimed.remove(id)
+        outcome
 
   /** The gateway's state object and executor object, registering the gateway first if the registry does not hold
     * it. Each attempt looks the id up with a settled read, so a retry after TransactionOutcomeUnknown finds a
@@ -70,22 +94,27 @@ object Gateway:
 
   private def registryKey(id: UUID): Key = Key(uuid2byte(id))
 
-  /** Reads the registered state object (settled), which must name the gateway */
+  /** Reads the registered state object (settled), which must name the gateway and its executor object */
   private def load(service: Service,
                    id: UUID,
                    stateObject: KeyValueObjectPointer): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
     given ExecutionContext = service.client.clientContext
     service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject).map: kvos =>
-      if byte2uuid(kvos.contents(IdKey).value.bytes) != id then
-        throw GatewayStateMismatch(id, stateObject)
-      (stateObject, KeyValueObjectPointer(kvos.contents(ExecutorKey).value.bytes))
+      (kvos.contents.get(IdKey), kvos.contents.get(ExecutorKey)) match
+        case (Some(owner), Some(executor)) =>
+          if byte2uuid(owner.value.bytes) != id then
+            throw GatewayStateMismatch(id, stateObject)
+          (stateObject, KeyValueObjectPointer(executor.value.bytes))
+        case _ => throw GatewayStateMalformed(id, stateObject)
 
   /** Registers the gateway in one transaction: allocates its executor object (empty) and its state object, holding
     * its id, the executor object's pointer and the roots of its empty cleanup queue and in-flight tree, and inserts
     * id -> state object into the gateway registry.
     *
-    * Pinned by that insert, which requires the revision of the registry node it goes into (`prepareSetPinned`). The
-    * executor is opened only after the commit: `SimpleTaskExecutor` reads its object, which does not exist before
+    * Pinned by that insert, which requires the revision of the registry node it goes into (`prepareSetPinned`). An
+    * insert finding the id taken fails GatewayAlreadyStarted: the settled read before it found the id free, so another
+    * process registered it meanwhile (a retry after this call's own TransactionOutcomeUnknown finds the registration
+    * in that read, and loads it). The executor is opened only after the commit: `SimpleTaskExecutor` reads its object, which does not exist before
     */
   private def register(service: Service,
                        allocator: ObjectAllocator,
@@ -111,6 +140,8 @@ object Gateway:
           inFlight))
         _ <- service.tree(ServiceTree.Gateways, settled = false)
           .prepareSetPinned(registryKey(id), Value(stateObject.toArray), PutRequirement.MustNotExist)
+          .recover:
+            case _: KeyAlreadyExists => throw GatewayAlreadyStarted(id)
       yield
         (stateObject, executorObject)
 
@@ -134,6 +165,7 @@ final class Gateway private[gateway] (val service: Service,
   private[amoebas3] def stop(): Unit =
     executor.shutdown()
     started.remove(id, this)
+    claimed.remove(id)
 
   /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
   def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)
