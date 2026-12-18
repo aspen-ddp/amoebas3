@@ -132,9 +132,9 @@ Persisted formats go in `src/main/protobuf/amoebas3.proto`. Type UUIDs are fixed
 - A `RootManager` whose root is one field of a protobuf value stored under a key of another KV TKVL (the **host
   tree**). Its encoding: the host tree's root manager (type UUID and its own encoding, decoded through the client's
   type registry), the host key, a **field id** naming which root in the value, and the **owner id**: the identity of
-  the entry that owns the tree (a bucket's creation id; from A4 on, an object's or part's write id). A2's field ids:
-  bucket index tree, bucket uploads tree. A6 adds the part tree; the format leaves room.
-  A4 added none: an object's segment tree is rooted in a root object of its own (A1's amendment), not in an entry
+  the entry that owns the tree (a bucket's creation id). A2's field ids are the bucket index and uploads trees;
+  later chunks add none, because segment trees (objects' and parts') are rooted in root objects of their own (A1's
+  amendment), and the in-flight tree is a gateway tree kept in the gateway's state object
 - The owner id exists because keys are reused: a bucket name can be created again at once, and an object key is
   overwritten. A finalization action still pending for the old tree must never touch the new owner's tree, so an
   entry whose owner id differs is treated exactly like a missing one (below) (my call; fixed now because the
