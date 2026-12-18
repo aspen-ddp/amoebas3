@@ -212,6 +212,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                                   (using Transaction): Future[Unit] =
     buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
 
+  /** Called in the prepare of each staged write's failure transaction (`StagedRoot.abandon`). A seam: tests fail
+    * the transaction here
+    */
+  private[amoebas3] def failurePrepared(): Future[Unit] = Future.unit
+
   /** How long a settled read of metadata may take. A seam: tests shorten it */
   private[objects] def readDeadline: FiniteDuration = gateway.service.readDeadline
 

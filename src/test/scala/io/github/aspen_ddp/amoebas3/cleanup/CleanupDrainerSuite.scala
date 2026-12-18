@@ -451,3 +451,41 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         freed shouldBe true
         left.size shouldBe 1
+
+  atest("two passes run at once never handle one entry twice"):
+    audited: _ =>
+      val handled = scala.collection.concurrent.TrieMap.empty[CleanupEntry, AtomicInteger]
+      for
+        f <- setup()
+        pointers <- queueFreeData(f.gateway, (0 until 20).map(f.now - 20 + _))
+        counting = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            handled.getOrElseUpdate(entry, new AtomicInteger(0)).incrementAndGet()
+            super.handle(entry, finish)
+        drainer = f.drainer(handlers = Some(counting))
+        passes <- Future.sequence(List(drainer.drainOnce(), drainer.drainOnce()))
+        freed <- allProvenDeleted(pointers)
+        queue <- queueKeys(f.gateway)
+      yield
+        passes.sum shouldBe 20
+        handled.size shouldBe 20
+        handled.values.map(_.get) should contain only 1
+        freed should contain only true
+        queue shouldBe empty
+
+  atest("the loop goes on after a pass that fails synchronously"):
+    audited: _ =>
+      val calls = new AtomicInteger(0)
+      // The first read of the clock, inside the first pass's first read of the queue, throws
+      val clock = () =>
+        if calls.incrementAndGet() == 1 then throw new IllegalStateException("the clock fails once")
+        System.currentTimeMillis()
+      for
+        f <- setup(_.copy(cleanupPollInterval = 100.millis))
+        pointers <- queueFreeData(f.gateway, List(System.currentTimeMillis()))
+        _ = CleanupDrainer.start(f.gateway, f.buckets, clock)
+        _ <- eventually("the queue is drained", 10.seconds)(queueKeys(f.gateway).map(_.isEmpty))
+        freed <- provenDeleted(client, pointers.head)
+      yield
+        calls.get should be > 1
+        freed shouldBe true

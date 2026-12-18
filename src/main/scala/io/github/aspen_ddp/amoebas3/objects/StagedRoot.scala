@@ -20,6 +20,12 @@ object StagedRoot:
   final case class CommitOutcomeUnreadable(cause: Throwable)
     extends Exception("The outcome of a staged write's commit could not be read", cause)
 
+  /** The in-flight entry of the write `writeId` changed since its commit read it, and the commit did not commit:
+    * the in-flight sweep retired the write, so it can never commit
+    */
+  final case class Retired(writeId: UUID)
+    extends Exception(s"Staged write $writeId was retired by the in-flight sweep before its commit")
+
 /** What a tree built across transactions in a root object of its own (`RootObjects`) shares, whether it stores
   * segments (`Staging`: a large PUT or part) or names segments other records own (a multipart upload's assembly):
   * the in-flight entry at `writeId` naming the root object from the start until a tombstone replaces it, the commit
@@ -84,14 +90,29 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
     * tombstone's purge and `stage`'s cleanups.
     *
     * Recognised by the Staging key gone, answering what the attempt that committed staged. A recognition read that
-    * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up
+    * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up. Each attempt
+    * after the first first reads the in-flight entry (settled): at another revision, the in-flight sweep retired the
+    * write (nothing else writes the key before the commit), which fails `Retired`
     */
   def commit[T](rootObject: KeyValueObjectPointer)
                (stage: Long => Transaction ?=> Future[(T, List[(CleanupEntry, Long)])]): Future[T] =
     // What the latest attempt staged: what a commit recognised answers
     @volatile var attempted: Option[T] = None
 
+    // Whether an attempt was made: a later one checks the in-flight entry first
+    @volatile var tried = false
+
     def attempt(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[T] =
+      val current = if tried then held(inFlightRevision) else Future.unit
+      tried = true
+      current.flatMap(_ => transact(stagingRevision, inFlightRevision))
+
+    def held(inFlightRevision: ObjectRevision): Future[Unit] =
+      gateway.inFlight().get(inFlightKey).map: vs =>
+        if !vs.exists(_.revision == inFlightRevision) then
+          throw Retired(writeId)
+
+    def transact(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[T] =
       client.transact: tx =>
         given Transaction = tx
         val now = System.currentTimeMillis()
@@ -147,6 +168,7 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
             val now = System.currentTimeMillis()
             val tombstone = Value(InFlightEntries.tombstone(now, committed = false).toByteArray)
             for
+              _ <- store.failurePrepared()
               _ <- gateway.inFlight(settled = false)
                 .prepareUpdates(List(TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(revision))), Nil)
               _ <- gateway.prepareQueueAll(List(

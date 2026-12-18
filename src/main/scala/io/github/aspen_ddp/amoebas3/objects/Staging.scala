@@ -101,8 +101,9 @@ object Staging:
   * naming the root object to use), a step by a settled read of its offset in the tree, the commit by
   * `ObjectStore.stagingCommitted` (the Staging key gone). The commit recognised answers what its attempt's target
   * answered, even if the key or the part was overwritten since. A commit whose recognition read fails ends the
-  * request ServiceUnavailable, with no cleanup: it may have committed, and A7 finds the Staging key. The in-flight
-  * entry, the commit's own writes and the failure transaction are `StagedRoot`'s.
+  * request ServiceUnavailable, with no cleanup: it may have committed, and A7 finds the Staging key. So does a commit
+  * that finds the write retired by the in-flight sweep (`StagedRoot.Retired`), which queued its cleanup. The
+  * in-flight entry, the commit's own writes and the failure transaction are `StagedRoot`'s.
   *
   * Any other failure once the start committed runs the failure transaction (`fail`) before the request fails with it.
   * A failure is acted on only once every transaction already issued has settled, since the start's outcome decides
@@ -144,7 +145,12 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   private def indexAllocator: Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.indexAllocator.toByteArray))
 
-  def run(): Future[T] =
+  /** The upload, run as a live write of the gateway (`Gateway.trackingWrite`) until it ends, its failure transaction
+    * included
+    */
+  def run(): Future[T] = gateway.trackingWrite(writeId)(upload())
+
+  private def upload(): Future[T] =
     val reader = SegmentReader(body)
     val stored =
       for
@@ -161,7 +167,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
       yield
         result
     stored.recoverWith:
-      case StagedRoot.CommitOutcomeUnreadable(_) =>
+      case StagedRoot.CommitOutcomeUnreadable(_) | StagedRoot.Retired(_) =>
         body.cancel()
         Future.failed(S3Error.ServiceUnavailable())
       case err => fail(err)

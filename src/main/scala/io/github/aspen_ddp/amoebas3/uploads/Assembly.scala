@@ -36,7 +36,8 @@ import scala.util.{Failure, Success, Try}
   * Any failure once the start committed, the commit known not to have, runs the failure transaction
   * (`StagedRoot.abandon`) queuing `FreeTree` of the root object, due at once: its nodes and the root object, never
   * the segments, which are still the parts'. The request then fails with the original error. A commit whose
-  * outcome cannot be read fails ServiceUnavailable with no cleanup, leaving the in-flight entry to A7
+  * outcome cannot be read fails ServiceUnavailable with no cleanup, leaving the in-flight entry to A7; so does one
+  * that finds the assembly retired by the in-flight sweep (`StagedRoot.Retired`), which queued its cleanup
   */
 private[uploads] final class Assembly(uploads: Uploads,
                                       gateway: Gateway,
@@ -61,6 +62,13 @@ private[uploads] final class Assembly(uploads: Uploads,
     */
   def run(commit: (TreeData, Long) => Transaction ?=> Future[(ObjectInfo, List[(CleanupEntry, Long)])])
       : Future[ObjectInfo] =
+    gateway.trackingWrite(writeId)(build(commit))
+
+  /** `run`'s build, a live write of the gateway (`Gateway.trackingWrite`) until it ends, its failure transaction
+    * included
+    */
+  private def build(commit: (TreeData, Long) => Transaction ?=> Future[(ObjectInfo, List[(CleanupEntry, Long)])])
+      : Future[ObjectInfo] =
     val pointers = Pointers(uploads.assemblyBatch)
     val built =
       for
@@ -74,7 +82,8 @@ private[uploads] final class Assembly(uploads: Uploads,
       yield
         info
     built.recoverWith:
-      case StagedRoot.CommitOutcomeUnreadable(_) => Future.failed(S3Error.ServiceUnavailable())
+      case StagedRoot.CommitOutcomeUnreadable(_) | StagedRoot.Retired(_) =>
+        Future.failed(S3Error.ServiceUnavailable())
       case err => fail(err)
 
   /** If the start committed, the failure transaction queuing FreeTree of the root object; then fails with `cause`,

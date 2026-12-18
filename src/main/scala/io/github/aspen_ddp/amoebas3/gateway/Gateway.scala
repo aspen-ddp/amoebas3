@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
@@ -184,6 +185,9 @@ final class Gateway private[gateway] (val service: Service,
   /** The completions of the bucket deletions running here, by the id of the request that marked the bucket */
   private val deletions = TrieMap.empty[UUID, Future[Option[AnyRef]]]
 
+  /** The write ids of the staged writes running here (`trackingWrite`) */
+  private val live = TrieMap.empty[UUID, Unit]
+
   /** The names of the buckets this gateway's deletions removed */
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
@@ -246,6 +250,23 @@ final class Gateway private[gateway] (val service: Service,
   /** The completion of the bucket deletion marked by `requestId`, if it is running here */
   private[amoebas3] def deletionRunning(requestId: UUID): Option[Future[Option[AnyRef]]] = deletions.get(requestId)
 
+  /** `f`, a staged write (a large PUT, a staged part, an assembly) whose in-flight entry is at `writeId`, run with
+    * `writeId` in `liveWrites`: added before `f` is called, so before its start transaction, and removed once the
+    * future `f` returns completes, whatever the outcome. `f` must complete only once the write has no transaction
+    * left to issue or resolve, its failure transaction included: the in-flight sweep retires the entries of the
+    * writes not in `liveWrites`
+    */
+  private[amoebas3] def trackingWrite[T](writeId: UUID)(f: => Future[T]): Future[T] =
+    live.put(writeId, ())
+    val written = Future.delegate(f)
+    written.onComplete(_ => live.remove(writeId))
+    written
+
+  /** The write ids of the staged writes running here (`trackingWrite`). One gateway runs in one process, so an
+    * in-flight entry whose write id is not here belongs to no running request
+    */
+  private[amoebas3] def liveWrites: collection.Set[UUID] = live.keySet
+
   /** Remembers that a deletion of this gateway removed the bucket `name` */
   private[amoebas3] def rememberDeleted(name: String): Unit = deleted.put(name, ())
 
@@ -274,8 +295,11 @@ final class Gateway private[gateway] (val service: Service,
   /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
   def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)
 
-  /** The staging entries of the requests in progress on this gateway. Their format is A4's */
-  def inFlight(settled: Boolean = true): TieredKeyValueList = tree(InFlightKey, settled)
+  /** The staging entries of the requests in progress on this gateway. Their format is A4's. With
+    * `deadlinePerRead`, a settled tree reads through a `PerReadSettledReader` (for walks)
+    */
+  def inFlight(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
+    tree(InFlightKey, settled, deadlinePerRead)
 
   /** Queues `entry`, due at `dueMillis`, under a new random key. The insert's `DoesNotExist` is no pin: the caller's
     * transaction must hold one
@@ -293,12 +317,13 @@ final class Gateway private[gateway] (val service: Service,
     cleanupQueue(settled = false).prepareUpdates(inserts, Nil)
 
   /** A tree whose root `KVObjectRootManager` keeps under `key` of the state object. A settled one reads through
-    * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`, as their requirements catch a stale
-    * read
+    * `settledReaderBy(readDeadline.fromNow)`, or with `deadlinePerRead` a `PerReadSettledReader`, each read waiting
+    * up to `readDeadline`; write paths take `settled = false`, as their requirements catch a stale read
     */
-  private def tree(key: Key, settled: Boolean): TieredKeyValueList =
+  private def tree(key: Key, settled: Boolean, deadlinePerRead: Boolean = false): TieredKeyValueList =
     val client = service.client
     val readWith =
-      if settled then Some(client.settledReaderBy(service.readDeadline.fromNow))
-      else None
+      if !settled then None
+      else if deadlinePerRead then Some(new PerReadSettledReader(client, service.readDeadline))
+      else Some(client.settledReaderBy(service.readDeadline.fromNow))
     new TieredKeyValueList(client, new KVObjectRootManager(client, key, stateObject, TierCache.default(), readWith))

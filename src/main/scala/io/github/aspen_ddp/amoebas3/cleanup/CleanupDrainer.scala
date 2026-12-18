@@ -52,8 +52,12 @@ object CleanupDrainer:
   * running past `handlerLimit` is given up on but keeps running, its entry excluded until it ends: one that never
   * ends keeps its entry excluded until the process restarts.
   *
+  * Passes run one at a time: a pass asked for while another runs starts once it ends.
+  *
   * The loop (`start`) runs a pass, then waits until the earliest due time it saw or `cleanupPollInterval`, whichever
-  * comes first, on a daemon thread of its own
+  * comes first, on a daemon thread of its own. It also runs the gateway's in-flight sweep (`InFlightSweep`) at once
+  * and then every `inFlightSweepInterval`. A pass or a sweep that fails, even by throwing, is logged and the next one
+  * scheduled
   */
 final class CleanupDrainer private (gateway: Gateway,
                                     buckets: BucketRegistry,
@@ -78,6 +82,11 @@ final class CleanupDrainer private (gateway: Gateway,
   /** Keys whose handler is running, which no pass takes again until it ends */
   private val running = TrieMap.empty[Key, Unit]
 
+  /** The last pass asked for, which the next waits for; guarded by `this` */
+  private var lastPass: Future[Int] = Future.successful(0)
+
+  private val sweep = InFlightSweep(gateway)
+
   /** The earliest due time the last read of the queue saw past its end, if any */
   @volatile private var nextDue: Option[Long] = None
 
@@ -89,6 +98,12 @@ final class CleanupDrainer private (gateway: Gateway,
     stopped = true
     scheduler.shutdownNow()
 
+  /** A pass (`pass`) once every pass asked for before it has ended */
+  def drainOnce(): Future[Int] = synchronized:
+    val next = lastPass.transformWith(_ => pass())
+    lastPass = next
+    next
+
   /** Handles every entry due now, with `cleanupParallelism` workers. A worker with nothing to handle reads the queue
     * again (one read at a time, shared by the workers waiting for it), so a slow handler holds up only its own
     * worker: the others go on with the entries after it. A worker ends once a read finds no entry due that is not
@@ -96,7 +111,7 @@ final class CleanupDrainer private (gateway: Gateway,
     * up on, `handlerLimit`). Answers how many entries it removed. Fails, once its workers end, if a read of the
     * queue failed
     */
-  def drainOnce(): Future[Int] =
+  private def pass(): Future[Int] =
     val taken = TrieMap.empty[Key, Unit]
     val pending = new ConcurrentLinkedQueue[QueueEntry]()
     // The read in progress, if any; guarded by `pending`
@@ -213,19 +228,34 @@ final class CleanupDrainer private (gateway: Gateway,
   private def keyText(key: Key): String = key.bytes.map(b => f"${b & 0xFF}%02x").mkString
 
   /** Runs passes until stopped, each followed by a wait until the earliest due time seen, the earliest next attempt
-    * of a skipped entry, or `cleanupPollInterval`, whichever comes first
+    * of a skipped entry, or `cleanupPollInterval`, whichever comes first; and in-flight sweeps, the first at once,
+    * each followed by a wait of `inFlightSweepInterval`. A failure of either, a synchronous one included, is logged
+    * and the next scheduled
     */
-  private[cleanup] def startLoop(): Unit = schedule(0)
+  private[cleanup] def startLoop(): Unit =
+    schedule(0)(loopPass())
+    schedule(0)(loopSweep())
 
-  private def schedule(delayMillis: Long): Unit =
+  private def schedule(delayMillis: Long)(run: => Unit): Unit =
     if !stopped then
-      try scheduler.schedule((() => pass()): Runnable, delayMillis, TimeUnit.MILLISECONDS)
+      try scheduler.schedule((() => run): Runnable, delayMillis, TimeUnit.MILLISECONDS)
       catch case _: RejectedExecutionException => ()
 
-  private def pass(): Unit =
-    drainOnce().onComplete: outcome =>
+  private def loopPass(): Unit =
+    Future.delegate(drainOnce()).onComplete: outcome =>
       outcome.failed.foreach(err => scribe.warn(s"A cleanup pass of gateway ${gateway.id} failed: $err", err))
-      val now = clock()
       val poll = gateway.config.cleanupPollInterval.toMillis
-      val earliest = (nextDue.toList ++ backoffs.values.map(_._1).filter(_ > now)).minOption
-      schedule(earliest.map(t => (t - now).max(0).min(poll)).getOrElse(poll))
+      val delay =
+        try
+          val now = clock()
+          val earliest = (nextDue.toList ++ backoffs.values.map(_._1).filter(_ > now)).minOption
+          earliest.map(t => (t - now).max(0).min(poll)).getOrElse(poll)
+        catch case err: Exception =>
+          scribe.warn(s"The cleanup loop of gateway ${gateway.id} waits $poll ms: $err", err)
+          poll
+      schedule(delay)(loopPass())
+
+  private def loopSweep(): Unit =
+    Future.delegate(sweep.sweepOnce()).onComplete: outcome =>
+      outcome.failed.foreach(err => scribe.warn(s"An in-flight sweep of gateway ${gateway.id} failed: $err", err))
+      schedule(gateway.config.inFlightSweepInterval.toMillis)(loopSweep())
