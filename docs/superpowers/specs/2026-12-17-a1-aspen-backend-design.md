@@ -2,6 +2,11 @@
 
 Date: 2026-12-17. Status: approved. Chunk A1 of `2026-12-16-s3-server-design.md` (the parent design).
 
+**Amended 2026-12-17 (A4):** an object's or part's segment tree is rooted in a **root object** of its own, a KV
+object allocated when staging starts and kept for the data's life, instead of in the entry that names the tree. The
+root never moves, so the "root moves once" problem below is gone. The sections changed are marked "(amended, A4)";
+`2026-12-17-a4-large-objects-design.md` builds it.
+
 Companion to `../aspen/docs/potential_integrations/s3.md` (the outline). Where this note and the outline differ, this
 note wins: it settles the outline's open questions and changes its data model in the places named below.
 
@@ -52,12 +57,14 @@ are made once, here, before A2 to A7 build them.
    every object in a slot of the pool's segment size. An object's final segment is placed by a
    `FinalSegmentAllocator` that picks a location by size
 4. **An object of more than one segment is a DataObjectTKVL of segment pointers keyed by offset**, so the segment
-   holding an offset is found by arithmetic when segments are uniform
+   holding an offset is found by arithmetic when segments are uniform. (amended, A4) The tree's root lives in a
+   **root object** of the object's own, allocated when staging starts, and the index entry names that object
 5. **Multipart parts write their data straight into segments; their part sizes matter only while the upload is in
    progress.** Completion builds the object's tree from the parts' segments without copying data. An upload whose
    parts do not line up with segments becomes visible at once and is repacked into full segments by a background
    task (option 3 of the conversation)
-6. **Tree roots live in the entries that name the trees**, through amoebas3's own root manager, so Aspen hosts
+6. **Tree roots live in the entries that name the trees** (amended, A4: except segment trees, below), through
+   amoebas3's own root manager, so Aspen hosts
    load amoebas3's jar (`aspen host --load-jars`): TKVL split and join finalization actions run on the hosts and
    rebuild a tree's root manager from the host's type registry (`SplitFinalizationAction`,
    `JoinFinalizationAction`). This is the compelling reason for jars on hosts; AmoebaFS does the same
@@ -77,6 +84,12 @@ are made once, here, before A2 to A7 build them.
   Rejected: a small KV host object per tree for Aspen's built-in `KVObjectRootManager` (no jars, but an allocation
   per large PUT and part, and a read more per large GET); a fixed segment table of pointer blocks instead of a TKVL
   (never splits, but departs from the DataObjectTKVL and needs a searched variant for objects awaiting repack)
+- (amended, A4) **Where segment trees' roots live.** Chosen: a root object per object (and per part), with
+  `KVObjectRootManager`. A staged tree's root would otherwise have to move from the in-flight entry to the index
+  entry at commit while split finalization actions from staging may still be pending; Aspen gives a client no way to
+  wait for them, and following the move needs a forwarding root manager. The allocation and the extra read per GET
+  that this approach was first rejected for are negligible beside the two or more 8 MiB segments of every object
+  that has a tree. The root object also has room for in-progress state and, later, a copy's reference count
 
 ## Data model
 
@@ -98,9 +111,11 @@ are made once, here, before A2 to A7 build them.
   rewrites it when the root node splits or a root reduction runs. Aspen's `KVObjectRootManager` keeps it as the
   value of a fixed key in a fixed KV object, which only suits roots held in fixed objects: the gateway's trees (in
   its state object)
+- (amended, A4) A segment tree's root is kept by `KVObjectRootManager` in its **root object**, a KV object
+  allocated (from the index allocator) by the transaction that starts staging and named by the in-flight entry, then
+  by the index entry or part record. While staging it also holds the staging state, removed by the commit
 - Every other tree's root is a field of a value stored under a key of another KV TKVL: a bucket's index and uploads
-  roots in its registry value, an object's segment tree in its index entry, a part's tree in its part record or
-  in-flight entry. Keys move between nodes when their tree splits or joins, so the host is found by looking the key
+  roots in its registry value. Keys move between nodes when their tree splits or joins, so the host is found by looking the key
   up in its tree, not by a fixed pointer. amoebas3 provides one `RootManager` and its `RootManagerFactory` for this
   ("root in an entry": the tree and key holding the value, and how to read and replace the root field in it), with
   a type UUID that never changes, registered through an `AspenTypeProvider` the hosts load
@@ -109,12 +124,10 @@ are made once, here, before A2 to A7 build them.
 - The root manager's encoding names the tree's owner (a bucket's creation id, an object's or part's write id). A
   missing host entry, a tombstone, or an entry of another owner reads as an empty tree, so a finalization action
   pending for a tree whose key was since deleted or reused finishes without effect (refined in A2's design)
-- **A staged tree's root moves once**: from the in-flight entry (or part record) to the index entry, at commit.
-  A root split's finalization action from staging may still be pending then. The root manager must therefore
-  resolve its host at the time it runs: it records the in-flight entry's key and, finding that entry tombstoned,
-  follows it to the entry its commit wrote (bucket, key and write id in the in-flight value). A4 builds and tests
-  this; an alternative that A4 may choose instead is for the commit to wait until the staged tree's finalization
-  actions are done (its root and upper tiers no longer change), if Aspen offers a way to know it
+- (amended, A4) A staged tree's root never moves: it stays in its root object from staging to the data's freeing.
+  Freeing a root object while a split of its tree is pending needs Aspen to finish such actions without effect
+  (`../aspen/Todo.txt`, "a TKVL finalization action retries forever once its root's host object is deleted"); A7,
+  which frees them, depends on that fix
 - Trees' nodes (index, uploads, in-flight, segment trees, part tables) are allocated from the bucket's or gateway's
   index allocator, never from the data allocator: an FSIF data pool would spend a full slot on each node (my call)
 
@@ -133,14 +146,16 @@ are made once, here, before A2 to A7 build them.
     - **inline**, for objects of at most 4 KiB (my call: larger values make index nodes hold fewer keys and listings
       slower)
     - **one segment pointer**, for objects that fit in one segment (no tree of their own)
-    - **a tree**: the root of a DataObjectTKVL of segment pointers keyed by the segment's offset, plus the segment
+    - **a tree**: (amended, A4) the pointer of the root object of a DataObjectTKVL of segment pointers keyed by the
+      segment's offset, plus the segment
       size, a flag saying whether the segments are uniform, and for a multipart object the part count and a pointer
       to its part table (below)
 - **Uploads tree**, one per bucket: a KV TKVL holding, for multipart uploads,
   - upload records keyed by `(object key, upload id)` (ListMultipartUploads' order): initiation time, owner,
     metadata, checksum algorithm and type. Removed with tombstones, like index entries
-  - part records keyed by `(upload id, part number)`: size, ETag, checksum, last-modified, write id, and the root
-    of the part's own DataObjectTKVL of segment pointers (the tree it was staged into), so part records stay small
+  - part records keyed by `(upload id, part number)`: size, ETag, checksum, last-modified, write id, and (amended,
+    A4) the pointer of the root object of the part's own DataObjectTKVL of segment pointers (the tree it was staged
+    into), so part records stay small
   - Upload ids are issued so they sort by creation (the library's contract): a time-ordered UUID in hex
 
 ### Segments and their placement
@@ -186,8 +201,8 @@ are made once, here, before A2 to A7 build them.
 - Entries, each with its due time in the key:
   - **purge tombstone**: tree (index or uploads tree of a bucket, or the gateway's in-flight tree), key, the
     tombstone's revision
-  - **free data**: segment pointers, or a tree root, freed with its segments (and part table), or without them
-    (a listed part's tree after Complete)
+  - **free data**: segment pointers, or (amended, A4) a root object, freed with its tree and segments (and part
+    table), or with its tree but without the segments (a listed part's tree after Complete)
   - **free bucket**: a deleted bucket's trees and state object
   - **free upload remainder**: bucket and upload id; deletes the upload's remaining part records (under their
     `KeyRevision`) in batches and frees their trees and segments, or only the trees of parts a Complete listed
@@ -279,30 +294,33 @@ One transaction, after the digests verified:
 
 ### Large PUT (more than one segment)
 
-- **Start**: one transaction allocates the object's DataObjectTKVL root and inserts an in-flight entry (staging id:
-  the write id; value: bucket, key, tree root) into the gateway's in-flight tree with `DoesNotExist` plus
-  `replaySafe` (the in-flight tree uses tombstones)
+(amended, A4: the tree's root lives in a root object; A4's design gives the transactions in full)
+
+- **Start**: one transaction allocates the object's root object (holding the DataObjectTKVL root and the staging
+  state: bucket, key, write id) and inserts an in-flight entry (staging id: the write id; value: the root object's
+  pointer) into the gateway's in-flight tree with `DoesNotExist` plus `replaySafe` (the in-flight tree uses
+  tombstones)
 - **Staging**: as the body streams in, each transaction allocates the next segments (the last one through
   `FinalSegmentAllocator`) and inserts their pointers into the object's tree. The tree is a DataObjectTKVL with one
   writer, so every node write requires the node's revision: a pin. Retry of a staging step: the tree already holding
   the step's offsets means it committed
-- **Commit**, after the digests verified: write the object entry at `k` as in the small PUT (pin or `replaySafe`),
-  pointing at the tree, and replace the in-flight entry with a tombstone (`KeyRevision`: a pin, which also makes the
-  whole transaction pinned) and queue its purge
-- **Failure** before commit (body error, digest mismatch, client gone): queue **free data** for the tree and
-  tombstone the in-flight entry, in one transaction
+- **Commit**, after the digests verified: write the object entry at `k` as in the small PUT, naming the root
+  object; remove the staging state from the root object (`KeyRevision`: a pin, which makes the whole transaction
+  pinned); replace the in-flight entry with a tombstone (`KeyRevision`) and queue its purge
+- **Failure** before commit (body error, digest mismatch, client gone): queue **free data** for the root object
+  and tombstone the in-flight entry, in one transaction
 - **Abandoned** (the gateway died): on restart, the gateway frees every in-flight entry it finds, as above. Their
   owners died with the process
-- Retry of the commit: the in-flight entry, keyed by the write id, is a tombstone only if the commit did (nothing
-  else tombstones it while the request lives), so a large PUT proves its own commit even when `k` was overwritten
-  since. No 500 is needed here
+- Retry of the commit: the root object's staging state is gone only if the commit removed it (nothing else does
+  while the request lives), so a large PUT proves its own commit even when `k` was overwritten since. No 500 is
+  needed here
 
 ### Multipart upload
 
 - **CreateMultipartUpload**: insert the upload record at `(k, uploadId)` with `DoesNotExist` plus `replaySafe`
   (the uploads tree removes upload records with tombstones). Retry: the record exists with this request's id
 - **UploadPart**: stage the part's segments exactly as a large PUT stages an object: an in-flight entry naming a
-  new DataObjectTKVL, segments allocated into it, the part's last partial segment through `FinalSegmentAllocator`.
+  new root object and its DataObjectTKVL (amended, A4), segments allocated into it, the part's last partial segment through `FinalSegmentAllocator`.
   The commit, after the digests verified:
   - holds a shared guard on the upload record `(k, uploadId)` at the revision read. Complete and Abort rewrite that
     key (tombstone), so a part committing after either fails the guard (`NoSuchUpload`), and a replay of this
@@ -314,7 +332,8 @@ One transaction, after the digests verified:
     `DoesNotExist` fails. The transaction is pinned by the in-flight tombstone either way
   - tombstones the in-flight entry (pin) and queues its purge
   - Retry: the part record holds this request's write id
-- **CompleteMultipartUpload**: validate with `Multipart.complete`. Build the object's DataObjectTKVL from the listed
+- **CompleteMultipartUpload**: validate with `Multipart.complete`. Build the object's DataObjectTKVL, in a new root
+  object (amended, A4), from the listed
   parts' trees (pointers only; no data moves) and the part table, in as many transactions as the size
   limits need, each a staging step as for a large PUT (pin: the tree node revisions). Then one transaction:
   - writes the object entry at `k` (pin or `replaySafe`, as a PUT), uniform if every listed part but the last is a
@@ -331,8 +350,8 @@ One transaction, after the digests verified:
   - requires every listed part record at the exact revision whose tree it copied (`deletesAtRevision`), so a
     re-upload of a listed part during the build aborts the commit. Complete then starts over from the current part
     records, and the client's ETag for that part no longer matches: `InvalidPart`, as on S3 (my call)
-  - The object tree under construction has its own in-flight entry, of a kind that frees **the tree only, never its
-    segments** (they belong to the parts until the commit), so an abandoned or losing Complete frees nothing a part
+  - The object tree under construction has its own in-flight entry, of a kind that frees **the root object and
+    tree only, never its segments** (they belong to the parts until the commit), so an abandoned or losing Complete frees nothing a part
     still owns
   - Retry, and a client's retry of Complete after the upload is gone: the object at `k` has the ETag these parts
     produce (`Multipart.retried`), as the library requires
@@ -345,7 +364,8 @@ One transaction, after the digests verified:
 A `SteppedDurableTask` in the gateway's executor, enrolled by the Complete that produced a non-uniform object:
 
 - Steps copy the object's bytes into full segments (the last through `FinalSegmentAllocator`), building a new
-  DataObjectTKVL. The new segment pointers live in the new tree, whose root the task object holds (allocation rule);
+  DataObjectTKVL in a new root object (amended, A4). The new segment pointers live in the new tree, whose root
+  object's pointer the task object holds (allocation rule);
   each step's pin is the task object's step record
 - The final step, in one transaction: rewrite the object entry under its `KeyRevision`, only if it still names the
   old tree, to name the new tree, uniform. ETag, checksums, last-modified and write id are unchanged. Queue **free
@@ -366,8 +386,7 @@ A `SteppedDurableTask` in the gateway's executor, enrolled by the Complete that 
 - A2: the "root in an entry" root manager, its `AspenTypeProvider` and the jar hosts load; the gateway registry
   beside the bucket and access-key registries; bucket state objects, bucket operations and the bucket guard
 - A3: the index entry format, the small PUT, tombstones, reads with settled readers, the write id
-- A4: segments, `FinalSegmentAllocator`, the in-flight tree, the large PUT, range GET, and the root's move from
-  the in-flight entry to the index entry (Tree roots)
+- A4: segments, `FinalSegmentAllocator`, the in-flight tree, root objects, the large PUT, range GET
 - A5: listings skipping tombstones and seeking past common prefixes
 - A6: the uploads tree, multipart, part table, repack
 - A7: the cleanup queue and its drainer, abandoned in-flight entries, free bucket
