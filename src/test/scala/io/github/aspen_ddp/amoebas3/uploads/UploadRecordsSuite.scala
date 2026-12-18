@@ -26,6 +26,13 @@ class UploadRecordsSuite extends AnyFunSuite:
     assert(remainderOf(Set.empty).taken.isEmpty)
     assert(UploadRecords.takenParts(remainderOf(Set(2, 8, 9)).taken) == Set(2, 8, 9))
 
+  test("a bit past 10000 is unparsable"):
+    val bitmap = new Array[Byte](1251)
+    bitmap(1250) = 1
+    assertThrows[IllegalStateException](UploadRecords.takenParts(ByteString.copyFrom(bitmap)))
+    // Bytes past part 10000 with no bit set are harmless
+    assert(UploadRecords.takenParts(ByteString.copyFrom(new Array[Byte](1300))) == Set.empty)
+
   test("part tables round-trip"):
     val crc = Checksum(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32.encode(Array[Byte](9, 8, 7, 6)))
     val parts = Vector(

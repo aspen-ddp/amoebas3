@@ -227,7 +227,7 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         _ = f.now = System.currentTimeMillis() + Delay
         _ <- f.drainer().drainOnce()
         queue <- queued(f.gateway)
-        // The remainder (no handler yet) keeps the part records; the upload's record itself is gone
+        // The upload's record itself is gone
         keysAfter <- f.uploadsKeys
       yield
         keysBefore should contain (UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get))

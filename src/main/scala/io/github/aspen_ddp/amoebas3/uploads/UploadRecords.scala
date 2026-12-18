@@ -81,9 +81,14 @@ object UploadRecords:
     CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(CleanupEntry.FreeUploadRemainder(
       bucket, record.creationId, ByteString.copyFrom(uuid2byte(id)), ByteString.copyFrom(bitmap))))
 
-  /** The parts `remainder` recorded in `bitmap` */
+  /** The parts `remainder` recorded in `bitmap`. A bit set past part 10000 is `IllegalStateException`: a damaged or
+    * newer entry
+    */
   def takenParts(bitmap: ByteString): Set[Int] =
-    (0 until bitmap.size * 8).filter(i => (bitmap.byteAt(i / 8) & (1 << (i % 8))) != 0).map(_ + 1).toSet
+    val parts = (0 until bitmap.size * 8).filter(i => (bitmap.byteAt(i / 8) & (1 << (i % 8))) != 0).map(_ + 1).toSet
+    parts.find(_ > Uploads.MaxPartNumber).foreach: n =>
+      throw new IllegalStateException(s"A remainder's taken parts name part $n, past ${Uploads.MaxPartNumber}")
+    parts
 
   /** The cleanup that removes the tombstone at `key` (written by the request `endId`) from the uploads tree of
     * bucket `bucket`, once its replay window has closed

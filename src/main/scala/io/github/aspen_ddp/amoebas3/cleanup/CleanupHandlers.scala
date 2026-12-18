@@ -1,20 +1,23 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
-import io.github.aspen_ddp.amoebas3.uploads.UploadRecords
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyValueObjectPointer,
+  ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 /** An entry of a gateway's cleanup queue as read: its key (whose first 8 bytes are its due time, `due`), the key's
   * revision, under which only it may be deleted, and its value
@@ -35,6 +38,9 @@ object CleanupHandlers:
   /** A `PurgeInFlight` naming the in-flight tree of another gateway, which this one never touches */
   final case class OtherGateway(gatewayId: UUID)
     extends Exception(s"A PurgeInFlight names the in-flight tree of gateway $gatewayId")
+
+  /** How many part records `freeParts` deletes in one transaction */
+  val PartsBatch: Int = 64
 
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer entry is kept */
   def parse(bytes: Array[Byte]): CleanupEntry =
@@ -74,6 +80,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           freeRooted(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), segments = false, finish)
         case CleanupEntry.Entry.PurgeInFlight(p) => purgeInFlight(p, finish)
         case CleanupEntry.Entry.PurgeTombstone(p) => purgeTombstone(p, finish)
+        case CleanupEntry.Entry.FreeUploadRemainder(r) => freeUploadRemainder(r, finish)
         case CleanupEntry.Entry.Empty => throw new IllegalStateException("A cleanup entry has no case set")
         case other => throw new NotImplementedError(s"No handler yet for $other")
 
@@ -142,20 +149,105 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     def tree(record: BucketRecord, settled: Boolean) =
       if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled)
       else buckets.indexTree(purge.bucket, record, settled)
-    buckets.get(purge.bucket).flatMap:
+    inBucket(purge.bucket, creationId, finish): record =>
+      tree(record, settled = true).get(key).flatMap: held =>
+        held.filter(ours) match
+          case None => last(finish)(Future.successful(0))
+          case Some(vs) =>
+            last(finish):
+              tree(record, settled = false)
+                .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
+
+  /** `FreeUploadRemainder`: `taken` decoded (a bit past part 10000 is unparsable), then, in the live bucket of the
+    * entry's creation (`inBucket`: otherwise `FreeBucket` frees the parts), the upload's part records freed
+    * (`freeParts`). Its upload record is `Ended`, so no part of it can commit: the walk finds the final set
+    */
+  private def freeUploadRemainder(r: CleanupEntry.FreeUploadRemainder, finish: Finish): Future[Unit] =
+    val creationId = decoded("creation id", r.creationId)(byte2uuid)
+    val uploadId = decoded("upload id", r.uploadId)(byte2uuid)
+    val taken = UploadRecords.takenParts(r.taken)
+    inBucket(r.bucket, creationId, finish): record =>
+      freeParts(buckets.uploadsTree(r.bucket, record, settled = false), uploadId, taken, finish,
+        walk = buckets.uploadsTree(r.bucket, record, deadlinePerRead = true))
+
+  /** Deletes the part records of the upload `uploadId` from `tree` and frees what they hold, `PartsBatch` records at a
+    * time, walking them through `walk` (a settled tree decides that none are left). For each batch, first each tree
+    * part's tree is freed (its nodes, and its segments unless its part is in `taken`), then one transaction deletes
+    * the batch's records under their revisions as read, frees their own objects (a segment part's segment unless
+    * taken; a tree part's root object) and, for the last batch, ends the entry (`finish`). A walk gone stale fails a
+    * record's delete, failing the call. A part record that does not parse fails it as `IllegalStateException`. The
+    * rule for each part is `Uploads.partDataCleanup`'s, but for the segments of the parts in `taken`, which the
+    * completed object took
+    */
+  def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish,
+                walk: TieredKeyValueList): Future[Unit] =
+    partRecords(walk, uploadId, PartsBatch + 1).flatMap: found =>
+      val batch = found.take(PartsBatch)
+      val isLast = found.size <= PartsBatch
+      val trees = batch.flatMap: (key, part, _) =>
+        part.data.tree.map(root => (KeyValueObjectPointer(root.toByteArray), !taken(UploadKeys.partNumberOf(key))))
+      val own = batch.flatMap: (key, part, _) =>
+        part.data match
+          case PartRecord.Data.Segment(segment) if !taken(UploadKeys.partNumberOf(key)) =>
+            Some(DataObjectPointer(segment.toByteArray))
+          case PartRecord.Data.Tree(root) => Some(KeyValueObjectPointer(root.toByteArray))
+          case _ => None
+      val freedTrees = trees.foldLeft(Future.unit):
+        case (done, (root, segments)) => done.flatMap(_ => freeTree(root, segments))
+      for
+        _ <- freedTrees
+        _ <- last(if isLast then finish else Finish.Nested):
+          for
+            freed <- Frees.prepareFree(client, own)
+            _ <-
+              if batch.isEmpty then Future.unit
+              else tree.prepareUpdates(Nil, Nil, deletesAtRevision = batch.toList.map((key, _, rev) => key -> rev))
+          yield freed + batch.size
+        _ <- if isLast then Future.unit else freeParts(tree, uploadId, taken, finish, walk)
+      yield ()
+
+  /** `freeParts` walking `tree` itself */
+  def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish): Future[Unit] =
+    freeParts(tree, uploadId, taken, finish, tree)
+
+  /** The first `limit` part records of the upload `uploadId` in `tree`, in part-number order, with their keys and
+    * revisions. A record that does not parse fails it as `IllegalStateException`
+    */
+  private def partRecords(tree: TieredKeyValueList, uploadId: UUID,
+                          limit: Int): Future[Vector[(Key, PartRecord, ObjectRevision)]] =
+    val end = UploadKeys.partsEnd(uploadId)
+    val found = ArrayBuffer.empty[(Key, PartRecord, ObjectRevision)]
+    @volatile var past = false
+    // The walk logs and skips a callback's failure, so the callback keeps it for after the walk
+    @volatile var unreadable: Option[Throwable] = None
+    def visit(key: Key, vs: ValueState): Future[Unit] =
+      if ByteArrayKeyOrdering.compare(key, end) >= 0 then
+        past = true
+      else if found.size < limit then
+        Try(UploadRecords.parsePart(vs.value.bytes)) match
+          case Success(part) => found += ((key, part, vs.revision))
+          case Failure(err) => unreadable = Some(err)
+      Future.unit
+    tree.foreachFrom(UploadKeys.partsStart(uploadId), (_, key, vs) => visit(key, vs),
+      () => past || unreadable.isDefined || found.size >= limit)
+    .map: _ =>
+      unreadable.foreach(err => throw err)
+      found.toVector
+
+  /** `work` in the bucket `name`, if it is live and of the creation `creationId`, as a settled read of its record
+    * finds it. Otherwise the entry is ended alone: the bucket's own cleanup frees what it held. A tree found gone
+    * (`HostEntryGone`) ends the entry too, once `whyGone` confirms the bucket gone or deleting; otherwise the write
+    * path's read was stale, and the handler fails (`StaleWritePath`)
+    */
+  private def inBucket(name: String, creationId: UUID, finish: Finish)
+                      (work: BucketRecord => Future[Unit]): Future[Unit] =
+    buckets.get(name).flatMap:
       case Some(record) if Buckets.creationId(record) == creationId =>
-        tree(record, settled = true).get(key).flatMap: held =>
-          held.filter(ours) match
-            case None => last(finish)(Future.successful(0))
-            case Some(vs) =>
-              last(finish):
-                tree(record, settled = false)
-                  .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
-              .recoverWith:
-                case _: HostEntryGone =>
-                  buckets.whyGone(purge.bucket, creationId).flatMap:
-                    case Some(_) => last(finish)(Future.successful(0))
-                    case None => Future.failed(StaleWritePath())
+        Future.delegate(work(record)).recoverWith:
+          case _: HostEntryGone =>
+            buckets.whyGone(name, creationId).flatMap:
+              case Some(_) => last(finish)(Future.successful(0))
+              case None => Future.failed(StaleWritePath())
       case _ => last(finish)(Future.successful(0))
 
   /** A handler's last transaction: `stage` (answering how many writes it staged) and `prepareFinish`. Committed
