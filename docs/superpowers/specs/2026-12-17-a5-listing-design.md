@@ -54,7 +54,7 @@ outline's Phase 1 promise).
 
 In `io.github.aspen_ddp.asyncs3.storage.Listing` (names are the builder's):
 
-- `Listing.pager[A](prefix, delimiter, after, maxKeys)` returns a mutable `Pager[A]`, not thread safe (one per
+- `Listing.Pager[A](prefix, delimiter, after, maxKeys)` is a mutable pager, not thread safe (one per
   listing)
 - `pager.start: String` is where the scan begins (`Listing.start(prefix, after)`)
 - `pager.offer(key, value): Step` for each key in `Utf8Order`, keys distinct. A backend may leave keys out (a
@@ -79,7 +79,8 @@ In `io.github.aspen_ddp.asyncs3.storage.Listing` (names are the builder's):
   (`buckets.indexTree(name, record, deadlinePerRead = true)`, through `PerReadSettledReader`): one deadline for the
   whole page could fail a large page with the same 503 on every retry, and `GatewayConfig.readDeadline` is documented
   as the wait of each settled read
-- A loop of walks. Each walk is `foreachFrom(seekKey, fn, stopWhen)`, starting at the pager's `start`:
+- A loop of walks. Each walk is `foreachFrom(seekKey, fn, stopWhen)`, starting at the pager's `start`
+  ((amended, final review) at `pager.startBytes`: past the group of `after` when it falls in one):
   - `fn` must tell a tombstone from an entry during the walk (tombstones are not offered), so it parses, but never
     throws: per the A2 note on swallowed callback failures, it parses inside a `Try`, and a value that does not
     parse is recorded in a variable that stops the walk; the listing then fails with `InternalError`
