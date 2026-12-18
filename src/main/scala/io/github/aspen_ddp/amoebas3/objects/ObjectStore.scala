@@ -407,8 +407,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       readEntry(request.bucket, request.key).map(IndexEntries.info(request.key, _))
 
   /** A page of the bucket's listing (the library's `ListObjectsRequest` contract), from settled reads of the record
-    * and of the index tree, each node read with its own deadline (a page may read many); tombstones read as absent. Fails NoSuchBucket, and IllegalStateException for an index
-    * value that does not parse
+    * and of the index tree, each node read with its own deadline (a page may read many); tombstones read as absent.
+    * Fails NoSuchBucket, and IllegalStateException for an index value that does not parse
     */
   def list(request: ListObjectsRequest): Future[ListObjectsResult] =
     buckets.get(request.bucket).flatMap:
@@ -416,7 +416,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case Some(record) =>
         val pager = Listing.Pager[IndexValue.ObjectEntry](request.prefix, request.delimiter, request.after,
           request.maxKeys)
-        IndexListing.page(buckets.indexTree(request.bucket, record, deadlinePerRead = true), pager, listWalkStarted).map: page =>
+        val tree = buckets.indexTree(request.bucket, record, deadlinePerRead = true)
+        IndexListing.page(tree, pager, listWalkStarted).map: page =>
           val objects = page.items.collect:
             case Listed.Entry(key, entry) => IndexEntries.info(key, entry)
           ListObjectsResult(objects, page.commonPrefixes, page.truncated, page.nextAfter)
