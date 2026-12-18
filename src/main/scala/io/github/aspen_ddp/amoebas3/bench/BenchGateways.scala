@@ -9,7 +9,7 @@ import io.github.aspen_ddp.aspen.client.AspenClient
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.jdk.CollectionConverters.*
@@ -33,14 +33,15 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
   /** The settle periods not yet over, failed by an exit */
   private val settling = new ConcurrentLinkedQueue[Promise[Unit]]()
   private val exit = new AtomicReference[Option[String]](None)
-  @volatile private var running: Vector[(Gateway, AspenBackend)] = Vector.empty
+  private val drainersStarted = new AtomicBoolean(false)
+  @volatile private var running: Vector[(Gateway, AspenBackend, BucketRegistry)] = Vector.empty
 
   /** Starts the gateways; completes once every one has settled and started its background work */
   def start(): Future[Unit] =
     Future.traverse((0 until count).toList)(_ => startOne()).map: gateways =>
       running = gateways.toVector
 
-  private def startOne(): Future[(Gateway, AspenBackend)] =
+  private def startOne(): Future[(Gateway, AspenBackend, BucketRegistry)] =
     val config = tuning(BenchGateways.config(serviceName, UUID.randomUUID()))
     Gateway.start(client, config, resume = false).flatMap: gateway =>
       started.add(gateway)
@@ -54,7 +55,7 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
           if drainer then
             CleanupDrainer.start(gateway, buckets)
           ())
-      liveness.flatMap(_ => settled.future).map(_ => (gateway, new AspenBackend(gateway, buckets)))
+      liveness.flatMap(_ => settled.future).map(_ => (gateway, new AspenBackend(gateway, buckets), buckets))
 
   private def exited(reason: String): Unit =
     if exit.compareAndSet(None, Some(reason)) then
@@ -67,6 +68,13 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
   /** The gateway writer `writer` uses: gateway `writer % count` */
   def gateway(writer: Int): Gateway = running(writer % count)._1
 
+  /** Starts the cleanup drainers of gateways started without (`drainer` false), so they free what they queued: for
+    * after the measurement. Once only
+    */
+  def startDrainers(): Unit =
+    if !drainer && drainersStarted.compareAndSet(false, true) then
+      running.foreach((g, _, buckets) => CleanupDrainer.start(g, buckets))
+
   /** The backend writer `writer` uses, over `gateway(writer)` */
   def backend(writer: Int): AspenBackend = running(writer % count)._2
 
@@ -76,7 +84,7 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
   def drained(bound: FiniteDuration): Future[Long] =
     val deadline = bound.fromNow
     def poll(): Future[Long] =
-      Future.traverse(running.toList)((g, _) => BenchGateways.dataEntries(g))
+      Future.traverse(running.toList)((g, _, _) => BenchGateways.dataEntries(g))
         .map(_.sum)
         .recover:
           case err =>

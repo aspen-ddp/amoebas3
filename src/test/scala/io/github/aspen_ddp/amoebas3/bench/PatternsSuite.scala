@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.util.UUID
 import scala.concurrent.Future
-import scala.concurrent.duration.{DurationInt, DurationLong}
+import scala.concurrent.duration.{Duration, DurationInt, DurationLong}
 
 /** Each pattern for a moment at concurrency 2 on the in-memory system, sizes small */
 class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -32,12 +32,18 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
   private def sequentially(n: Int)(f: Int => Future[Long]): Future[Unit] =
     (0 until n).foldLeft(Future.unit)((acc, i) => acc.flatMap(_ => f(i).map(_ => ())))
 
+  test("only delete-objects, whose keys run out, takes no warm-up"):
+    Patterns.names.map(n => n -> Patterns.warmup(n, 5.seconds)) shouldBe
+      Patterns.names.map(n => n -> (if n == "delete-objects" then Duration.Zero else 5.seconds))
+
   atest("every pattern runs: hot and control points are valid"):
     def run(name: String): Future[List[Point]] =
       val (hot, control) = patterns(name)
+      // A consumable pattern takes no warm-up
+      val s = settings.copy(warmup = Patterns.warmup(name, settings.warmup))
       for
-        h <- Runner.point(name, hot, 1, 2, 1, settings)
-        c <- Runner.point(name, control, 1, Patterns.controlConcurrency(name, 2), 1, settings)
+        h <- Runner.point(name, hot, 1, 2, 1, s)
+        c <- Runner.point(name, control, 1, Patterns.controlConcurrency(name, 2), 1, s)
       yield List(h, c)
     for
       _ <- newService(ServiceName)
@@ -90,11 +96,28 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
         // 20 PUTs over 4 keys: at least 16 overwrites, each queueing its replaced data's free
         _ <- sequentially(20)(i => v.op(i % 2))
         _ <- sleep(1000)
-        _ <- v.teardown()
         entries <- queued(g)
       yield
         entries.map(_._2) should contain(purge)
         entries.size should be >= 17
+    run.transformWith(r => v.teardown().transform(_ => r))
+
+  atest("the queue control's teardown drains the data its point replaced"):
+    val (_, control) = patterns("queue")
+    val v = control.asInstanceOf[BenchVariant]
+    val run =
+      for
+        _ <- newService(ServiceName)
+        _ <- v.setup(2)
+        g = v.gateways.gateway(0)
+        // At least 16 overwrites, each queueing its replaced data's free
+        _ <- sequentially(20)(i => v.op(i % 2))
+        queuedFrees <- BenchGateways.dataEntries(g)
+        _ <- v.teardown()
+        left <- BenchGateways.dataEntries(g)
+      yield
+        queuedFrees should be >= 16L
+        left shouldBe 0L
     run.transformWith(r => v.teardown().transform(_ => r))
 
   atest("a point's teardown waits until its gateways have freed the data it replaced"):

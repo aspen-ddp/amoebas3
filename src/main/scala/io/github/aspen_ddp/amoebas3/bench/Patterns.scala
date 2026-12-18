@@ -11,7 +11,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicIntegerArray, AtomicLong}
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Random, Success}
@@ -53,8 +53,9 @@ private[bench] final case class PointContext(gateways: BenchGateways, bucket: St
 
 /** One side of a pattern. Each point (`setup`) starts its own gateways (`gatewayCount`, a drainer or none), creates
   * a fresh bucket `bench-<pattern>-<8 hex>` and builds its workload by `workload`; `teardown` finishes the workload,
-  * waits (with a drainer, at most `drainBound`) until the gateways' queues hold no entry that frees data, so a point
-  * leaks none, and stops the gateways. Once a gateway's liveness exited, operations fail with the reason
+  * waits (at most `drainBound`) until the gateways' queues hold no entry that frees data, so a point leaks none (a
+  * variant without a drainer starts one for this, its measurement over), and stops the gateways. Once a gateway's
+  * liveness exited, operations fail with the reason
   */
 private[bench] final class BenchVariant(val name: String,
                                         pattern: String,
@@ -108,7 +109,10 @@ private[bench] final class BenchVariant(val name: String,
         r.workload.flatMap(_.finish())
           .recover:
             case err => scribe.warn(s"A bench point of $pattern ($name) did not finish cleanly: $err")
-          .flatMap(_ => if drainer then drained(r.context.gateways) else Future.unit)
+          .flatMap: _ =>
+            if !drainer then
+              r.context.gateways.startDrainers()
+            drained(r.context.gateways)
           .map(_ => r.context.gateways.stop())
       case _ => Future.unit
 
@@ -121,6 +125,12 @@ object Patterns:
 
   /** The writers of delete-objects' prefill */
   val PrefillWriters = 64
+
+  /** The warm-up of a point of `name` for a warm-up `w`: none for delete-objects, whose keys a warm-up would consume
+    * (its point ends when they run out), `w` for the others
+    */
+  def warmup(name: String, w: FiniteDuration): FiniteDuration =
+    if name == "delete-objects" then Duration.Zero else w
 
   /** How long a point's teardown waits, at most, for its gateways' data frees */
   val DrainBound: FiniteDuration = 60.seconds
