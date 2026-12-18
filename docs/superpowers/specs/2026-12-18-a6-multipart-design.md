@@ -86,8 +86,8 @@ For how Complete disposes of part records (my call, amending A1):
 
 | Package | Adds |
 |---|---|
-| `uploads` (new) | `UploadKeys` (key encodings of the uploads tree), `UploadRecords` (formats), `Uploads` (create, part, complete, abort, list parts, list uploads), `Assembly` (Complete's build of an object tree), `PartTables` |
-| `objects` | `Staging` generalised over what its commit writes (an index entry, or a part record); `IndexEntries` learns multipart entries; GET of non-uniform trees and of parts |
+| `uploads` (new) | `UploadKeys` (key encodings of the uploads tree), `UploadRecords` (formats), `Uploads` (create, part, complete, abort, list parts, list uploads), `Assembly` (Complete's build of an object tree), `UploadListing` |
+| `objects` | `PartTables`; `Staging` generalised over what its commit writes (an index entry, or a part record); `IndexEntries` learns multipart entries; GET of non-uniform trees and of parts |
 | `gateway` | the `Assembly` in-flight kind |
 | `backend` | the six operations wired to `Uploads` |
 
@@ -320,3 +320,30 @@ again, each offer counted, `after` skipping all of them), with a test, in async-
   `PurgeTombstone`), frees abandoned `Assembly` in-flight entries without their
   segments, and frees the part data of a deleted bucket's uploads
 - A9: concurrent part commits into one upload's node
+
+## As built (2026-12-18)
+
+Decisions taken while building, beyond the text above:
+
+- A single-segment part's retry after an unknown outcome recognises only its own write id; anything else writes the
+  part again (last writer wins, the replaced data queued by whoever replaced it), rather than `InternalError`
+- Complete's index insert at an absent key is pinned by the upload record's write, so it carries no `replaySafe`
+- Part records carry no segment size: a bucket's segment size is fixed by its recorded data allocator
+- Each assembly has an in-flight entry of its own write id; its commit is recognised by its Staging key being gone
+- A part table larger than the index allocator's largest object comes from the data allocator
+- `PartTables` lives in `objects`; `WriteRetries`, `StagedRoot`, `TreeListing` and `BucketRegistry.answeringGone`
+  are shared by objects and uploads
+
+Review notes deferred (none affects correctness):
+
+- A7: when decoding `FreeUploadRemainder.taken`, require part numbers 1 to 10000; free tree parts with the same rule
+  as `Uploads.partDataCleanup`
+- `UploadRecords.parsePart` does not check the md5 length; `UploadKeys.partKey` does not check the part number
+- `ObjectStore.write` and `delete` keep retry loops of their own (their recognition can be unknowable)
+- A staged part's checksum algorithm is checked only after staging, and decided twice (`check` and `prepareCommit`)
+- The other-incarnation `NoSuchBucket` check appears in both `Staging` and `Uploads`
+- `Assembly` derives `uniform` from part sizes and the current segment size, not from the offsets it set
+- A retried assembly commit re-reads every part record of the upload (at most 10,000)
+- Tests: the assembly step-Unknown matcher is heuristic; no test re-uploads a part during an assembly step; no test
+  of non-uniform read-ahead bounds; the GET cancel test does not count lookups; no ListMultipartUploads test of
+  `afterUploadId` inside a delimiter group; the `timer`/`pause` helper is duplicated in two suites
