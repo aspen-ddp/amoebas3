@@ -159,22 +159,6 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         segmentSize should be <= IndexEntries.MaxSegmentSize
         results.size shouldBe 4
 
-  atest("a PUT of the segment size + 1 is NotImplemented, cancels its body and writes nothing"):
-    audited: _ =>
-      for
-        f <- setup()
-        segmentSize <- f.record.flatMap(f.store.segmentSize)
-        bytes = bytesOf(segmentSize + 1)
-        body = new RecordingStream(bytes)
-        err <- f.store.put(putRequest("big", bytes, body = Some(body))).failed
-        stored <- f.stored("big")
-        queue <- f.queued
-      yield
-        err shouldBe a [S3Error.NotImplemented]
-        body.cancelled shouldBe true
-        stored shouldBe None
-        queue shouldBe empty
-
   atest("ranges: byte 4095 of a 4096-byte object, the last byte and a middle range of a segment object"):
     audited: _ =>
       for

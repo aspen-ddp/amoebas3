@@ -4,6 +4,7 @@ import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
@@ -13,7 +14,8 @@ import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, StopRetrying, Transa
   TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer,
+  ObjectRevision, Value}
 
 import com.google.protobuf.ByteString
 
@@ -37,7 +39,7 @@ object ObjectStore:
     case Unknowable
 
   /** A write found its bucket's tree gone while the bucket is live: its ordinary read of the record was stale */
-  private final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
+  private[objects] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
@@ -56,11 +58,12 @@ object ObjectStore:
     def cancel(): Unit = synchronized:
       cancelled = true
 
-/** The objects of a service's buckets, of up to one segment each: up to `IndexEntries.InlineLimit` bytes in their
-  * index entry, beyond that in one data object (a segment) from the bucket's data allocator. Every read of a record,
-  * a state object or an index entry is settled; a segment, written once and never changed, is read ordinarily.
+/** The objects of a service's buckets: up to `IndexEntries.InlineLimit` bytes in their index entry, up to one segment
+  * in one data object (a segment) from the bucket's data allocator, beyond that in segments whose pointers go into a
+  * tree kept in a root object of the object's own (`Staging`). Every read of a record, a state object, an index entry,
+  * a root object or a tree of segments is settled; a segment, written once and never changed, is read ordinarily.
   *
-  * Writes go into `gateway`'s cleanup queue: the segment of an object replaced, freed after the gateway's
+  * Writes go into `gateway`'s cleanup queue: the data of an object replaced, freed after the gateway's
   * `dataGracePeriod` so that a GET which read the old entry can still serve it
   */
 class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
@@ -73,10 +76,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   /** Stores the object `request` names, replacing any object or tombstone at its key: see `put(request, writeId)` */
   def put(request: PutObjectRequest): Future[ObjectInfo] = put(request, UUID.randomUUID())
 
-  /** Stores the object, its entry marked with `writeId`. Fails NoSuchBucket, and NotImplemented for a precondition or
-    * an object larger than one segment; each of these cancels the body. The body is read whole, then its digests
-    * awaited, before the transaction, so a slow client never holds one open. A failed body or digest commits nothing;
-    * digests whose length differs from the request's fail IncompleteBody.
+  /** Stores the object, its entry marked with `writeId`. Fails NoSuchBucket, and NotImplemented for a precondition;
+    * each of these cancels the body. An object larger than `segmentSize` is staged across transactions by `Staging`.
+    * An object of up to one segment is read whole, then its digests awaited, before the transaction, so a slow client
+    * never holds one open. A failed body or digest commits nothing; digests whose length differs from the request's
+    * fail IncompleteBody.
     *
     * One transaction holds the bucket live (`prepareGuardLive`), reads the key (settled), allocates the segment if the
     * object is not inline, and writes the entry: over an entry or a tombstone requiring the key's revision as read (a
@@ -94,26 +98,26 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           if request.precondition.isDefined then
             Future.failed(S3Error.NotImplemented("Conditional writes are not implemented"))
           else
-            segmentSize(record).map: size =>
-              if request.length > size then
-                throw S3Error.NotImplemented(s"Objects larger than one segment ($size bytes) are not implemented yet")
-              record
+            segmentSize(record).map(record -> _)
     accepted
       .recoverWith:
         case err =>
           request.body.cancel()
           Future.failed(err)
-      .flatMap: _ =>
-        for
-          bytes <- ByteStream.readAll(request.body, request.length).recover:
-            case _: BodyTooLarge => throw S3Error.IncompleteBody()
-          digests <- request.digests
-          _ =
-            if digests.length != request.length || bytes.length != request.length then
-              throw S3Error.IncompleteBody()
-          info <- write(request, bytes, digests, writeId)
-        yield
-          info
+      .flatMap: (record, size) =>
+        if request.length > size then
+          Staging(this, gateway, buckets, record, request, writeId, size).run()
+        else
+          for
+            bytes <- ByteStream.readAll(request.body, request.length).recover:
+              case _: BodyTooLarge => throw S3Error.IncompleteBody()
+            digests <- request.digests
+            _ =
+              if digests.length != request.length || bytes.length != request.length then
+                throw S3Error.IncompleteBody()
+            info <- write(request, bytes, digests, writeId)
+          yield
+            info
 
   /** The transaction of `put` and its retry */
   private def write(request: PutObjectRequest, bytes: Array[Byte], digests: BodyDigests,
@@ -184,6 +188,27 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                  (using Transaction): Future[Unit] =
     buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
+
+  /** The preferred node size of the trees of segments, lowered to what the index allocator allows. A seam: tests
+    * reach several tiers with few segments
+    */
+  private[objects] def segmentTreeNodeSize: Int = Service.TreeNodeSize
+
+  /** Whether the commit of the upload whose root object is `rootObject` committed, from a settled read of its Staging
+    * key: `true` if the key is gone (only the commit removes it), `false` if it is still at `required`, the revision
+    * the commit required. Any other revision is `IllegalStateException`: nothing else writes the key
+    */
+  private[objects] def stagingCommitted(rootObject: KeyValueObjectPointer, required: ObjectRevision): Future[Boolean] =
+    client.settledReaderBy(gateway.service.readDeadline.fromNow).read(rootObject).map: kvos =>
+      kvos.contents.get(RootObjects.StagingKey) match
+        case None => true
+        case Some(vs) if vs.revision == required => false
+        case Some(vs) =>
+          throw new IllegalStateException(s"The Staging key of root object ${rootObject.id} is at ${vs.revision}, " +
+            s"not at $required")
+
+  /** Called once the transaction that stages the segment at `offset` of a large object committed. A test seam */
+  private[objects] def staged(offset: Long): Unit = ()
 
   /** What a retry finds at `key` of the bucket `record` describes: the entry `writeId` marks; the state an attempt
     * that required `required` (the key's revision, `None` for an absent key) found; or anything else (a settled read)
@@ -345,7 +370,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     dataAllocator(record).map: allocator =>
       math.min(allocator.maxObjectSize.getOrElse(IndexEntries.MaxSegmentSize), IndexEntries.MaxSegmentSize)
 
-  private def dataAllocator(record: BucketRecord) =
+  private[objects] def dataAllocator(record: BucketRecord) =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
 
   private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
@@ -381,6 +406,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           if segment.size != entry.size then
             throw new IllegalStateException(s"A segment holds ${segment.size} bytes, its entry ${entry.size}")
           segment.data.slice(first, length).asReadOnlyBuffer()
+      case IndexValue.ObjectEntry.Data.Tree(_) =>
+        // Task 3: the segment reader serves trees
+        Future.failed(S3Error.NotImplemented("GET of objects larger than one segment is not implemented yet"))
       case IndexValue.ObjectEntry.Data.Empty =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
 
@@ -397,6 +425,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       yield
         IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
 
-  private def dataCleanupOf(value: IndexValue): Option[CleanupEntry] = value.value match
+  private[objects] def dataCleanupOf(value: IndexValue): Option[CleanupEntry] = value.value match
     case IndexValue.Value.Entry(entry) => IndexEntries.dataCleanup(entry)
     case _ => None

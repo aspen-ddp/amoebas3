@@ -73,7 +73,8 @@ message Metadata {
 message TreeData {
   // The encoded KeyValueObjectPointer of the root object
   bytes root_object = 1;
-  // The size of every segment but the last, which may be smaller when `uniform`
+  // The segment size. When `uniform`, every segment but the last holds exactly `segment_size` bytes, the last at
+  // most that many, so a segment's offset is its index times `segment_size`
   int32 segment_size = 2;
   bool uniform = 3;
 }
