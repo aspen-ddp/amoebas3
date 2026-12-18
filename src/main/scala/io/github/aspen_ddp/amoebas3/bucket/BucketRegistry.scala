@@ -222,8 +222,9 @@ class BucketRegistry(service: Service):
     hostedTree(name, record, RootField.BucketIndex, settled, deadlinePerRead)
 
   /** The bucket's multipart uploads, as `indexTree` */
-  def uploadsTree(name: String, record: BucketRecord, settled: Boolean = true): TieredKeyValueList =
-    hostedTree(name, record, RootField.BucketUploads, settled)
+  def uploadsTree(name: String, record: BucketRecord, settled: Boolean = true,
+                  deadlinePerRead: Boolean = false): TieredKeyValueList =
+    hostedTree(name, record, RootField.BucketUploads, settled, deadlinePerRead)
 
   private def hostedTree(name: String, record: BucketRecord, field: RootField, settled: Boolean,
                          deadlinePerRead: Boolean = false): TieredKeyValueList =

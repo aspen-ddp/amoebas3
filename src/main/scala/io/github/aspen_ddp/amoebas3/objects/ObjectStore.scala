@@ -40,7 +40,7 @@ object ObjectStore:
     case Unknowable
 
   /** A write found its bucket's tree gone while the bucket is live: its ordinary read of the record was stale */
-  private[objects] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
+  private[amoebas3] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
