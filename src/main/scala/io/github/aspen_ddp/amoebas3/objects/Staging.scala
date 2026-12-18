@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
@@ -205,7 +206,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   /** The start's transaction: segment 0, the tree, the root object and the in-flight entry. Answers the root object */
   private def start(bytes: Array[Byte]): Future[KeyValueObjectPointer] =
     val state = roots.state(staging)
-    WriteRetries.retried(client)(() => roots.startedRoot()): () =>
+    WriteRetries.retried(client, "staging.start")(() => roots.startedRoot()): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -229,7 +230,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   private def step(rootObject: KeyValueObjectPointer, segment: Int, bytes: Array[Byte]): Future[Unit] =
     val offset = offsetOf(segment)
     val recognise = () => roots.tree(rootObject, settled = true).get(RootObjects.offsetKey(offset)).map(_.map(_ => ()))
-    WriteRetries.retried(client)(recognise): () =>
+    WriteRetries.retried(client, "staging.step")(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         for

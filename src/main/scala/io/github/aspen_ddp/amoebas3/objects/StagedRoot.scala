@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, InFlightEntry, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
@@ -149,7 +150,8 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
                 Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
           case Success(false) => Success(None)
           case Failure(err) => Failure(CommitOutcomeUnreadable(err))
-      result <- WriteRetries.retried(client)(recognise)(() => attempt(stagingRevision, inFlightRevision))
+      result <- WriteRetries.retried(client, "staged.commit")(recognise)(
+        () => attempt(stagingRevision, inFlightRevision))
     yield
       result
 
@@ -164,7 +166,7 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
       gateway.inFlight().get(inFlightKey).map(_.map(vs => InFlightEntries.parse(vs.value.bytes) -> vs.revision))
     def failedTombstone(entry: InFlightEntry): Boolean = entry.value.tombstone.exists(!_.committed)
     val recognise = () => held().map(_.collect { case (entry, _) if failedTombstone(entry) => () })
-    WriteRetries.retried(client)(recognise): () =>
+    WriteRetries.retried(client, "staged.fail")(recognise): () =>
       held().flatMap:
         case Some((entry, revision)) if entry.value.isObject || entry.value.isAssembly =>
           client.transact: tx =>

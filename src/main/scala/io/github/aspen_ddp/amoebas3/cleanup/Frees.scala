@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.aspen.client.{AbortAfterCommit, AspenClient, InvalidObject, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{ObjectPointer, ObjectRefcount}
 
@@ -36,7 +37,7 @@ private[amoebas3] object Frees:
     given ExecutionContext = client.clientContext
     pointers.grouped(batch).foldLeft(Future.unit): (done, group) =>
       done.flatMap: _ =>
-        client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
+        client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("frees.free")(StopRetrying.unlessCollision)):
           val tx = client.newTransaction()
           prepareFree(client, group)(using tx).flatMap: staged =>
             if staged == 0 then

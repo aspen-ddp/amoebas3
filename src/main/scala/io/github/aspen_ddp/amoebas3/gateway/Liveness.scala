@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.gateway
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.GatewayStamp
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -155,8 +156,8 @@ final class Liveness(gateway: Gateway,
   /** Calls `exit` with the refusal of a watched start, and fails GatewayRunning */
   private def refuse[T](): Future[T] =
     val name = gateway.config.gatewayName.fold(gateway.id.toString)(n => s"$n (${gateway.id})")
-    exitOnce(s"Gateway $name is running in another process: its stamp moved while this process watched it. " +
-      "Start with --force to take it over")
+    exitOnce(counted = false, s"Gateway $name is running in another process: its stamp moved while this process " +
+      "watched it. Start with --force to take it over")
     Future.failed(GatewayRunning(gateway.id))
 
   /** A tick: a stamp, unless one is running */
@@ -180,8 +181,8 @@ final class Liveness(gateway: Gateway,
         deadline = armDeadline(r)
       r
     if remaining <= 0 then
-      exitOnce(s"Gateway ${gateway.id}: no stamp of this process committed for ${2 * intervalMillis} ms; it can " +
-        "no longer show that it is alive, so it exits")
+      exitOnce(counted = true, s"Gateway ${gateway.id}: no stamp of this process committed for " +
+        s"${2 * intervalMillis} ms; it can no longer show that it is alive, so it exits")
 
   /** Schedules the deadline's check in `millis`. Called under `this` */
   private def armDeadline(millis: Long): Option[ScheduledFuture[?]] =
@@ -209,12 +210,13 @@ final class Liveness(gateway: Gateway,
               committed(revision, stamp.writtenMillis)
               Future.unit
             else if !halted.get && clock() + Liveness.RetryMillis < until then
+              RetryCounters.count("stamp.retry", RetryCounters.Kind.KeyChanged)
               delay(Liveness.RetryMillis).flatMap(_ => nextStamp(until))
             else
               scribe.warn(s"A stamp of gateway ${gateway.id} failed; the next tick tries again: $err")
               Future.unit
           case Success(_) =>
-            exitOnce(s"Gateway ${gateway.id} was taken over by another process; this process exits")
+            exitOnce(counted = true, s"Gateway ${gateway.id} was taken over by another process; this process exits")
             Future.unit
           case Failure(readErr) =>
             scribe.warn(s"A stamp of gateway ${gateway.id} failed, and its read too: $err; $readErr")
@@ -246,8 +248,10 @@ final class Liveness(gateway: Gateway,
 
   private def ours(stamp: GatewayStamp): Boolean = byte2uuid(stamp.processId.toByteArray) == processId
 
-  private def exitOnce(message: String): Unit =
+  /** `counted`: the exit is because the stamp could not be held (not a refused watched start) */
+  private def exitOnce(counted: Boolean, message: String): Unit =
     if halt() then
+      if counted then RetryCounters.count("stamp.exit", RetryCounters.Kind.Other)
       exit(message)
 
   /** Stops all the work of this Liveness; answers whether this call stopped it. Its scheduled work is dropped, without

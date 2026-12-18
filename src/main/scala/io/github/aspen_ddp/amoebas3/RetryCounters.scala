@@ -1,0 +1,53 @@
+package io.github.aspen_ddp.amoebas3
+
+import io.github.aspen_ddp.amoebas3.bucket.StaleWritePath
+import io.github.aspen_ddp.aspen.client.{TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision}
+import io.github.aspen_ddp.aspen.common.objects.KeyAlreadyExists
+
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.LongAdder
+import scala.concurrent.Future
+import scala.jdk.CollectionConverters.*
+
+/** Process-wide counts of the failures that make a write site try again, per site and kind of failure. They only
+  * observe: a counted handler returns what it did before. A benchmark reads them with `snapshot` and `delta` to see
+  * which sites' transactions collide.
+  *
+  * Sites: `object.put`, `object.delete`, `staging.start`, `staging.step`, `staged.commit`, `staged.fail`,
+  * `upload.create`, `upload.complete`, `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`,
+  * `bucket.create`, `bucket.delete`, `frees.free`, `gateway.register`, `service.create`, `keys.add`, `keys.update`,
+  * `keys.remove`; `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's
+  * 25 ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other)
+  */
+object RetryCounters:
+  enum Kind:
+    case Aborted, Unknown, KeyChanged, Other
+
+  private val counters = new ConcurrentHashMap[(String, Kind), LongAdder]()
+
+  def kindOf(err: Throwable): Kind = err match
+    case _: TransactionAborted => Kind.Aborted
+    case _: TransactionOutcomeUnknown => Kind.Unknown
+    case _: KeyNotAtRevision | _: KeyAlreadyExists | _: InitialNodeAlreadyExists | _: StaleWritePath => Kind.KeyChanged
+    case _ => Kind.Other
+
+  def count(site: String, err: Throwable): Unit = count(site, kindOf(err))
+
+  def count(site: String, kind: Kind): Unit =
+    counters.computeIfAbsent((site, kind), _ => new LongAdder()).increment()
+
+  /** Wraps a retryUntilSuccessful failure handler: counts the failure, then delegates */
+  def counting(site: String)(onFailure: Throwable => Future[Unit]): Throwable => Future[Unit] =
+    err =>
+      count(site, err)
+      onFailure(err)
+
+  def snapshot(): Map[(String, Kind), Long] =
+    counters.asScala.iterator.map((k, v) => k -> v.sum()).toMap
+
+  /** What `after` holds beyond `before`, the entries that grew */
+  def delta(before: Map[(String, Kind), Long], after: Map[(String, Kind), Long]): Map[(String, Kind), Long] =
+    after.flatMap: (k, v) =>
+      val d = v - before.getOrElse(k, 0L)
+      if d != 0 then Some(k -> d) else None

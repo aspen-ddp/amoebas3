@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.StaleWritePath
 import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision}
@@ -16,7 +17,8 @@ private[amoebas3] object WriteRetries:
     * result of the attempt that committed, or `None` if it did not, and `attempt` runs again. Anything else, a failure
     * of `recognise` included, ends the request
     */
-  def retried[T](client: AspenClient)(recognise: () => Future[Option[T]])(attempt: () => Future[T]): Future[T] =
+  def retried[T](client: AspenClient, site: String)(recognise: () => Future[Option[T]])
+                (attempt: () => Future[T]): Future[T] =
     given ExecutionContext = client.clientContext
     // Whether an attempt since the last recognition may have committed
     @volatile var mayHaveCommitted = false
@@ -29,7 +31,7 @@ private[amoebas3] object WriteRetries:
       case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
-    client.retryStrategy.retryUntilSuccessful(onFailure):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting(site)(onFailure)):
       if mayHaveCommitted then
         recognise().flatMap:
           case Some(result) => Future.successful(result)

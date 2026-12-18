@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.aspen.common.objects.Key
@@ -197,11 +198,13 @@ final class CleanupDrainer private (gateway: Gateway,
         backoffs.remove(q.key)
         Success(true)
       case Failure(_: HandlerOverdue) =>
+        RetryCounters.count("drain.step", RetryCounters.Kind.Other)
         givenUp.set(true)
         scribe.warn(s"Cleanup entry ${keyText(q.key)} of gateway ${gateway.id} is still being handled after " +
           s"$handlerLimit: the pass goes on, and the entry is not taken again until its handler ends")
         Success(false)
       case Failure(err) =>
+        RetryCounters.count("drain.step", err)
         skip(q, err)
         Success(false)
 

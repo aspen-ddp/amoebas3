@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.{RootObjects, StagedRoot, WriteRetries}
@@ -103,7 +104,7 @@ private[uploads] final class Assembly(uploads: Uploads,
   private def start(first: Vector[(Long, Value)]): Future[KeyValueObjectPointer] =
     val state = roots.state(StagingState(bucket = name, creationId = record.creationId, key = key,
       uploadId = UploadKeys.render(uploadId)))
-    WriteRetries.retried(client)(() => roots.startedRoot()): () =>
+    WriteRetries.retried(client, "assembly.start")(() => roots.startedRoot()): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -132,7 +133,7 @@ private[uploads] final class Assembly(uploads: Uploads,
   private def step(rootObject: KeyValueObjectPointer, batch: Vector[(Long, Value)]): Future[Unit] =
     val first = RootObjects.offsetKey(batch.head._1)
     val recognise = () => roots.tree(rootObject, settled = true).get(first).map(_.map(_ => ()))
-    WriteRetries.retried(client)(recognise): () =>
+    WriteRetries.retried(client, "assembly.step")(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         val inserts = batch.toList.map: (offset, pointer) =>

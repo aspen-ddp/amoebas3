@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.service
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, TierCache, TieredKeyValueList,
@@ -78,7 +79,7 @@ object Service:
         root
 
     val retry = StopRetrying.collisionRetry()
-    client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("service.create")(retry.onFailure)):
       if retry.mayHaveCommitted then
         recognisedCreate(client, name, id).flatMap:
           case true => client.getRegisteredKeyValueObject(id)

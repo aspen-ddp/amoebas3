@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.gateway
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
@@ -161,7 +162,8 @@ object Gateway:
                              id: UUID,
                              name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
     given ExecutionContext = service.client.clientContext
-    service.client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
+    val onFailure = RetryCounters.counting("gateway.register")(StopRetrying.unlessCollision)
+    service.client.retryStrategy.retryUntilSuccessful(onFailure):
       service.tree(ServiceTree.Gateways).get(registryKey(id)).flatMap:
         case Some(vs) => load(service, id, KeyValueObjectPointer(vs.value.bytes))
         case None => register(service, allocator, id, name)

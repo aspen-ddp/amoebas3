@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
@@ -81,7 +82,7 @@ class BucketRegistry(service: Service):
         info(name, record)
 
     val retry = StopRetrying.collisionRetry()
-    client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.create")(retry.onFailure)):
       if retry.mayHaveCommitted then
         recognisedCreate(name, creationId).flatMap:
           case Some(created) => Future.successful(created)
@@ -167,7 +168,7 @@ class BucketRegistry(service: Service):
               case BucketState.State.Empty =>
                 Future.failed(new IllegalStateException(s"The state object of bucket $name holds no state"))
 
-    client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.delete")(StopRetrying.unlessCollision)):
       mark(reread = false).flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
     .flatMap:
       case Some(refused: Throwable) => Future.failed(refused)

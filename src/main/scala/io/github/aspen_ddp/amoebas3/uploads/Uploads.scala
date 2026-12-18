@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, StagingState,
   TreeData, UploadRecord}
@@ -95,7 +96,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       case None => Future.successful(None)
       case Some(record) => buckets.uploadsTree(name, record).get(key).map(_.map(_ => info))
 
-    WriteRetries.retried(client)(recognise)(attempt)
+    WriteRetries.retried(client, "upload.create")(recognise)(attempt)
 
   /** Completes the upload `r` names: see `complete(r, endId, writeId)` */
   def complete(r: CompleteUploadRequest): Future[ObjectInfo] = complete(r, UUID.randomUUID(), UUID.randomUUID())
@@ -193,7 +194,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
               Future.successful(None)
             case _ => retriedAnswer(r, read.record).map(Some(_))
 
-    WriteRetries.retried(client)(recognise)(attempt)
+    WriteRetries.retried(client, "upload.complete")(recognise)(attempt)
 
   /** Succeeds if the upload record and every part record `read` lists are still at the revisions it read (settled
     * reads); else fails AssemblyLost
@@ -366,7 +367,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
             case _ => None
       case _ => Future.successful(None)
 
-    WriteRetries.retried(client)(recognise)(attempt)
+    WriteRetries.retried(client, "upload.abort")(recognise)(attempt)
 
   /** Stores a part of an upload: see `uploadPart(r, writeId)` */
   def uploadPart(r: UploadPartRequest): Future[PartInfo] = uploadPart(r, UUID.randomUUID())
@@ -473,7 +474,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         buckets.uploadsTree(name, record).get(key).map:
           _.map(vs => UploadRecords.parsePart(vs.value.bytes)).filter(p => byte2uuid(p.writeId.toByteArray) == writeId)
 
-    WriteRetries.retried(client)(recognise)(attempt)
+    WriteRetries.retried(client, "upload.part")(recognise)(attempt)
 
   /** The commit of a part of up to one segment, staged into `tx`, which its caller opened: the bucket held live
     * (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the one `record` describes,

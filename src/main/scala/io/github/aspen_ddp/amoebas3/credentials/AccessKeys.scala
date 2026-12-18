@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.credentials
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.Credentials
@@ -64,7 +65,7 @@ class AccessKeys(service: Service):
           case _: KeyAlreadyExists => throw AccessKeyExists(id)
 
     val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.add")(retry.onFailure)):
       if retry.mayHaveCommitted then
         recognisedAdd(id, secret).flatMap:
           case true => Future.unit
@@ -81,7 +82,7 @@ class AccessKeys(service: Service):
     */
   def setEnabled(id: String, enabled: Boolean): Future[Unit] =
     val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.update")(retry.onFailure)):
       readForWrite(id).flatMap:
         case None => Future.failed(NoSuchAccessKey(id))
         case Some((record, revision)) =>
@@ -98,7 +99,7 @@ class AccessKeys(service: Service):
     */
   def remove(id: String): Future[Unit] =
     val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.remove")(retry.onFailure)):
       readForWrite(id).flatMap:
         case None =>
           if retry.mayHaveCommitted then Future.unit else Future.failed(NoSuchAccessKey(id))

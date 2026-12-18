@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState, TreeData}
@@ -196,7 +197,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
-    client.retryStrategy.retryUntilSuccessful(onFailure):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.put")(onFailure)):
       (mayHaveCommitted, attempted) match
         case (true, Some((record, required))) =>
           recognisedPut(name, record, request.key, writeId, required).flatMap:
@@ -301,7 +302,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         case _: KeyNotAtRevision => Future.unit
         case _ => Future.failed(StopRetrying(err))
 
-      client.retryStrategy.retryUntilSuccessful(onFailure):
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
         (mayHaveCommitted, attempted) match
           case (true, Some((record, required))) =>
             stillHeld(name, record, request.key, required).flatMap: held =>
