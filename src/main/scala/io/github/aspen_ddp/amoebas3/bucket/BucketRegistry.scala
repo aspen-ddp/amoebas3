@@ -178,15 +178,16 @@ class BucketRegistry(service: Service):
 
   /** Why a write into the trees of the bucket `name` of `creationId` found its tree gone (HostEntryGone), from a
     * settled re-read of the record: NoSuchBucket if there is no record or one of another creation, OperationAborted
-    * while the bucket is being deleted, and otherwise InternalError
+    * while the bucket is being deleted. `None` if the bucket is live: the write path's ordinary read of the record was
+    * stale (as one straight after CreateBucket can be), and the write may try again
     */
-  def whyGone(name: String, creationId: UUID): Future[S3Error] =
+  def whyGone(name: String, creationId: UUID): Future[Option[S3Error]] =
     get(name).flatMap:
       case Some(record) if Buckets.creationId(record) == creationId =>
         readState(record).map: (state, _) =>
-          if state.state.isDeleting then S3Error.OperationAborted()
-          else S3Error.InternalError()
-      case _ => Future.successful(S3Error.NoSuchBucket(name))
+          if state.state.isDeleting then Some(S3Error.OperationAborted())
+          else None
+      case _ => Future.successful(Some(S3Error.NoSuchBucket(name)))
 
   /** The bucket's object index. Settled, its reads (the record's included) go through
     * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`. The tree is the one `record` owns:

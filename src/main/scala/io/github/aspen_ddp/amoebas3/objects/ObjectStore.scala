@@ -8,7 +8,8 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, StopRetrying, Transaction, TransactionAborted,
+  TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
@@ -28,6 +29,9 @@ object ObjectStore:
     case NotCommitted
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
     case Unknowable
+
+  /** A write found its bucket's tree gone while the bucket is live: its ordinary read of the record was stale */
+  private final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
@@ -73,7 +77,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * pin), queuing free data for a replaced segment; at an absent key under DoesNotExist, replay safe because a key is
     * absent only once the replay window of whatever deleted it has closed (A1). After TransactionOutcomeUnknown the
     * retry reads the key: this write id is the PUT's commit; the state the attempt required means it did not commit;
-    * anything else fails InternalError, as the attempt may have committed and been overwritten
+    * anything else fails InternalError, as the attempt may have committed and been overwritten. A tree found gone
+    * (HostEntryGone) is answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
     */
   private[objects] def put(request: PutObjectRequest, writeId: UUID): Future[ObjectInfo] =
     val accepted =
@@ -129,7 +134,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               case None =>
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
                 TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requireDoesNotExist = true)
-            _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
+            _ <- indexWrite(name, record, insert)
             _ <- replaced.flatMap(segmentOf) match
               case Some(segment) =>
                 val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
@@ -138,23 +143,41 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           yield
             IndexEntries.info(request.key, entry)
         written.recoverWith:
-          case _: HostEntryGone => buckets.whyGone(name, Buckets.creationId(record)).flatMap(err => Future.failed(err))
+          case _: HostEntryGone =>
+            buckets.whyGone(name, Buckets.creationId(record)).flatMap: why =>
+              Future.failed(why.getOrElse(StaleWritePath()))
 
-    val retry = StopRetrying.collisionRetry()
+    // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
+    // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
+    // ordinary ones until another ends Unknown
+    @volatile var mayHaveCommitted = false
 
-    /** A write that finds the key or the tree changed since its read collided as an abort would: it tries again */
+    /** Aborts and Unknown outcomes try again; so does a write that found the key or the tree changed since its read,
+      * or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the PUT
+      */
     def onFailure(err: Throwable): Future[Unit] = err match
+      case _: TransactionOutcomeUnknown =>
+        mayHaveCommitted = true
+        Future.unit
+      case _: TransactionAborted | _: StaleWritePath => Future.unit
       case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
-      case _ => retry.onFailure(err)
+      case _ => Future.failed(StopRetrying(err))
 
     client.retryStrategy.retryUntilSuccessful(onFailure):
-      (retry.mayHaveCommitted, attempted) match
+      (mayHaveCommitted, attempted) match
         case (true, Some((record, required))) =>
           recognisedPut(name, record, request.key, writeId, required).flatMap:
             case PutRecognition.Committed(info) => Future.successful(info)
-            case PutRecognition.NotCommitted => attempt()
+            case PutRecognition.NotCommitted =>
+              mayHaveCommitted = false
+              attempt()
             case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
         case _ => attempt()
+
+  /** Stages `insert` into the index of the bucket `record` describes. A seam: tests interleave other writes here */
+  private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                 (using Transaction): Future[Unit] =
+    buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
 
   /** What a retry finds at `key` of the bucket `record` describes: the entry `writeId` marks; the state an attempt
     * that required `required` (the key's revision, `None` for an absent key) found; or anything else (a settled read)

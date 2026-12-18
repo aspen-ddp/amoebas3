@@ -4,6 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -17,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
 
@@ -485,3 +487,54 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       yield
         err shouldBe a [S3Error.InternalError]
         read shouldBe others
+
+  atest("a PUT whose index write finds its live bucket's tree gone (a stale read) tries again and succeeds"):
+    audited: _ =>
+      val bytes = bytesOf(4097)
+      val writes = new AtomicInteger
+      for
+        f <- setup()
+        // The first attempt's write-path read misses the record, as one straight after CreateBucket can
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                  (using Transaction) =
+            if writes.incrementAndGet() == 1 then Future.failed(HostEntryGone(Buckets.registryKey(name)))
+            else super.indexWrite(name, record, insert)
+        info <- store.put(putRequest("k", bytes))
+        (_, read) <- getBytes(f, "k")
+      yield
+        writes.get shouldBe 2
+        info.etag shouldBe hex(md5(bytes))
+        read shouldBe bytes
+
+  atest("after an unknown outcome recognised NotCommitted, a collision with another writer is retried, not recognised"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val bytes = bytesOf(4097, 1)
+      val recognitions = new AtomicInteger
+      val writes = new AtomicInteger
+      for
+        f <- setup()
+        // The attempt reported Unknown is recognised as not committed; the next attempt then collides with another
+        // request's write of the key between its read and its write
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String,
+                                                      writeId: UUID, required: Option[ObjectRevision]) =
+            if recognitions.incrementAndGet() == 1 then Future.successful(PutRecognition.NotCommitted)
+            else super.recognisedPut(name, record, key, writeId, required)
+          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                  (using Transaction) =
+            val before =
+              if writes.incrementAndGet() == 2 then f.store.put(putRequest("k", bytesOf(4097, 2))).map(_ => ())
+              else Future.unit
+            before.flatMap(_ => super.indexWrite(name, record, insert))
+        _ <- nextCommitReportedUnknown()
+        info <- store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        (_, read) <- getBytes(f, "k")
+      yield
+        recognitions.get shouldBe 1
+        writes.get shouldBe 3
+        info.etag shouldBe hex(md5(bytes))
+        IndexEntries.writeId(entry) shouldBe writeId
+        read shouldBe bytes

@@ -111,10 +111,11 @@ implementation returns the bucket's data allocator for every size. A4 uses the s
      - over an object entry or a tombstone: `TKVLInsert(requiredRevision = Some(rev))` (pin). If the replaced entry
        held a segment, queue **free data** for it, due `dataGracePeriod` later (default 15 minutes)
      - key absent: `requireDoesNotExist = true` and `tx.replaySafe` with A1's tombstone argument
-4. **Retry** after `TransactionOutcomeUnknown` (`StopRetrying.collisionRetry`, `mayHaveCommitted`): settled read of
-   the key. This request's write id -> success with the stored info. The value the attempt required (absent, or the
-   revision it required) -> the attempt did not commit: retry. Anything else -> `InternalError` (A1: it may have
-   committed and been overwritten; it must not be redone)
+4. **Retry** after `TransactionOutcomeUnknown`: settled read of the key. This request's write id -> success with the
+   stored info. The value the attempt required (absent, or the revision it required) -> the attempt did not commit:
+   retry. Anything else -> `InternalError` (A1: it may have committed and been overwritten; it must not be redone).
+   Only an attempt ending Unknown since the last such read is recognised: once the read proved it did not commit, later
+   attempts are ordinary ones, whose aborts retry without a read (a local flag, not `CollisionRetry`'s, which stays set)
 5. The answer is the `ObjectInfo` of the entry written: `etag = digests.md5Hex`, the checksum from `digests`
 
 The body is read before the transaction so that a slow client never holds a transaction open.
@@ -148,7 +149,9 @@ The body is read before the transaction so that a slow client never holds a tran
 
 A write whose index tree fails `HostEntryGone` (its bucket's record is gone or of another creation id) is answered
 after a settled re-read of the record: absent or another creation id -> `NoSuchBucket`; `deleting` ->
-`OperationAborted`; otherwise `InternalError`. `AspenBackend.toS3Error`'s direct mapping stays as a fallback.
+`OperationAborted`; a live record of the same creation id means the write path's ordinary read was stale (as
+one straight after CreateBucket can be), and the attempt is tried again. `AspenBackend.toS3Error`'s direct mapping
+stays as a fallback.
 
 ### Cleanup entries
 
