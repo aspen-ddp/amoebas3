@@ -13,10 +13,28 @@ dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 [[ $dir == /* ]] || dir="$PWD/$dir"
 
 mkdir -p "$repo_root/target/bench"
-trap '"$repo_root/scripts/cluster.sh" down' EXIT
+
+# The bench runs in the background, so that the trap, however the script ends (an error, Ctrl-C, a kill), kills it
+# before taking the cluster down: no bench JVM is left behind writing to hosts that are gone
+bench_pid=
+cleanup() {
+  if [[ -n $bench_pid ]] && kill -0 "$bench_pid" 2>/dev/null; then
+    kill "$bench_pid" 2>/dev/null || true
+    wait "$bench_pid" 2>/dev/null || true
+  fi
+  "$repo_root/scripts/cluster.sh" down
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 "$repo_root/scripts/cluster.sh" up > /dev/null
 
+# The launcher execs java: $bench_pid is the bench's JVM. Its output goes through the tee
+"$repo_root/amoebas3" bench "$@" --service validation --config "$dir/aspen-client-config.yaml" \
+  > >(tee "$repo_root/target/bench/bench.log") 2>&1 &
+bench_pid=$!
 status=0
-"$repo_root/amoebas3" bench "$@" --service validation --config "$dir/aspen-client-config.yaml" 2>&1 \
-  | tee "$repo_root/target/bench/bench.log" || status=${PIPESTATUS[0]}
+wait "$bench_pid" || status=$?
+bench_pid=
 exit $status

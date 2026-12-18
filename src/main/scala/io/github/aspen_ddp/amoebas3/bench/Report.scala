@@ -9,7 +9,10 @@ enum Verdict:
   case Invalid(reasons: List[String])
 
 object Report:
-  /** The least share of its control's keys per second the hot run keeps, and the retries per op it stays under */
+  /** The least share of its control's keys per second the hot run keeps, and the retries per op it stays under more
+    * than its control's: retries both sides see alike (the liveness stamp, the drainer, the frees, the allocators) do
+    * not count against the hot run
+    */
   val MinRatio = 0.70
   val MaxRetriesPerOp = 1.0
 
@@ -69,10 +72,11 @@ object Report:
                 f"(least ${MinRatio * 100}%.0f%%)${collided(hot)}")
             else None
           val r = median(hot.map(_.retriesPerOp))
+          val rc = median(ctl.map(_.retriesPerOp))
           val retryReason =
-            if r >= MaxRetriesPerOp then
-              Some(f"at concurrency $c the hot run retries $r%.2f times per operation (under ${MaxRetriesPerOp}%.0f)" +
-                collided(hot))
+            if r - rc >= MaxRetriesPerOp then
+              Some(f"at concurrency $c the hot run retries $r%.2f times per operation, its control $rc%.2f " +
+                f"(a difference under ${MaxRetriesPerOp}%.0f)${collided(hot)}")
             else None
           ratioReason.toList ++ retryReason.toList
         if reasons.isEmpty then Verdict.Fine else Verdict.ChangeCalledFor(reasons.toList)

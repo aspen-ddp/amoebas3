@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.bench
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.gateway.{GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.asyncs3.storage.ListUploadsRequest
+import io.github.aspen_ddp.asyncs3.storage.{ListObjectsRequest, ListUploadsRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.util.UUID
@@ -18,12 +18,19 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
   private val small = Sizes(small = 1024, part = 8 * 1024, queue = 5 * 1024, large = 64 * 1024, keys = 2000,
     deleteBatch = 50, queueKeys = 4)
 
-  /** Gateways that settle, free data and drain quickly */
+  /** Gateways that settle, free data and drain quickly. The stamp interval leaves a loaded suite room: a stamp not
+    * committed within two intervals exits the gateway
+    */
   private val quick: GatewayConfig => GatewayConfig =
-    _.copy(stampInterval = 300.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
+    _.copy(stampInterval = 1500.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
 
-  private def patterns(name: String, partLimit: Int = 10000): (Variant, Variant) =
-    Patterns(name, client, ServiceName, 1, small, partLimit, quick, drainBound = 20.seconds)
+  private def patterns(name: String, partLimit: Int = 10000, sizes: Sizes = small,
+                       tuning: GatewayConfig => GatewayConfig = quick): (Variant, Variant) =
+    Patterns(name, client, ServiceName, 1, sizes, partLimit, tuning, drainBound = 20.seconds)
+
+  /** The keys of `bucket`, read through `v`'s gateways */
+  private def keysOf(v: BenchVariant): Future[Vector[String]] =
+    v.gateways.backend(0).listObjects(ListObjectsRequest(v.bucket)).map(_.objects.map(_.key))
 
   private val settings = BenchSettings(concurrency = List(2), warmup = 100.millis, duration = 500.millis, repeat = 1)
 
@@ -121,7 +128,8 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
     run.transformWith(r => v.teardown().transform(_ => r))
 
   atest("a point's teardown waits until its gateways have freed the data it replaced"):
-    val (hot, _) = patterns("queue")
+    // Frees due well after the overwrites, so none is freed before they are counted; the teardown waits for them
+    val (hot, _) = patterns("queue", tuning = quick.andThen(_.copy(dataGracePeriod = 5.seconds)))
     val v = hot.asInstanceOf[BenchVariant]
     val run =
       for
@@ -137,3 +145,59 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
         queuedFrees should be >= 16L
         left shouldBe 0L
     run.transformWith(r => v.teardown().transform(_ => r))
+
+  test("only delete-objects has a largest concurrency, 8"):
+    Patterns.names.map(n => n -> Patterns.maxConcurrency(n)) shouldBe
+      Patterns.names.map(n => n -> (if n == "delete-objects" then Some(8) else None))
+
+  test("delete-objects prefills its keys, or 10 batches per hot writer when that is more"):
+    Patterns.prefillKeys(Sizes(keys = 20000, deleteBatch = 1000), 1) shouldBe 20000
+    Patterns.prefillKeys(Sizes(keys = 20000, deleteBatch = 1000), 8) shouldBe 80000
+
+  atest("delete-objects' hot and control prefill the same keys for a hot concurrency"):
+    // 10 batches of 10 per hot writer: 200 keys at hot concurrency 2, more than `keys`
+    val sizes = small.copy(keys = 50, deleteBatch = 10)
+    val (hot, control) = patterns("delete-objects", sizes = sizes)
+    def prefilled(v: Variant, concurrency: Int): Future[Int] =
+      val b = v.asInstanceOf[BenchVariant]
+      b.setup(concurrency).flatMap(_ => keysOf(b)).map(_.size).transformWith(r => b.teardown().transform(_ => r))
+    for
+      _ <- newService(ServiceName)
+      h <- prefilled(hot, 2)
+      c <- prefilled(control, Patterns.controlConcurrency("delete-objects", 2))
+    yield
+      h shouldBe 200
+      c shouldBe 200
+
+  atest("a queue point and a large-puts point leave no live objects in their bucket after teardown"):
+    def leftOver(name: String): Future[(Vector[String], Long)] =
+      val (hot, _) = patterns(name)
+      val v = hot.asInstanceOf[BenchVariant]
+      val run =
+        for
+          _ <- v.setup(2)
+          _ <- sequentially(10)(i => v.op(i % 2))
+          written <- keysOf(v)
+          _ = written should not be empty
+          _ <- v.teardown()
+          left <- keysOf(v)
+          entries <- BenchGateways.dataEntries(v.gateways.gateway(0))
+        yield (left, entries)
+      run.transformWith(r => v.teardown().transform(_ => r))
+    for
+      _ <- newService(ServiceName)
+      queue <- leftOver("queue")
+      large <- leftOver("large-puts")
+    yield
+      queue shouldBe (Vector.empty, 0L)
+      large shouldBe (Vector.empty, 0L)
+
+  atest("a drain wait whose queue reads keep failing answers unknown"):
+    val gateways = new BenchGateways(client, ServiceName, 1, drainer = true, quick)
+    val run =
+      for
+        _ <- newService(ServiceName)
+        _ <- gateways.start()
+        left <- gateways.drained(1.second, _ => Future.failed(new RuntimeException("unreadable")))
+      yield left shouldBe None
+    run.andThen(_ => gateways.stop())

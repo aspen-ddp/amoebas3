@@ -66,9 +66,11 @@ and the gateway's trees all come from the index allocator, which suits FSIF: Key
 - `validation-pool`, as now (RocksDB, replication 3/2/2): the service's metadata
 - `validation-data`, FSIF, random-access-reed-solomon width 3, read 2, write 2, the default cell size (the
   user: the IDA FSIF is built for), `--max-object-size` 8 MiB (so the bucket's segment size is amoebas3's largest,
-  `MaxSegmentSize`) and `--segment-count` set by a flag (default 4096 per store: at most 16 GiB of 4 MiB slices
-  per store, 48 GiB in all; the data file grows only as slots are used, but the device journal zero-fills 1 GiB
-  per device at creation)
+  `MaxSegmentSize`) and `--segment-count` set by a flag (default 65536 per store). A slot holds one object however
+  small, so the count is the number of segments the pool holds, and a benchmark run writes many thousands; and the
+  pool's allocation bitmap keeps 1024 slots per key, so 4096 slots would put every allocation on 4 keys, a
+  collision hotspot of its own, where 65536 spreads them over 64. The data file grows only as slots are used (the
+  device journal zero-fills 1 GiB per device at creation)
 
 and creates the service with `--data-allocator validation-data`. s3-tests and the smoke runs then run on this layout
 too; A9 reruns both once to confirm they still pass.
@@ -154,7 +156,8 @@ finding.
 For each pattern, from the medians of its repeats:
 
 - **Fine** when, at every concurrency, the hot run keeps at least 70% of its control's throughput, and its retries
-  per operation stay below 1
+  per operation exceed its control's by less than 1 (retries both sides see alike, from the liveness stamp, the
+  drainer, the frees and the allocators, are not the hot run's)
 - **Call for a change** when it does not; the results name the site that collided and the concurrency at which the
   ratio fell
 

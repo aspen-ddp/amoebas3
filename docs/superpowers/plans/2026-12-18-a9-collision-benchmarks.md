@@ -21,9 +21,10 @@ run against the cluster; the results go in a results document.
 - `sbt test` stays hermetic: no test needs the cluster, warp or the network
 - The counters observe only: no retry decision changes
 - Object data (segments) on the FSIF pool `validation-data`: random-access-reed-solomon width 3, read 2, write 2 (default
-  cell size), `--max-object-size 8388608`, `--segment-count` default 4096; metadata stays on `validation-pool`
+  cell size), `--max-object-size 8388608`, `--segment-count` default 65536; metadata stays on `validation-pool`
 - Concurrency points 1, 2, 4, 8, 16, 32, 64; warm-up 5 s, measured 30 s, 3 repeats (defaults, overridable)
-- Verdict: "fine" when, at every concurrency, hot ops/s ≥ 70% of control ops/s and hot retries per op < 1
+- Verdict: "fine" when, at every concurrency, hot ops/s ≥ 70% of control ops/s and hot retries per op minus control
+  retries per op < 1
 - Commit on main, trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; never push
 
 ## Review Focus

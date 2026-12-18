@@ -64,7 +64,7 @@ keys and smoke scripts.
 - `scripts/cluster.sh up [--segment-count N] [--key ID:SECRET ...]` wipes `target/cluster` (`$AMOEBAS3_CLUSTER_DIR`),
   runs `sbt package`, starts three hosts loading amoebas3's jars (`--load-jars=a8`), creates two pools over their
   devices (`validation-pool`, replication, for metadata; `validation-data`, FSIF with the random-access-reed-solomon
-  IDA, width 3, read/write threshold 2, objects up to 8 MiB and N slots per store, default 4096, for object data),
+  IDA, width 3, read/write threshold 2, objects up to 8 MiB and N slots per store, default 65536, for object data),
   service `validation` with the keys given, and gateway `validation`, and prints
   `S3_ENDPOINT=http://127.0.0.1:<port>`. `status` shows what runs; `down` kills the gateway and the hosts, keeping
   their directories and logs. The cluster can stay up for manual poking with

@@ -42,7 +42,10 @@ private[bench] object Payload:
   /** The one shared payload of `size` bytes */
   def of(size: Int): Payload = bySize.getOrElseUpdate(size, new Payload(size))
 
-/** What a point's variant runs: one operation of writer `writer`, and what the point does after its last */
+/** What a point's variant runs: one operation of writer `writer`, and what the point does after its last: `finish`
+  * deletes what the point wrote and still holds in the data pool (an FSIF pool's slot holds one object however
+  * small, so a point leaving its objects behind uses up the pool's slots over a run)
+  */
 private[bench] trait Workload:
   def op(writer: Int): Future[Long]
   def finish(): Future[Unit] = Future.unit
@@ -98,10 +101,14 @@ private[bench] final class BenchVariant(val name: String,
 
   /** Waits for the gateways' data frees; a bound hit is warned of on stderr */
   private def drained(gateways: BenchGateways): Future[Unit] =
-    gateways.drained(drainBound).map: left =>
-      if left > 0 then
+    gateways.drained(drainBound).map:
+      case Some(0L) => ()
+      case Some(left) =>
         System.err.println(s"warning: bench point $pattern ($name) stops its gateways with $left data-freeing " +
           s"cleanup entries left after $drainBound: their data is not freed")
+      case None =>
+        System.err.println(s"warning: bench point $pattern ($name) stops its gateways without knowing whether " +
+          "their data is freed: their cleanup queues could not be read")
 
   def teardown(): Future[Unit] =
     running match
@@ -131,6 +138,17 @@ object Patterns:
     */
   def warmup(name: String, w: FiniteDuration): FiniteDuration =
     if name == "delete-objects" then Duration.Zero else w
+
+  /** The largest concurrency the pattern `name` runs at, if it has one: delete-objects' (its control runs 16 × as
+    * many writers, and each point prefills 10 batches per hot writer)
+    */
+  def maxConcurrency(name: String): Option[Int] =
+    if name == "delete-objects" then Some(8) else None
+
+  /** The keys delete-objects prefills for a hot concurrency `c`, for hot and control alike: `sizes.keys`, or 10
+    * batches per hot writer when that is more, so a point measures deleting and not running out of keys
+    */
+  def prefillKeys(sizes: Sizes, c: Int): Int = math.max(sizes.keys, sizes.deleteBatch * c * 10)
 
   /** How long a point's teardown waits, at most, for its gateways' data frees */
   val DrainBound: FiniteDuration = 60.seconds
@@ -176,19 +194,34 @@ object Patterns:
             Future.traverse(own)(_.start()).map(_ => uploadWorkload(ctx, payload, own.toList, own(_))))
       case "queue" =>
         val payload = Payload.of(sizes.queue)
+        def key(i: Int) = f"k$i%04d"
         def overwrite(ctx: PointContext): Future[Workload] =
-          ready(w => put(ctx, w, f"k${Random.nextInt(sizes.queueKeys)}%04d", payload))
+          ready(new Workload:
+            def op(writer: Int): Future[Long] = put(ctx, writer, key(Random.nextInt(sizes.queueKeys)), payload)
+            override def finish(): Future[Unit] = deleteAll(ctx, (0 until sizes.queueKeys).map(key)))
         both((1, 1), (true, false))(overwrite, overwrite)
       case "delete-objects" =>
         val payload = Payload.of(sizes.small)
+        def deleting(ctx: PointContext, hotConcurrency: Int)
+                    (delete: ConcurrentLinkedQueue[String] => Int => Future[Long]): Future[Workload] =
+          prefill(ctx, prefillKeys(sizes, hotConcurrency), payload).map: keys =>
+            new Workload:
+              def op(writer: Int): Future[Long] = delete(keys)(writer)
+              override def finish(): Future[Unit] = deleteAll(ctx, take(keys, Int.MaxValue))
         both((1, 1), (true, true))(
-          ctx => prefill(ctx, sizes.keys, payload).map(keys => w => deleteBatch(ctx, w, keys, sizes.deleteBatch)),
-          ctx => prefill(ctx, sizes.keys, payload).map(keys => w => deleteOne(ctx, w, keys)))
+          ctx => deleting(ctx, ctx.concurrency)(keys => w => deleteBatch(ctx, w, keys, sizes.deleteBatch)),
+          // The control runs `controlConcurrency` writers for its hot concurrency
+          ctx => deleting(ctx, ctx.concurrency / 16)(keys => w => deleteOne(ctx, w, keys)))
       case "large-puts" =>
         val payload = Payload.of(sizes.large)
+        def key(w: Int, i: Int) = f"w$w%02d-$i"
         def puts(ctx: PointContext): Future[Workload] =
           val counts = new AtomicIntegerArray(ctx.concurrency)
-          ready(w => put(ctx, w, f"w$w%02d-${counts.getAndIncrement(w) % 4}", payload))
+          ready(new Workload:
+            def op(writer: Int): Future[Long] =
+              put(ctx, writer, key(writer, counts.getAndIncrement(writer) % 4), payload)
+            override def finish(): Future[Unit] =
+              deleteAll(ctx, for w <- 0 until ctx.concurrency; i <- 0 until 4 yield key(w, i)))
         both((1, 4), (true, true))(puts, puts)
       case other =>
         throw new IllegalArgumentException(s"No bench pattern $other (patterns: ${names.mkString(", ")})")
@@ -213,6 +246,16 @@ object Patterns:
       else
         Future.unit
     Future.traverse((0 until PrefillWriters).toList)(writer).map(_ => keys)
+
+  /** Deletes `keys` of the point's bucket (those not there too), by DeleteObjects of up to 1000 keys at a time */
+  private def deleteAll(ctx: PointContext, keys: Seq[String])(using ExecutionContext): Future[Unit] =
+    keys.grouped(1000).foldLeft(Future.unit): (prior, batch) =>
+      prior.flatMap: _ =>
+        ctx.backend(0).deleteObjects(DeleteObjectsRequest(ctx.bucket, batch.map(ObjectIdentifier(_)).toVector))
+          .flatMap: results =>
+            results.collectFirst { case (id, Left(err)) => (id, err) } match
+              case Some((id, err)) => Future.failed(new IllegalStateException(s"DeleteObjects refused ${id.key}: $err"))
+              case None => Future.unit
 
   private def take(keys: ConcurrentLinkedQueue[String], n: Int): Vector[String] =
     Iterator.continually(keys.poll()).take(n).takeWhile(_ != null).toVector

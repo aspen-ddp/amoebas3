@@ -78,21 +78,21 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
   /** The backend writer `writer` uses, over `gateway(writer)` */
   def backend(writer: Int): AspenBackend = running(writer % count)._2
 
-  /** Waits until no gateway's queue holds an entry that frees data (`BenchGateways.freesData`), polling, at most
-    * `bound`. The entries left then, 0 once drained
+  /** Waits until no gateway's queue holds an entry that frees data (`BenchGateways.freesData`, read by `read`),
+    * polling, at most `bound`. The entries left then, 0 once drained; None when the last read of the queues failed,
+    * so what is left is unknown
     */
-  def drained(bound: FiniteDuration): Future[Long] =
+  def drained(bound: FiniteDuration, read: Gateway => Future[Long] = BenchGateways.dataEntries): Future[Option[Long]] =
     val deadline = bound.fromNow
-    def poll(): Future[Long] =
-      Future.traverse(running.toList)((g, _, _) => BenchGateways.dataEntries(g))
-        .map(_.sum)
+    def poll(): Future[Option[Long]] =
+      Future.traverse(running.toList)((g, _, _) => read(g))
+        .map(counts => Some(counts.sum))
         .recover:
           case err =>
             scribe.warn(s"A bench gateway's queue could not be read: $err")
-            -1L
+            None
         .flatMap: left =>
-          if left == 0 then Future.successful(0L)
-          else if deadline.isOverdue() then Future.successful(math.max(left, 0L))
+          if left.contains(0L) || deadline.isOverdue() then Future.successful(left)
           else client.after(BenchGateways.DrainPoll).flatMap(_ => poll())
     poll()
 

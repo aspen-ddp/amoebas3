@@ -98,16 +98,23 @@ class RunnerSuite extends AnyFunSuite:
     val counted = p.retries(("fake.site", Kind.Aborted))
     assert(math.abs(counted - p.ops) <= 2, s"counted $counted, ops ${p.ops}")
 
-  test("verdict: 70% of control is fine, 69% calls for a change; retries per op of 1 calls for a change"):
-    def runs(hot: Double, retries: Long = 0): Seq[Point] =
-      val r = if retries > 0 then Map(("object.put", Kind.Aborted) -> retries) else Map.empty
-      Seq(mkPoint("hot", 4, 1, hot, r), mkPoint("control", 4, 1, 100.0))
+  test("verdict: 70% of control is fine, 69% calls for a change; retries per op 1 above the control's call for one"):
+    def runs(hot: Double, retries: Long = 0, controlRetries: Long = 0): Seq[Point] =
+      def r(n: Long, site: String) = if n > 0 then Map((site, Kind.Aborted) -> n) else Map.empty
+      Seq(mkPoint("hot", 4, 1, hot, r(retries, "object.put")),
+        mkPoint("control", 4, 1, 100.0, r(controlRetries, "stamp.retry")))
     assert(Report.verdict(runs(70.0)) == Verdict.Fine)
     Report.verdict(runs(69.0)) match
       case Verdict.ChangeCalledFor(reasons) => assert(reasons.exists(_.contains("69")), reasons)
       case other => fail(s"expected a change, got $other")
     Report.verdict(runs(100.0, retries = 100)) match
       case Verdict.ChangeCalledFor(reasons) => assert(reasons.exists(_.contains("object.put")), reasons)
+      case other => fail(s"expected a change, got $other")
+    // Retries both sides see alike do not count against the hot run: 1.5 against 0.6 is fine, 1.6 against 0.6 not
+    assert(Report.verdict(runs(100.0, retries = 150, controlRetries = 60)) == Verdict.Fine)
+    Report.verdict(runs(100.0, retries = 160, controlRetries = 60)) match
+      case Verdict.ChangeCalledFor(reasons) =>
+        assert(reasons.exists(r => r.contains("1.60") && r.contains("0.60") && r.contains("object.put")), reasons)
       case other => fail(s"expected a change, got $other")
     // Other failures are shown but do not affect the verdict
     val other = Seq(mkPoint("hot", 4, 1, 100.0, Map(("x", Kind.Other) -> 500L)), mkPoint("control", 4, 1, 100.0))

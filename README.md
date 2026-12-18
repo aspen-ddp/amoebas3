@@ -71,7 +71,8 @@ machine; they need an Aspen checkout at `../aspen` (`ASPEN_DIR`) and async-s3-se
 
 ```
 scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF data pools, service and gateway;
-                                              # prints S3_ENDPOINT=...
+                                              # prints S3_ENDPOINT=...; --segment-count N sets the FSIF pool's
+                                              # slots per store (default 65536: one segment each)
 scripts/cluster.sh status
 scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)

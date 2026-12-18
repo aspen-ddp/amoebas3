@@ -35,7 +35,9 @@ service=validation
 gateway=validation
 pool=validation-pool
 data_pool=validation-data
-segment_count=4096
+# An FSIF slot holds one object however small: one slot per segment. The data file grows only as slots are used, and
+# each allocation-bitmap key covers 1024 slots, so many slots also spread allocations over many keys (64 here)
+segment_count=65536
 jars=()
 
 log() { echo "[cluster $(date +%T)] $*" >&2; }
