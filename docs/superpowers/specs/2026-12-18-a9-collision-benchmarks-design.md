@@ -35,6 +35,7 @@ tuning for one workload.
 
 - The project's rules hold (CLAUDE.md): Aspen's public API only, Futures on an explicit ExecutionContext, quiet
   Scala 3 syntax, `sbt test` hermetic, crash-only, commit on main
+- Object data lives on an FSIF pool (below)
 - The bench runs against the three-host cluster of A8's `scripts/cluster.sh`; the in-memory test cluster has no
   network or disk delay, so its collision rates mean nothing
 - The gateway's own retries are what is measured: the bench calls the same backend operations the HTTP layer calls
@@ -52,6 +53,28 @@ tuning for one workload.
 - **C. Benchmarks on the in-memory test cluster.** Dropped: no real latency, so no real collision rates
 
 The user chose A, with one warp run as the end-to-end check.
+
+## Where object data lives
+
+Object data (segments) must be stored on an FSIF pool (the user), as it would be in production; the benchmarks are
+meaningless otherwise, since FSIF and RocksDB stores commit at different costs. A8's `scripts/cluster.sh` creates one
+RocksDB pool and puts everything on it. amoebas3 needs no change: `service-create --data-allocator` already sends
+segments to a second pool, and only segments come from the data allocator (index trees, upload trees, root objects
+and the gateway's trees all come from the index allocator, which suits FSIF: KeyValue objects are inefficient on it).
+
+`cluster.sh up` therefore creates, over the same three devices:
+- `validation-pool`, as now (RocksDB, replication 3/2/2): the service's metadata
+- `validation-data`, FSIF, Reed-Solomon width 3, read 2, write 2 (my call: the usual layout for bulk data, half
+  the space of replication), `--max-object-size` 8 MiB (so the bucket's segment size is amoebas3's largest,
+  `MaxSegmentSize`) and `--segment-count` set by a flag (default 8192 per store, 32 GiB of 4 MiB slices per store at
+  most; the data file grows only as slots are used, but the device journal zero-fills 1 GiB per device at creation)
+
+and creates the service with `--data-allocator validation-data`. s3-tests and the smoke runs then run on this layout
+too; A9 reruns both once to confirm they still pass.
+
+Disk: the machine has about 130 GB free. Each pattern bounds what it leaves behind: large PUTs reuse a fixed set of
+keys, so overwritten data is freed by the drainer (a short `dataGracePeriod` for the bench's gateways), and the bench
+stops a point, reporting it, if the data pool refuses an allocation for lack of space.
 
 ## The patterns
 
