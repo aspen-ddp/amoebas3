@@ -74,21 +74,23 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       (listening.port, credentials, started)
 
   /** Sends `method path` signed as an SDK signs it, with `body` (empty by default) */
+  /** `query` is the raw query string, already URL-encoded, without its `?` */
   private def send(port: Int, method: String, path: String, credentials: Credentials,
-                   body: Array[Byte] = Array.emptyByteArray): Future[HttpResponse[String]] =
+                   body: Array[Byte] = Array.emptyByteArray, query: String = ""): Future[HttpResponse[String]] =
     val amzDate = AmzDate.format(Instant.now())
     val date = amzDate.take(8)
     val host = s"127.0.0.1:$port"
     val payload = MessageDigest.getInstance("SHA-256").digest(body).map(b => f"${b & 0xFF}%02x").mkString
     val headers = Headers("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate)
     val signed = Seq("host", "x-amz-content-sha256", "x-amz-date")
-    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, "", headers, signed, payload)
+    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, SigV4.canonicalQuery(query).get,
+      headers, signed, payload)
     val scope = SigV4.scope(date, Region, "s3")
     val signature = SigV4.signature(SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3"),
       SigV4.stringToSign(amzDate, scope, canonical))
     val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
       s"SignedHeaders=${signed.mkString(";")}, Signature=$signature"
-    val request = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
+    val request = HttpRequest.newBuilder(URI.create(s"http://$host$path${if query.isEmpty then "" else "?" + query}"))
       .method(method,
         if body.isEmpty then HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
       .header("x-amz-content-sha256", payload)
@@ -218,7 +220,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     for
       (port, credentials, _) <- serve(new AspenBackend(_))
       _ <- send(port, "PUT", "/http-bucket", credentials)
-      list <- send(port, "GET", "/http-bucket", credentials)
+      list <- send(port, "GET", "/http-bucket", credentials, query = "uploads")
     yield
       withClue(list.body())(list.statusCode() shouldBe 501)
       list.body() should include("<Code>NotImplemented</Code>")

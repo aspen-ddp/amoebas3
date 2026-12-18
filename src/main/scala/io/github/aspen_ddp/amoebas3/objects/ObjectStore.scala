@@ -367,6 +367,24 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     refuseVersion(request.versionId):
       readEntry(request.bucket, request.key).map(IndexEntries.info(request.key, _))
 
+  /** A page of the bucket's listing (the library's `ListObjectsRequest` contract), from settled reads of the record
+    * and of the index tree; tombstones read as absent. Fails NoSuchBucket, and IllegalStateException for an index
+    * value that does not parse
+    */
+  def list(request: ListObjectsRequest): Future[ListObjectsResult] =
+    buckets.get(request.bucket).flatMap:
+      case None => Future.failed(S3Error.NoSuchBucket(request.bucket))
+      case Some(record) =>
+        val pager = Listing.pager[IndexValue.ObjectEntry](request.prefix, request.delimiter, request.after,
+          request.maxKeys)
+        IndexListing.page(buckets.indexTree(request.bucket, record), pager, listWalkStarted).map: page =>
+          val objects = page.items.collect:
+            case Listed.Entry(key, entry) => IndexEntries.info(key, entry)
+          ListObjectsResult(objects, page.commonPrefixes, page.truncated, page.nextAfter)
+
+  /** Told the key each listing walk of an index tree starts at. A seam: tests count the walks */
+  private[objects] def listWalkStarted(from: Array[Byte]): Unit = ()
+
   /** The largest object the bucket holds in one segment: its data allocator's largest object, at most
     * `IndexEntries.MaxSegmentSize`
     */

@@ -55,7 +55,7 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry)
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
     answer(objects.deleteMany(request))
 
-  def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = notImplemented("ListObjects")
+  def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = answer(objects.list(request))
 
   def createMultipartUpload(request: CreateUploadRequest): Future[UploadInfo] =
     notImplemented("CreateMultipartUpload")
