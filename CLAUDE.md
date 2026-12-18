@@ -76,6 +76,10 @@ keys and smoke scripts.
   unless the test is in `scripts/s3-tests/exceptions.txt`. The runner's output is in `$ASYNC_S3_DIR/target/s3-tests/`
 - `scripts/smoke.sh <client>` runs the library's smoke script for one client (`rclone`, `restic`, `mc`, ...) likewise;
   exit 77 means the client is not installed
+- `scripts/warp.sh` runs MinIO's warp (`put` and `get` of 1 KiB objects, then `multipart`; 16 concurrent, 60 s each;
+  `DURATION`, `CONCURRENT` override) against such a cluster, which it takes down on exit; warp creates its bucket
+  `warp` itself. Summaries are in `target/warp/<benchmark>.txt`, warp's data files beside them. Exit 77 means warp
+  (`$WARP`, or on the PATH) is not installed
 - `scripts/s3-tests/exceptions.txt`: pass-listed tests that are known gaps of amoebas3 on real hosts, one
   `node-id  # reason` per line. Each entry is a gap to close, not a convenience: a fix removes its line. An excepted test
   that passes is reported as a warning, saying the list can shrink
