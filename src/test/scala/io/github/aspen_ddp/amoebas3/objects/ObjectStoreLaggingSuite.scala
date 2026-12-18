@@ -169,3 +169,39 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         err shouldBe a [ReadTimeout]
         answered shouldBe a [S3Error.ServiceUnavailable]
         info.size shouldBe 4
+
+  /** A listing of the bucket started while `write` is undecided: whether it waited for the write, and its keys */
+  private def listUnder(store: ObjectStore, write: => Future[Unit]): Future[(Boolean, Vector[String])] =
+    for
+      release <- undecided(write)
+      read = store.list(ListObjectsRequest(Bucket))
+      // As for GET: a bounded chance to complete, well inside the deadline, which it must not take
+      _ <- client.after(200.millis)
+      waited = !read.isCompleted
+      _ = release()
+      listed <- read
+    yield
+      (waited, listed.objects.map(_.key))
+
+  atest("a listing under an undecided PUT of a new key waits and lists it"):
+    audited: _ =>
+      for
+        (store, _) <- setup(10.seconds)
+        _ <- store.put(putRequest("a", "old"))
+        _ <- waitForTransactionsToComplete()
+        (waited, keys) <- listUnder(store, store.put(putRequest("b", "new")).map(_ => ()))
+      yield
+        waited shouldBe true
+        keys shouldBe Vector("a", "b")
+
+  atest("a listing under an undecided DELETE waits and leaves the key out"):
+    audited: _ =>
+      for
+        (store, _) <- setup(10.seconds)
+        _ <- store.put(putRequest("a", "old"))
+        _ <- store.put(putRequest("b", "old"))
+        _ <- waitForTransactionsToComplete()
+        (waited, keys) <- listUnder(store, store.delete(DeleteObjectRequest(Bucket, "b")).map(_ => ()))
+      yield
+        waited shouldBe true
+        keys shouldBe Vector("a")

@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
-import java.net.URI
+import java.net.{URI, URLEncoder}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.security.MessageDigest
@@ -224,6 +224,37 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     yield
       withClue(list.body())(list.statusCode() shouldBe 501)
       list.body() should include("<Code>NotImplemented</Code>")
+
+  atest("ListObjectsV2 and V1 with a delimiter over SigV4"):
+    audited: _ =>
+      val token = "<NextContinuationToken>(.*)</NextContinuationToken>".r
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/listed", credentials)
+        _ <- Seq("a", "d/1", "d/2", "z").foldLeft(Future.unit): (prev, key) =>
+          prev.flatMap(_ => send(port, "PUT", s"/listed/$key", credentials, key.getBytes(UTF_8)).map(_ => ()))
+        first <- send(port, "GET", "/listed", credentials, query = "list-type=2&delimiter=%2F&max-keys=2")
+        next = token.findFirstMatchIn(first.body()).map(_.group(1)).getOrElse(fail(first.body()))
+        second <- send(port, "GET", "/listed", credentials,
+          query = s"list-type=2&delimiter=%2F&continuation-token=${URLEncoder.encode(next, UTF_8)}")
+        v1 <- send(port, "GET", "/listed", credentials, query = "delimiter=%2F&marker=d%2F")
+      yield
+        withClue(first.body()):
+          first.statusCode() shouldBe 200
+          first.body() should include("<Key>a</Key>")
+          first.body() should include("<Prefix>d/</Prefix>")
+          first.body() should include("<IsTruncated>true</IsTruncated>")
+          first.body() should not include "<Key>z</Key>"
+        withClue(second.body()):
+          second.statusCode() shouldBe 200
+          second.body() should include("<Key>z</Key>")
+          second.body() should not include "<Key>a</Key>"
+          second.body() should include("<IsTruncated>false</IsTruncated>")
+        withClue(v1.body()):
+          v1.statusCode() shouldBe 200
+          v1.body() should include("<Key>z</Key>")
+          v1.body() should not include "<Key>a</Key>"
+          v1.body() should not include "<Prefix>d/</Prefix>"
 
   atest("PUT, GET and DELETE of an object over SigV4"):
     audited: _ =>
