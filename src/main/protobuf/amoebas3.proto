@@ -44,13 +44,59 @@ message BucketState {
   }
 }
 
+// A stored checksum: the algorithm by the name async-s3-server's ChecksumAlgorithm gives it
+message Checksum {
+  string algorithm = 1;
+  bytes digest = 2;
+  // A checksum of a multipart object's parts' checksums rather than of its content
+  bool composite = 3;
+}
+
+// An object's content headers and user metadata, as async-s3-server's ObjectMetadata holds them
+message Metadata {
+  optional string content_type = 1;
+  optional string content_encoding = 2;
+  optional string content_disposition = 3;
+  optional string content_language = 4;
+  optional string cache_control = 5;
+  optional string expires = 6;
+
+  message UserMeta {
+    string name = 1;
+    string value = 2;
+  }
+  // In the order the request gave them
+  repeated UserMeta user = 7;
+}
+
 // The value of a key in a bucket's object index
 message IndexValue {
   message Tombstone {
     int64 deleted_millis = 1;
+    // The delete request that made it (16 UUID bytes), so a retried delete can recognise its own tombstone
+    bytes delete_id = 2;
   }
-  // A live object. Reserved for A3, which gives it its fields
-  message ObjectEntry {}
+  // A live object
+  message ObjectEntry {
+    int64 size = 1;
+    // The ETag: the MD5 of the content (16 bytes)
+    bytes md5 = 2;
+    // Absent when the object has none
+    optional Checksum checksum = 3;
+    Metadata metadata = 4;
+    int64 last_modified_millis = 5;
+    // The access key id that wrote the object
+    string owner = 6;
+    // Chosen per write request (16 UUID bytes): tells this write's entry from another's
+    bytes write_id = 7;
+    oneof data {
+      // The whole content (0 to 4096 bytes)
+      bytes inline = 8;
+      // The encoded DataObjectPointer of the segment holding the whole content
+      bytes segment = 9;
+    }
+    // 10 to 19 are left for A4 (segmented objects) and A6 (multipart)
+  }
 
   oneof value {
     Tombstone tombstone = 1;
@@ -66,8 +112,21 @@ message CleanupEntry {
     bytes uploads_root = 2;
     bytes state_object = 3;
   }
+  // Removes a tombstone from a bucket's index once its replay window has closed, unless the key has moved on
+  message PurgeTombstone {
+    string bucket = 1;
+    bytes creation_id = 2;
+    bytes key = 3;
+    bytes delete_id = 4;
+  }
+  // Frees data segments (encoded DataObjectPointers) that no entry refers to any more
+  message FreeData {
+    repeated bytes segments = 1;
+  }
 
   oneof entry {
     FreeBucket free_bucket = 1;
+    PurgeTombstone purge_tombstone = 2;
+    FreeData free_data = 3;
   }
 }

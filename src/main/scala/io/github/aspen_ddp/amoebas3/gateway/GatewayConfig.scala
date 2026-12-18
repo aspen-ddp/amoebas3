@@ -12,8 +12,16 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   * @param readDeadline how long each settled read of metadata waits before failing ReadTimeout
   * @param credentialCacheTtl how long a looked-up access key is cached, which bounds how long a disabled or removed
   *                           key keeps working on this gateway
+  * @param dataGracePeriod how long a replaced or deleted object's data segment is kept before it is freed, so a GET
+  *                        that already read the entry can still read the segment
+  * @param deleteBucketWait how long a DeleteBucket request waits for the bucket's deletion before answering
+  *                         ServiceUnavailable (a retry rejoins the deletion)
+  * @param deletedBucketMemory how long a gateway remembers a bucket it deleted, to answer a retried DeleteBucket
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
                                readDeadline: FiniteDuration = 10.seconds,
-                               credentialCacheTtl: FiniteDuration = 10.seconds)
+                               credentialCacheTtl: FiniteDuration = 10.seconds,
+                               dataGracePeriod: FiniteDuration = 15.minutes,
+                               deleteBucketWait: FiniteDuration = 30.seconds,
+                               deletedBucketMemory: FiniteDuration = 5.minutes)

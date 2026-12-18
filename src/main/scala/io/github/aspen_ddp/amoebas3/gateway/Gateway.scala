@@ -178,9 +178,16 @@ final class Gateway private[gateway] (val service: Service,
     * transaction must hold one
     */
   def prepareQueue(entry: CleanupEntry, dueMillis: Long)(using Transaction): Future[Unit] =
-    val key = ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array()
-    cleanupQueue(settled = false).prepareUpdates(
-      List(TKVLInsert(Key(key), Value(entry.toByteArray), requireDoesNotExist = true)), Nil)
+    prepareQueueAll(List(entry -> dueMillis))
+
+  /** Queues every entry with its due time, each under a new random key, in one `prepareUpdates`: a transaction
+    * updates the queue object once. The inserts' `DoesNotExist` is no pin: the caller's transaction must hold one
+    */
+  def prepareQueueAll(entries: List[(CleanupEntry, Long)])(using Transaction): Future[Unit] =
+    val inserts = entries.map: (entry, dueMillis) =>
+      val key = ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array()
+      TKVLInsert(Key(key), Value(entry.toByteArray), requireDoesNotExist = true)
+    cleanupQueue(settled = false).prepareUpdates(inserts, Nil)
 
   /** A tree whose root `KVObjectRootManager` keeps under `key` of the state object. A settled one reads through
     * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`, as their requirements catch a stale
