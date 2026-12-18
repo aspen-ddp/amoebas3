@@ -480,8 +480,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         // The first attempt's write-path read misses the record, as one straight after CreateBucket can
         store = new ObjectStore(f.gateway, f.buckets):
-          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                                  (using Transaction) =
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
             if writes.incrementAndGet() == 1 then Future.failed(HostEntryGone(Buckets.registryKey(name)))
             else super.indexWrite(name, record, insert)
         info <- store.put(putRequest("k", bytes))
@@ -506,8 +506,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
                                                       writeId: UUID, required: Option[ObjectRevision]) =
             if recognitions.incrementAndGet() == 1 then Future.successful(PutRecognition.NotCommitted)
             else super.recognisedPut(name, record, key, writeId, required)
-          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                                  (using Transaction) =
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
             val before =
               if writes.incrementAndGet() == 2 then f.store.put(putRequest("k", bytesOf(4097, 2))).map(_ => ())
               else Future.unit
@@ -719,8 +719,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
         store = new ObjectStore(f.gateway, f.buckets):
-          override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                                  (using Transaction) =
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
             if writes.incrementAndGet() == 1 then Future.failed(HostEntryGone(Buckets.registryKey(name)))
             else super.indexWrite(name, record, insert)
         result <- store.delete(DeleteObjectRequest(Bucket, "k"))

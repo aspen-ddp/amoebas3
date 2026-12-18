@@ -208,8 +208,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         case _ => attempt()
 
   /** Stages `insert` into the index of the bucket `record` describes. A seam: tests interleave other writes here */
-  private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                 (using Transaction): Future[Unit] =
+  private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                  (using Transaction): Future[Unit] =
     buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
 
   /** How long a settled read of metadata may take. A seam: tests shorten it */
@@ -494,6 +494,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       yield
         IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
 
-  private[objects] def dataCleanupOf(value: Option[IndexValue]): List[CleanupEntry] = value.map(_.value) match
+  private[amoebas3] def dataCleanupOf(value: Option[IndexValue]): List[CleanupEntry] = value.map(_.value) match
     case Some(IndexValue.Value.Entry(entry)) => IndexEntries.dataCleanup(entry)
     case _ => Nil

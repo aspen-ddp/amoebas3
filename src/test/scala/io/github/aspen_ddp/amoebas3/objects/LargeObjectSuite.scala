@@ -70,8 +70,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
     override private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
       inDataAllocator().flatMap(_ => super.dataAllocator(record))
     @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
-    override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                            (using Transaction): Future[Unit] =
+    override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                              (using Transaction): Future[Unit] =
       inIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
 
     // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
