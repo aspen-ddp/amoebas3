@@ -4,7 +4,8 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -55,6 +56,13 @@ class BucketDeletionSuite extends AmoebaS3Suite:
   private def freeBucket(record: BucketRecord): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
       indexRoot = record.indexRoot, uploadsRoot = record.uploadsRoot, stateObject = record.stateObject)))
+
+  /** Whether `err` is how a guarded write fails when a delete wins: the guard read the mark or found no bucket, the
+    * mark committed before the write (its guard collides), or the record went before the write's tree read it
+    */
+  private def writeLostToDelete(err: Throwable): Boolean = err match
+    case _: S3Error.OperationAborted | _: S3Error.NoSuchBucket | _: TransactionAborted | _: HostEntryGone => true
+    case _ => false
 
   /** Waits (real time, up to 30 s) until `cond` holds */
   private def eventually(what: String)(cond: => Future[Boolean]): Future[Unit] =
@@ -234,6 +242,10 @@ class BucketDeletionSuite extends AmoebaS3Suite:
             d match
               case Failure(err) => err shouldBe S3Error.BucketNotEmpty(name)
               case Success(_) =>
+            // A write the delete beat failed on the delete's doing: its mark, or the record gone
+            w match
+              case Failure(err) => withClue(s"$name: ")(writeLostToDelete(err) shouldBe true)
+              case Success(_) =>
             // Whichever won, the registry agrees: the bucket is gone exactly when the delete succeeded
             record.isEmpty shouldBe d.isSuccess
             (name, w.isSuccess, d.isSuccess) :: acc
@@ -257,3 +269,38 @@ class BucketDeletionSuite extends AmoebaS3Suite:
         _ <- buckets.delete("full", gateway).failed
       yield
         audit.built should not be empty
+
+  atest("a mark reported TransactionOutcomeUnknown still runs its task once"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      _ <- waitForTransactionsToComplete()
+      _ = net.reportCommitAsUnknown(_ => true)
+      _ <- buckets.delete("bucket-a", gateway)
+      after <- buckets.get("bucket-a")
+      queue <- queued(gateway)
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      after shouldBe None
+      queue.map(_._2) shouldBe List(freeBucket(record.get))
+
+  atest("a retry finding this request's own mark answers ServiceUnavailable and leaves the mark"):
+    val requestId = UUID.randomUUID()
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      // The mark of an attempt reported Unknown whose task's follow-up read failed: committed, its task not running
+      (_, revision) <- buckets.readState(record.get)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Buckets.prepareSetState(record.get, BucketDeletionTask.deleting(requestId), revision)
+        Future.unit
+      err <- buckets.delete("bucket-a", gateway, requestId).failed
+      still <- buckets.get("bucket-a")
+      (state, _) <- buckets.readState(record.get)
+    yield
+      err shouldBe a [S3Error.ServiceUnavailable]
+      still shouldBe record
+      state shouldBe BucketDeletionTask.deleting(requestId)

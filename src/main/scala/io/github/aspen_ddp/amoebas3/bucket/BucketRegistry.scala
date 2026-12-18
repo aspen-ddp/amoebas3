@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success, Try}
 
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
   * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
@@ -88,7 +89,8 @@ class BucketRegistry(service: Service):
           case Some(record) if Buckets.creationId(record) == creationId => Future.successful(info(name, record))
           case Some(record) if record.owner == owner => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
-          // Deleted since the attempt found it: the name is free again
+          // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
+          // another request to create the name and a DeleteBucket to finish in between
           case None => create(name, owner)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
@@ -103,9 +105,10 @@ class BucketRegistry(service: Service):
     * that re-read fails, the retry may find this request's own mark: the task is enrolled and runs when the gateway
     * next resumes its tasks, and the request fails ServiceUnavailable
     */
-  def delete(name: String, gateway: Gateway): Future[Unit] =
-    val requestId = UUID.randomUUID()
+  def delete(name: String, gateway: Gateway): Future[Unit] = delete(name, gateway, UUID.randomUUID())
 
+  /** `delete`, marking the bucket with `requestId` */
+  private[bucket] def delete(name: String, gateway: Gateway, requestId: UUID): Future[Unit] =
     /** The task's completion, once the mark committed */
     def mark(): Future[Future[Option[AnyRef]]] =
       get(name).flatMap:
@@ -154,17 +157,24 @@ class BucketRegistry(service: Service):
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
       _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
 
-  /** The buckets `owner` owns, in name order, from a settled scan of the registry */
+  /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse fails
+    * the listing: the scan logs and skips a callback's failure, so the callback keeps it for after the scan
+    */
   def list(owner: String): Future[Vector[BucketInfo]] =
-    val entries = ArrayBuffer.empty[(Key, Array[Byte])]
+    val owned = ArrayBuffer.empty[BucketInfo]
+    var unreadable: Option[Throwable] = None
     service.tree(ServiceTree.Buckets).foreach: (_, key, vs) =>
-      entries += key -> vs.value.bytes
+      Try(BucketRecord.parseFrom(vs.value.bytes)) match
+        case Success(record) =>
+          if record.owner == owner then
+            owned += info(new String(key.bytes, UTF_8), record)
+        case Failure(err) =>
+          if unreadable.isEmpty then
+            unreadable = Some(err)
       Future.unit
     .map: _ =>
-      entries.iterator.map((key, bytes) => (key, BucketRecord.parseFrom(bytes)))
-        .collect:
-          case (key, record) if record.owner == owner => info(new String(key.bytes, UTF_8), record)
-        .toVector
+      unreadable.foreach(err => throw err)
+      owned.toVector
 
   /** The bucket's object index. Settled, its reads (the record's included) go through
     * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`. The tree is the one `record` owns:

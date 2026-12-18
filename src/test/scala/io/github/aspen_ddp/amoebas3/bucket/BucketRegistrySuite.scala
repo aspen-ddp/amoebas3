@@ -199,3 +199,29 @@ class BucketRegistrySuite extends AmoebaS3Suite:
       absent <- buckets.recognisedCreate("bucket-b", own)
     yield
       (same, other, absent) shouldBe (Some(Buckets.info("bucket-a", record.get)), None, None)
+
+  atest("a create reported TransactionOutcomeUnknown recognises its own commit"):
+    for
+      (_, buckets) <- registry()
+      _ <- waitForTransactionsToComplete()
+      _ = net.reportCommitAsUnknown(_ => true)
+      created <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      listed <- buckets.list("AKEY")
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      created shouldBe Buckets.info("bucket-a", record.get)
+      listed shouldBe Vector(created)
+
+  atest("list fails on a record that does not parse, whoever owns it"):
+    for
+      (service, buckets) <- registry()
+      _ <- buckets.create("alpha", "AKEY")
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+        service.tree(ServiceTree.Buckets, settled = false)
+          .prepareUpdates(List(TKVLInsert(Buckets.registryKey("broken"), Value(Array[Byte](-1)))), Nil)
+      err <- buckets.list("AKEY").failed
+    yield
+      err shouldBe a [com.google.protobuf.InvalidProtocolBufferException]
