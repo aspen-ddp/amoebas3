@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, StagingState, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, StagingState,
+  TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -22,8 +23,13 @@ import com.google.protobuf.ByteString
 import java.nio.ByteBuffer
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
 
 object Staging:
+  /** The commit's outcome could not be established: it may have committed, so nothing may be cleaned up */
+  private final case class CommitOutcomeUnreadable(cause: Throwable)
+    extends Exception("The outcome of a large PUT's commit could not be read", cause)
+
   /** Reads a body in segments of exact sizes, carrying the bytes of a buffer past a segment's end into the next. One
     * read at a time: a segment's read starts only once the previous one completed
     */
@@ -81,9 +87,18 @@ object Staging:
   * and the next segment's read starts when a transaction is issued: at most two segments are held, one in a
   * transaction and one read ahead. The body is cancelled on every failure.
   *
-  * Every transaction retries aborts, collisions and the requirement failures of a race as A3's PUT does. Recognising
-  * an attempt that ended TransactionOutcomeUnknown is not done yet: such an outcome fails the request InternalError,
-  * and nothing cleans up what the staging left
+  * Every transaction retries aborts, collisions and the requirement failures of a race as A3's PUT does, and after
+  * TransactionOutcomeUnknown first recognises whether that attempt committed (`retried`): the start by a settled read
+  * of the in-flight entry (this upload's, naming the root object to use), a step by a settled read of its offset in
+  * the tree, the commit by `ObjectStore.stagingCommitted` (the Staging key gone). The commit recognised answers the
+  * info its attempt computed, even if the key was overwritten since. A commit whose recognition read fails ends the
+  * request ServiceUnavailable, with no cleanup: it may have committed, and A7 finds the Staging key.
+  *
+  * Any other failure once the start committed runs the failure transaction (`fail`) before the request fails with it.
+  * A failure is acted on only once every transaction already issued has settled, since the start's outcome decides
+  * whether there is anything to clean: a body read failing while a transaction is in flight waits for it. A start
+  * that failed has nothing to clean; one whose recognition read failed may have committed, and its in-flight entry
+  * is left to A7
   */
 private[objects] final class Staging(store: ObjectStore,
                                      gateway: Gateway,
@@ -103,6 +118,9 @@ private[objects] final class Staging(store: ObjectStore,
   private val lastOffset: Long = (count - 1).toLong * segmentSize
   private val inFlightKey = InFlightEntries.key(writeId)
 
+  /** The root object, once the start committed: what a failure cleans up */
+  @volatile private var started: Option[KeyValueObjectPointer] = None
+
   private def sizeOf(segment: Int): Int =
     if segment < count - 1 then segmentSize
     else (request.length - lastOffset).toInt
@@ -117,7 +135,7 @@ private[objects] final class Staging(store: ObjectStore,
     val stored =
       for
         first <- reader.read(sizeOf(0))
-        (rootObject, second) <- start(first).zip(reader.read(sizeOf(1)))
+        (rootObject, second) <- alongside(start(first), reader.read(sizeOf(1)))
         last <- stage(reader, rootObject, 1, second)
         _ <- reader.end()
         digests <- request.digests
@@ -128,10 +146,51 @@ private[objects] final class Staging(store: ObjectStore,
       yield
         info
     stored.recoverWith:
-      case err =>
-        // Task 4: a failure after the start commits tombstones the in-flight entry and queues FreeObject
+      case CommitOutcomeUnreadable(_) =>
         request.body.cancel()
-        Future.failed(err)
+        Future.failed(S3Error.ServiceUnavailable())
+      case err => fail(err)
+
+  /** The transaction's result and the read's. A read that fails first is answered only once the transaction
+    * settled; a failed transaction is answered at once (the failure cancels the body and so the read)
+    */
+  private def alongside[A, B](transaction: Future[A], read: Future[B]): Future[(A, B)] =
+    transaction.flatMap(a => read.map(a -> _))
+
+  /** Cancels the body and, if the start committed, runs the failure transaction: the in-flight entry tombstoned
+    * (`committed = false`) under its revision as read (settled; the pin, which a commit's tombstone would fail), its
+    * purge queued, and FreeObject of the root object queued due at once (no reader can have seen it). Never called
+    * once the commit may have committed. Fails with `cause` whatever the transaction's outcome: one that cannot
+    * commit leaves the in-flight entry to A7. Its own Unknown is recognised by the failure's tombstone
+    */
+  private def fail(cause: Throwable): Future[Nothing] =
+    request.body.cancel()
+    val cleaned = started match
+      case None => Future.unit
+      case Some(rootObject) =>
+        def held(): Future[Option[(InFlightEntry, ObjectRevision)]] =
+          gateway.inFlight().get(inFlightKey).map(_.map(vs => InFlightEntries.parse(vs.value.bytes) -> vs.revision))
+        def failedTombstone(entry: InFlightEntry): Boolean = entry.value.tombstone.exists(!_.committed)
+        val recognise = () => held().map(_.collect { case (entry, _) if failedTombstone(entry) => () })
+        retried(recognise): () =>
+          held().flatMap:
+            case Some((InFlightEntry(InFlightEntry.Value.Object(_), _), revision)) =>
+              client.transact: tx =>
+                given Transaction = tx
+                val now = System.currentTimeMillis()
+                val tombstone = Value(InFlightEntries.tombstone(now, committed = false).toByteArray)
+                val freeObject = CleanupEntry(CleanupEntry.Entry.FreeObject(
+                  CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray))))
+                for
+                  _ <- gateway.inFlight(settled = false)
+                    .prepareUpdates(List(TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(revision))), Nil)
+                  _ <- gateway.prepareQueueAll(List(
+                    InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis),
+                    freeObject -> now))
+                yield ()
+            case other =>
+              Future.failed(new IllegalStateException(s"The in-flight entry of failed upload $writeId is $other"))
+    cleaned.transformWith(_ => Future.failed(cause))
 
   /** Stages segments `segment` to `count - 2`, `bytes` holding the first of them, and answers the last segment's
     * bytes. Each step's transaction is issued with the next segment's read
@@ -141,7 +200,7 @@ private[objects] final class Staging(store: ObjectStore,
     if segment == count - 1 then
       Future.successful(bytes)
     else
-      step(rootObject, segment, bytes).zip(reader.read(sizeOf(segment + 1))).flatMap: (_, next) =>
+      alongside(step(rootObject, segment, bytes), reader.read(sizeOf(segment + 1))).flatMap: (_, next) =>
         stage(reader, rootObject, segment + 1, next)
 
   /** The start's transaction: segment 0, the tree, the root object and the in-flight entry. Answers the root object */
@@ -153,7 +212,15 @@ private[objects] final class Staging(store: ObjectStore,
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       gatewayId = ByteString.copyFrom(uuid2byte(gateway.id)),
       startedMillis = System.currentTimeMillis())
-    retried: () =>
+    // This upload's in-flight entry names the root object of the start that committed
+    val recognise = () =>
+      gateway.inFlight().get(inFlightKey).map:
+        _.map(vs => InFlightEntries.parse(vs.value.bytes).value) match
+          case None => None
+          case Some(InFlightEntry.Value.Object(upload)) => Some(KeyValueObjectPointer(upload.rootObject.toByteArray))
+          case Some(other) =>
+            throw new IllegalStateException(s"The in-flight entry of upload $writeId is $other before its start")
+    retried(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -173,13 +240,17 @@ private[objects] final class Staging(store: ObjectStore,
         yield
           rootObject
     .map: rootObject =>
+      started = Some(rootObject)
       store.staged(0)
       rootObject
 
   /** A staging step's transaction: the segment's allocation and its insert into the tree */
   private def step(rootObject: KeyValueObjectPointer, segment: Int, bytes: Array[Byte]): Future[Unit] =
     val offset = offsetOf(segment)
-    retried: () =>
+    val recognise = () =>
+      RootObjects.tree(client, rootObject, Some(client.settledReaderBy(store.readDeadline.fromNow)))
+        .get(RootObjects.offsetKey(offset)).map(_.map(_ => ()))
+    retried(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
         for
@@ -196,6 +267,8 @@ private[objects] final class Staging(store: ObjectStore,
   private def commit(rootObject: KeyValueObjectPointer, bytes: Array[Byte], digests: BodyDigests): Future[ObjectInfo] =
     val key = IndexEntries.indexKey(request.key)
     val tree = TreeData(ByteString.copyFrom(rootObject.toArray), segmentSize, uniform = true)
+    // The info of the latest attempt's entry: what a commit recognised answers
+    @volatile var attempted: Option[ObjectInfo] = None
 
     def attempt(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[ObjectInfo] =
       client.transact: tx =>
@@ -236,8 +309,10 @@ private[objects] final class Staging(store: ObjectStore,
               freed = replaced.flatMap(store.dataCleanupOf)
                 .map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
               _ <- gateway.prepareQueueAll(purge :: freed.toList)
+              info = IndexEntries.info(request.key, entry)
+              _ = attempted = Some(info)
             yield
-              IndexEntries.info(request.key, entry)
+              info
           written.recoverWith:
             case _: HostEntryGone =>
               buckets.whyGone(name, Buckets.creationId(live)).flatMap: why =>
@@ -250,17 +325,28 @@ private[objects] final class Staging(store: ObjectStore,
       inFlightRevision <- gateway.inFlight().get(inFlightKey).map:
         _.map(_.revision).getOrElse:
           throw new IllegalStateException(s"The in-flight entry of upload $writeId is gone before its commit")
-      info <- retried(() => attempt(stagingRevision, inFlightRevision))
+      recognise = () =>
+        store.stagingCommitted(rootObject, stagingRevision).transform:
+          case Success(true) =>
+            attempted match
+              case Some(info) => Success(Some(info))
+              case None =>
+                Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
+          case Success(false) => Success(None)
+          case Failure(err) => Failure(CommitOutcomeUnreadable(err))
+      info <- retried(recognise)(() => attempt(stagingRevision, inFlightRevision))
     yield
       store.staged(lastOffset)
       info
 
   /** `attempt` until it succeeds. Aborts try again; so do the failures of a write that found a key or the tree changed
     * since its read, a collision creating a tree's first node, and a live bucket's tree found gone (a stale read), as
-    * an abort would. Anything else ends the PUT
+    * an abort would. After TransactionOutcomeUnknown, `recognise` comes first: the result of the attempt that
+    * committed, or `None` if it did not, and `attempt` runs again. Anything else, a failure of `recognise` included,
+    * ends the PUT
     */
-  private def retried[T](attempt: () => Future[T]): Future[T] =
-    // Whether an attempt ended TransactionOutcomeUnknown: it may have committed
+  private def retried[T](recognise: () => Future[Option[T]])(attempt: () => Future[T]): Future[T] =
+    // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed
     @volatile var mayHaveCommitted = false
 
     def onFailure(err: Throwable): Future[Unit] = err match
@@ -273,7 +359,10 @@ private[objects] final class Staging(store: ObjectStore,
 
     client.retryStrategy.retryUntilSuccessful(onFailure):
       if mayHaveCommitted then
-        // Task 4: recognise the attempt's commit (the in-flight entry, the tree's key, the Staging key)
-        Future.failed(S3Error.InternalError())
+        recognise().flatMap:
+          case Some(result) => Future.successful(result)
+          case None =>
+            mayHaveCommitted = false
+            attempt()
       else
         attempt()

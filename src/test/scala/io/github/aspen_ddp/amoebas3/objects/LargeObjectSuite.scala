@@ -1,16 +1,17 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.io.ByteArrayOutputStream
@@ -19,7 +20,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import java.util.concurrent.{Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
@@ -44,6 +45,12 @@ class LargeObjectSuite extends AmoebaS3Suite:
     override private[objects] def segmentTreeNodeSize: Int = nodeSize
     override private[objects] def staged(offset: Long): Unit =
       committed.accumulateAndGet(offset + Segment, math.max)
+
+    // Runs before each recognition of a commit's outcome: a test writes or fails there
+    @volatile var beforeStagingCommitted: KeyValueObjectPointer => Future[Unit] = _ => Future.unit
+    override private[objects] def stagingCommitted(rootObject: KeyValueObjectPointer,
+                                                   required: ObjectRevision): Future[Boolean] =
+      beforeStagingCommitted(rootObject).flatMap(_ => super.stagingCommitted(rootObject, required))
 
     // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
     @volatile var deadline: Option[FiniteDuration] = None
@@ -595,3 +602,345 @@ class LargeObjectSuite extends AmoebaS3Suite:
         failure <- readAll(data.body).failed
       yield
         failure shouldBe a [IllegalStateException]
+
+  // Retries and failure
+
+  /** The key requirements of `txd`'s updates of KV objects */
+  private def keyRequirements(txd: TransactionDescription): List[KeyValueUpdate.KeyRequirement] =
+    txd.requirements.collect { case u: KeyValueUpdate => u.requirements }.flatten
+
+  /** Whether `txd` inserts `key` under DoesNotExist */
+  private def insertsAbsent(txd: TransactionDescription, key: Key): Boolean =
+    keyRequirements(txd).exists:
+      case KeyValueUpdate.DoesNotExist(k) => k == key
+      case _ => false
+
+  /** Whether `txd` writes `key` under its revision */
+  private def requiresRevision(txd: TransactionDescription, key: Key): Boolean =
+    keyRequirements(txd).exists:
+      case KeyValueUpdate.KeyRevision(k, _) => k == key
+      case _ => false
+
+  /** A large PUT's start inserts its in-flight entry (into an in-flight tree that has a node: the first insert
+    * creates one instead)
+    */
+  private def isStart(writeId: UUID)(txd: TransactionDescription): Boolean =
+    insertsAbsent(txd, InFlightEntries.key(writeId))
+
+  /** The first transaction after the start of `writeId` to write an object the start allocated (a node of the tree
+    * of segments, data objects): the first staging step
+    */
+  private def isFirstStep(writeId: UUID): TransactionDescription => Boolean =
+    val started = new AtomicReference[TransactionDescription]()
+    txd =>
+      if isStart(writeId)(txd) then
+        started.set(txd)
+        false
+      else
+        Option(started.get).exists: s =>
+          txd.requirements.exists:
+            case DataUpdate(pointer, _, _) => s.allocatingObjects.contains(pointer.id)
+            case _ => false
+
+  /** The commit deletes the Staging key under its revision */
+  private def isCommit(txd: TransactionDescription): Boolean = requiresRevision(txd, RootObjects.StagingKey)
+
+  /** The failure transaction tombstones the in-flight entry, and leaves the Staging key */
+  private def isFailure(writeId: UUID)(txd: TransactionDescription): Boolean =
+    requiresRevision(txd, InFlightEntries.key(writeId)) && !isCommit(txd)
+
+  /** Reports the next transaction `matching` Unknown though it commits, once the others completed, and answers the
+    * description of the one reported
+    */
+  private def nextReportedUnknown(matching: TransactionDescription => Boolean): Future[() => TransactionDescription] =
+    val reported = new AtomicReference[TransactionDescription]()
+    waitForTransactionsToComplete().map: _ =>
+      net.reportCommitAsUnknown: txd =>
+        val m = matching(txd)
+        if m then
+          reported.set(txd)
+        m
+      () => Option(reported.get).getOrElse(fail("no transaction was reported Unknown"))
+
+  private def inFlightTombstone(entry: Option[InFlightEntry]): Option[Boolean] =
+    entry.flatMap(_.value.tombstone).map(_.committed)
+
+  atest("a start reported Unknown is recognised: one root object, one in-flight entry"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment + 5)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        // The in-flight tree's first node is created by its first insert
+        _ <- f.store.put(putRequest("other", bytesOf(2 * Segment)))
+        reported <- nextReportedUnknown(isStart(writeId))
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        tree <- f.treeOf("k")
+        stored <- f.treeBytes("k")
+        inFlight <- f.inFlight(writeId)
+        inFlightCount <- f.gateway.inFlight().foldLeft(0)((n, contents) => n + contents.size)
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        info.etag shouldBe hex(md5(bytes))
+        stored shouldBe bytes
+        reported().allocatingObjects should contain (rootObjectOf(tree).id)
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        inFlightCount shouldBe 2
+        queue.size shouldBe 2
+        inFlightPurges(queue).size shouldBe 2
+
+  atest("a staging step reported Unknown stages its segment once"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("other", bytesOf(2 * Segment)))
+        reported <- nextReportedUnknown(isFirstStep(writeId))
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        segments <- f.segments("k")
+        tree <- f.treeOf("k")
+        pointer <- RootObjects.tree(client, rootObjectOf(tree), Some(client.settledReader))
+          .get(RootObjects.offsetKey(Segment.toLong)).map(v => DataObjectPointer(v.get.bytes))
+        inFlight <- f.inFlight(writeId)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        info.etag shouldBe hex(md5(bytes))
+        segments.map(_._1) shouldBe (0 until 4).map(_ * Segment.toLong)
+        segments.flatMap(_._2).toArray shouldBe bytes
+        reported().allocatingObjects should contain (pointer.id)
+        inFlightTombstone(inFlight) shouldBe Some(true)
+
+  atest("a commit reported Unknown answers success and queues once"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(Segment, 1)))
+        single <- f.entry("k").map(IndexEntries.segment(_).get)
+        queuedBefore <- f.queued
+        _ <- nextReportedUnknown(isCommit)
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        stored <- f.treeBytes("k")
+        inFlight <- f.inFlight(writeId)
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        info.etag shouldBe hex(md5(bytes))
+        info shouldBe IndexEntries.info("k", entry)
+        IndexEntries.writeId(entry) shouldBe writeId
+        stored shouldBe bytes
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        val added = queue.filterNot(queuedBefore.contains)
+        added.size shouldBe 2
+        inFlightPurges(added).size shouldBe 1
+        freeData(added).map(_._2) shouldBe List(Seq(single))
+
+  atest("a commit reported Unknown whose key was overwritten before the retry answers success"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val others = bytesOf(100, 3)
+      val writeId = UUID.randomUUID()
+      val overwritten = new AtomicBoolean(false)
+      for
+        f <- setup()
+        _ = f.store.beforeStagingCommitted = _ =>
+          if overwritten.compareAndSet(false, true) then
+            f.store.put(putRequest("k", others)).map(_ => ())
+          else
+            Future.unit
+        _ <- nextReportedUnknown(isCommit)
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        inFlight <- f.inFlight(writeId)
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        overwritten.get shouldBe true
+        info.etag shouldBe hex(md5(bytes))
+        info.size shouldBe bytes.length
+        entry.data.inline.map(_.toByteArray.toSeq) shouldBe Some(others.toSeq)
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        // The large object's root object, queued once, by the overwrite
+        freeObjects(queue).size shouldBe 1
+        inFlightPurges(queue).size shouldBe 1
+
+  atest("a commit whose outcome cannot be read answers ServiceUnavailable and leaves the in-flight entry live"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val writeId = UUID.randomUUID()
+      val body = RecordingStream(bytes)
+      for
+        f <- setup()
+        _ = f.store.beforeStagingCommitted = rootObject => Future.failed(new ReadTimeout(rootObject))
+        _ <- nextReportedUnknown(isCommit)
+        err <- f.store.put(putRequest("k", bytes, Some(body)), writeId).failed
+        inFlight <- f.inFlight(writeId)
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        err shouldBe a [S3Error.ServiceUnavailable]
+        // No failure transaction: the entry is the commit's own (the attempt did commit), not the failure's
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        freeObjects(queue) shouldBe empty
+
+  /** A body serving `bytes` one segment per read, failing with `err` once `segments` were served */
+  private class FailingStream(bytes: Array[Byte], segments: Int, err: Throwable) extends ByteStream:
+    private val inner = ByteStream(bytes.grouped(Segment).toSeq*)
+    private val reads = new AtomicInteger(0)
+    @volatile var cancelled = false
+    def read(): Future[Option[ByteBuffer]] =
+      if reads.incrementAndGet() <= segments then
+        inner.read()
+      else
+        Future.failed(err)
+    def cancel(): Unit =
+      cancelled = true
+      inner.cancel()
+
+  /** What a failed large PUT left: its error, its in-flight entry and the cleanup entries it queued */
+  private case class Failed(err: Throwable, inFlight: Option[InFlightEntry], added: List[(Long, CleanupEntry)],
+                            before: Long, after: Long)
+
+  private def failedPut(f: Fixture, request: PutObjectRequest, writeId: UUID): Future[Failed] =
+    for
+      queuedBefore <- f.queued
+      before = System.currentTimeMillis()
+      err <- f.store.put(request, writeId).failed
+      after = System.currentTimeMillis()
+      inFlight <- f.inFlight(writeId)
+      queue <- f.queued
+    yield
+      Failed(err, inFlight, queue.filterNot(queuedBefore.contains), before, after)
+
+  /** The failure transaction's work: a failure tombstone, FreeObject of the upload's root object due at once and the
+    * tombstone's purge
+    */
+  private def cleanedUp(f: Fixture, failed: Failed, writeId: UUID): Future[Unit] =
+    val freed = freeObjects(failed.added)
+    freed.size shouldBe 1
+    val (due, rootObject) = freed.head
+    due should (be >= failed.before and be <= failed.after)
+    val purges = inFlightPurges(failed.added)
+    purges.size shouldBe 1
+    byte2uuid(purges.head._2.writeId.toByteArray) shouldBe writeId
+    purges.head._1 should be >= failed.before + IndexEntries.TombstonePurgeDelay.toMillis
+    inFlightTombstone(failed.inFlight) shouldBe Some(false)
+    client.settledReader.read(rootObject).map: kvos =>
+      val staging = RootObjects.parseStaging(kvos.contents(RootObjects.StagingKey).value.bytes)
+      byte2uuid(staging.writeId.toByteArray) shouldBe writeId
+
+  atest("a body error after the start, a client cancel, a digest mismatch and a body one byte short each tombstone " +
+    "the in-flight entry (committed = false), queue FreeObject due at once, keep the previous object and fail with " +
+    "their error"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val previous = bytesOf(100, 1)
+      val broken = new java.io.IOException("connection reset")
+      val cancelled = StreamAborted("client cancelled")
+      def digestsOf(length: Long) = Future.successful(BodyDigests(length, md5(bytes), None))
+      def request(key: String, body: ByteStream, digests: Future[BodyDigests] = digestsOf(bytes.length)) =
+        PutObjectRequest(Bucket, key, bytes.length, body, digests, Owner)
+      val cases: List[(String, () => (ByteStream, Future[BodyDigests]), Throwable => Unit)] = List(
+        // Segment 1's read fails while the start is in flight: the failure waits for the start's outcome
+        ("body error during the start", () => (FailingStream(bytes, 1, broken), digestsOf(bytes.length)),
+          _ shouldBe broken),
+        ("body error during a step", () => (FailingStream(bytes, 2, broken), digestsOf(bytes.length)),
+          _ shouldBe broken),
+        ("client cancel", () => (FailingStream(bytes, 2, cancelled), digestsOf(bytes.length)), _ shouldBe cancelled),
+        ("digest mismatch", () => (RecordingStream(bytes), Future.failed(S3Error.BadDigest())),
+          _ shouldBe a [S3Error.BadDigest]),
+        ("one byte short", () => (RecordingStream(bytes.dropRight(1)), digestsOf(bytes.length - 1)),
+          _ shouldBe a [S3Error.IncompleteBody]),
+        ("length mismatch", () => (RecordingStream(bytes), digestsOf(bytes.length - 1)),
+          _ shouldBe a [S3Error.IncompleteBody]))
+      for
+        f <- setup()
+        done <- cases.foldLeft(Future.successful(0)): (prev, c) =>
+          prev.flatMap: n =>
+            val (name, make, check) = c
+            val key = s"k-$n"
+            val writeId = UUID.randomUUID()
+            val (body, digests) = make()
+            for
+              _ <- f.store.put(putRequest(key, previous))
+              failed <- failedPut(f, request(key, body, digests), writeId)
+              _ <- withClue(s"$name: ")(cleanedUp(f, failed, writeId))
+              entry <- f.entry(key)
+            yield
+              withClue(s"$name: "):
+                check(failed.err)
+                body match
+                  case b: FailingStream => b.cancelled shouldBe true
+                  case b: RecordingStream => b.cancelled shouldBe true
+                  case _ => fail("unexpected body")
+                entry.data.inline.map(_.toByteArray.toSeq) shouldBe Some(previous.toSeq)
+              n + 1
+      yield
+        done shouldBe cases.size
+
+  /** A body serving two segments, then waiting for `gate`; `reading` completes once it waits */
+  private class PausingStream(bytes: Array[Byte], reading: Promise[Unit], gate: Future[Unit]) extends ByteStream:
+    private val inner = ByteStream(bytes.grouped(Segment).toSeq*)
+    private val reads = new AtomicLong(0)
+    def read(): Future[Option[ByteBuffer]] =
+      if reads.incrementAndGet() <= 2 then
+        inner.read()
+      else
+        reading.trySuccess(())
+        gate.flatMap(_ => inner.read())
+    def cancel(): Unit = inner.cancel()
+
+  atest("a large PUT into a bucket deleted mid-body fails NoSuchBucket; into one marked deleting, OperationAborted; " +
+    "both clean up"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      def paused(f: Fixture, writeId: UUID)(between: () => Future[Unit]): Future[Failed] =
+        val reading = Promise[Unit]()
+        val gate = Promise[Unit]()
+        val failed = failedPut(f, putRequest("k", bytes, Some(PausingStream(bytes, reading, gate.future))), writeId)
+        for
+          _ <- reading.future
+          _ <- between()
+          _ = gate.success(())
+          result <- failed
+        yield
+          result
+      val deletedId = UUID.randomUUID()
+      val markedId = UUID.randomUUID()
+      for
+        f <- setup()
+        deleted <- paused(f, deletedId)(() => f.buckets.delete(Bucket, f.gateway))
+        _ <- cleanedUp(f, deleted, deletedId)
+        _ <- f.buckets.create(Bucket, Owner)
+        marked <- paused(f, markedId): () =>
+          for
+            record <- f.record
+            (_, revision) <- f.buckets.readState(record)
+            _ <- client.transact: tx =>
+              given Transaction = tx
+              Buckets.prepareSetState(record, BucketDeletionTask.deleting(UUID.randomUUID()), revision)
+              Future.unit
+          yield ()
+        _ <- cleanedUp(f, marked, markedId)
+      yield
+        deleted.err shouldBe S3Error.NoSuchBucket(Bucket)
+        marked.err shouldBe a [S3Error.OperationAborted]
+
+  atest("a failure transaction reported Unknown is recognised by its tombstone"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment)
+      val broken = new java.io.IOException("connection reset")
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        _ <- nextReportedUnknown(isFailure(writeId))
+        failed <- failedPut(f, PutObjectRequest(Bucket, "k", bytes.length, FailingStream(bytes, 2, broken),
+          Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner), writeId)
+        _ <- cleanedUp(f, failed, writeId)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        failed.err shouldBe broken
