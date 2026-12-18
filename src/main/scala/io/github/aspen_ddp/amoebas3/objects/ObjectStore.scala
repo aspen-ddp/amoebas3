@@ -381,7 +381,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       math.min(allocator.maxObjectSize.getOrElse(IndexEntries.MaxSegmentSize), IndexEntries.MaxSegmentSize)
 
   /** The allocator of the data of the bucket `record` describes. A seam: tests fail a transaction's prepare here */
-  private[objects] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
+  private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
 
   private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =

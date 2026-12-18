@@ -5,26 +5,30 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
-import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
+import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
+import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
-import scala.concurrent.Future
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import scala.concurrent.{Future, Promise}
+import scala.util.Random
 
 class UploadsSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
   private val Owner = "AKEY"
+  private val Segment = 8192
 
   private var gateway: Option[Gateway] = None
 
@@ -49,6 +53,11 @@ class UploadsSuite extends AmoebaS3Suite:
     def queued: Future[List[(Long, CleanupEntry)]] =
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
         acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+
+    def partRecord(id: String, number: Int): Future[Option[PartRecord]] =
+      record.flatMap: r =>
+        buckets.uploadsTree(Bucket, r).get(UploadKeys.partKey(UploadKeys.parseId(id).get, number)).map:
+          _.map(vs => UploadRecords.parsePart(vs.value.bytes))
 
     /** Inserts part records `numbers` of upload `id` directly, as UploadPart (Task 3) will */
     def insertParts(id: String, numbers: Seq[Int]): Future[Unit] =
@@ -75,7 +84,9 @@ class UploadsSuite extends AmoebaS3Suite:
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
     yield
-      Fixture(started, buckets, new Uploads(started, buckets, new ObjectStore(started, buckets)))
+      val objects = new ObjectStore(started, buckets):
+        override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(Segment)
+      Fixture(started, buckets, new Uploads(started, buckets, objects))
 
   private def createRequest(key: String, bucket: String = Bucket): CreateUploadRequest =
     CreateUploadRequest(bucket, key, Owner)
@@ -306,3 +317,219 @@ class UploadsSuite extends AmoebaS3Suite:
       yield
         failure shouldBe an [IllegalStateException]
         pastPage shouldBe an [IllegalStateException]
+
+  private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+
+  private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 0xFF}%02x").mkString
+
+  private def bytesOf(n: Int, seed: Int = 1): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(seed).nextBytes(b)
+    b
+
+  private def partRequest(key: String, id: String, number: Int, bytes: Array[Byte], body: Option[ByteStream] = None,
+                          checksum: Option[(ChecksumAlgorithm, Array[Byte])] = None): UploadPartRequest =
+    UploadPartRequest(Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), checksum)))
+
+  /** A body that records whether it was read or cancelled */
+  private class RecordingStream(bytes: Array[Byte]) extends ByteStream:
+    private val inner = ByteStream(bytes)
+    @volatile var touched = false
+    @volatile var cancelled = false
+    def read(): Future[Option[ByteBuffer]] =
+      touched = true
+      inner.read()
+    def cancel(): Unit =
+      cancelled = true
+      inner.cancel()
+
+  /** A body serving its first chunk, then waiting for `gate`; `reading` completes once it waits */
+  private class PausingStream(bytes: Array[Byte], reading: Promise[Unit], gate: Future[Unit]) extends ByteStream:
+    private val inner = ByteStream(bytes.grouped(bytes.length / 2).toSeq*)
+    private val reads = new AtomicLong(0)
+    def read(): Future[Option[ByteBuffer]] =
+      if reads.incrementAndGet() <= 1 then
+        inner.read()
+      else
+        reading.trySuccess(())
+        gate.flatMap(_ => inner.read())
+    def cancel(): Unit = inner.cancel()
+
+  private def segmentOf(part: PartRecord): Option[DataObjectPointer] =
+    part.data.segment.map(b => DataObjectPointer(b.toByteArray))
+
+  atest("parts of 0, 1, 4096 and 8192 bytes: records name no segment or one of that size, ListParts lists them " +
+    "with md5 etags and sizes"):
+    audited: _ =>
+      val sizes = Vector(0, 1, 4096, Segment)
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        before = System.currentTimeMillis()
+        answered <- Future.sequence(sizes.zipWithIndex.map: (n, i) =>
+          f.uploads.uploadPart(partRequest("k", info.uploadId, i + 1, bytesOf(n, i))))
+        after = System.currentTimeMillis()
+        records <- Future.sequence(sizes.indices.map(i => f.partRecord(info.uploadId, i + 1).map(_.get)))
+        segments <- Future.sequence(records.map(r => segmentOf(r) match
+          case None => Future.successful(None)
+          case Some(p) => client.read(p).map(s => Some(s.data.getByteArray.toSeq))))
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+      yield
+        answered.map(_.size) shouldBe sizes.map(_.toLong)
+        answered.zipWithIndex.foreach: (p, i) =>
+          p.partNumber shouldBe i + 1
+          p.etag shouldBe hex(md5(bytesOf(sizes(i), i)))
+          p.lastModified.toEpochMilli should (be >= before and be <= after)
+          p.checksum shouldBe None
+        records.head.data.isEmpty shouldBe true
+        records.map(_.data.tree) shouldBe Vector.fill(sizes.size)(None)
+        segments.head shouldBe None
+        segments.tail shouldBe sizes.tail.zipWithIndex.map((n, i) => Some(bytesOf(n, i + 1).toSeq))
+        listed.parts shouldBe answered
+        listed.truncated shouldBe false
+
+  atest("a re-uploaded part replaces the record and queues the old segment after dataGracePeriod"):
+    audited: _ =>
+      val first = bytesOf(100, 1)
+      val second = bytesOf(200, 2)
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        _ <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, first))
+        old <- f.partRecord(info.uploadId, 1).map(_.get)
+        queuedBefore <- f.queued
+        before = System.currentTimeMillis()
+        replaced <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, second))
+        after = System.currentTimeMillis()
+        current <- f.partRecord(info.uploadId, 1).map(_.get)
+        queue <- f.queued
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+      yield
+        current.size shouldBe 200
+        current.md5.toByteArray.toSeq shouldBe md5(second).toSeq
+        segmentOf(current) should not be segmentOf(old)
+        listed.parts shouldBe Vector(replaced)
+        val added = queue.filterNot(queuedBefore.contains)
+        val grace = f.gateway.config.dataGracePeriod.toMillis
+        added.size shouldBe 1
+        val (due, entry) = added.head
+        due should (be >= before + grace and be <= after + grace)
+        entry.entry.freeData.map(_.segments.map(b => DataObjectPointer(b.toByteArray))) shouldBe
+          Some(segmentOf(old).toSeq)
+
+  atest("a part of an unknown, aborted or other-key upload fails NoSuchUpload before reading the body"):
+    audited: _ =>
+      val bytes = bytesOf(10)
+      def failed(f: Fixture, key: String, id: String, bucket: String = Bucket) =
+        val body = RecordingStream(bytes)
+        f.uploads.uploadPart(partRequest(key, id, 1, bytes, Some(body)).copy(bucket = bucket)).failed.map: err =>
+          body.touched shouldBe false
+          body.cancelled shouldBe true
+          err
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        aborted <- f.uploads.create(createRequest("k"))
+        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", aborted.uploadId))
+        unknown <- failed(f, "k", UploadKeys.render(UploadKeys.newUploadId()))
+        malformed <- failed(f, "k", "nope")
+        ended <- failed(f, "k", aborted.uploadId)
+        otherKey <- failed(f, "other", info.uploadId)
+        missingBucket <- failed(f, "k", info.uploadId, bucket = "no-such-bucket")
+        entries <- f.entries
+      yield
+        all(List(unknown, malformed, ended, otherKey)) shouldBe a [S3Error.NoSuchUpload]
+        missingBucket shouldBe a [S3Error.NoSuchBucket]
+        entries.keySet.exists(_.bytes.head == 0x02) shouldBe false
+
+  atest("a part whose upload is aborted while its body streams fails NoSuchUpload and commits nothing"):
+    audited: _ =>
+      val bytes = bytesOf(1000)
+      val reading = Promise[Unit]()
+      val gate = Promise[Unit]()
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        part = f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes,
+          Some(PausingStream(bytes, reading, gate.future))))
+        _ <- reading.future
+        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        _ = gate.success(())
+        err <- part.failed
+        stored <- f.partRecord(info.uploadId, 1)
+      yield
+        err shouldBe a [S3Error.NoSuchUpload]
+        stored shouldBe None
+
+  atest("a checksum of another algorithm than the upload's fails InvalidRequest"):
+    audited: _ =>
+      val bytes = bytesOf(10)
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k").copy(checksumAlgorithm = Some(ChecksumAlgorithm.CRC32C)))
+        wrong <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes,
+          checksum = Some(ChecksumAlgorithm.CRC32 -> Array[Byte](1, 2, 3, 4)))).failed
+        none <- f.uploads.uploadPart(partRequest("k", info.uploadId, 2, bytes)).failed
+        right <- f.uploads.uploadPart(partRequest("k", info.uploadId, 3, bytes,
+          checksum = Some(ChecksumAlgorithm.CRC32C -> Array[Byte](1, 2, 3, 4))))
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+      yield
+        wrong shouldBe a [S3Error.InvalidRequest]
+        none shouldBe a [S3Error.InvalidRequest]
+        right.checksum shouldBe Some(Checksum(ChecksumAlgorithm.CRC32C, ChecksumAlgorithm.CRC32C.encode(
+          Array[Byte](1, 2, 3, 4))))
+        listed.parts shouldBe Vector(right)
+
+  atest("a part reported Unknown commits once"):
+    audited: _ =>
+      val bytes = bytesOf(100)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        partKey = UploadKeys.partKey(UploadKeys.parseId(info.uploadId).get, 1)
+        reported <- nextReportedUnknown: txd =>
+          keyRequirements(txd).exists:
+            case KeyValueUpdate.DoesNotExist(k) => k == partKey
+            case _ => false
+        part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes), writeId)
+        stored <- f.partRecord(info.uploadId, 1)
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        queue <- f.queued
+      yield
+        reported() shouldBe true
+        net.pendingUnknownCommits shouldBe 0
+        stored.map(p => byte2uuid(p.writeId.toByteArray)) shouldBe Some(writeId)
+        listed.parts shouldBe Vector(part)
+        queue shouldBe empty
+
+  atest("ten concurrent parts of one upload all commit"):
+    audited: _ =>
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        parts <- Future.sequence((1 to 10).map(n =>
+          f.uploads.uploadPart(partRequest("k", info.uploadId, n, bytesOf(Segment, n)))))
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+      yield
+        listed.parts shouldBe parts.toVector
+        listed.parts.map(_.etag) shouldBe (1 to 10).map(n => hex(md5(bytesOf(Segment, n)))).toVector
+
+  atest("ListParts pages: afterPart and maxParts, truncated"):
+    audited: _ =>
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        parts <- Future.sequence(Seq(1, 2, 5, 7).map(n =>
+          f.uploads.uploadPart(partRequest("k", info.uploadId, n, bytesOf(n, n)))))
+        first <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 2))
+        second <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(2), maxParts = 2))
+        middle <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(3), maxParts = 1))
+      yield
+        first.parts shouldBe parts.take(2).toVector
+        first.truncated shouldBe true
+        second.parts shouldBe parts.drop(2).toVector
+        second.truncated shouldBe false
+        middle.parts shouldBe Vector(parts(2))
+        middle.truncated shouldBe true

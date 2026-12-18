@@ -67,7 +67,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
     // Run inside the prepare of each transaction that allocates a segment, and of the commit's index write: a test
     // fails a transaction there, before it is sent
     @volatile var inDataAllocator: () => Future[Unit] = () => Future.unit
-    override private[objects] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
+    override private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
       inDataAllocator().flatMap(_ => super.dataAllocator(record))
     @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
     override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)

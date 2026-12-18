@@ -1,16 +1,21 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, UploadRecord}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, WriteRetries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SameAllocator, WriteRetries}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.util.byte2uuid
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
+
+import com.google.protobuf.ByteString
 
 import java.time.Instant
 import java.util.UUID
@@ -21,6 +26,15 @@ import scala.util.{Failure, Success, Try}
 object Uploads:
   /** The highest part number S3 allows */
   val MaxPartNumber = 10000
+
+  /** What a part's retry after TransactionOutcomeUnknown finds at its key */
+  private enum PartRecognition:
+    /** The record this request wrote: its attempt committed */
+    case Committed(part: PartRecord)
+    /** The state the attempt required: it did not commit, and the request tries again */
+    case NotCommitted
+    /** Another record: the attempt may have committed and been replaced, and must not be redone */
+    case Unknowable
 
 /** The multipart uploads of a service's buckets, in each bucket's uploads tree (`UploadKeys`, `UploadRecords`).
   * Every read of a bucket record, an upload record or a part record is settled.
@@ -116,6 +130,166 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
 
     WriteRetries.retried(client)(recognise)(attempt)
 
+  /** Stores a part of an upload: see `uploadPart(r, writeId)` */
+  def uploadPart(r: UploadPartRequest): Future[PartInfo] = uploadPart(r, UUID.randomUUID())
+
+  /** Stores the part `r.partNumber` of the upload `r` names, its record marked with `writeId`, replacing any part of
+    * that number. Fails NoSuchBucket, and NoSuchUpload for an id that is not one or names no live upload of `r.key`
+    * (settled reads, before the body is read); either cancels the body. A part larger than the bucket's segment size
+    * fails NotImplemented, also cancelling it.
+    *
+    * A part of up to one segment is read whole, then its digests awaited (IncompleteBody when their length is not
+    * `r.length`), and `Multipart.partChecksum` decides its checksum, or InvalidRequest. Then one transaction, retried
+    * as `WriteRetries` says (another request may write the part's key: KeyAlreadyExists tries again), allocates its
+    * segment (none for 0 bytes; parts are never inline) through `FinalSegmentAllocator` and makes the part commit
+    * (`partCommit`). An attempt after the first reads the upload record again: an upload ended meanwhile fails
+    * NoSuchUpload. After TransactionOutcomeUnknown a settled read of the part record decides: this write id, the
+    * attempt committed; the state the attempt required, it did not; anything else (the part uploaded again by another
+    * request) fails InternalError
+    */
+  private[uploads] def uploadPart(r: UploadPartRequest, writeId: UUID): Future[PartInfo] =
+    val accepted =
+      withBucket(r.bucket): record =>
+        for
+          (id, info, revision) <- liveUpload(r.bucket, record, r.key, r.uploadId)
+          size <- objects.segmentSize(record)
+          _ =
+            if r.length > size then
+              throw S3Error.NotImplemented("Parts larger than one segment are not implemented yet")
+        yield
+          (record, id, info, revision)
+    accepted
+      .recoverWith:
+        case err =>
+          r.body.cancel()
+          Future.failed(err)
+      .flatMap: (record, id, info, revision) =>
+        for
+          bytes <- ByteStream.readAll(r.body, r.length).recover:
+            case _: BodyTooLarge => throw S3Error.IncompleteBody()
+          digests <- r.digests
+          _ =
+            if digests.length != r.length || bytes.length != r.length then
+              throw S3Error.IncompleteBody()
+          checksum = Multipart.partChecksum(info, digests).fold(err => throw err, identity)
+          part <- writePart(r, writeId, id, (record, revision), bytes, digests, checksum)
+        yield
+          UploadRecords.partInfo(r.partNumber, part)
+
+  /** The transaction of `uploadPart` and its retry. `read` is the bucket record and the upload record's revision of
+    * step 1, which the first attempt uses
+    */
+  private def writePart(r: UploadPartRequest, writeId: UUID, id: UUID, read: (BucketRecord, ObjectRevision),
+                        bytes: Array[Byte], digests: BodyDigests, checksum: Option[Checksum]): Future[PartRecord] =
+    val name = r.bucket
+    val key = UploadKeys.partKey(id, r.partNumber)
+    // What the next attempt starts from; after the first, the upload record is read again
+    @volatile var known: Option[(BucketRecord, ObjectRevision)] = Some(read)
+    // The record and the part key's revision the latest attempt read: what a retry recognises an uncommitted attempt by
+    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
+
+    def upload(): Future[(BucketRecord, ObjectRevision)] = known match
+      case Some(first) =>
+        known = None
+        Future.successful(first)
+      case None =>
+        withBucket(name): record =>
+          liveUpload(name, record, r.key, r.uploadId).map((_, _, revision) => (record, revision))
+
+    def attempt(): Future[PartRecord] =
+      upload().flatMap: (record, uploadRevision) =>
+        client.transact: tx =>
+          given Transaction = tx
+          for
+            data <-
+              if bytes.isEmpty then
+                Future.successful(PartRecord.Data.Empty)
+              else
+                for
+                  allocator <- objects.dataAllocator(record)
+                  finalSegment <- SameAllocator(allocator).allocatorFor(bytes.length)
+                  segment <- finalSegment.allocateDataObject(DataBuffer(bytes))
+                yield
+                  PartRecord.Data.Segment(ByteString.copyFrom(segment.toArray))
+            part = PartRecord(
+              size = bytes.length.toLong,
+              md5 = ByteString.copyFrom(digests.md5),
+              checksum = checksum.map(IndexEntries.checksumToProto),
+              lastModifiedMillis = System.currentTimeMillis(),
+              writeId = ByteString.copyFrom(uuid2byte(writeId)),
+              data = data)
+            required <- partCommit(name, record, r.key, id, r.partNumber, uploadRevision, part, Nil)
+            _ = attempted = Some((record, required))
+          yield
+            part
+
+    def recognise(): Future[Option[PartRecord]] = attempted match
+      case None => Future.successful(None)
+      case Some((record, required)) =>
+        recognisedPart(name, record, key, writeId, required).map:
+          case PartRecognition.Committed(part) => Some(part)
+          case PartRecognition.NotCommitted => None
+          case PartRecognition.Unknowable => throw S3Error.InternalError()
+
+    WriteRetries.retried(client, ownKeys = false)(recognise)(attempt)
+
+  /** What a retry finds at the part key `key`: the record `writeId` marks; the state an attempt that required
+    * `required` (the key's revision, `None` for an absent key) found; or anything else (a settled read)
+    */
+  private def recognisedPart(name: String, record: BucketRecord, key: Key, writeId: UUID,
+                             required: Option[ObjectRevision]): Future[PartRecognition] =
+    buckets.uploadsTree(name, record).get(key).map: held =>
+      held.map(vs => (UploadRecords.parsePart(vs.value.bytes), vs.revision)) match
+        case Some((part, _)) if byte2uuid(part.writeId.toByteArray) == writeId => PartRecognition.Committed(part)
+        case found if found.map(_._2) == required => PartRecognition.NotCommitted
+        case _ => PartRecognition.Unknowable
+
+  /** The part commit, staged into `tx`, which its caller opened and may stage more into: answers the part key's
+    * revision as read (`None`: absent), the state the commit requires.
+    *
+    * It holds the bucket live (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the
+    * one `record` describes, whose allocators the part's data came from) and, in one `prepareUpdates` on the uploads
+    * tree, writes `part` at `(id, partNumber)` (over a record requiring its revision as read, settled: the pin; at an
+    * absent key under DoesNotExist, replay safe: a replay commits only while the guard holds, so while the upload is
+    * open, and part records are removed only after it ended) with `guardAtRevision` on the upload record of `key` at
+    * `uploadRevision`: a Complete or an Abort that rewrote it fails the commit. The replaced part's data is queued for
+    * freeing after the gateway's `dataGracePeriod`, in one `prepareQueueAll` with `cleanups`
+    */
+  private[uploads] def partCommit(name: String, record: BucketRecord, key: String, id: UUID, partNumber: Int,
+                                  uploadRevision: ObjectRevision, part: PartRecord,
+                                  cleanups: List[(CleanupEntry, Long)])(using tx: Transaction): Future[Option[ObjectRevision]] =
+    val partKey = UploadKeys.partKey(id, partNumber)
+    buckets.prepareGuardLive(name).flatMap: live =>
+      if Buckets.creationId(live) != Buckets.creationId(record) then
+        Future.failed(S3Error.NoSuchBucket(name))
+      else
+        buckets.answeringGone(name, live):
+          for
+            held <- buckets.uploadsTree(name, live).get(partKey)
+            value = Value(part.toByteArray)
+            insert = held match
+              case Some(vs) => TKVLInsert(partKey, value, requiredRevision = Some(vs.revision))
+              case None =>
+                tx.replaySafe("part records: removed only after their upload ended, which the upload record's " +
+                  "guard excludes")
+                TKVLInsert(partKey, value, requireDoesNotExist = true)
+            _ <- uploadsWrite(name, live, List(insert), List(UploadKeys.uploadKey(key, id) -> uploadRevision))
+            due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
+            freed = held.toList.flatMap(vs => partDataCleanup(UploadRecords.parsePart(vs.value.bytes))).map(_ -> due)
+            _ <- (freed ++ cleanups) match
+              case Nil => Future.unit
+              case all => gateway.prepareQueueAll(all)
+          yield
+            held.map(_.revision)
+
+  /** The cleanups that free a part's data: FreeData for a segment, FreeObject for a root object, none for 0 bytes */
+  private def partDataCleanup(part: PartRecord): List[CleanupEntry] = part.data match
+    case PartRecord.Data.Segment(bytes) =>
+      List(CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(bytes)))))
+    case PartRecord.Data.Tree(rootObject) =>
+      List(CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(rootObject))))
+    case PartRecord.Data.Empty => Nil
+
   /** A page of the upload's parts, in part-number order, from `r.afterPart + 1`: a settled read of the upload record
     * (NoSuchUpload unless `Live`), then a settled walk of its part records, each node read with its own deadline,
     * which takes `r.maxParts + 1` records to know whether the page is truncated. Fails NoSuchBucket, and
@@ -163,12 +337,12 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
             case Some((UploadRecord.Value.Live(live), revision)) => (id, UploadRecords.info(key, id, live), revision)
             case _ => throw S3Error.NoSuchUpload(uploadId)
 
-  /** Stages `inserts` into the uploads tree of the bucket `record` describes. A seam: tests interleave other writes
-    * here
+  /** Stages `inserts` into the uploads tree of the bucket `record` describes, guarding the keys of `guards` at their
+    * revisions. A seam: tests interleave other writes here
     */
-  private[uploads] def uploadsWrite(name: String, record: BucketRecord, inserts: List[TKVLInsert])
-                                   (using Transaction): Future[Unit] =
-    buckets.uploadsTree(name, record, settled = false).prepareUpdates(inserts, Nil)
+  private[uploads] def uploadsWrite(name: String, record: BucketRecord, inserts: List[TKVLInsert],
+                                    guards: List[(Key, ObjectRevision)] = Nil)(using Transaction): Future[Unit] =
+    buckets.uploadsTree(name, record, settled = false).prepareUpdates(inserts, Nil, guardAtRevision = guards)
 
   /** `f` with the bucket's record (a settled read); NoSuchBucket without one */
   private def withBucket[T](name: String)(f: BucketRecord => Future[T]): Future[T] =

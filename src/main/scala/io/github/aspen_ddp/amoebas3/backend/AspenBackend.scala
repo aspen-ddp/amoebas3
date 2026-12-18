@@ -11,9 +11,9 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, GET, HEAD, DELETE and
-  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, AbortMultipartUpload and ListParts to
-  * Uploads. Every other operation fails NotImplemented until the chunk that brings it. Futures run on the client's
-  * context
+  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, AbortMultipartUpload and
+  * ListParts to Uploads. Every other operation fails NotImplemented until the chunk that brings it. Futures run on
+  * the client's context
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry) extends StorageBackend:
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
@@ -63,9 +63,7 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry)
 
   def createMultipartUpload(request: CreateUploadRequest): Future[UploadInfo] = answer(uploads.create(request))
 
-  def uploadPart(request: UploadPartRequest): Future[PartInfo] =
-    request.body.cancel()
-    notImplemented("UploadPart")
+  def uploadPart(request: UploadPartRequest): Future[PartInfo] = answer(uploads.uploadPart(request))
 
   def completeMultipartUpload(request: CompleteUploadRequest): Future[ObjectInfo] =
     notImplemented("CompleteMultipartUpload")
