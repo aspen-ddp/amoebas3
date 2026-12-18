@@ -201,3 +201,39 @@ transaction both replace it with a tombstone under its `KeyRevision` (A4). If no
 
 - The backlog: take-over of a down gateway's queue, tasks and in-flight tree
 - A9: the queue's deletes join its right-end inserts as contention on the queue's nodes
+
+## As built (2026-12-18)
+
+Decisions taken while building, beyond the text above:
+
+- The drainer, its handlers and the sweep are in a package of their own, `cleanup`, and the drainer is started by
+  `CleanupDrainer.start(gateway, buckets, clock)`, not by `Gateway.start`, so `gateway` does not import `cleanup`.
+  A8's program must call it. It stops with the gateway (`Gateway.onStop`)
+- `Frees.free` retries only collisions and unknown outcomes; any other failure fails the step
+- `TreeFrees.freeSegmentTree` turns a callback failure into `StopRetrying`, so the step fails. `freeRecordedTree`
+  cannot: in Aspen's `KeyValueListNode.deleteList` a failing `onEntry` is retried without end, and an `InvalidObject`
+  reading a list node can leave the call hanging (documented in `TreeFrees`). The drainer bounds each handler by
+  `CleanupDrainer.HandlerLimit` (10 minutes): past it the entry counts as failed, the handler keeps running, and a key
+  whose handler never ends stays excluded until restart
+- The drainer's workers refill from fresh reads of the queue while a slow handler runs, so a slow entry holds up only
+  its own worker; concurrent `drainOnce` calls are chained; the loops survive synchronous throws
+- Every handler decides from settled reads; its writes go through the unsettled trees under the revision read
+- `UploadRecords.walkParts` is shared by `Uploads` and `FreeUploadRemainder`; `partFrees`, the rule for one part
+  record's data, by `FreeUploadRemainder` and `FreeBucket`
+- `StagedRoot.commit` re-reads the in-flight entry before each retry, and fails `StagedRoot.Retired`
+  (`ServiceUnavailable`, with no failure transaction) when the sweep has retired it
+- The sweep takes the live set as a function (`InFlightSweep(gateway, live)`), by default `gateway.liveWrites`
+- The end-to-end test compares pointers (every object the workload allocated, read from entries and records before
+  each overwrite or deletion), not pools' object counts: the counts cannot return to a baseline, since the live
+  objects, the queue's and the in-flight tree's nodes remain
+
+Review notes deferred (none affects correctness):
+
+- `InFlightSweep.sweepOnce` buffers the whole in-flight tree
+- A failed settled read of the in-flight entry on a commit's retry ends the commit instead of retrying it
+- An abandon after the sweep retired the write fails `IllegalStateException`, though harmless
+- An unparsable value inside a tree `FreeBucket` frees leaves Aspen's retry loops running until restart, one per
+  attempt
+- `FreeBucket`'s delay uses the deleting gateway's `dataGracePeriod`, so `dataGracePeriod` should be the same on every
+  gateway of a service
+- `BucketDeletionTask` and the sweep stamp due times with `System.currentTimeMillis`, not the drainer's clock
