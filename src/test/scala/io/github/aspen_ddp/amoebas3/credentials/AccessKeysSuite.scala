@@ -3,21 +3,32 @@ package io.github.aspen_ddp.amoebas3.credentials
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.asyncs3.auth.Credentials
 
-import scala.concurrent.{Future, Promise}
+import com.github.benmanes.caffeine.cache.Ticker
+
+import java.util.concurrent.atomic.AtomicLong
+import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 class AccessKeysSuite extends AmoebaS3Suite:
 
-  private def after(d: FiniteDuration): Future[Unit] =
-    val p = Promise[Unit]()
-    val timer = new java.util.Timer(true)
-    timer.schedule(new java.util.TimerTask { def run(): Unit = p.success(()) }, d.toMillis)
-    p.future
+  /** A cache clock that moves only when a test advances it */
+  private class ManualTicker extends Ticker:
+    private val nanos = new AtomicLong(0)
+    def read(): Long = nanos.get()
+    def advance(d: FiniteDuration): Unit = nanos.addAndGet(d.toNanos)
 
-  private def keysAndProvider(ttl: FiniteDuration = 10.seconds): Future[(AccessKeys, AspenCredentialProvider)] =
+  private val Ttl = 10.seconds
+
+  private def keysAndProvider(ticker: Ticker = Ticker.systemTicker()): Future[(AccessKeys, AspenCredentialProvider)] =
     newService().map: service =>
       val keys = new AccessKeys(service)
-      (keys, new AspenCredentialProvider(keys, ttl))
+      (keys, new AspenCredentialProvider(keys, Ttl, ticker))
+
+  /** The next client transaction commits, and the client is told TransactionOutcomeUnknown. Armed once the network is
+    * quiet, so the transaction is the call's
+    */
+  private def nextCommitReportedUnknown(): Future[Unit] =
+    waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(_ => true))
 
   atest("add then lookup returns the credentials"):
     for
@@ -40,38 +51,48 @@ class AccessKeysSuite extends AmoebaS3Suite:
       err.id shouldBe "AKEY"
       record.map(_.secret) shouldBe Some("one")
 
-  atest("a disabled key looks up None once the cache time passed"):
+  atest("a disabled key keeps working from the cache until the cache time passes"):
+    val clock = new ManualTicker
     for
-      (keys, provider) <- keysAndProvider(100.millis)
+      (keys, provider) <- keysAndProvider(clock)
       _ <- keys.add("AKEY", "s3cret")
       before <- provider.lookup("AKEY")
       _ <- keys.setEnabled("AKEY", false)
-      _ <- after(300.millis)
+      cached <- provider.lookup("AKEY")
+      _ = clock.advance(Ttl + 1.second)
       disabled <- provider.lookup("AKEY")
       _ <- keys.setEnabled("AKEY", true)
-      _ <- after(300.millis)
       enabled <- provider.lookup("AKEY")
     yield
       before shouldBe Some(Credentials("AKEY", "s3cret"))
+      cached shouldBe before
       disabled shouldBe None
-      enabled shouldBe Some(Credentials("AKEY", "s3cret"))
+      // A miss is not cached: enabled again, the key works at once
+      enabled shouldBe before
 
-  atest("a removed key looks up None"):
+  atest("a removed key keeps working from the cache until the cache time passes"):
+    val clock = new ManualTicker
     for
-      (keys, provider) <- keysAndProvider(100.millis)
+      (keys, provider) <- keysAndProvider(clock)
       _ <- keys.add("AKEY", "s3cret")
+      before <- provider.lookup("AKEY")
       _ <- keys.remove("AKEY")
-      _ <- after(300.millis)
+      cached <- provider.lookup("AKEY")
+      _ = clock.advance(Ttl + 1.second)
       found <- provider.lookup("AKEY")
       record <- keys.get("AKEY")
       err <- recoverToExceptionIf[NoSuchAccessKey](keys.remove("AKEY"))
       err2 <- recoverToExceptionIf[NoSuchAccessKey](keys.setEnabled("AKEY", false))
-      again <- keys.add("AKEY", "new")
+      _ <- keys.add("AKEY", "new")
+      again <- provider.lookup("AKEY")
     yield
+      before shouldBe Some(Credentials("AKEY", "s3cret"))
+      cached shouldBe before
       found shouldBe None
       record shouldBe None
       err.id shouldBe "AKEY"
       err2.id shouldBe "AKEY"
+      again shouldBe Some(Credentials("AKEY", "new"))
 
   atest("a missing key is not cached: added later, it works at once"):
     for
@@ -122,3 +143,35 @@ class AccessKeysSuite extends AmoebaS3Suite:
       absent <- keys.recognisedAdd("NOKEY", "s3cret")
     yield
       (same, other, absent) shouldBe (true, false, false)
+
+  atest("an add reported TransactionOutcomeUnknown recognises its own commit"):
+    for
+      (keys, _) <- keysAndProvider()
+      _ <- nextCommitReportedUnknown()
+      _ <- keys.add("AKEY", "s3cret")
+      record <- keys.get("AKEY")
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      record.map(_.secret) shouldBe Some("s3cret")
+
+  atest("a setEnabled reported TransactionOutcomeUnknown recognises its own commit"):
+    for
+      (keys, _) <- keysAndProvider()
+      _ <- keys.add("AKEY", "s3cret")
+      _ <- nextCommitReportedUnknown()
+      _ <- keys.setEnabled("AKEY", false)
+      record <- keys.get("AKEY")
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      record.map(_.disabled) shouldBe Some(true)
+
+  atest("a remove reported TransactionOutcomeUnknown recognises its own commit"):
+    for
+      (keys, _) <- keysAndProvider()
+      _ <- keys.add("AKEY", "s3cret")
+      _ <- nextCommitReportedUnknown()
+      _ <- keys.remove("AKEY")
+      record <- keys.get("AKEY")
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      record shouldBe None

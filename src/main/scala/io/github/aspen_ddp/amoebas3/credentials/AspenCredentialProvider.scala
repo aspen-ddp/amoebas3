@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.credentials
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.asyncs3.auth.{CredentialProvider, Credentials}
 
+import com.github.benmanes.caffeine.cache.Ticker
 import com.github.blemale.scaffeine.Scaffeine
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -11,11 +12,13 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 /** Authenticates against a service's access keys. Active keys are cached for `cacheTtl`, which bounds how long a
   * disabled or removed key keeps working on this gateway. Misses are not cached, so a new key works at once.
   * Authentication runs before the backend, so a failed lookup is mapped here as the backend maps its failures: a
-  * settled read past its deadline answers ServiceUnavailable, which clients retry
+  * settled read past its deadline answers ServiceUnavailable, which clients retry. `ticker` is the cache's clock
   */
-class AspenCredentialProvider(keys: AccessKeys, cacheTtl: FiniteDuration = 10.seconds) extends CredentialProvider:
+class AspenCredentialProvider(keys: AccessKeys,
+                              cacheTtl: FiniteDuration = 10.seconds,
+                              ticker: Ticker = Ticker.systemTicker()) extends CredentialProvider:
 
-  private val hits = Scaffeine().expireAfterWrite(cacheTtl).build[String, Credentials]()
+  private val hits = Scaffeine().ticker(ticker).expireAfterWrite(cacheTtl).build[String, Credentials]()
 
   def lookup(accessKeyId: String): Future[Option[Credentials]] =
     hits.getIfPresent(accessKeyId) match
