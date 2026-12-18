@@ -1,1 +1,0 @@
-s3tests/functional/test_s3.py::test_bucket_create_delete  # a second DeleteBucket within deletedBucketMemory (5 min) answers 204, not NoSuchBucket: the gateway remembers deleted names to answer a retried DeleteBucket (A3 design, decided with the user)

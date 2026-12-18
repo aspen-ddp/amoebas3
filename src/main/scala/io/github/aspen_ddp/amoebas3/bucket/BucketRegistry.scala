@@ -113,7 +113,8 @@ class BucketRegistry(service: Service):
     *
     * A retry of a request answered ServiceUnavailable finds either the mark of a deletion running in `gateway`, and
     * waits for it as the request did, or no record: it succeeds if `gateway` deleted the bucket within
-    * `deletedBucketMemory`
+    * `deletedBucketMemory` (`Gateway.owedDeletion`). Any other request finding no record fails NoSuchBucket, as on
+    * S3: a second DeleteBucket, and the retry of one whose success the client did not hear
     */
   def delete(name: String, gateway: Gateway): Future[Unit] = delete(name, gateway, UUID.randomUUID())
 
@@ -123,7 +124,7 @@ class BucketRegistry(service: Service):
     def mark(reread: Boolean): Future[Future[Option[AnyRef]]] =
       get(name).flatMap:
         case None =>
-          if gateway.recentlyDeleted(name) then Future.successful(Future.successful(None))
+          if gateway.owedDeletion(name) then Future.successful(Future.successful(None))
           else Future.failed(S3Error.NoSuchBucket(name))
         case Some(record) =>
           readState(record).flatMap: (state, revision) =>
@@ -171,6 +172,8 @@ class BucketRegistry(service: Service):
     .flatMap:
       case Some(refused: Throwable) => Future.failed(refused)
       case _ => Future.unit
+    .andThen:
+      case Failure(_: S3Error.ServiceUnavailable) => gateway.rememberUnanswered(name)
 
   /** The bucket the record holding `creationId` under `name` describes, if there is one: the post-state of a create
     * that chose `creationId`

@@ -50,6 +50,9 @@ after `TransactionOutcomeUnknown` are first exercised. It also closes what A2 ca
    emptiness scan reads in pages, each with a fresh settled-read deadline
 5. **A retried DeleteBucket answers success after its deletion finished**: the gateway remembers the names its
    deletions removed for a few minutes (Recent deletions, below)
+   - Narrowed 2026-12-18 (A8, decided with the user): only the retry of a DeleteBucket answered `ServiceUnavailable`
+     is owed success; any other DeleteBucket finding no bucket answers `NoSuchBucket`, as on S3 (`ceph/s3-tests`'
+     `test_bucket_create_delete` expects it)
 
 ## Approaches
 
@@ -187,6 +190,10 @@ Due times as in A1: tombstones 60 s after the delete, data after `dataGracePerio
   it, and the record goes only by that commit). A DeleteBucket that finds no record for a remembered name answers
   success. A name created again since has a record and is handled as any bucket. The memory is lost on restart,
   which only brings back the 404 for a retry spanning a restart (decided with the user: option 1 of the builder check)
+  - Narrowed 2026-12-18 (A8): the gateway also remembers, for the same time, the names whose DeleteBucket it answered
+    `ServiceUnavailable`, and a DeleteBucket finding no record answers success only for a name in both memories (the
+    deletion's end restarts the second). A retry after a success the client did not hear answers `NoSuchBucket`, as
+    on S3. The joiner path (a mark read whose task has just completed) still needs only the first
 - The inspect step scans the index tree in pages of a fixed number of keys (my call: 1000), each through a freshly
   built settled tree (`foreachFrom` the last key seen, `stopWhen` at the page's end or at the first object entry),
   so no single read deadline covers the whole index

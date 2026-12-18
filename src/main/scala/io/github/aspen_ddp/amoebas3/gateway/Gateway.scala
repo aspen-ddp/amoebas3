@@ -254,6 +254,12 @@ final class Gateway private[gateway] (val service: Service,
   /** The names of the buckets this gateway's deletions removed */
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
+  /** The names of the buckets whose DeleteBucket this gateway answered ServiceUnavailable while their deletion ran on:
+    * the only requests whose retry, finding no bucket, is owed success
+    */
+  private val unanswered =
+    Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
+
   /** A test seam: called with a bucket's name before each page of the emptiness scan of this gateway's deletion of
     * it, which waits for the future it returns
     */
@@ -335,8 +341,23 @@ final class Gateway private[gateway] (val service: Service,
     */
   private[amoebas3] def liveWrites: collection.Set[UUID] = live.keySet
 
-  /** Remembers that a deletion of this gateway removed the bucket `name` */
-  private[amoebas3] def rememberDeleted(name: String): Unit = deleted.put(name, ())
+  /** Remembers that a deletion of this gateway removed the bucket `name`. A DeleteBucket of it answered
+    * ServiceUnavailable is remembered from the deletion's end, not from that answer
+    */
+  private[amoebas3] def rememberDeleted(name: String): Unit =
+    deleted.put(name, ())
+    if unanswered.getIfPresent(name).isDefined then
+      unanswered.put(name, ())
+
+  /** Remembers that a DeleteBucket of `name` was answered ServiceUnavailable while its deletion ran on */
+  private[amoebas3] def rememberUnanswered(name: String): Unit = unanswered.put(name, ())
+
+  /** Whether a DeleteBucket finding no bucket `name` is the retry of one answered ServiceUnavailable whose deletion,
+    * of this gateway, removed it within `deletedBucketMemory`: only then is it answered success. Any other finds
+    * NoSuchBucket, as on S3, a retry after a lost success included
+    */
+  private[amoebas3] def owedDeletion(name: String): Boolean =
+    recentlyDeleted(name) && unanswered.getIfPresent(name).isDefined
 
   /** Whether a deletion of this gateway removed the bucket `name` within `deletedBucketMemory` */
   private[amoebas3] def recentlyDeleted(name: String): Boolean = deleted.getIfPresent(name).isDefined

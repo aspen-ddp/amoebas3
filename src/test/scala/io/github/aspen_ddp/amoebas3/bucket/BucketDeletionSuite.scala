@@ -416,24 +416,43 @@ class BucketDeletionSuite extends AmoebaS3Suite:
               Failure(S3Error.BucketNotEmpty("bucket-a")))
             record should not be None
 
-  atest("a retry after the deletion finished answers success; after deletedBucketMemory, NoSuchBucket"):
+  atest("a second DeleteBucket after one answered success fails NoSuchBucket, as on S3"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.delete("bucket-a", gateway)
+      again <- buckets.delete("bucket-a", gateway).failed
+    yield
+      again shouldBe S3Error.NoSuchBucket("bucket-a")
+
+  atest("a retry of a DeleteBucket answered ServiceUnavailable answers success once its deletion finished; " +
+    "after deletedBucketMemory from the deletion's end, NoSuchBucket"):
     val clock = new ManualTicker
-    val cfg = config()
+    val cfg = config().copy(deleteBucketWait = 200.millis)
     for
       (gateway, buckets) <- setup(cfg, clock)
       _ <- buckets.create("bucket-a", "AKEY")
-      _ <- buckets.delete("bucket-a", gateway)
-      _ = clock.advance(cfg.deletedBucketMemory - 1.second)
-      retried <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      probe = new ScanProbe(gateway)
+      unavailable <- probe.during:
+        for
+          err <- buckets.delete("bucket-a", gateway).failed
+          // The answer is remembered from the 503; the deletion's end restarts the memory
+          _ = clock.advance(cfg.deletedBucketMemory - 1.second)
+          _ = probe.release()
+          _ <- eventually("the deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+        yield err
       _ = clock.advance(2.seconds)
+      retried <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      _ = clock.advance(cfg.deletedBucketMemory)
       late <- buckets.delete("bucket-a", gateway).failed
       neverDeleted <- buckets.delete("bucket-b", gateway).failed
     yield
+      unavailable shouldBe a [S3Error.ServiceUnavailable]
       retried shouldBe Success(())
       late shouldBe S3Error.NoSuchBucket("bucket-a")
       neverDeleted shouldBe S3Error.NoSuchBucket("bucket-b")
 
-  atest("a retry after the record's removal, before the task completes, answers success"):
+  atest("a DeleteBucket after the record's removal, before the task completes, fails NoSuchBucket"):
     val reached = Promise[Unit]()
     val released = Promise[Unit]()
     for
@@ -445,12 +464,13 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       first = buckets.delete("bucket-a", gateway).transform(Success(_))
       _ <- reached.future
       gone <- buckets.get("bucket-a")
-      retry <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      second <- buckets.delete("bucket-a", gateway).transform(Success(_))
       _ = released.success(())
       f <- first
     yield
       gone shouldBe None
-      retry shouldBe Success(())
+      // The first request was not answered ServiceUnavailable: the second is not its retry
+      second shouldBe Failure(S3Error.NoSuchBucket("bucket-a"))
       f shouldBe Success(())
 
   atest("a retry reading the mark before this client hears of its commit joins the deletion"):

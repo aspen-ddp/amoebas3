@@ -18,7 +18,8 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   *                        objects' own frees used their gateways' values
   * @param deleteBucketWait how long a DeleteBucket request waits for the bucket's deletion before answering
   *                         ServiceUnavailable (a retry rejoins the deletion)
-  * @param deletedBucketMemory how long a gateway remembers a bucket it deleted, to answer a retried DeleteBucket
+  * @param deletedBucketMemory how long a gateway remembers a bucket it deleted, to answer success to the retry of a
+  *                            DeleteBucket it answered ServiceUnavailable
   * @param cleanupParallelism how many cleanup queue entries the gateway's drainer handles at once
   * @param cleanupBatch how many due entries the drainer takes from each read of the cleanup queue
   * @param cleanupPollInterval how long the drainer waits, at most, between passes over the cleanup queue
