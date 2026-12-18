@@ -109,11 +109,10 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
 
   import BucketDeletionTask.*
 
-  // Lazy: SteppedDurableTask's constructor starts the first step, which may run before this class's body
-  private lazy val buckets = new BucketRegistry(gateway.service)
+  private val buckets = new BucketRegistry(gateway.service)
 
   // No result: the outcome was Empty or Gone
-  override lazy val completed: Future[Option[AnyRef]] =
+  override val completed: Future[Option[AnyRef]] =
     super.completed
       .transformWith(outcome => gateway.beforeDeletionCompletes(bucketName).transform(_ => outcome))
       .andThen:
