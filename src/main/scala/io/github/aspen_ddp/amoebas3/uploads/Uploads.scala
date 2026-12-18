@@ -4,8 +4,8 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, StagingState,
   TreeData, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SameAllocator, Staging, StagingTarget,
-  WriteRetries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, SameAllocator, Staging,
+  StagingTarget, WriteRetries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error

@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, RootObjects}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error

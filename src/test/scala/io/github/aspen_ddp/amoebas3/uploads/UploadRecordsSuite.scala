@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
+import io.github.aspen_ddp.amoebas3.objects.PartTables
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectMetadata, PartInfo, UploadInfo}
 import org.scalatest.funsuite.AnyFunSuite

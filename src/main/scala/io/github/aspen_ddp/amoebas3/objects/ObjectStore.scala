@@ -5,7 +5,6 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
-import io.github.aspen_ddp.amoebas3.uploads.PartTables
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error

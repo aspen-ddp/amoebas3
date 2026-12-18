@@ -1,7 +1,6 @@
-package io.github.aspen_ddp.amoebas3.uploads
+package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.codec.PartTable
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, PartInfo}
 
 import com.google.protobuf.InvalidProtocolBufferException
