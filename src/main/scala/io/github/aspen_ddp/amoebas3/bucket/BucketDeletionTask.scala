@@ -50,12 +50,6 @@ object BucketDeletionTask extends DurableTaskFactory:
   /** How many index keys one page of the emptiness scan reads, each page through a freshly built settled tree */
   val ScanPage = 1000
 
-  /** A test seam: called with the gateway's id and the bucket's name before each page of the emptiness scan, which
-    * waits for the future it returns
-    */
-  private[bucket] val NoHook: (UUID, String) => Future[Unit] = (_, _) => Future.unit
-  @volatile private[bucket] var beforePage: (UUID, String) => Future[Unit] = NoHook
-
   // The task's state keys
   private val GatewayKey = "gateway"
   private val NameKey = "name"
@@ -143,7 +137,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
 
   /** Whether the bucket's index holds an entry that is not a tombstone, from a scan in pages of `ScanPage` keys. Each
     * page reads through a tree built for it, as a settled tree's read deadline starts when it is built, so no one
-    * deadline covers the whole index. A page starts at the last key of the one before, which it skips
+    * deadline covers the whole index. A page starts at the last key of the one before, which it skips. Each page waits
+    * for the gateway's `beforeScanPage` (a test seam)
     */
   private def holdsObject(name: String, record: BucketRecord): Future[Boolean] =
     def page(after: Option[Key]): Future[Boolean] =
@@ -158,7 +153,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
             found = true
         Future.unit
       val stop = () => found || seen >= ScanPage
-      beforePage(gateway.id, name).flatMap: _ =>
+      gateway.beforeScanPage(name).flatMap: _ =>
         val index = buckets.indexTree(name, record)
         after match
           case None => index.foreach(visit, stop)

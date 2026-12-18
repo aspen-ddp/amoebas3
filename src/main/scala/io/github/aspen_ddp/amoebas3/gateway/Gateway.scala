@@ -179,6 +179,11 @@ final class Gateway private[gateway] (val service: Service,
   /** The names of the buckets this gateway's deletions removed */
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
+  /** A test seam: called with a bucket's name before each page of the emptiness scan of this gateway's deletion of
+    * it, which waits for the future it returns
+    */
+  @volatile private[amoebas3] var beforeScanPage: String => Future[Unit] = _ => Future.unit
+
   /** The timer of `within`. Its thread exits when no timeout is pending */
   private val timer =
     val t = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory(s"gateway-$id-timer"))

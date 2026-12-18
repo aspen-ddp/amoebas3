@@ -57,13 +57,11 @@ class BucketDeletionSuite extends AmoebaS3Suite:
     def release(): Unit = released.trySuccess(())
 
     def during[A](f: => Future[A]): Future[A] =
-      BucketDeletionTask.beforePage = (gatewayId, _) =>
-        if gatewayId != gateway.id then Future.unit
-        else
-          pages.incrementAndGet()
-          firstPage.trySuccess(())
-          released.future
-      Future.delegate(f).andThen(_ => BucketDeletionTask.beforePage = BucketDeletionTask.NoHook)
+      gateway.beforeScanPage = _ =>
+        pages.incrementAndGet()
+        firstPage.trySuccess(())
+        released.future
+      Future.delegate(f).andThen(_ => gateway.beforeScanPage = _ => Future.unit)
 
   /** A content write guarded on the bucket: the guard, then an insert of `key` with `value` into its index tree. The
     * first into a bucket creates the tree's node, a pin; a later one inserts under DoesNotExist alone, which a test's
