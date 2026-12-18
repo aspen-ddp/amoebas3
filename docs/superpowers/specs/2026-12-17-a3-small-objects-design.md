@@ -169,7 +169,8 @@ Due times as in A1: tombstones 60 s after the delete, data after `dataGracePerio
 - `GatewayConfig.deleteBucketWait`, default 30 s: the request waits that long for the task's completion, then fails
   `ServiceUnavailable`. The task is not cancelled
 - The gateway keeps an in-process map from request id to the completion of each `BucketDeletionTask` it runs,
-  filled when the task is created (enrolled or resumed) and cleared when it completes
+  filled when the task is created (enrolled or resumed) and cleared when it completes. The request that marks the
+  bucket fills it before its mark commits, so no request reads a mark of this gateway's before it is there
 - `BucketRegistry.delete` finding the bucket marked `deleting(id)` with `id` in that map waits on that completion,
   bounded by `deleteBucketWait`. A2's case for this request's own mark stays as it is (`ServiceUnavailable`): it
   arises when the executor's follow-up read after an unknown outcome failed, so the task is enrolled but not running
@@ -182,8 +183,9 @@ Due times as in A1: tombstones 60 s after the delete, data after `dataGracePerio
 - **Recent deletions.** A retry arriving after its deletion finished would find no bucket and answer `NoSuchBucket`,
   which clients report as a failure. The gateway therefore remembers, in process, the names of buckets its deletion
   tasks removed, for `GatewayConfig.deletedBucketMemory` (default 5 minutes; a Scaffeine cache with
-  `expireAfterWrite`). A DeleteBucket that finds no record for a remembered name answers success. A name created
-  again since has a record and is handled as any bucket. The memory is lost on restart, which only brings back the
+  `expireAfterWrite`), from when the finish step prepares the record's removal (only a name with no record consults
+  it, and the record goes only by that commit). A DeleteBucket that finds no record for a remembered name answers
+  success. A name created again since has a record and is handled as any bucket. The memory is lost on restart, which only brings back the
   404 for a retry spanning a restart (decided with the user: option 1 of the builder check)
 - The inspect step scans the index tree in pages of a fixed number of keys (my call: 1000), each through a freshly
   built settled tree (`foreachFrom` the last key seen, `stopWhen` at the page's end or at the first object entry),

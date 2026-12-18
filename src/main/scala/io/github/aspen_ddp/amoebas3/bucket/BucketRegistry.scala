@@ -129,6 +129,11 @@ class BucketRegistry(service: Service):
                 prepareSetState(record, BucketDeletionTask.deleting(requestId), revision)
                 val prepared = Future.delegate(BucketDeletionTask.prepare(gateway, name, record, requestId))
                 prepared.failed.foreach(err => tx.abort(err))
+                // Tracked before the commit: another request may read the mark as soon as it commits, before this
+                // client hears of it and the executor creates the task (which tracks it again). A request that joins
+                // it gets what this one does: a commit that failed (an abort, an unknown outcome the executor could
+                // not settle) is retried, and finds the mark again or the bucket live
+                gateway.trackDeletion(requestId, prepared.flatten)
                 for
                   completion <- prepared
                   _ <- tx.commit().recover:
@@ -140,9 +145,11 @@ class BucketRegistry(service: Service):
               // when the gateway next resumes its tasks; this request cannot wait for it
               case BucketState.State.Deleting(_) if state == BucketDeletionTask.deleting(requestId) =>
                 Future.failed(S3Error.ServiceUnavailable())
-              // Another request's mark: its deletion runs here, or in another gateway or nowhere yet. The task may
-              // have completed since the read: it remembers the name before it leaves the gateway's running
-              // deletions, so a remembered name means the deletion succeeded, and otherwise one re-read decides
+              // Another request's mark: its deletion runs here, or in another gateway or nowhere yet. A request of
+              // this gateway tracks its deletion before its mark commits, so a mark read is never one of this
+              // gateway's not yet tracked. The task may have completed since the read: it remembers the name before
+              // it leaves the gateway's running deletions, so a remembered name means the deletion succeeded, and
+              // otherwise one re-read decides
               case BucketState.State.Deleting(deleting) =>
                 gateway.deletionRunning(byte2uuid(deleting.requestId.toByteArray)) match
                   case Some(completion) => Future.successful(completion)

@@ -99,8 +99,10 @@ object BucketDeletionTask extends DurableTaskFactory:
   private class NotStarted(val taskPointer: DurableTaskPointer, gatewayId: UUID) extends DurableTask:
     val completed: Future[Option[AnyRef]] = Future.failed(GatewayNotStarted(gatewayId))
 
-/** A task of `gateway`, which tracks it while it runs and remembers the bucket `bucketName` once the task removed it
-  * or found it gone: its completion comes after that, so a request that waited for it finds the name remembered
+/** A task of `gateway`, which tracks it while it runs and remembers the bucket `bucketName` as deleted: when the finish
+  * step prepares the record's removal (see `remove`), and again on completion when the task removed it or found it
+  * gone (a resumed task, or a step re-run after an unknown outcome). Its completion comes after that, so a request
+  * that waited for it finds the name remembered
   */
 class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gateway, bucketName: String)
   extends SteppedDurableTask(taskPointer, gateway.service.client):
@@ -112,8 +114,10 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
 
   // No result: the outcome was Empty or Gone
   override lazy val completed: Future[Option[AnyRef]] =
-    super.completed.andThen:
-      case Success(None) => gateway.rememberDeleted(bucketName)
+    super.completed
+      .transformWith(outcome => gateway.beforeDeletionCompletes(bucketName).transform(_ => outcome))
+      .andThen:
+        case Success(None) => gateway.rememberDeleted(bucketName)
 
   private type State = Map[String, Array[Byte]]
 
@@ -181,7 +185,15 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           if bucketState == deleting(byte2uuid(state(RequestKey))) then
             Buckets.prepareSetState(record, BucketState().withLive(BucketState.Live()), revision)
 
-  /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing */
+  /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing.
+    *
+    * The name is remembered as deleted here, before the commit: a retry that finds no record then answers success
+    * however soon after the commit it reads, before this client hears of the commit or the task completes. Early is
+    * safe, as the memory is consulted only for a name with no record: while this task's mark is on the bucket nothing
+    * else removes its record, so the record is gone only once this transaction (or an earlier attempt of this step
+    * reported TransactionOutcomeUnknown) committed. A transaction that does not commit leaves the record, and the step
+    * runs again until one does
+    */
   private def remove(state: State)(using Transaction): Future[Unit] =
     ownRecord(state).flatMap:
       case None => Future.unit
@@ -192,7 +204,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
             deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))
           _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)),
             System.currentTimeMillis() + FreeBucketDelay.toMillis)
-        yield ()
+        yield
+          gateway.rememberDeleted(bucketName)
 
   override def resultFromState(state: State): Option[AnyRef] =
     state.get(OutcomeKey).map(new String(_, UTF_8)) match

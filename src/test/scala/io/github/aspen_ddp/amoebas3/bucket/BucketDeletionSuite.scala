@@ -8,6 +8,8 @@ import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
+  TransactionVote}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
@@ -18,6 +20,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.{Failure, Success}
@@ -424,6 +427,64 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       retried shouldBe Success(())
       late shouldBe S3Error.NoSuchBucket("bucket-a")
       neverDeleted shouldBe S3Error.NoSuchBucket("bucket-b")
+
+  atest("a retry after the record's removal, before the task completes, answers success"):
+    val reached = Promise[Unit]()
+    val released = Promise[Unit]()
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ = gateway.beforeDeletionCompletes = _ =>
+        reached.trySuccess(())
+        released.future
+      first = buckets.delete("bucket-a", gateway).transform(Success(_))
+      _ <- reached.future
+      gone <- buckets.get("bucket-a")
+      retry <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      _ = released.success(())
+      f <- first
+    yield
+      gone shouldBe None
+      retry shouldBe Success(())
+      f shouldBe Success(())
+
+  atest("a retry reading the mark before this client hears of its commit joins the deletion"):
+    val requestId = UUID.randomUUID()
+    // The outcome of the mark's transaction reaches the stores but not this client, until the release: its task is
+    // not created, so the executor has not tracked it
+    val held = ArrayBuffer.empty[ClientResponse]
+    def hold(): Unit = net.dropClientResponse =
+      case m @ (_: TransactionResolved | _: TransactionFinalized | _: TransactionVote) =>
+        held.synchronized(held += m)
+        true
+      case _ => false
+    def release(): Unit =
+      net.dropClientResponse = _ => false
+      held.synchronized(held.toList).foreach(net.sendClientResponse)
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      // A deletion first, so the executor reuses its task object: the mark is the only transaction held
+      _ <- buckets.create("warm-up", "AKEY")
+      _ <- buckets.delete("warm-up", gateway)
+      _ <- waitForTransactionsToComplete()
+      _ = hold()
+      first = buckets.delete("bucket-a", gateway, requestId).transform(Success(_))
+      record <- buckets.get("bucket-a")
+      _ <- eventually("the mark is read"):
+        buckets.readState(record.get).map(_._1 == BucketDeletionTask.deleting(requestId))
+      tracked = gateway.deletionRunning(requestId).isDefined
+      retry = buckets.delete("bucket-a", gateway).transform(Success(_))
+      _ <- client.after(200.millis)
+      waited = !retry.isCompleted
+      _ = release()
+      f <- first
+      r <- retry
+      after <- buckets.get("bucket-a")
+    yield
+      (tracked, waited) shouldBe (true, true)
+      (f, r) shouldBe (Success(()), Success(()))
+      after shouldBe None
 
   for (what, last, deletes) <- List(("an entry", Some(entry), false), ("no entry", None, true)) do
     atest(s"the emptiness scan crosses pages of tombstones: $what after them"):

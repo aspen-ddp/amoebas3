@@ -184,6 +184,11 @@ final class Gateway private[gateway] (val service: Service,
     */
   @volatile private[amoebas3] var beforeScanPage: String => Future[Unit] = _ => Future.unit
 
+  /** A test seam: called with a bucket's name once this gateway's deletion of it has run its last step, which
+    * completes when the future it returns does
+    */
+  @volatile private[amoebas3] var beforeDeletionCompletes: String => Future[Unit] = _ => Future.unit
+
   /** The timer of `within`. Its thread exits when no timeout is pending */
   private val timer =
     val t = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory(s"gateway-$id-timer"))
@@ -203,7 +208,9 @@ final class Gateway private[gateway] (val service: Service,
     started.remove(id, this)
     claimed.remove(id)
 
-  /** Records a bucket deletion running here, marked by the request `requestId`, until `completion` completes */
+  /** Records a bucket deletion running here, marked by the request `requestId`, until `completion` completes: by the
+    * request, before its mark commits, and by the task when the executor creates it. A later call replaces the entry
+    */
   private[amoebas3] def trackDeletion(requestId: UUID, completion: Future[Option[AnyRef]]): Unit =
     deletions.put(requestId, completion)
     completion.onComplete(_ => deletions.remove(requestId, completion))
