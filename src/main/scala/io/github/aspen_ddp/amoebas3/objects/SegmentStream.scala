@@ -61,11 +61,13 @@ private[objects] final class SegmentStream(store: ObjectStore, openTree: () => D
     pending = Vector.empty
     current.foreach(_.tryFailure(StreamAborted("Stream cancelled")))
 
-  /** The part of the segment at `offset` that lies in the range */
+  /** The part of the segment at `offset` that lies in the range. Never throws: `read()` hands out its failure */
   private def fetch(offset: Long): Future[ByteBuffer] =
-    val bytes = math.min(segmentSize.toLong, objectSize - offset).toInt
-    val from = (math.max(first, offset) - offset).toInt
-    val until = (math.min(last, offset + bytes - 1) - offset).toInt + 1
-    openTree().get(RootObjects.offsetKey(offset)).flatMap:
-      case None => Future.failed(new IllegalStateException(s"The tree of segments has no segment at offset $offset"))
-      case Some(value) => store.readSegment(DataObjectPointer(value.bytes), from, until - from, bytes)
+    Future.delegate:
+      val bytes = math.min(segmentSize.toLong, objectSize - offset).toInt
+      val from = (math.max(first, offset) - offset).toInt
+      val until = (math.min(last, offset + bytes - 1) - offset).toInt + 1
+      openTree().get(RootObjects.offsetKey(offset)).flatMap:
+        case None =>
+          Future.failed(new IllegalStateException(s"The tree of segments has no segment at offset $offset"))
+        case Some(value) => store.readSegment(DataObjectPointer(value.bytes), from, until - from, bytes)

@@ -10,8 +10,8 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, RangeReadNotSupported, StopRetrying, Transaction,
-  TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, RangeReadNotSupported, StopRetrying,
+  Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer,
@@ -203,7 +203,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * the commit required. Any other revision is `IllegalStateException`: nothing else writes the key
     */
   private[objects] def stagingCommitted(rootObject: KeyValueObjectPointer, required: ObjectRevision): Future[Boolean] =
-    client.settledReaderBy(gateway.service.readDeadline.fromNow).read(rootObject).map: kvos =>
+    client.settledReaderBy(readDeadline.fromNow).read(rootObject).map: kvos =>
       kvos.contents.get(RootObjects.StagingKey) match
         case None => true
         case Some(vs) if vs.revision == required => false
@@ -374,7 +374,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     dataAllocator(record).map: allocator =>
       math.min(allocator.maxObjectSize.getOrElse(IndexEntries.MaxSegmentSize), IndexEntries.MaxSegmentSize)
 
-  private[objects] def dataAllocator(record: BucketRecord) =
+  /** The allocator of the data of the bucket `record` describes. A seam: tests fail a transaction's prepare here */
+  private[objects] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
 
   private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
@@ -411,6 +412,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case IndexValue.ObjectEntry.Data.Segment(pointer) =>
         readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
           .map(BufferStream(_))
+      case IndexValue.ObjectEntry.Data.Tree(t) if !t.uniform =>
+        Future.failed(new IllegalStateException("A tree of segments of several sizes is not supported"))
       case IndexValue.ObjectEntry.Data.Tree(t) =>
         val rootObject = KeyValueObjectPointer(t.rootObject.toByteArray)
         // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes

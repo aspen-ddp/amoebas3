@@ -8,11 +8,14 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.Root
-import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectAllocator, RangeReadNotSupported, ReadTimeout,
+  Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, SplitFinalizationAction, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
+import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, FinalizationActionId, KeyValueUpdate,
+  TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.io.ByteArrayOutputStream
@@ -34,6 +37,13 @@ class LargeObjectSuite extends AmoebaS3Suite:
 
   private var gateway: Option[Gateway] = None
 
+  /** A test whose name mentions Reed-Solomon runs on a pool of that IDA, which supports no range reads */
+  override def testIdaFor(name: String): IDA =
+    if name.contains("Reed-Solomon") then
+      ReedSolomon(5, 3, 4)
+    else
+      super.testIdaFor(name)
+
   override def subFixtureTeardown(): Unit =
     gateway.foreach(_.stop())
     gateway = None
@@ -53,6 +63,16 @@ class LargeObjectSuite extends AmoebaS3Suite:
     override private[objects] def stagingCommitted(rootObject: KeyValueObjectPointer,
                                                    required: ObjectRevision): Future[Boolean] =
       beforeStagingCommitted(rootObject).flatMap(_ => super.stagingCommitted(rootObject, required))
+
+    // Run inside the prepare of each transaction that allocates a segment, and of the commit's index write: a test
+    // fails a transaction there, before it is sent
+    @volatile var inDataAllocator: () => Future[Unit] = () => Future.unit
+    override private[objects] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
+      inDataAllocator().flatMap(_ => super.dataAllocator(record))
+    @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
+    override private[objects] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                            (using Transaction): Future[Unit] =
+      inIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
 
     // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
     @volatile var deadline: Option[FiniteDuration] = None
@@ -770,7 +790,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         freeObjects(queue).size shouldBe 1
         inFlightPurges(queue).size shouldBe 1
 
-  atest("a commit whose outcome cannot be read answers ServiceUnavailable and leaves the in-flight entry live"):
+  atest("a commit whose outcome cannot be read answers ServiceUnavailable and runs no failure transaction"):
     audited: _ =>
       val bytes = bytesOf(3 * Segment, 2)
       val writeId = UUID.randomUUID()
@@ -947,33 +967,146 @@ class LargeObjectSuite extends AmoebaS3Suite:
         net.pendingUnknownCommits shouldBe 0
         failed.err shouldBe broken
 
-  atest("a tree split several tiers deep reads whole before and after its finalization actions land"):
+  /** Whether `txd` carries a tree split's finalization action, which adds a split's new node to the tier above */
+  private def splits(txd: TransactionDescription): Boolean =
+    txd.finalizationActions.exists(_.typeId == FinalizationActionId(SplitFinalizationAction.typeUUID))
+
+  /** Runs heartbeats, which start failed finalizers again after their backoff, until no transaction is left */
+  private def finishTransactions(): Future[Unit] =
+    val until = System.nanoTime() + 60.seconds.toNanos
+    def loop(): Future[Unit] =
+      if !net.hasTransactions then
+        Future.unit
+      else if System.nanoTime() > until then
+        Future.failed(new AssertionError(s"transactions did not complete:\n${net.transactionStatus()}"))
+      else
+        pause(10).flatMap: _ =>
+          net.heartbeat()
+          loop()
+    loop()
+
+  atest("a tree split several tiers deep reads whole while its splits are unfinalized and after they land"):
     audited: _ =>
       val segment = 4096 + 1
       val bytes = bytesOf(300 * segment, 7)
-      def readWhole(f: Fixture): Future[Array[Byte]] =
-        val get = f.store.get(GetObjectRequest(Bucket, "deep", _ => Right(None)))
-        get.flatMap: data =>
-          val out = new ByteArrayOutputStream()
-          def loop(): Future[Array[Byte]] =
-            data.body.read().flatMap:
-              case None => Future.successful(out.toByteArray)
-              case Some(buf) =>
-                val chunk = new Array[Byte](buf.remaining())
-                buf.get(chunk)
-                out.write(chunk)
-                loop()
-          loop()
+      def tier(f: Fixture): Future[Int] =
+        f.rootObjectContents("deep").map(contents => Root(client, contents(RootObjects.TreeKey)).tier)
       for
         f <- setup(nodeSize = 256, segment = segment)
-        _ <- f.store.put(putRequest("deep", bytes))
-        straightAfter <- readWhole(f)
         _ <- waitForTransactionsToComplete()
-        settled <- readWhole(f)
-        contents <- f.rootObjectContents("deep")
+        // Every split's finalization fails, and is started again only by a heartbeat: the tree's upper tiers wait
+        _ = net.FinalizerFactory.failing = splits
+        _ <- f.store.put(putRequest("deep", bytes))
+        pendingTier <- tier(f)
+        unfinalized <- get(f, "deep").flatMap(d => readAll(d.body))
+        _ = net.FinalizerFactory.failing = _ => false
+        _ <- finishTransactions()
+        finalTier <- tier(f)
+        settled <- get(f, "deep").flatMap(d => readAll(d.body))
         stored <- f.segments("deep")
       yield
-        straightAfter.toSeq shouldBe bytes.toSeq
+        pendingTier should be < finalTier
+        finalTier should be >= 2
+        unfinalized.toSeq shouldBe bytes.toSeq
         settled.toSeq shouldBe bytes.toSeq
         stored.size shouldBe 300
-        Root(client, contents(RootObjects.TreeKey)).tier should be >= 2
+
+  /** An Unknown outcome for a transaction never sent */
+  private def unknown(): TransactionOutcomeUnknown =
+    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
+      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
+
+  /** Fails with an Unknown outcome the calls of `seam` whose (1-based) numbers are in `failing` */
+  private def failingCalls(failing: Set[Int]): (() => Future[Unit], AtomicInteger) =
+    val calls = new AtomicInteger(0)
+    val seam = () =>
+      if failing.contains(calls.incrementAndGet()) then
+        Future.failed(unknown())
+      else
+        Future.unit
+    (seam, calls)
+
+  atest("a start, a step and a commit that fail Unknown before they are sent are found not committed and run again"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 4)
+      val writeId = UUID.randomUUID()
+      // Segment allocations: the start's (1, 2 its rerun), the step's (3, 4 its rerun), the commit's (5, 6)
+      val (allocations, allocated) = failingCalls(Set(1, 3))
+      // The commit's index write: its first attempt fails
+      val (indexWrites, written) = failingCalls(Set(1))
+      val recognitions = new AtomicInteger(0)
+      for
+        f <- setup()
+        queuedBefore <- f.queued
+        _ = f.store.inDataAllocator = allocations
+        _ = f.store.inIndexWrite = indexWrites
+        _ = f.store.beforeStagingCommitted = _ =>
+          recognitions.incrementAndGet()
+          Future.unit
+        info <- f.store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        stored <- f.segments("k")
+        rootContents <- f.rootObjectContents("k")
+        inFlight <- f.inFlight(writeId)
+        inFlightCount <- f.gateway.inFlight().foldLeft(0)((n, contents) => n + contents.size)
+        queue <- f.queued
+      yield
+        allocated.get shouldBe 6
+        written.get shouldBe 2
+        // The commit's rerun came after a recognition that found the Staging key still at its revision
+        recognitions.get shouldBe 1
+        info.etag shouldBe hex(md5(bytes))
+        IndexEntries.writeId(entry) shouldBe writeId
+        stored.map(_._1) shouldBe (0 until 3).map(_ * Segment.toLong)
+        stored.flatMap(_._2).toArray shouldBe bytes
+        rootContents.keySet shouldBe Set(RootObjects.TreeKey)
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        inFlightCount shouldBe 1
+        val added = queue.filterNot(queuedBefore.contains)
+        added.size shouldBe 1
+        inFlightPurges(added).size shouldBe 1
+
+  atest("a tree of segments not of one size fails GET with IllegalStateException"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        record <- f.record
+        held <- f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          val entry = IndexEntries.parse(held.get.value.bytes).getEntry
+          val tree = IndexEntries.tree(entry).get.withUniform(false)
+          val value = Value(IndexValue().withEntry(entry.withTree(tree)).toByteArray)
+          f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(List(
+            TKVLInsert(IndexEntries.indexKey("k"), value, requiredRevision = Some(held.get.revision))), Nil)
+        err <- get(f, "k").failed
+      yield
+        err shouldBe a [IllegalStateException]
+
+  atest("ranged GETs over a Reed-Solomon pool read the segment whole and cut it: single-segment and large"):
+    audited: _ =>
+      val single = bytesOf(Segment, 5)
+      val large = bytesOf(3 * Segment + 11, 6)
+      val ranges = List(ByteRange(10, 20), ByteRange(Segment - 5L, Segment - 1L))
+      val largeRanges =
+        List(ByteRange(Segment - 100L, 2L * Segment + 50), ByteRange(3L * Segment + 1, 3L * Segment + 10))
+      def ranged(f: Fixture, key: String, range: ByteRange): Future[Array[Byte]] =
+        get(f, key, Some(range)).flatMap(d => readAll(d.body))
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("single", single))
+        _ <- f.store.put(putRequest("large", large))
+        singleRead <- Future.sequence(ranges.map(r => ranged(f, "single", r).map(r -> _)))
+        largeRead <- Future.sequence(largeRanges.map(r => ranged(f, "large", r).map(r -> _)))
+        segment <- f.entry("single").map(e => IndexEntries.segment(e).get)
+        refused <- client.readRange(segment, 0, Some(1)).failed
+      yield
+        // The pool's IDA reads no ranges: every ranged read above took the fallback
+        refused shouldBe a [RangeReadNotSupported]
+        singleRead.foreach: (r, read) =>
+          read shouldBe single.slice(r.first.toInt, r.last.toInt + 1)
+        largeRead.foreach: (r, read) =>
+          read shouldBe large.slice(r.first.toInt, r.last.toInt + 1)
+        succeed

@@ -88,7 +88,8 @@ object Staging:
   * transaction and one read ahead. The body is cancelled on every failure.
   *
   * Every transaction retries aborts, collisions and the requirement failures of a race as A3's PUT does, and after
-  * TransactionOutcomeUnknown first recognises whether that attempt committed (`retried`): the start by a settled read
+  * TransactionOutcomeUnknown or KeyAlreadyExists (an insert finding the upload's own key) first recognises whether an
+  * attempt committed (`retried`): the start by a settled read
   * of the in-flight entry (this upload's, naming the root object to use), a step by a settled read of its offset in
   * the tree, the commit by `ObjectStore.stagingCommitted` (the Staging key gone). The commit recognised answers the
   * info its attempt computed, even if the key was overwritten since. A commit whose recognition read fails ends the
@@ -319,7 +320,7 @@ private[objects] final class Staging(store: ObjectStore,
                 Future.failed(why.getOrElse(ObjectStore.StaleWritePath()))
 
     for
-      stagingRevision <- client.settledReaderBy(gateway.service.readDeadline.fromNow).read(rootObject).map:
+      stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
         _.contents.get(RootObjects.StagingKey).map(_.revision).getOrElse:
           throw new IllegalStateException(s"Root object ${rootObject.id} of a staging upload holds no Staging key")
       inFlightRevision <- gateway.inFlight().get(inFlightKey).map:
@@ -339,11 +340,11 @@ private[objects] final class Staging(store: ObjectStore,
       store.staged(lastOffset)
       info
 
-  /** `attempt` until it succeeds. Aborts try again; so do the failures of a write that found a key or the tree changed
-    * since its read, a collision creating a tree's first node, and a live bucket's tree found gone (a stale read), as
-    * an abort would. After TransactionOutcomeUnknown, `recognise` comes first: the result of the attempt that
-    * committed, or `None` if it did not, and `attempt` runs again. Anything else, a failure of `recognise` included,
-    * ends the PUT
+  /** `attempt` until it succeeds. Aborts try again; so do the failures of a write that found the tree changed since
+    * its read, a collision creating a tree's first node, and a live bucket's tree found gone (a stale read), as an
+    * abort would. After TransactionOutcomeUnknown or KeyAlreadyExists (which may be the attempt's own write),
+    * `recognise` comes first: the result of the attempt that committed, or `None` if it did not, and `attempt` runs
+    * again. Anything else, a failure of `recognise` included, ends the PUT
     */
   private def retried[T](recognise: () => Future[Option[T]])(attempt: () => Future[T]): Future[T] =
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed
@@ -353,8 +354,13 @@ private[objects] final class Staging(store: ObjectStore,
       case _: TransactionOutcomeUnknown =>
         mayHaveCommitted = true
         Future.unit
+      // A key found where an insert required none may be the attempt's own write, as a replay after an Unknown
+      // outcome finds it: an upload's keys have this one writer, so recognition decides
+      case _: KeyAlreadyExists =>
+        mayHaveCommitted = true
+        Future.unit
       case _: TransactionAborted | _: ObjectStore.StaleWritePath => Future.unit
-      case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
+      case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
     client.retryStrategy.retryUntilSuccessful(onFailure):
