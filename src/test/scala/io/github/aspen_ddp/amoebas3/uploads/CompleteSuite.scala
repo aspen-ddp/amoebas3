@@ -10,17 +10,21 @@ import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.TestNetwork
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription,
+  TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
 
@@ -426,6 +430,67 @@ class CompleteSuite extends AmoebaS3Suite:
         net.pendingUnknownCommits shouldBe 0
         stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe Some(done)
         upload.flatMap(_.value.ended).map(e => byte2uuid(e.endId.toByteArray)) shouldBe Some(endId)
+        queue.size shouldBe 2
+
+  atest("a complete reported Unknown though it committed, its key overwritten by a PUT before the retry, answers the " +
+    "object by its endId, where Multipart.retried alone answers NoSuchUpload"):
+    audited: _ =>
+      val endId = UUID.randomUUID()
+      val other = bytesOf(50, 9)
+      val tclient = client.asInstanceOf[TestNetwork.TClient]
+      val overwritten = new AtomicBoolean(false)
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
+        uploadKey = UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get)
+        reported <- nextReportedUnknown: txd =>
+          keyRequirements(txd).exists:
+            case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
+            case _ => false
+        _ = tclient.beforeRetry =
+          case _: TransactionOutcomeUnknown if overwritten.compareAndSet(false, true) =>
+            f.objects.put(PutObjectRequest(Bucket, "k", other.length, ByteStream(other),
+              Future.successful(BodyDigests(other.length, md5(other), None)), Owner)).map(_ => ())
+          case _ => Future.unit
+        done <- f.uploads.complete(completeRequest("k", info.uploadId, part), endId, UUID.randomUUID())
+        _ = tclient.beforeRetry = _ => Future.unit
+        stored <- f.entry("k")
+        upload <- f.uploadRecord("k", info.uploadId)
+        fallback <- f.uploads.complete(completeRequest("k", info.uploadId, part)).failed
+      yield
+        reported() shouldBe true
+        overwritten.get shouldBe true
+        done.etag shouldBe multipartEtag(bytesOf(100))
+        done.partsCount shouldBe Some(1)
+        stored.flatMap(_.value.entry).map(IndexEntries.info("k", _).etag) shouldBe Some(hex(md5(other)))
+        upload.flatMap(_.value.ended).map(e => byte2uuid(e.endId.toByteArray)) shouldBe Some(endId)
+        fallback shouldBe a [S3Error.NoSuchUpload]
+
+  atest("a complete whose attempt fails Unknown without committing finds the upload Live at the revision it " +
+    "required, and commits on its retry"):
+    audited: _ =>
+      val prepared = new AtomicInteger(0)
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
+        failingFirst = new Uploads(f.gateway, f.buckets, f.objects):
+          override private[uploads] def completePrepared(): Future[Unit] =
+            if prepared.incrementAndGet() == 1 then
+              Future.failed(TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()),
+                HLCTimestamp.now, radicle, 0, Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty)))
+            else
+              Future.unit
+        done <- failingFirst.complete(completeRequest("k", info.uploadId, part))
+        stored <- f.entry("k")
+        upload <- f.uploadRecord("k", info.uploadId)
+        queue <- f.queued
+      yield
+        prepared.get shouldBe 2
+        done.etag shouldBe multipartEtag(bytesOf(100))
+        stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe Some(done)
+        upload.flatMap(_.value.ended) should not be empty
         queue.size shouldBe 2
 
   atest("complete after abort fails NoSuchUpload"):

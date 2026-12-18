@@ -704,6 +704,36 @@ class UploadsSuite extends AmoebaS3Suite:
       yield
         last
 
+  atest("a part into a bucket marked deleting fails OperationAborted, of one segment and staged; the staged one " +
+    "cleans up: its in-flight entry a tombstone not committed, FreeObject of its root object due at once"):
+    audited: _ =>
+      val small = bytesOf(100)
+      val large = bytesOf(3 * Segment)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        _ <- markDeleting(f)
+        queuedBefore <- f.queued
+        single <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, small)).failed
+        before = System.currentTimeMillis()
+        staged <- f.uploads.uploadPart(partRequest("k", info.uploadId, 2, large), writeId).failed
+        after = System.currentTimeMillis()
+        stored <- Future.sequence(List(1, 2).map(f.partRecord(info.uploadId, _)))
+        entry <- inFlight(f, writeId)
+        queue <- f.queued
+        added = queue.filterNot(queuedBefore.contains)
+      yield
+        single shouldBe a [S3Error.OperationAborted]
+        staged shouldBe a [S3Error.OperationAborted]
+        stored shouldBe List(None, None)
+        entry.flatMap(_.value.tombstone).map(_.committed) shouldBe Some(false)
+        val freed = freeObjects(added)
+        freed.size shouldBe 1
+        freed.head._1 should (be >= before and be <= after)
+        inFlightPurges(added).size shouldBe 1
+        added.size shouldBe 2
+
   atest("a staged part's commit reported Unknown commits once"):
     audited: _ =>
       val bytes = bytesOf(3 * Segment + 5)

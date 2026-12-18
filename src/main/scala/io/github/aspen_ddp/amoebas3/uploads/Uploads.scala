@@ -152,6 +152,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         (info, cleanups) <- prepare(read, layout, System.currentTimeMillis())
         _ = attempted = Some(read -> info)
         _ <- gateway.prepareQueueAll(cleanups)
+        _ <- completePrepared()
       yield
         info
 
@@ -217,6 +218,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
 
   /** Called between Complete's read of the parts and its commit. A seam: tests race other writes here */
   private[uploads] def completeRead(): Future[Unit] = Future.unit
+
+  /** Called once a Complete's commit is staged, before its transaction is sent. A seam: tests fail an attempt here */
+  private[uploads] def completePrepared(): Future[Unit] = Future.unit
 
   /** Steps 1 and 3 of `complete` in the bucket `record` describes: `None` if the upload is absent or `Ended` (or the
     * id is not one), else what was read and the library's `Completion`, or its error
