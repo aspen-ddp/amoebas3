@@ -1,0 +1,158 @@
+package io.github.aspen_ddp.amoebas3.bench
+
+import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
+
+import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Success, Try}
+
+final case class BenchSettings(concurrency: List[Int] = List(1, 2, 4, 8, 16, 32, 64),
+                               warmup: FiniteDuration = 5.seconds, duration: FiniteDuration = 30.seconds,
+                               repeat: Int = 3, gateways: Int = 1, out: os.Path = os.pwd / "target" / "bench")
+
+/** One side of a point: `op(writer)` is one operation of writer `writer` (0 until concurrency) */
+trait Variant:
+  /** "hot" or "control" */
+  def name: String
+  /** Before warm-up; not timed */
+  def setup(concurrency: Int): Future[Unit]
+  /** The number of keys the operation handled (1 usually). 0 means no more work: the writer stops (delete-objects
+    * running out of keys)
+    */
+  def op(writer: Int): Future[Long]
+  /** After the point; not timed */
+  def teardown(): Future[Unit]
+
+/** The result of one run of one variant at one concurrency. `failures` and `retries` are of the measured window;
+  * `retries` is the counters' delta over it
+  */
+final case class Point(pattern: String, variant: String, gateways: Int, concurrency: Int, run: Int,
+                       ops: Long, keys: Long, failures: Long, seconds: Double,
+                       p50Millis: Double, p99Millis: Double,
+                       retries: Map[(String, Kind), Long], invalid: Option[String]):
+  def opsPerSecond: Double = if seconds > 0 then ops / seconds else 0.0
+  def keysPerSecond: Double = if seconds > 0 then keys / seconds else 0.0
+
+  /** Failures a handler retried: Aborted, Unknown and KeyChanged. Kind.Other (terminal failures a handler saw) is not
+    * among them
+    */
+  def retriesPerOp: Double =
+    if ops > 0 then retries.iterator.collect { case ((_, k), n) if k != Kind.Other => n }.sum.toDouble / ops else 0.0
+
+  def otherPerOp: Double =
+    if ops > 0 then retries.iterator.collect { case ((_, Kind.Other), n) => n }.sum.toDouble / ops else 0.0
+
+/** The closed-loop runner: `concurrency` writers, each issuing its next `op` when the last completes.
+  *
+  * Operations completing before `warmup` ends are not counted; the counters are snapshotted at the start and end of
+  * the measured window. Writers stop issuing at `warmup + duration` and the point waits for the operations in flight,
+  * which are not counted if they end after the window. A point is invalid when failures exceed 1% of the operations
+  * (it stops at that moment) or no operation completed.
+  *
+  * The caller (the bench command) alternates the variants per repeat: hot 1, control 1, hot 2, control 2, ... so that
+  * drift of the cluster over a run falls on both alike. That loop is not here: `point` is one run of one variant.
+  */
+object Runner:
+  def point(pattern: String, variant: Variant, gateways: Int, concurrency: Int, run: Int,
+            settings: BenchSettings)(using ExecutionContext): Future[Point] =
+    val scheduler = Executors.newSingleThreadScheduledExecutor(r =>
+      val t = new Thread(r, "bench-clock")
+      t.setDaemon(true)
+      t)
+    variant.setup(concurrency)
+      .flatMap(_ => measure(pattern, variant, gateways, concurrency, run, settings, scheduler))
+      .transformWith: result =>
+        scheduler.shutdownNow()
+        variant.teardown().transform(td => td.flatMap(_ => result))
+
+  private def measure(pattern: String, variant: Variant, gateways: Int, concurrency: Int, run: Int,
+                      settings: BenchSettings, scheduler: ScheduledExecutorService)
+                     (using ExecutionContext): Future[Point] =
+    val t0 = System.nanoTime()
+    val measureStart = t0 + settings.warmup.toNanos
+    val windowEnd = measureStart + settings.duration.toNanos
+
+    val totalOps = new AtomicLong()      // including warm-up, for the failure rate
+    val totalFailures = new AtomicLong()
+    val ops = new AtomicLong()
+    val keys = new AtomicLong()
+    val failures = new AtomicLong()
+    val stopped = new AtomicBoolean(false)
+    val invalid = new AtomicReference[Option[String]](None)
+    val startSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
+    val endSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
+    val endNanos = new AtomicLong(0L)
+    val active = new AtomicInteger(concurrency)
+    val latencies = Array.fill(concurrency)(new ArrayBuffer[Long]())
+    val done = Promise[Unit]()
+
+    def takeStart(): Unit =
+      startSnapshot.compareAndSet(None, Some(RetryCounters.snapshot()))
+
+    def takeEnd(): Unit =
+      if endSnapshot.compareAndSet(None, Some(RetryCounters.snapshot())) then
+        endNanos.set(math.min(System.nanoTime(), windowEnd))
+
+    scheduler.schedule((() => takeStart()): Runnable, settings.warmup.toNanos, TimeUnit.NANOSECONDS)
+    scheduler.schedule((() => takeEnd()): Runnable, (windowEnd - t0), TimeUnit.NANOSECONDS)
+
+    def writerStopped(): Unit =
+      if active.decrementAndGet() == 0 then
+        takeStart() // a point that ended before the warm-up did
+        takeEnd()
+        done.success(())
+
+    def stopAll(reason: Option[String]): Unit =
+      reason.foreach(r => invalid.compareAndSet(None, Some(r)))
+      stopped.set(true)
+      takeStart()
+      takeEnd()
+
+    def issue(writer: Int): Unit =
+      if stopped.get() || System.nanoTime() >= windowEnd then
+        writerStopped()
+      else
+        val started = System.nanoTime()
+        val f = Try(variant.op(writer)).fold(Future.failed, identity)
+        f.onComplete: result =>
+          val ended = System.nanoTime()
+          val counted = ended >= measureStart && ended < windowEnd
+          result match
+            case Success(0L) =>
+              writerStopped()
+            case Success(n) =>
+              totalOps.incrementAndGet()
+              if counted then
+                ops.incrementAndGet()
+                keys.addAndGet(n)
+                latencies(writer) += ended - started
+              issue(writer)
+            case Failure(_) =>
+              totalFailures.incrementAndGet()
+              if counted then failures.incrementAndGet()
+              val fails = totalFailures.get()
+              val all = fails + totalOps.get()
+              if fails * 100 > all then
+                stopAll(Some(s"$fails of $all operations failed (more than 1%)"))
+              issue(writer)
+
+    (0 until concurrency).foreach(issue)
+
+    done.future.map: _ =>
+      val start = startSnapshot.get().getOrElse(Map.empty)
+      val end = endSnapshot.get().getOrElse(start)
+      val seconds = math.max(0L, endNanos.get() - measureStart).toDouble / 1e9
+      val sorted = latencies.iterator.flatMap(_.iterator).toArray
+      java.util.Arrays.sort(sorted)
+      val reason = invalid.get().orElse(if ops.get() == 0 then Some("no operation completed") else None)
+      Point(pattern, variant.name, gateways, concurrency, run, ops.get(), keys.get(), failures.get(), seconds,
+        percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason)
+
+  /** Of a sorted array of nanoseconds, in milliseconds (nearest rank) */
+  private def percentile(sorted: Array[Long], p: Double): Double =
+    if sorted.isEmpty then 0.0
+    else sorted(math.max(0, math.ceil(p * sorted.length).toInt - 1)).toDouble / 1e6

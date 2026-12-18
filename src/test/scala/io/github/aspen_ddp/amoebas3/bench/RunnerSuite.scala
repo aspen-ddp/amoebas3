@@ -1,0 +1,120 @@
+package io.github.aspen_ddp.amoebas3.bench
+
+import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+
+class RunnerSuite extends AnyFunSuite:
+
+  private val scheduler: ScheduledExecutorService = Executors.newScheduledThreadPool(2, r =>
+    val t = new Thread(r)
+    t.setDaemon(true)
+    t)
+  private given ExecutionContext = ExecutionContext.fromExecutor(scheduler)
+
+  private def after[T](d: FiniteDuration)(f: => Future[T]): Future[T] =
+    val p = Promise[T]()
+    scheduler.schedule((() => p.completeWith(f)): Runnable, d.toMillis, TimeUnit.MILLISECONDS)
+    p.future
+
+  private class Fake(val name: String, f: Int => Future[Long]) extends Variant:
+    def setup(concurrency: Int): Future[Unit] = Future.unit
+    def op(writer: Int): Future[Long] = f(writer)
+    def teardown(): Future[Unit] = Future.unit
+
+  private def settings(warmup: FiniteDuration, duration: FiniteDuration) =
+    BenchSettings(concurrency = List(1), warmup = warmup, duration = duration, repeat = 1)
+
+  private def mkPoint(variant: String, concurrency: Int, run: Int, keysPerSecond: Double,
+                      retries: Map[(String, Kind), Long] = Map.empty, ops: Long = 100,
+                      invalid: Option[String] = None): Point =
+    Point("p1", variant, 1, concurrency, run, ops, ops, 0, ops / keysPerSecond, 1.0, 2.0, retries, invalid)
+
+  test("warm-up operations are not counted"):
+    val v = Fake("hot", _ => after(10.millis)(Future.successful(1L)))
+    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(200.millis, 500.millis)), 10.seconds)
+    assert(p.invalid.isEmpty)
+    assert(p.ops >= 40 && p.ops <= 55, s"ops = ${p.ops}")
+    assert(p.keys == p.ops)
+    assert(p.p50Millis >= 9.0)
+
+  test("a point whose failures exceed 1% is invalid"):
+    val v = Fake("hot", _ => after(5.millis)(Future.failed(new RuntimeException("boom"))))
+    val started = System.nanoTime()
+    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(2.seconds, 10.seconds)), 20.seconds)
+    val elapsed = (System.nanoTime() - started) / 1e9
+    assert(p.invalid.isDefined)
+    assert(elapsed < 1.0, s"took $elapsed s")
+
+  test("a point in which no operation completed is invalid"):
+    val v = Fake("hot", _ => Future.successful(0L))
+    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(50.millis, 100.millis)), 10.seconds)
+    assert(p.invalid.isDefined)
+    assert(p.ops == 0)
+
+  test("a writer whose op answers 0 keys stops, and the point ends when all have"):
+    val left = new java.util.concurrent.atomic.AtomicInteger(30)
+    val v = Fake("hot", _ => Future.successful(if left.decrementAndGet() >= 0 then 1L else 0L))
+    val started = System.nanoTime()
+    val p = Await.result(Runner.point("p1", v, 1, 2, 1, settings(0.millis, 10.seconds)), 20.seconds)
+    assert((System.nanoTime() - started) / 1e9 < 5.0)
+    assert(p.ops == 30, s"ops = ${p.ops}")
+
+  test("retries are the counters' delta over the window"):
+    val v = Fake("hot", _ =>
+      RetryCounters.count("fake.site", Kind.Aborted)
+      after(5.millis)(Future.successful(1L)))
+    val p = Await.result(Runner.point("p1", v, 1, 2, 1, settings(100.millis, 400.millis)), 10.seconds)
+    assert(p.invalid.isEmpty)
+    val counted = p.retries(("fake.site", Kind.Aborted))
+    assert(math.abs(counted - p.ops) <= 2, s"counted $counted, ops ${p.ops}")
+
+  test("verdict: 70% of control is fine, 69% calls for a change; retries per op of 1 calls for a change"):
+    def runs(hot: Double, retries: Long = 0): Seq[Point] =
+      val r = if retries > 0 then Map(("object.put", Kind.Aborted) -> retries) else Map.empty
+      Seq(mkPoint("hot", 4, 1, hot, r), mkPoint("control", 4, 1, 100.0))
+    assert(Report.verdict(runs(70.0)) == Verdict.Fine)
+    Report.verdict(runs(69.0)) match
+      case Verdict.ChangeCalledFor(reasons) => assert(reasons.exists(_.contains("69")), reasons)
+      case other => fail(s"expected a change, got $other")
+    Report.verdict(runs(100.0, retries = 100)) match
+      case Verdict.ChangeCalledFor(reasons) => assert(reasons.exists(_.contains("object.put")), reasons)
+      case other => fail(s"expected a change, got $other")
+    // Other failures are shown but do not affect the verdict
+    val other = Seq(mkPoint("hot", 4, 1, 100.0, Map(("x", Kind.Other) -> 500L)), mkPoint("control", 4, 1, 100.0))
+    assert(Report.verdict(other) == Verdict.Fine)
+
+  test("verdict uses medians over repeats and every concurrency"):
+    val pts = Seq(
+      mkPoint("hot", 1, 1, 100.0), mkPoint("control", 1, 1, 100.0),
+      mkPoint("hot", 8, 1, 10.0), mkPoint("hot", 8, 2, 100.0), mkPoint("hot", 8, 3, 100.0),
+      mkPoint("control", 8, 1, 100.0), mkPoint("control", 8, 2, 100.0), mkPoint("control", 8, 3, 100.0))
+    assert(Report.verdict(pts) == Verdict.Fine)
+    val bad = pts ++ Seq(mkPoint("hot", 16, 1, 10.0), mkPoint("control", 16, 1, 100.0))
+    assert(Report.verdict(bad).isInstanceOf[Verdict.ChangeCalledFor])
+
+  test("verdict: an invalid point makes it Invalid"):
+    val pts = Seq(mkPoint("hot", 1, 1, 100.0, invalid = Some("failures")), mkPoint("control", 1, 1, 100.0))
+    assert(Report.verdict(pts).isInstanceOf[Verdict.Invalid])
+
+  test("table has a row per concurrency"):
+    val t = Report.table(Seq(mkPoint("hot", 1, 1, 80.0), mkPoint("control", 1, 1, 100.0),
+                             mkPoint("hot", 4, 1, 60.0), mkPoint("control", 4, 1, 100.0)))
+    assert(t.contains("80.0%") && t.contains("60.0%"), t)
+
+  test("jsonLine has the fields as JSON numbers and strings"):
+    val p = Point("p\"1", "hot", 2, 16, 3, 100, 120, 1, 2.5, 1.25, 9.5,
+                  Map(("object.put", Kind.Aborted) -> 7L), None)
+    val j = Report.jsonLine(p)
+    assert(!j.contains("\n"))
+    for re <- List(""""pattern":"p\\"1"""", """"variant":"hot"""", """"gateways":2""", """"concurrency":16""",
+                   """"run":3""", """"ops":100""", """"keys":120""", """"failures":1""", """"seconds":2\.5""",
+                   """"p50Millis":1\.25""", """"p99Millis":9\.5""", """"invalid":null""",
+                   """"site":"object\.put","kind":"Aborted","count":7""") do
+      assert(re.r.findFirstIn(j).isDefined, s"$re in $j")
+    val q = Report.jsonLine(p.copy(invalid = Some("too many")))
+    assert(""""invalid":"too many"""".r.findFirstIn(q).isDefined)
