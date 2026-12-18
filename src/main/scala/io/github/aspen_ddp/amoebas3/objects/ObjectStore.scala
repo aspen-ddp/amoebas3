@@ -141,10 +141,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
                 TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requireDoesNotExist = true)
             _ <- indexWrite(name, record, insert)
-            _ <- replaced.flatMap(segmentOf) match
-              case Some(segment) =>
+            _ <- replaced.flatMap(dataCleanupOf) match
+              case Some(cleanup) =>
                 val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
-                gateway.prepareQueueAll(List(freeData(segment) -> due))
+                gateway.prepareQueueAll(List(cleanup -> due))
               case None => Future.unit
           yield
             IndexEntries.info(request.key, entry)
@@ -274,7 +274,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         key = ByteString.copyFrom(IndexEntries.indexKey(key).bytes),
         deleteId = value.getTombstone.deleteId)))
       val cleanup = (purge -> (now + IndexEntries.TombstonePurgeDelay.toMillis)) ::
-        IndexEntries.segment(entry).map(freeData(_) -> (now + gateway.config.dataGracePeriod.toMillis)).toList
+        IndexEntries.dataCleanup(entry).map(_ -> (now + gateway.config.dataGracePeriod.toMillis)).toList
       for
         _ <- indexWrite(name, record, insert)
         _ <- gateway.prepareQueueAll(cleanup)
@@ -397,9 +397,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       yield
         IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
 
-  private def segmentOf(value: IndexValue): Option[DataObjectPointer] = value.value match
-    case IndexValue.Value.Entry(entry) => IndexEntries.segment(entry)
+  private def dataCleanupOf(value: IndexValue): Option[CleanupEntry] = value.value match
+    case IndexValue.Value.Entry(entry) => IndexEntries.dataCleanup(entry)
     case _ => None
-
-  private def freeData(segment: DataObjectPointer): CleanupEntry =
-    CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(ByteString.copyFrom(segment.toArray)))))

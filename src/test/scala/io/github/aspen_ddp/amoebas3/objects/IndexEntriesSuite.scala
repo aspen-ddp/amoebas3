@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.codec.IndexValue
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, TreeData}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectMetadata}
 import com.google.protobuf.ByteString
@@ -61,3 +63,36 @@ class IndexEntriesSuite extends AnyFunSuite:
   test("parse refuses bytes that are not an IndexValue, and an IndexValue with no case"):
     assertThrows[IllegalStateException](IndexEntries.parse(Array[Byte](0xFF.toByte, 0xFF.toByte, 0xFF.toByte)))
     assertThrows[IllegalStateException](IndexEntries.parse(Array.emptyByteArray))
+
+  private val digests = BodyDigests(5, md5, None)
+  private def entryWith(data: IndexValue.ObjectEntry.Data) =
+    IndexEntries.objectEntry("k", 5, digests, "o", ObjectMetadata(), UUID.randomUUID(), 1L, data)
+  private def kvPointer(n: Long) =
+    new KeyValueObjectPointer(ObjectId(new UUID(1, n)), PoolId(new UUID(2, 0)), new Array[Byte](40))
+
+  test("dataCleanup: none inline, FreeData for a segment, FreeObject for a tree"):
+    assert(IndexEntries.dataCleanup(entryWith(inline)).isEmpty)
+    val segment = new DataObjectPointer(ObjectId(new UUID(3, 1)), PoolId(new UUID(2, 0)), new Array[Byte](40))
+    val segmentBytes = ByteString.copyFrom(segment.toArray)
+    IndexEntries.dataCleanup(entryWith(IndexValue.ObjectEntry.Data.Segment(segmentBytes))) match
+      case Some(CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) => assert(fd.segments == Seq(segmentBytes))
+      case other => fail(s"not FreeData: $other")
+    val root = ByteString.copyFrom(kvPointer(7).toArray)
+    val tree = TreeData(rootObject = root, segmentSize = 1024, uniform = true)
+    IndexEntries.dataCleanup(entryWith(IndexValue.ObjectEntry.Data.Tree(tree))) match
+      case Some(CleanupEntry(CleanupEntry.Entry.FreeObject(fo), _)) => assert(fo.rootObject == root)
+      case other => fail(s"not FreeObject: $other")
+
+  test("an entry with tree data round-trips its root object, segment size and uniform flag"):
+    val root = ByteString.copyFrom(kvPointer(9).toArray)
+    val entry = entryWith(IndexValue.ObjectEntry.Data.Tree(TreeData(root, 8 * 1024 * 1024, uniform = true)))
+    val parsed = IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray) match
+      case IndexValue(IndexValue.Value.Entry(e), _) => e
+      case other => fail(s"not an entry: $other")
+    val tree = IndexEntries.tree(parsed).getOrElse(fail("no tree"))
+    assert(tree.rootObject == root)
+    assert(KeyValueObjectPointer(tree.rootObject.toByteArray) == kvPointer(9))
+    assert(tree.segmentSize == 8 * 1024 * 1024)
+    assert(tree.uniform)
+    assert(IndexEntries.segment(parsed).isEmpty)
+    assert(IndexEntries.tree(entryWith(inline)).isEmpty)

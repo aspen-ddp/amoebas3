@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, IndexValue, Metadata}
+import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata, TreeData}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectInfo, ObjectMetadata}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key}
@@ -74,6 +74,23 @@ object IndexEntries:
   def segment(entry: IndexValue.ObjectEntry): Option[DataObjectPointer] =
     entry.data match
       case IndexValue.ObjectEntry.Data.Segment(bytes) => Some(DataObjectPointer(bytes.toByteArray))
+      case _ => None
+
+  /** The tree of segments holding the content, if it is segmented */
+  def tree(entry: IndexValue.ObjectEntry): Option[TreeData] =
+    entry.data match
+      case IndexValue.ObjectEntry.Data.Tree(t) => Some(t)
+      case _ => None
+
+  /** The cleanup that frees `entry`'s data once nothing refers to it: FreeData for a segment, FreeObject for a tree,
+    * none for inline content
+    */
+  def dataCleanup(entry: IndexValue.ObjectEntry): Option[CleanupEntry] =
+    entry.data match
+      case IndexValue.ObjectEntry.Data.Segment(bytes) =>
+        Some(CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(bytes)))))
+      case IndexValue.ObjectEntry.Data.Tree(t) =>
+        Some(CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(t.rootObject))))
       case _ => None
 
   private def toProto(m: ObjectMetadata): Metadata =

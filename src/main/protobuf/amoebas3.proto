@@ -69,6 +69,43 @@ message Metadata {
   repeated UserMeta user = 7;
 }
 
+// A segmented object: its segments are the values of a tree kept in a root object
+message TreeData {
+  // The encoded KeyValueObjectPointer of the root object
+  bytes root_object = 1;
+  // The size of every segment but the last, which may be smaller when `uniform`
+  int32 segment_size = 2;
+  bool uniform = 3;
+}
+
+// What a root object holds under its staging key while its upload is in progress
+message StagingState {
+  string bucket = 1;
+  bytes creation_id = 2;
+  string key = 3;
+  bytes write_id = 4;
+  bytes gateway_id = 5;
+  int64 started_millis = 6;
+}
+
+// The value of a key in a gateway's in-flight tree, under the write id
+message InFlightEntry {
+  message ObjectUpload {
+    // The encoded KeyValueObjectPointer of the upload's root object
+    bytes root_object = 1;
+  }
+  // Marks a finished upload until its purge
+  message Tombstone {
+    int64 finished_millis = 1;
+    // The commit's tombstone, as opposed to the failure transaction's
+    bool committed = 2;
+  }
+  oneof value {
+    ObjectUpload object = 1;
+    Tombstone tombstone = 2;
+  }
+}
+
 // The value of a key in a bucket's object index
 message IndexValue {
   message Tombstone {
@@ -94,8 +131,10 @@ message IndexValue {
       bytes inline = 8;
       // The encoded DataObjectPointer of the segment holding the whole content
       bytes segment = 9;
+      // The content in several segments, kept by a root object
+      TreeData tree = 10;
     }
-    // 10 to 19 are left for A4 (segmented objects) and A6 (multipart)
+    // 11 to 19 are left for A6 (multipart)
   }
 
   oneof value {
@@ -124,9 +163,21 @@ message CleanupEntry {
     repeated bytes segments = 1;
   }
 
+  // Frees a segmented object: every segment of its tree, the tree's nodes, then the root object
+  message FreeObject {
+    bytes root_object = 1;
+  }
+  // Removes the tombstone of a finished upload from a gateway's in-flight tree
+  message PurgeInFlight {
+    bytes gateway_id = 1;
+    bytes write_id = 2;
+  }
+
   oneof entry {
     FreeBucket free_bucket = 1;
     PurgeTombstone purge_tombstone = 2;
     FreeData free_data = 3;
+    FreeObject free_object = 4;
+    PurgeInFlight purge_in_flight = 5;
   }
 }
