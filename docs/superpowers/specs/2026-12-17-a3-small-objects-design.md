@@ -1,6 +1,6 @@
 # A3: Small objects
 
-Date: 2026-12-17. Status: draft. Chunk A3 of `2026-12-16-s3-server-design.md`; builds on A1
+Date: 2026-12-17. Status: approved. Chunk A3 of `2026-12-16-s3-server-design.md`; builds on A1
 (`2026-12-17-a1-aspen-backend-design.md`) and A2 (`2026-12-17-a2-registries-buckets-design.md`), which this design
 follows and does not repeat.
 
