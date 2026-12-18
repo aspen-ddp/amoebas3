@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -103,7 +103,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           Future.failed(err)
       .flatMap: (record, size) =>
         if request.length > size then
-          Staging(this, gateway, buckets, record, request, writeId, size).run()
+          Staging(this, gateway, buckets, record, request.body, request.length, request.digests, writeId, size,
+            IndexTarget(record, request, writeId)).run()
         else
           for
             bytes <- ByteStream.readAll(request.body, request.length).recover:
@@ -115,6 +116,35 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             info <- write(request, bytes, digests, writeId)
           yield
             info
+
+  /** A large PUT's commit (`Staging`): the index entry (`tree` data) written as `write` writes it, but for the replay
+    * safety of an absent key, which the Staging key's delete makes unneeded (it pins the transaction); the replaced
+    * entry's data queued after the gateway's `dataGracePeriod`
+    */
+  private final class IndexTarget(record: BucketRecord, request: PutObjectRequest, writeId: UUID)
+      extends StagingTarget[ObjectInfo]:
+    def stagingState: StagingState = StagingState(bucket = request.bucket, creationId = record.creationId,
+      key = request.key)
+
+    def check(digests: BodyDigests): Either[S3Error, Unit] = Right(())
+
+    def prepareCommit(live: BucketRecord, tree: TreeData, digests: BodyDigests, now: Long)
+                     (using Transaction): Future[(ObjectInfo, List[(CleanupEntry, Long)])] =
+      val name = request.bucket
+      val key = IndexEntries.indexKey(request.key)
+      for
+        held <- buckets.indexTree(name, live).get(key)
+        entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
+          writeId, now, IndexValue.ObjectEntry.Data.Tree(tree))
+        value = Value(IndexValue().withEntry(entry).toByteArray)
+        insert = held match
+          case Some(vs) => TKVLInsert(key, value, requiredRevision = Some(vs.revision))
+          case None => TKVLInsert(key, value, requireDoesNotExist = true)
+        _ <- indexWrite(name, live, insert)
+      yield
+        val replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
+        val freed = dataCleanupOf(replaced).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
+        IndexEntries.info(request.key, entry) -> freed
 
   /** The transaction of `put` and its retry */
   private def write(request: PutObjectRequest, bytes: Array[Byte], digests: BodyDigests,

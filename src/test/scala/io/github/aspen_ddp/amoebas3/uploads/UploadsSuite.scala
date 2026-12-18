@@ -2,20 +2,21 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, PartRecord, UploadRecord}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.ByteString
+import org.scalatest.Assertion
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -556,3 +557,197 @@ class UploadsSuite extends AmoebaS3Suite:
         kept should be >= 0
         listed.parts shouldBe Vector(answered(kept))
         freedBytes shouldBe List(bodies(1 - kept).toSeq)
+
+  // Staged parts
+
+  private def inFlight(f: Fixture, writeId: UUID): Future[Option[InFlightEntry]] =
+    f.gateway.inFlight().get(InFlightEntries.key(writeId)).map(_.map(vs => InFlightEntries.parse(vs.value.bytes)))
+
+  private def rootObjectOf(part: PartRecord): KeyValueObjectPointer =
+    KeyValueObjectPointer(part.data.tree.getOrElse(fail(s"not a staged part: ${part.data}")).toByteArray)
+
+  /** The bytes of the tree of segments in `rootObject`, in offset order (settled reads) */
+  private def treeBytes(rootObject: KeyValueObjectPointer): Future[Array[Byte]] =
+    RootObjects.tree(client, rootObject, Some(client.settledReader))
+      .foldLeft(Vector.empty[(Key, DataObjectPointer)]): (acc, contents) =>
+        acc ++ contents.map((k, v) => k -> DataObjectPointer(v.bytes))
+      .flatMap: pairs =>
+        Future.sequence(pairs.sortBy((k, _) => RootObjects.offsetOf(k)).map((_, p) => client.read(p)))
+          .map(_.flatMap(_.data.getByteArray).toArray)
+
+  private def freeObjects(queue: List[(Long, CleanupEntry)]): List[(Long, KeyValueObjectPointer)] =
+    queue.collect:
+      case (due, CleanupEntry(CleanupEntry.Entry.FreeObject(o), _)) =>
+        due -> KeyValueObjectPointer(o.rootObject.toByteArray)
+
+  private def inFlightPurges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeInFlight)] =
+    queue.collect:
+      case (due, CleanupEntry(CleanupEntry.Entry.PurgeInFlight(p), _)) => due -> p
+
+  /** The commit of a staged part deletes the root object's Staging key under its revision */
+  private def isStagedCommit(txd: TransactionDescription): Boolean =
+    keyRequirements(txd).exists:
+      case KeyValueUpdate.KeyRevision(k, _) => k == RootObjects.StagingKey
+      case _ => false
+
+  atest("parts of segment + 1 and of 3 segments are staged: the record names a root object without Staging key, " +
+    "the in-flight entry is a committed tombstone"):
+    audited: _ =>
+      val sizes = Vector(Segment + 1, 3 * Segment)
+      val writeIds = sizes.map(_ => UUID.randomUUID())
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        answered <- Future.sequence(sizes.indices.map: i =>
+          f.uploads.uploadPart(partRequest("k", info.uploadId, i + 1, bytesOf(sizes(i), i)), writeIds(i)))
+        records <- Future.sequence(sizes.indices.map(i => f.partRecord(info.uploadId, i + 1).map(_.get)))
+        contents <- Future.sequence(records.map(r => client.settledReader.read(rootObjectOf(r)).map(_.contents)))
+        stored <- Future.sequence(records.map(r => treeBytes(rootObjectOf(r))))
+        entries <- Future.sequence(writeIds.map(inFlight(f, _)))
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        queue <- f.queued
+      yield
+        answered.map(_.size) shouldBe sizes.map(_.toLong)
+        answered.zipWithIndex.foreach: (p, i) =>
+          p.partNumber shouldBe i + 1
+          p.etag shouldBe hex(md5(bytesOf(sizes(i), i)))
+        records.map(r => byte2uuid(r.writeId.toByteArray)) shouldBe writeIds
+        contents.foreach: c =>
+          c.keySet should contain (RootObjects.TreeKey)
+          c.keySet should not contain RootObjects.StagingKey
+        stored.map(_.toSeq) shouldBe sizes.indices.map(i => bytesOf(sizes(i), i).toSeq)
+        entries.map(_.flatMap(_.value.tombstone).map(_.committed)) shouldBe Vector(Some(true), Some(true))
+        listed.parts shouldBe answered.toVector
+        inFlightPurges(queue).size shouldBe 2
+        queue.size shouldBe 2
+
+  atest("re-uploading a staged part queues FreeObject of the old root object"):
+    audited: _ =>
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        _ <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(2 * Segment, 1)))
+        old <- f.partRecord(info.uploadId, 1).map(_.get)
+        queuedBefore <- f.queued
+        before = System.currentTimeMillis()
+        replaced <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(2 * Segment + 3, 2)))
+        after = System.currentTimeMillis()
+        current <- f.partRecord(info.uploadId, 1).map(_.get)
+        stored <- treeBytes(rootObjectOf(current))
+        queue <- f.queued
+      yield
+        replaced.size shouldBe 2 * Segment + 3
+        stored.toSeq shouldBe bytesOf(2 * Segment + 3, 2).toSeq
+        rootObjectOf(current) should not be rootObjectOf(old)
+        val added = queue.filterNot(queuedBefore.contains)
+        val grace = f.gateway.config.dataGracePeriod.toMillis
+        val freed = freeObjects(added)
+        freed.map(_._2) shouldBe List(rootObjectOf(old))
+        freed.head._1 should (be >= before + grace and be <= after + grace)
+        inFlightPurges(added).size shouldBe 1
+        added.size shouldBe 2
+
+  /** Ends the upload `id` of `key` as a Complete would: its record replaced by an `Ended` tombstone (completed) */
+  private def completeDirectly(f: Fixture, key: String, id: String): Future[Unit] =
+    for
+      record <- f.record
+      uploadKey = UploadKeys.uploadKey(key, UploadKeys.parseId(id).get)
+      held <- f.buckets.uploadsTree(Bucket, record).get(uploadKey).map(_.get)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        val ended = UploadRecords.ended(UUID.randomUUID(), System.currentTimeMillis(), completed = true)
+        f.buckets.uploadsTree(Bucket, record, settled = false).prepareUpdates(
+          List(TKVLInsert(uploadKey, Value(ended.toByteArray), requiredRevision = Some(held.revision))), Nil)
+    yield ()
+
+  atest("a staged part whose upload is completed or aborted mid-body fails NoSuchUpload and queues FreeObject due " +
+    "at once"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment)
+      def endedMidBody(f: Fixture, end: String => Future[Unit]): Future[Assertion] =
+        val reading = Promise[Unit]()
+        val gate = Promise[Unit]()
+        val writeId = UUID.randomUUID()
+        for
+          info <- f.uploads.create(createRequest("k"))
+          queuedBefore <- f.queued
+          before = System.currentTimeMillis()
+          part = f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes,
+            Some(PausingStream(bytes, reading, gate.future))), writeId)
+          _ <- reading.future
+          _ <- end(info.uploadId)
+          _ = gate.success(())
+          err <- part.failed
+          after = System.currentTimeMillis()
+          stored <- f.partRecord(info.uploadId, 1)
+          entry <- inFlight(f, writeId)
+          queue <- f.queued
+          added = queue.filterNot(queuedBefore.contains)
+          freed = freeObjects(added)
+          staging <- client.settledReader.read(freed.head._2)
+            .map(s => RootObjects.parseStaging(s.contents(RootObjects.StagingKey).value.bytes))
+        yield
+          err shouldBe a [S3Error.NoSuchUpload]
+          stored shouldBe None
+          entry.flatMap(_.value.tombstone).map(_.committed) shouldBe Some(false)
+          freed.size shouldBe 1
+          freed.head._1 should (be >= before and be <= after)
+          inFlightPurges(added).size shouldBe 1
+          staging.uploadId shouldBe info.uploadId
+          staging.partNumber shouldBe 1
+          staging.key shouldBe "k"
+          byte2uuid(staging.writeId.toByteArray) shouldBe writeId
+      for
+        f <- setup()
+        _ <- endedMidBody(f, id => completeDirectly(f, "k", id))
+        last <- endedMidBody(f, id => f.uploads.abort(AbortUploadRequest(Bucket, "k", id)))
+      yield
+        last
+
+  atest("a staged part's commit reported Unknown commits once"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment + 5)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k"))
+        reported <- nextReportedUnknown(isStagedCommit)
+        part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes), writeId)
+        stored <- f.partRecord(info.uploadId, 1).map(_.get)
+        data <- treeBytes(rootObjectOf(stored))
+        entry <- inFlight(f, writeId)
+        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        queue <- f.queued
+      yield
+        reported() shouldBe true
+        net.pendingUnknownCommits shouldBe 0
+        byte2uuid(stored.writeId.toByteArray) shouldBe writeId
+        data.toSeq shouldBe bytes.toSeq
+        part.etag shouldBe hex(md5(bytes))
+        listed.parts shouldBe Vector(part)
+        entry.flatMap(_.value.tombstone).map(_.committed) shouldBe Some(true)
+        inFlightPurges(queue).size shouldBe 1
+        queue.size shouldBe 1
+
+  atest("a staged part with a checksum of the wrong algorithm fails InvalidRequest and cleans up"):
+    audited: _ =>
+      val bytes = bytesOf(2 * Segment + 1)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        info <- f.uploads.create(createRequest("k").copy(checksumAlgorithm = Some(ChecksumAlgorithm.CRC32C)))
+        before = System.currentTimeMillis()
+        err <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes,
+          checksum = Some(ChecksumAlgorithm.CRC32 -> Array[Byte](1, 2, 3, 4))), writeId).failed
+        after = System.currentTimeMillis()
+        stored <- f.partRecord(info.uploadId, 1)
+        entry <- inFlight(f, writeId)
+        queue <- f.queued
+      yield
+        err shouldBe a [S3Error.InvalidRequest]
+        stored shouldBe None
+        entry.flatMap(_.value.tombstone).map(_.committed) shouldBe Some(false)
+        val freed = freeObjects(queue)
+        freed.size shouldBe 1
+        freed.head._1 should (be >= before and be <= after)
+        inFlightPurges(queue).size shouldBe 1

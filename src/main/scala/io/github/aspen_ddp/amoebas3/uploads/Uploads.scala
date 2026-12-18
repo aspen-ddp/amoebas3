@@ -1,9 +1,11 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, StagingState, TreeData,
+  UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SameAllocator, WriteRetries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SameAllocator, Staging, StagingTarget,
+  WriteRetries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -126,8 +128,12 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
 
   /** Stores the part `r.partNumber` of the upload `r` names, its record marked with `writeId`, replacing any part of
     * that number. Fails NoSuchBucket, and NoSuchUpload for an id that is not one or names no live upload of `r.key`
-    * (settled reads, before the body is read); either cancels the body. A part larger than the bucket's segment size
-    * fails NotImplemented, also cancelling it.
+    * (settled reads, before the body is read); either cancels the body.
+    *
+    * A part larger than the bucket's segment size is staged as a large PUT (`Staging`), its commit the part's
+    * (`PartTarget`): its record names the root object of its tree of segments. Its retry recognises the commit as a
+    * large PUT's does (the Staging key gone), and any failure once the start committed runs Staging's failure
+    * transaction, which frees the root object at once.
     *
     * A part of up to one segment is read whole, then its digests awaited (IncompleteBody when their length is not
     * `r.length`), and `Multipart.partChecksum` decides its checksum, or InvalidRequest. Then one transaction, retried
@@ -144,28 +150,30 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
         for
           (id, info, revision) <- liveUpload(r.bucket, record, r.key, r.uploadId)
           size <- objects.segmentSize(record)
-          _ =
-            if r.length > size then
-              throw S3Error.NotImplemented("Parts larger than one segment are not implemented yet")
         yield
-          (record, id, info, revision)
+          (record, id, info, revision, size)
     accepted
       .recoverWith:
         case err =>
           r.body.cancel()
           Future.failed(err)
-      .flatMap: (record, id, info, revision) =>
-        for
-          bytes <- ByteStream.readAll(r.body, r.length).recover:
-            case _: BodyTooLarge => throw S3Error.IncompleteBody()
-          digests <- r.digests
-          _ =
-            if digests.length != r.length || bytes.length != r.length then
-              throw S3Error.IncompleteBody()
-          checksum = Multipart.partChecksum(info, digests).fold(err => throw err, identity)
-          part <- writePart(r, writeId, id, (record, revision), bytes, digests, checksum)
-        yield
-          UploadRecords.partInfo(r.partNumber, part)
+      .flatMap: (record, id, info, revision, size) =>
+        if r.length > size then
+          val target = PartTarget(r, record, writeId, id, info, revision)
+          Staging(objects, gateway, buckets, record, r.body, r.length, r.digests, writeId, size, target).run()
+            .map(UploadRecords.partInfo(r.partNumber, _))
+        else
+          for
+            bytes <- ByteStream.readAll(r.body, r.length).recover:
+              case _: BodyTooLarge => throw S3Error.IncompleteBody()
+            digests <- r.digests
+            _ =
+              if digests.length != r.length || bytes.length != r.length then
+                throw S3Error.IncompleteBody()
+            checksum = Multipart.partChecksum(info, digests).fold(err => throw err, identity)
+            part <- writePart(r, writeId, id, (record, revision), bytes, digests, checksum)
+          yield
+            UploadRecords.partInfo(r.partNumber, part)
 
   /** The transaction of `uploadPart` and its retry. `read` is the bucket record and the upload record's revision of
     * step 1, which the first attempt uses
@@ -210,7 +218,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
               writeId = ByteString.copyFrom(uuid2byte(writeId)),
               data = data)
             _ = attempted = Some(record)
-            _ <- partCommit(name, record, r.key, id, r.partNumber, uploadRevision, part, Nil)
+            _ <- partCommit(name, record, r.key, id, r.partNumber, uploadRevision, part)
           yield
             part
 
@@ -222,42 +230,83 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
 
     WriteRetries.retried(client)(recognise)(attempt)
 
-  /** The part commit, staged into `tx`, which its caller opened and may stage more into.
-    *
-    * It holds the bucket live (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the
-    * one `record` describes, whose allocators the part's data came from) and, in one `prepareUpdates` on the uploads
-    * tree, writes `part` at `(id, partNumber)` (over a record requiring its revision as read, settled: the pin; at an
-    * absent key under DoesNotExist, replay safe: a replay commits only while the guard holds, so while the upload is
-    * open, and part records are removed only after it ended) with `guardAtRevision` on the upload record of `key` at
-    * `uploadRevision`: a Complete or an Abort that rewrote it fails the commit. The replaced part's data is queued for
-    * freeing after the gateway's `dataGracePeriod`, in one `prepareQueueAll` with `cleanups`
+  /** The commit of a part of up to one segment, staged into `tx`, which its caller opened: the bucket held live
+    * (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the one `record` describes,
+    * whose allocators the part's data came from), the part record written (`preparePartRecord`) and the replaced
+    * part's data queued, in the transaction's one `prepareQueueAll`. A staged part's commit is Staging's, which holds
+    * the bucket and queues itself, around `PartTarget`
     */
   private[uploads] def partCommit(name: String, record: BucketRecord, key: String, id: UUID, partNumber: Int,
-                                  uploadRevision: ObjectRevision, part: PartRecord,
-                                  cleanups: List[(CleanupEntry, Long)])
+                                  uploadRevision: ObjectRevision, part: PartRecord)
                                  (using tx: Transaction): Future[Unit] =
-    val partKey = UploadKeys.partKey(id, partNumber)
     buckets.prepareGuardLive(name).flatMap: live =>
       if Buckets.creationId(live) != Buckets.creationId(record) then
         Future.failed(S3Error.NoSuchBucket(name))
       else
         buckets.answeringGone(name, live):
-          for
-            held <- buckets.uploadsTree(name, live).get(partKey)
-            value = Value(part.toByteArray)
-            insert = held match
-              case Some(vs) => TKVLInsert(partKey, value, requiredRevision = Some(vs.revision))
-              case None =>
-                tx.replaySafe("part records: removed only after their upload ended, which the upload record's " +
-                  "guard excludes")
-                TKVLInsert(partKey, value, requireDoesNotExist = true)
-            _ <- uploadsWrite(name, live, List(insert), List(UploadKeys.uploadKey(key, id) -> uploadRevision))
-            due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
-            freed = held.toList.flatMap(vs => partDataCleanup(UploadRecords.parsePart(vs.value.bytes))).map(_ -> due)
-            _ <- (freed ++ cleanups) match
-              case Nil => Future.unit
-              case all => gateway.prepareQueueAll(all)
-          yield ()
+          preparePartRecord(name, live, key, id, partNumber, uploadRevision, part).flatMap:
+            case Nil => Future.unit
+            case freed => gateway.prepareQueueAll(freed)
+
+  /** Stages into `tx`, in one `prepareUpdates` on the uploads tree of the bucket `live` describes, `part` at
+    * `(id, partNumber)` (over a record requiring its revision as read, settled: the pin; at an absent key under
+    * DoesNotExist, replay safe: a replay commits only while the guard holds, so while the upload is open, and part
+    * records are removed only after it ended) with `guardAtRevision` on the upload record of `key` at
+    * `uploadRevision`: a Complete or an Abort that rewrote it fails the commit. Answers the cleanups of the replaced
+    * part's data, due after the gateway's `dataGracePeriod`, for the caller to queue
+    */
+  private def preparePartRecord(name: String, live: BucketRecord, key: String, id: UUID, partNumber: Int,
+                                uploadRevision: ObjectRevision, part: PartRecord)
+                               (using tx: Transaction): Future[List[(CleanupEntry, Long)]] =
+    val partKey = UploadKeys.partKey(id, partNumber)
+    for
+      held <- buckets.uploadsTree(name, live).get(partKey)
+      value = Value(part.toByteArray)
+      insert = held match
+        case Some(vs) => TKVLInsert(partKey, value, requiredRevision = Some(vs.revision))
+        case None =>
+          tx.replaySafe("part records: removed only after their upload ended, which the upload record's " +
+            "guard excludes")
+          TKVLInsert(partKey, value, requireDoesNotExist = true)
+      _ <- uploadsWrite(name, live, List(insert), List(UploadKeys.uploadKey(key, id) -> uploadRevision))
+    yield
+      val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
+      held.toList.flatMap(vs => partDataCleanup(UploadRecords.parsePart(vs.value.bytes))).map(_ -> due)
+
+  /** A staged part's commit (`Staging`): its record, naming the tree's root object, written as `preparePartRecord`
+    * writes it. The first attempt guards the upload record at `uploadRevision`, read before the body; a later one
+    * reads it again (settled), so an upload ended meanwhile fails NoSuchUpload. `check` is `Multipart.partChecksum`
+    */
+  private final class PartTarget(r: UploadPartRequest, record: BucketRecord, writeId: UUID, id: UUID,
+                                 info: UploadInfo, uploadRevision: ObjectRevision) extends StagingTarget[PartRecord]:
+    // The upload record's revision for the next attempt; after the first, it is read again
+    @volatile private var known: Option[ObjectRevision] = Some(uploadRevision)
+
+    def stagingState: StagingState = StagingState(bucket = r.bucket, creationId = record.creationId, key = r.key,
+      uploadId = UploadKeys.render(id), partNumber = r.partNumber)
+
+    def check(digests: BodyDigests): Either[S3Error, Unit] = Multipart.partChecksum(info, digests).map(_ => ())
+
+    def prepareCommit(live: BucketRecord, tree: TreeData, digests: BodyDigests, now: Long)
+                     (using Transaction): Future[(PartRecord, List[(CleanupEntry, Long)])] =
+      val revision = known match
+        case Some(first) =>
+          known = None
+          Future.successful(first)
+        case None => liveUpload(r.bucket, live, r.key, r.uploadId).map((_, _, revision) => revision)
+      for
+        current <- revision
+        checksum = Multipart.partChecksum(info, digests).fold(err => throw err, identity)
+        part = PartRecord(
+          size = r.length,
+          md5 = ByteString.copyFrom(digests.md5),
+          checksum = checksum.map(IndexEntries.checksumToProto),
+          lastModifiedMillis = now,
+          writeId = ByteString.copyFrom(uuid2byte(writeId)),
+          data = PartRecord.Data.Tree(tree.rootObject))
+        freed <- preparePartRecord(r.bucket, live, r.key, id, r.partNumber, current, part)
+      yield
+        part -> freed
 
   /** The cleanups that free a part's data: FreeData for a segment, FreeObject for a root object, none for 0 bytes */
   private def partDataCleanup(part: PartRecord): List[CleanupEntry] = part.data match
