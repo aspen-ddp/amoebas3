@@ -58,6 +58,11 @@ final class Liveness(gateway: Gateway,
     */
   @volatile private[amoebas3] var beforeStamp: () => Future[Unit] = () => Future.unit
 
+  /** A test seam: each read of the stamp before the first stamp waits for the future it returns; a failed one fails
+    * the read
+    */
+  @volatile private[amoebas3] var beforeWatchRead: () => Future[Unit] = () => Future.unit
+
   private val halted = new AtomicBoolean(false)
 
   /** The ticks, the watch's wait and the settle period. Daemon: a process exits without stopping it */
@@ -80,17 +85,17 @@ final class Liveness(gateway: Gateway,
     * every `stampInterval`. `onSettled` is called once this process has held the stamp for
     * `3 × max(stampInterval, the replaced stamp's interval)`, unless `exit` was called first. Completes once the first
     * stamp commits. Fails GatewayRunning, having called `exit`, if the stamp moved while it was watched; then nothing
-    * runs
+    * runs. Reads of the stamp and the first stamp that fail are tried again an interval later
     */
   def start(onSettled: () => Unit): Future[Unit] =
-    Liveness.read(gateway.service, gateway.stateObject).flatMap:
+    watchRead().flatMap:
       case None => firstStamp(None, intervalMillis)
       case Some((stamp, revision)) =>
         val replaced = math.max(intervalMillis, stamp.intervalMillis)
         if force then
           firstStamp(Some(revision), replaced)
         else
-          delay(2 * replaced).flatMap(_ => Liveness.read(gateway.service, gateway.stateObject)).flatMap:
+          delay(2 * replaced).flatMap(_ => watchRead()).flatMap:
             case Some((_, now)) if now == revision => firstStamp(Some(revision), replaced)
             case _ => refuse()
     .map: settleMillis =>
@@ -100,6 +105,17 @@ final class Liveness(gateway: Gateway,
       try scheduler.scheduleAtFixedRate((() => tick()): Runnable, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS)
       catch case _: RejectedExecutionException => ()
       ()
+
+  /** A read of the stamp before the first stamp. One that fails is logged and tried again an interval later, until
+    * one succeeds or this Liveness stops: a read failing longer only makes the watch longer, never shorter
+    */
+  private def watchRead(): Future[Option[(GatewayStamp, ObjectRevision)]] =
+    if halted.get then Future.never
+    else
+      beforeWatchRead().flatMap(_ => Liveness.read(gateway.service, gateway.stateObject)).recoverWith:
+        case err =>
+          scribe.warn(s"A read of the stamp of gateway ${gateway.id} failed; it is read again in $interval: $err")
+          delay(intervalMillis).flatMap(_ => watchRead())
 
   /** Writes the first stamp over `expected` (none: over no stamp), answering the settle period's length in
     * milliseconds: three times the longer of this process's interval and `replaced` (the interval of the stamp it

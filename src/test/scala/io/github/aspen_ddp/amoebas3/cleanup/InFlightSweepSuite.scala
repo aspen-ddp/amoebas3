@@ -295,6 +295,31 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         done.flatMap(_.value.tombstone).map(_.committed) shouldBe Some(true)
         f.gateway.liveWrites shouldBe empty
 
+  atest("a running staged write retired before its commit fails Retired and its object is not reachable"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      val body = PausingStream(bytes)
+      for
+        f <- setup()
+        put = f.store.put(putRequest("k", bytes, body))
+        _ <- body.reading.future
+        (key, rootObject) <- f.live
+        // Another process's sweep: the write is not among its live writes
+        retired <- new InFlightSweep(f.gateway, () => Set.empty).sweepOnce()
+        _ = body.gate.success(())
+        err <- put.failed
+        missing <- f.store.head(HeadObjectRequest(Bucket, "k")).failed
+        entry <- f.inFlightAt(key)
+        _ = f.now = System.currentTimeMillis()
+        _ <- f.drainer().drainOnce()
+        root <- provenDeleted(client, rootObject)
+      yield
+        retired shouldBe 1
+        err shouldBe S3Error.ServiceUnavailable()
+        missing shouldBe a[S3Error.NoSuchKey]
+        failureTombstone(entry) shouldBe true
+        root shouldBe true
+
   atest("an entry whose failure transaction could not commit is swept while the gateway runs"):
     audited: _ =>
       val bytes = bytesOf(4 * Segment)

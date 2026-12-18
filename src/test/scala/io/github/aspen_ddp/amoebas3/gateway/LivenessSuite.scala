@@ -102,6 +102,25 @@ class LivenessSuite extends AmoebaS3Suite:
         stamped shouldBe Some(liveness.processId)
         exits.calls.get shouldBe 0
 
+  atest("a read of the watch that fails is tried again"):
+    ending:
+      val exits = Exits()
+      val reads = new AtomicInteger(0)
+      for
+        gateway <- started(200.millis)
+        _ <- StampFixtures.foreignStamp(gateway, 200.millis)
+        liveness = Liveness(gateway, force = false, exits)
+        // The first read, and the first read after the watch's wait, fail
+        _ = liveness.beforeWatchRead = () =>
+          val n = reads.incrementAndGet()
+          if n == 1 || n == 3 then Future.failed(new RuntimeException(s"test: read $n fails")) else Future.unit
+        _ <- liveness.start(() => ())
+        stamped <- storedProcess(gateway)
+      yield
+        reads.get shouldBe 4
+        stamped shouldBe Some(liveness.processId)
+        exits.calls.get shouldBe 0
+
   atest("a start over a moving stamp is refused"):
     ending:
       val holderExits = Exits()

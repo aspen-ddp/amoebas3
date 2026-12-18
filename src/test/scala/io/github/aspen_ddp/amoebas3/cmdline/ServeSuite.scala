@@ -336,6 +336,23 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       bExits.calls.get shouldBe 0
       aExits.calls.get shouldBe 0
 
+  atest("background work that fails to start exits"):
+    val exits = Exits()
+    val failing = (_: Gateway, _: BucketRegistry) => throw new IllegalStateException("test: no background work")
+    for
+      _ <- newService()
+      serving <- Serve.start(client, options(200.millis), Out().stream, exits,
+        config => Gateway.start(client, config, resume = false), failing).map: s =>
+          servers.add(s)
+          s
+      err <- serving.settled.failed
+      (_, message) <- exits.first.future
+    yield
+      err.getMessage shouldBe "test: no background work"
+      message should include("background work")
+      message should include("test: no background work")
+      exits.calls.get shouldBe 1
+
   atest("the listening line names the bound port"):
     val out = Out()
     for

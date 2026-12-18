@@ -20,8 +20,8 @@ object StagedRoot:
   final case class CommitOutcomeUnreadable(cause: Throwable)
     extends Exception("The outcome of a staged write's commit could not be read", cause)
 
-  /** The in-flight entry of the write `writeId` changed since its commit read it, and the commit did not commit:
-    * the in-flight sweep retired the write, so it can never commit
+  /** The in-flight entry of the write `writeId` was a tombstone when its commit first read it, or changed since, and
+    * the commit did not commit: the in-flight sweep retired the write, so it can never commit
     */
   final case class Retired(writeId: UUID)
     extends Exception(s"Staged write $writeId was retired by the in-flight sweep before its commit")
@@ -92,7 +92,8 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
     * Recognised by the Staging key gone, answering what the attempt that committed staged. A recognition read that
     * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up. Each attempt
     * after the first first reads the in-flight entry (settled): at another revision, the in-flight sweep retired the
-    * write (nothing else writes the key before the commit), which fails `Retired`
+    * write (nothing else writes the key before the commit), which fails `Retired`. So does a tombstone found by the
+    * read before the first attempt: no attempt of this commit ran yet, so the sweep wrote it
     */
   def commit[T](rootObject: KeyValueObjectPointer)
                (stage: Long => Transaction ?=> Future[(T, List[(CleanupEntry, Long)])]): Future[T] =
@@ -133,8 +134,11 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
       stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
         _.contents.get(RootObjects.StagingKey).map(_.revision).getOrElse:
           throw new IllegalStateException(s"Root object ${rootObject.id} of a staged write holds no Staging key")
+      // No attempt of this commit has run, so a tombstone is not its own: the sweep retired the write
       inFlightRevision <- gateway.inFlight().get(inFlightKey).map:
-        _.map(_.revision).getOrElse:
+        case Some(vs) if InFlightEntries.parse(vs.value.bytes).value.isTombstone => throw Retired(writeId)
+        case Some(vs) => vs.revision
+        case None =>
           throw new IllegalStateException(s"The in-flight entry of write $writeId is gone before its commit")
       recognise = () =>
         store.stagingCommitted(rootObject, stagingRevision).transform:
