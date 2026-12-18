@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.cleanup
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries, Liveness, StampFixtures}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{HeldCommitUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -316,6 +316,48 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         liveAfter shouldBe empty
         retired shouldBe 1
         again shouldBe 0
+
+  /** An entry left live by a PUT of `name` whose failure transaction could not commit: its key */
+  private def abandoned(f: Fixture, name: String): Future[Key] =
+    val bytes = bytesOf(4 * Segment)
+    def liveKeys = f.inFlight.map(_.collect { case (k, e) if e.value.isObject => k }.toSet)
+    f.store.inFailure = () => Future.failed(new IOException("the failure transaction fails"))
+    for
+      before <- liveKeys
+      _ <- f.store.put(putRequest(name, bytes, FailingStream(bytes, 2, new IOException("connection reset")))).failed
+      _ <- waitForTransactionsToComplete()
+      after <- liveKeys
+    yield
+      val added = after -- before
+      added.size shouldBe 1
+      added.head
+
+  atest("a sweep of the stamp's holder retires under its stamp"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- Liveness(f.gateway, force = false, _ => ()).start(() => ())
+        key <- abandoned(f, "k")
+        retired <- InFlightSweep(f.gateway).sweepOnce()
+        entry <- f.inFlightAt(key)
+      yield
+        f.gateway.stampGuard should not be None
+        retired shouldBe 1
+        failureTombstone(entry) shouldBe true
+
+  atest("a sweep of a taken-over process retires nothing"):
+    for
+      f <- setup()
+      _ <- Liveness(f.gateway, force = false, _ => ()).start(() => ())
+      first <- abandoned(f, "k1")
+      second <- abandoned(f, "k2")
+      _ <- StampFixtures.foreignStamp(f.gateway, 5.seconds)
+      retired <- InFlightSweep(f.gateway).sweepOnce()
+      entries <- Future.traverse(List(first, second))(f.inFlightAt)
+    yield
+      f.gateway.stampGuard should not be None
+      retired shouldBe 0
+      entries.map(_.exists(_.value.isObject)) shouldBe List(true, true)
 
   atest("a commit racing the sweep: whichever commits first changes the entry, the other changes nothing"):
     audited: _ =>

@@ -9,6 +9,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequiremen
   TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer,
   Value}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
@@ -46,6 +47,8 @@ object Gateway:
   private[amoebas3] val ExecutorKey = Key(2)
   private val CleanupQueueKey = Key(3)
   private val InFlightKey = Key(4)
+  /** The gateway's liveness stamp, a `GatewayStamp` (`Liveness`) */
+  private[amoebas3] val StampKey = Key(5)
 
   /** The gateways started in this process, by id: task factories find their gateway here */
   private val started = TrieMap.empty[UUID, Gateway]
@@ -218,6 +221,11 @@ final class Gateway private[gateway] (val service: Service,
     * completes when the future it returns does
     */
   @volatile private[amoebas3] var beforeDeletionCompletes: String => Future[Unit] = _ => Future.unit
+
+  /** The stamp key at the revision this process last wrote (`Liveness`), which the in-flight sweep's retirements
+    * require; None until this process's first stamp commits
+    */
+  @volatile private[amoebas3] var stampGuard: Option[SharedKeyGuard.Item] = None
 
   /** What `stop` runs, in the order registered (`onStop`) */
   private val stopActions = new ConcurrentLinkedQueue[() => Unit]()
