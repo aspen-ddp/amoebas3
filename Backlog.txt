@@ -9,14 +9,6 @@ Failure detection of down gateways, and take-over of their cleanup
   stops moving), and to take over its queue and tasks safely while a merely slow gateway may still be running them
   (the task types must then allow two processes to run one task, as SimpleTaskExecutor.takeOverTasksEvery requires).
 
-Aspen (report upstream): TKVL root reduction from tier 2 straight to tier 0
-  Suspected bug in Aspen's TKVL: a tier-2 tree emptied by deletes, 50 keys per transaction, has its root reduced from
-  tier 2 straight to tier 0 by a join finalization action, after which another finalization action retries forever
-  and the network never settles. Reproduced with Aspen's own KVObjectRootManager by the ignored test "Aspen
-  reproduction: KVObjectRootManager joins after deleting a tier-2 tree" in tree/EntryRootManagerSuite.scala (the
-  ignored "deletes join it back down" is the same with EntryRootManager). Un-ignore both once Aspen is fixed.
-
-Aspen (report upstream): SteppedDurableTask starts its first step from its constructor
-  SteppedDurableTask's constructor starts the first step, which can run before a subclass's `steps` (and any other
-  field of the subclass) is assigned. BucketDeletionTask works around it with a lazy val; Aspen's own
-  FsifReleaseIndicesTask is exposed to the same ordering.
+Aspen bugs found here: TKVL root reduction from tier 2 to tier 0, and SteppedDurableTask starting its first step from
+  its constructor. Both are tracked in ../aspen/Todo.txt. When the first is fixed, un-ignore the two ignored tests in
+  tree/EntryRootManagerSuite.scala. When the second is fixed, BucketDeletionTask's lazy val is no longer needed.
