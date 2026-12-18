@@ -11,6 +11,7 @@ import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -353,6 +354,39 @@ class CompleteSuite extends AmoebaS3Suite:
           List(IndexEntries.segment(replaced).toSeq)
         freed.head._1 should (be >= before + grace and be <= after + grace)
         queue.size shouldBe 3
+
+  atest("a part table larger than the index allocator's maxObjectSize comes from the data allocator, one of exactly " +
+    "that size from the index allocator; either serves partNumber"):
+    audited: _ =>
+      // Completes an upload of `key` with the index allocator capped at the table's size less `under`; answers the
+      // uses of the data allocator by the completion, the stored table and part 1 as GET serves it
+      def completed(f: Fixture, key: String, under: Int): Future[(Int, Vector[(Long, Option[Checksum])], Array[Byte])] =
+        for
+          (id, parts, _, _) <- uploaded(f, key, 100)
+          pool <- client.getStoragePool(radicle.poolId)
+          cap = PartTables.encode(parts).length - under
+          capped = new Uploads(f.gateway, f.buckets, f.objects):
+            override private[uploads] def indexAllocator(record: BucketRecord): Future[ObjectAllocator] =
+              Future.successful(new PoolObjectAllocator(client, pool):
+                override def maxObjectSize: Option[Int] = Some(cap))
+          before = f.dataAllocations.get
+          _ <- capped.complete(completeRequest(key, id, parts*))
+          uses = f.dataAllocations.get - before
+          stored <- f.entry(key)
+          table <- partTableOf(stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored")))
+          part <- get(f, key, partNumber = Some(1)).flatMap(readAll)
+        yield
+          (uses, table, part)
+      for
+        f <- setup()
+        (overUses, overTable, overPart) <- completed(f, "over", under = 1)
+        (atUses, atTable, atPart) <- completed(f, "at", under = 0)
+      yield
+        overUses shouldBe 1
+        atUses shouldBe 0
+        all(List(overTable, atTable)) shouldBe Vector(100L -> None)
+        overPart.toSeq shouldBe bytesOf(100, 1).toSeq
+        atPart.toSeq shouldBe bytesOf(100, 1).toSeq
 
   atest("a completion retried after it committed answers the object (Multipart.retried); with other parts " +
     "NoSuchUpload"):

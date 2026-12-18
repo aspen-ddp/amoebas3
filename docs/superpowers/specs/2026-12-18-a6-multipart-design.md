@@ -207,7 +207,8 @@ queues the table's pointer, in a FreeData (a table is a DataObject, freed as a s
      record, `requiredRevision` as read (the pin), and `requireAtRevision` on every listed part record at the
      revision step 3 read. A part re-uploaded since fails the commit (`KeyNotAtRevision`): Complete starts again
      from step 1, and `Multipart.complete` then answers `InvalidPart` (the client's ETag no longer matches)
-   - allocate the part table (index allocator)
+   - allocate the part table (index allocator; the data allocator when the table exceeds the index allocator's
+     `maxObjectSize`)
    - write the index entry as a PUT does: over an entry or tombstone `requiredRevision`, absent `requireDoesNotExist`
      and `replaySafe`; queue the replaced entry's data cleanup after `dataGracePeriod`
    - for an assembly: its Staging key delete, in-flight tombstone and purge (as A4's commit)

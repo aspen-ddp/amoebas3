@@ -10,7 +10,7 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, Transaction}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -266,7 +266,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * describes (`prepareGuardLive`, the incarnation `read` was read in):
     *  - one `prepareUpdates` on the uploads tree: the `Ended` tombstone (`completed`, `endId`) at the upload record,
     *    requiring its revision as read (the pin), guarding every listed part record at the revision read
-    *  - the part table, allocated from the bucket's index allocator
+    *  - the part table, allocated by `partTableAllocator`
     *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says), over an entry or tombstone requiring
     *    the key's revision as read (settled), at an absent key under DoesNotExist (the upload record's pin makes the
     *    transaction safe to replay)
@@ -291,8 +291,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       case Layout.Assembled(tree) => IndexValue.ObjectEntry.Data.Tree(tree)
     for
       _ <- uploadsWrite(name, live, List(ended), listed)
-      index <- client.getAllocator(ObjectAllocatorId(live.indexAllocator.toByteArray))
-      table <- index.allocateDataObject(DataBuffer(PartTables.encode(c.parts)))
+      encoded = PartTables.encode(c.parts)
+      allocator <- partTableAllocator(live, encoded.length)
+      table <- allocator.allocateDataObject(DataBuffer(encoded))
       held <- buckets.indexTree(name, live).get(key)
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data, table)
       value = Value(IndexValue().withEntry(entry).toByteArray)
@@ -307,6 +308,20 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
           (UploadRecords.remainder(name, live, read.id, c.parts.map(_.partNumber).toSet) -> now) ::
           replaced.map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
       IndexEntries.info(r.key, entry) -> cleanups
+
+  /** The allocator of a part table of `bytes` bytes in the bucket `record` describes: its index allocator, or its data
+    * allocator if the table is larger than the index allocator's `maxObjectSize` (FreeData frees the table either way)
+    */
+  private def partTableAllocator(record: BucketRecord, bytes: Int): Future[ObjectAllocator] =
+    indexAllocator(record).flatMap: index =>
+      if index.maxObjectSize.exists(_ < bytes) then
+        objects.dataAllocator(record)
+      else
+        Future.successful(index)
+
+  /** The index allocator of the bucket `record` describes. A seam: tests cap its `maxObjectSize` */
+  private[uploads] def indexAllocator(record: BucketRecord): Future[ObjectAllocator] =
+    client.getAllocator(ObjectAllocatorId(record.indexAllocator.toByteArray))
 
   /** Ends the upload `r` names: see `abort(r, endId)` */
   def abort(r: AbortUploadRequest): Future[Unit] = abort(r, UUID.randomUUID())
