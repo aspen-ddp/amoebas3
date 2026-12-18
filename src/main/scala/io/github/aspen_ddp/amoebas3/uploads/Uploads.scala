@@ -562,6 +562,17 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
             val parts = found.map((n, part, _) => UploadRecords.partInfo(n, part))
             ListPartsResult(info, parts.take(r.maxParts), truncated = parts.size > r.maxParts)
 
+  /** ListMultipartUploads: a settled read of the bucket record, then a settled walk of the uploads tree's upload
+    * records, each node read with its own deadline (`UploadListing`). Fails NoSuchBucket, and IllegalStateException
+    * for an upload record that does not parse
+    */
+  def listUploads(r: ListUploadsRequest): Future[ListUploadsResult] =
+    withBucket(r.bucket): record =>
+      UploadListing.page(buckets.uploadsTree(r.bucket, record, deadlinePerRead = true), r, listWalkStarted)
+
+  /** Told the key each listing walk of an uploads tree starts at. A seam: tests count the walks */
+  private[uploads] def listWalkStarted(from: Array[Byte]): Unit = ()
+
   /** The part records of the upload `id`, in part-number order from `first`, with their revisions: a settled walk,
     * each node read with its own deadline, stopping once `enough` holds of the number found. Fails
     * IllegalStateException for a part record that does not parse

@@ -220,10 +220,12 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     for
       (port, credentials, _) <- serve(new AspenBackend(_))
       _ <- send(port, "PUT", "/http-bucket", credentials)
-      list <- send(port, "GET", "/http-bucket", credentials, query = "uploads")
+      copy <- sendBytes(port, "PUT", "/http-bucket/copy", credentials,
+        extra = Seq("x-amz-copy-source" -> "/http-bucket/source"))
     yield
-      withClue(list.body())(list.statusCode() shouldBe 501)
-      list.body() should include("<Code>NotImplemented</Code>")
+      val body = new String(copy.body(), UTF_8)
+      withClue(body)(copy.statusCode() shouldBe 501)
+      body should include("<Code>NotImplemented</Code>")
 
   atest("ListObjectsV2 and V1 with a delimiter over SigV4"):
     audited: _ =>
