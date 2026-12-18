@@ -15,13 +15,9 @@ import scala.util.{Failure, Success}
   * again for an entry whose removal did not commit, and nodes already deleted are skipped.
   *
   * Aspen's list deletions retry a callback's failure, with backoff, until the callback succeeds; only a callback
-  * failing `StopRetrying` fails the deletion. `freeSegmentTree` turns every failure of its callback into a stop, so a
-  * segment whose free fails (`Frees.free` has already retried collisions) fails the call, to be run again later.
-  * `freeRecordedTree` cannot: its KV tree's list deletion (`KeyValueListNode.deleteList`) starts the deletion of the
-  * nodes past the first with `recurse`, which does not complete `allRightNodesDeleted` when a `deleteRight` fails, so
-  * a stop there would leave the call never completing. Its `onEntry` failures stay ordinary: an `onEntry` that keeps
-  * failing is retried without end, and the call can still never complete if a list node's read fails with an
-  * `InvalidObject` (which `deleteRight` turns into a stop). Both are Aspen's, to be fixed there.
+  * failing `StopRetrying` fails the deletion. Both frees here turn every failure of their callback into a stop, so a
+  * callback that fails (`Frees.free` has already retried collisions, a value does not parse) fails the call, to be run
+  * again later. A node read that fails without proving the node deleted is retried by Aspen.
   *
   * `deleteTree`'s last transaction, the root update, works over `RecordedRootManager`: it stages nothing, so it is
   * empty, and an empty transaction commits at once without being sent. No list deletion of our own is needed.
@@ -41,12 +37,7 @@ private[amoebas3] object TreeFrees:
   private[cleanup] def deleteSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer,
                                          onEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit] =
     given ExecutionContext = client.clientContext
-    val stopping = onEntry.map: f =>
-      (key: Key, value: Value) =>
-        Future.delegate(f(key, value)).recoverWith:
-          case err: StopRetrying => Future.failed(err)
-          case err => Future.failed(StopRetrying(err))
-    RootObjects.tree(client, rootObject, None).deleteTree(stopping).recoverWith:
+    RootObjects.tree(client, rootObject, None).deleteTree(onEntry.map(stopping)).recoverWith:
       // A freed root object's tree reads as a gone KV tree, which the DataObjects tree refuses as of the wrong kind
       case err: WrongTreeKind =>
         client.readMetadata(rootObject).transform:
@@ -64,5 +55,13 @@ private[amoebas3] object TreeFrees:
     */
   def freeRecordedTree(client: AspenClient, root: Array[Byte],
                        onEntry: (Key, ValueState) => Future[Unit]): Future[Unit] =
+    given ExecutionContext = client.clientContext
     val tree = new TieredKeyValueList(client, new RecordedRootManager(client, Root(client, root)))
-    tree.deleteTree(Some(onEntry))
+    tree.deleteTree(Some(stopping(onEntry)))
+
+  /** `onEntry` with any failure of it (a throw included) a `StopRetrying`, which ends Aspen's list deletion */
+  private def stopping[V](onEntry: (Key, V) => Future[Unit])(using ExecutionContext): (Key, V) => Future[Unit] =
+    (key, value) =>
+      Future.delegate(onEntry(key, value)).recoverWith:
+        case err: StopRetrying => Future.failed(err)
+        case err => Future.failed(StopRetrying(err))

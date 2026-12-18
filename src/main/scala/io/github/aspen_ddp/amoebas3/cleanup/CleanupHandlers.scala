@@ -167,8 +167,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * (none should be left: the bucket was empty) handled as a DELETE would queue it; then one transaction frees the
     * state object and ends the entry. The trees' nodes go as they are walked. Each step reruns after an interruption:
     * a tree whose nodes are deleted reads as empty, and an object proven deleted is skipped. A value that does not
-    * parse fails its callback, which Aspen's list deletion retries (`TreeFrees.freeRecordedTree`): the entry is never
-    * finished past it, so the data it names is not lost to a damaged value
+    * parse fails its callback and so the step (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff:
+    * the entry is never finished past it, so the data it names is not lost to a damaged value
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
     val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })

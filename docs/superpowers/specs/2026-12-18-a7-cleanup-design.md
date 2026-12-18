@@ -210,9 +210,10 @@ Decisions taken while building, beyond the text above:
   `CleanupDrainer.start(gateway, buckets, clock)`, not by `Gateway.start`, so `gateway` does not import `cleanup`.
   A8's program must call it. It stops with the gateway (`Gateway.onStop`)
 - `Frees.free` retries only collisions and unknown outcomes; any other failure fails the step
-- `TreeFrees.freeSegmentTree` turns a callback failure into `StopRetrying`, so the step fails. `freeRecordedTree`
-  cannot: in Aspen's `KeyValueListNode.deleteList` a failing `onEntry` is retried without end, and an `InvalidObject`
-  reading a list node can leave the call hanging (documented in `TreeFrees`). The drainer bounds each handler by
+- `TreeFrees.freeSegmentTree` and `freeRecordedTree` turn a callback failure into `StopRetrying`, so the step fails.
+  This relies on Aspen's list deletion failing on a stop anywhere in the list and taking a node as deleted only on
+  proof (fixed in Aspen on 2026-12-18; before, a stop past the first node hung the call, and a node read failing
+  without proof ended the deletion early, leaking the rest of the tree). The drainer bounds each handler by
   `CleanupDrainer.HandlerLimit` (10 minutes): past it the entry counts as failed, the handler keeps running, and a key
   whose handler never ends stays excluded until restart
 - The drainer's workers refill from fresh reads of the queue while a slow handler runs, so a slow entry holds up only
@@ -232,8 +233,6 @@ Review notes deferred (none affects correctness):
 - `InFlightSweep.sweepOnce` buffers the whole in-flight tree
 - A failed settled read of the in-flight entry on a commit's retry ends the commit instead of retrying it
 - An abandon after the sweep retired the write fails `IllegalStateException`, though harmless
-- An unparsable value inside a tree `FreeBucket` frees leaves Aspen's retry loops running until restart, one per
-  attempt
 - `FreeBucket`'s delay uses the deleting gateway's `dataGracePeriod`, so `dataGracePeriod` should be the same on every
   gateway of a service
 - `BucketDeletionTask` and the sweep stamp due times with `System.currentTimeMillis`, not the drainer's clock

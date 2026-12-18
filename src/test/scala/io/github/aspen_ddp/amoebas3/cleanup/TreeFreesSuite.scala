@@ -149,35 +149,60 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         segments should contain only false
 
+  /** A bucket's index tree of `keys`, inline objects of 3000 bytes (a few to a 16 KiB node), with the bucket
+    * unregistered: its recorded root and the tree as walked
+    */
+  private def recordedIndexTree(keys: List[String]) =
+    for
+      f <- setup()
+      store = new ObjectStore(f.gateway, f.buckets)
+      _ <- keys.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => put(store, k, bytesOf(3000))))
+      _ <- waitForTransactionsToComplete()
+      record <- f.record
+      recorded = record.indexRoot.toByteArray
+      tree <- walk(client, Root(client, recorded))
+      registry = f.gateway.service.tree(ServiceTree.Buckets, settled = false)
+      registered <- registry.get(Buckets.registryKey(Bucket))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        registry.prepareUpdates(Nil, Nil, deletesAtRevision = List(Buckets.registryKey(Bucket) ->
+          registered.get.revision))
+    yield
+      (recorded, tree)
+
+  private val indexKeys = (1 to 24).map(i => f"key-$i%03d").toList
+
   atest("freeRecordedTree frees a bucket's index tree from its recorded root"):
     audited: _ =>
-      val keys = (1 to 24).map(i => f"key-$i%03d").toList
       val seen = new AtomicInteger(0)
       val onEntry = (_: Key, _: ValueState) =>
         seen.incrementAndGet()
         Future.unit
       for
-        f <- setup()
-        store = new ObjectStore(f.gateway, f.buckets)
-        // Inline objects of 3000 bytes: a few to a 16 KiB node
-        _ <- keys.foldLeft(Future.unit)((prev, k) => prev.flatMap(_ => put(store, k, bytesOf(3000))))
-        _ <- waitForTransactionsToComplete()
-        record <- f.record
-        recorded = record.indexRoot.toByteArray
-        tree <- walk(client, Root(client, recorded))
-        registry = f.gateway.service.tree(ServiceTree.Buckets, settled = false)
-        registered <- registry.get(Buckets.registryKey(Bucket))
-        _ <- client.transact: tx =>
-          given Transaction = tx
-          registry.prepareUpdates(Nil, Nil, deletesAtRevision = List(Buckets.registryKey(Bucket) ->
-            registered.get.revision))
+        (recorded, tree) <- recordedIndexTree(indexKeys)
         _ <- TreeFrees.freeRecordedTree(client, recorded, onEntry)
         firstCount = seen.get
         nodes <- allProvenDeleted(tree.nodes)
         _ <- TreeFrees.freeRecordedTree(client, recorded, onEntry)
       yield
         tree.tier should be >= 1
-        tree.entries.size shouldBe keys.size
-        firstCount shouldBe keys.size
+        tree.entries.size shouldBe indexKeys.size
+        firstCount shouldBe indexKeys.size
         nodes should contain only true
         seen.get shouldBe firstCount
+
+  atest("freeRecordedTree fails, rather than retrying, when a callback past the first node fails, and resumes"):
+    audited: _ =>
+      val calls = new AtomicInteger(0)
+      val failing = (_: Key, _: ValueState) =>
+        if calls.incrementAndGet() == 20 then Future.failed(new Exception("test: interrupted")) else Future.unit
+      for
+        (recorded, tree) <- recordedIndexTree(indexKeys)
+        err <- TreeFrees.freeRecordedTree(client, recorded, failing).failed
+        failedAt = calls.get
+        _ <- TreeFrees.freeRecordedTree(client, recorded, (_, _) => Future.unit)
+        nodes <- allProvenDeleted(tree.nodes)
+      yield
+        err.getMessage shouldBe "test: interrupted"
+        failedAt shouldBe 20
+        nodes should contain only true
