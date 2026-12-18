@@ -292,8 +292,11 @@ final class Gateway private[gateway] (val service: Service,
   /** How many timeouts of `within` the timer holds (for tests) */
   private[gateway] def pendingTimeouts: Int = timer.getQueue.size
 
-  /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
-  def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)
+  /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry. With
+    * `deadlinePerRead`, a settled tree reads through a `PerReadSettledReader` (for the drainer's walk)
+    */
+  def cleanupQueue(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
+    tree(CleanupQueueKey, settled, deadlinePerRead)
 
   /** The staging entries of the requests in progress on this gateway. Their format is A4's. With
     * `deadlinePerRead`, a settled tree reads through a `PerReadSettledReader` (for walks)

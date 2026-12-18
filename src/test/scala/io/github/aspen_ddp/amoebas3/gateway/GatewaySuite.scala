@@ -63,6 +63,20 @@ class GatewaySuite extends AmoebaS3Suite:
       stateId shouldBe cfg.gatewayId
       (queued, inFlight) shouldBe (0, 0)
 
+  atest("a cleanup queue reading with a deadline per read outlives the read deadline; a settled one does not"):
+    val cfg = config().copy(readDeadline = 300.millis)
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, cfg)
+      perRead = gateway.cleanupQueue(deadlinePerRead = true)
+      shared = gateway.cleanupQueue()
+      _ <- client.after(400.millis)
+      found <- perRead.get(Key(Array[Byte](1)))
+      expired <- shared.get(Key(Array[Byte](1))).failed
+    yield
+      found shouldBe None
+      expired shouldBe a[io.github.aspen_ddp.aspen.client.ReadTimeout]
+
   atest("a restart loads the same state object and executor"):
     val cfg = config()
     for

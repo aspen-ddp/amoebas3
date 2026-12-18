@@ -58,6 +58,9 @@ object CleanupDrainer:
   * comes first, on a daemon thread of its own. It also runs the gateway's in-flight sweep (`InFlightSweep`) at once
   * and then every `inFlightSweepInterval`. A pass or a sweep that fails, even by throwing, is logged and the next one
   * scheduled
+  *
+  * `stop` (and `Gateway.stop`) only stops the scheduler: handlers and a sweep already running keep going, which is
+  * safe because every handler is idempotent and pinned.
   */
 final class CleanupDrainer private (gateway: Gateway,
                                     buckets: BucketRegistry,
@@ -152,7 +155,7 @@ final class CleanupDrainer private (gateway: Gateway,
     @volatile var count = 0
     @volatile var later: Option[Long] = None
     def done = count >= batch || later.isDefined
-    gateway.cleanupQueue().foreach(
+    gateway.cleanupQueue(deadlinePerRead = true).foreach(
       (_, key, vs) =>
         if !done then
           seen += key

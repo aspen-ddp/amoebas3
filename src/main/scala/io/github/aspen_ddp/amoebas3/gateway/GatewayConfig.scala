@@ -13,7 +13,9 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   * @param credentialCacheTtl how long a looked-up access key is cached, which bounds how long a disabled or removed
   *                           key keeps working on this gateway
   * @param dataGracePeriod how long a replaced or deleted object's data segment is kept before it is freed, so a GET
-  *                        that already read the entry can still read the segment
+  *                        that already read the entry can still read the segment. It must be the same on every
+  *                        gateway of a service: a bucket's FreeBucket uses the deleting gateway's value, while the
+  *                        objects' own frees used their gateways' values
   * @param deleteBucketWait how long a DeleteBucket request waits for the bucket's deletion before answering
   *                         ServiceUnavailable (a retry rejoins the deletion)
   * @param deletedBucketMemory how long a gateway remembers a bucket it deleted, to answer a retried DeleteBucket

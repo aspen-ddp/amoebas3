@@ -186,7 +186,8 @@ Order matters within each column; A1 may start any time, and A2 onwards needs L5
   manifest without rewriting them
 - **A7 GC and cleanup.** The GC queue and durable task with a grace period; cleanup of abandoned staging records
 - **A8 Program and validation.** The `amoebas3` program (Aspen client config, Netty adapter, credentials
-  management commands); the testkit conformance suite and `ceph/s3-tests` against a real Aspen system
+  management commands; it starts each gateway's drainer with `CleanupDrainer.start` (A7), or nothing drains); the
+  testkit conformance suite and `ceph/s3-tests` against a real Aspen system
 - **A9 Collision benchmarks.** Ever-increasing keys and concurrent part uploads (outline: "Collisions"); changes
   only if the numbers call for them
 
