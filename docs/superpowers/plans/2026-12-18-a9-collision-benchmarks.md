@@ -20,8 +20,8 @@ run against the cluster; the results go in a results document.
 - Quiet Scala 3 syntax; Futures on an explicit ExecutionContext (the client's `clientContext`); lines ≤ 120 chars
 - `sbt test` stays hermetic: no test needs the cluster, warp or the network
 - The counters observe only: no retry decision changes
-- Object data (segments) on the FSIF pool `validation-data`: Reed-Solomon width 3, read 2, write 2,
-  `--max-object-size 8388608`, `--segment-count` default 4096; metadata stays on `validation-pool`
+- Object data (segments) on the FSIF pool `validation-data`: random-access-reed-solomon width 3, read 2, write 2 (default
+  cell size), `--max-object-size 8388608`, `--segment-count` default 4096; metadata stays on `validation-pool`
 - Concurrency points 1, 2, 4, 8, 16, 32, 64; warm-up 5 s, measured 30 s, 3 repeats (defaults, overridable)
 - Verdict: "fine" when, at every concurrency, hot ops/s ≥ 70% of control ops/s and hot retries per op < 1
 - Commit on main, trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; never push
@@ -264,7 +264,7 @@ class RetryCountersSuite extends AmoebaS3Suite:
 - Create: `scripts/bench.sh`
 
 - `cluster.sh up` adds, after `validation-pool`:
-  `create-pool --config "$client" validation-data reed-solomon 3 2 2 bootstrap --backend fsif
+  `create-pool --config "$client" validation-data random-access-reed-solomon 3 2 2 bootstrap --backend fsif
   --max-object-size 8388608 --segment-count "$segment_count"` (flag `--segment-count N`, default 4096) and creates
   the service with `service-create ... --data-allocator validation-data validation validation-pool`; dies on
   either failure. `status` lists both pools.

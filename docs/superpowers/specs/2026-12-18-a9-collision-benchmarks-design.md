@@ -64,11 +64,11 @@ and the gateway's trees all come from the index allocator, which suits FSIF: Key
 
 `cluster.sh up` therefore creates, over the same three devices:
 - `validation-pool`, as now (RocksDB, replication 3/2/2): the service's metadata
-- `validation-data`, FSIF, Reed-Solomon width 3, read 2, write 2 (my call: the usual layout for bulk data, half
-  the space of replication), `--max-object-size` 8 MiB (so the bucket's segment size is amoebas3's largest,
+- `validation-data`, FSIF, random-access-reed-solomon width 3, read 2, write 2, the default cell size (the
+  user: the IDA FSIF is built for), `--max-object-size` 8 MiB (so the bucket's segment size is amoebas3's largest,
   `MaxSegmentSize`) and `--segment-count` set by a flag (default 4096 per store: at most 16 GiB of 4 MiB slices
-  per store, 48 GiB in all; the data file grows only as slots are used, but the device journal zero-fills 1 GiB per
-  device at creation)
+  per store, 48 GiB in all; the data file grows only as slots are used, but the device journal zero-fills 1 GiB
+  per device at creation)
 
 and creates the service with `--data-allocator validation-data`. s3-tests and the smoke runs then run on this layout
 too; A9 reruns both once to confirm they still pass.
