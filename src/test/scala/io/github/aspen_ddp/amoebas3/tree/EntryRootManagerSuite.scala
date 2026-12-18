@@ -170,10 +170,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       gone.flatten shouldBe empty
       walked shouldBe 5
 
-  // Ignored: deleting every key of this tier-2 tree never settles. The suspected Aspen TKVL root-reduction bug: a join
-  // finalization action reduces the root from tier 2 straight to tier 0, then another action retries forever. It
-  // reproduces with Aspen's own KVObjectRootManager (the Aspen reproduction below); un-ignore both once Aspen is fixed
-  ignore("deletes join it back down"):
+  atest("deletes join it back down"):
     for
       (service, owner) <- bucket()
       _ <- insert(indexTree(service, owner), 0, 2000)
@@ -300,8 +297,8 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       decoded.encode().toList shouldBe rm.encode().toList
       (dtier, donode.map(_.pointer)) shouldBe (tier, onode.map(_.pointer))
 
-  // Ignored: the Aspen bug "deletes join it back down" hits, with Aspen's own root manager. Un-ignore once fixed
-  ignore("Aspen reproduction: KVObjectRootManager joins after deleting a tier-2 tree"):
+  // "deletes join it back down" with Aspen's own root manager
+  atest("Aspen reproduction: KVObjectRootManager joins after deleting a tier-2 tree"):
     for
       service <- newService()
       alloc <- service.indexAllocator
