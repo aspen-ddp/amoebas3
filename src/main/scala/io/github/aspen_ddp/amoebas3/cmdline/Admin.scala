@@ -1,0 +1,88 @@
+package io.github.aspen_ddp.amoebas3.cmdline
+
+import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
+import io.github.aspen_ddp.aspen.cmdline.CommandSupport
+
+import scala.concurrent.{ExecutionContext, Future}
+
+/** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
+  * what the user got wrong (an unknown service, key or allocator, an existing name) fails the future with an
+  * exception whose message is printable. Only `createKey` ever shows a secret
+  */
+object Admin:
+
+  /** Creates the service `name` and answers a line naming it and its id. `indexAllocator` and `dataAllocator` are
+    * names or UUIDs of storage pools or allocation groups; the data allocator defaults to the index allocator
+    */
+  def createService(client: AspenClient,
+                    name: String,
+                    indexAllocator: String,
+                    dataAllocator: Option[String]): Future[String] =
+    given ExecutionContext = client.clientContext
+
+    def find(nameOrUUID: String): Future[ObjectAllocator] =
+      CommandSupport.allocatorId(client, nameOrUUID).flatMap(client.getAllocator)
+
+    for
+      index <- find(indexAllocator)
+      data <- dataAllocator.fold(Future.successful(index))(find)
+      service <- Service.create(client, name, index, data)
+    yield
+      s"Created service ${service.name} (${service.id})"
+
+  /** The registered services, one line each (name, id), in name order */
+  def listServices(client: AspenClient): Future[String] =
+    given ExecutionContext = client.clientContext
+    client.listRegisteredIds(Service.RegistryNamespace).map: services =>
+      lines(services.map((name, id) => s"$name $id"))
+
+  /** Adds a key with generated credentials; answers its id and secret, the only place a command shows a secret */
+  def createKey(client: AspenClient, service: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    keys(client, service).flatMap(_.create()).map: credentials =>
+      s"Access key id: ${credentials.accessKeyId}\nSecret access key: ${credentials.secretAccessKey}"
+
+  /** Adds the key `id` with the given secret */
+  def addKey(client: AspenClient, service: String, id: String, secret: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    keys(client, service).flatMap(_.add(id, secret)).map(_ => s"Added access key $id")
+
+  /** Enables or disables the key `id` */
+  def setKeyEnabled(client: AspenClient, service: String, id: String, enabled: Boolean): Future[String] =
+    given ExecutionContext = client.clientContext
+    keys(client, service).flatMap(_.setEnabled(id, enabled)).map: _ =>
+      s"Access key $id is ${if enabled then "enabled" else "disabled"}"
+
+  /** Removes the key `id` */
+  def removeKey(client: AspenClient, service: String, id: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    keys(client, service).flatMap(_.remove(id)).map(_ => s"Removed access key $id")
+
+  /** The service's keys, one line each (id, enabled or disabled), in id order. Never a secret */
+  def listKeys(client: AspenClient, service: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    keys(client, service).flatMap(_.list()).map: found =>
+      lines(found.map((id, enabled) => s"$id ${if enabled then "enabled" else "disabled"}"))
+
+  /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
+    * `never`, and the length of its cleanup queue. None of them need run in this process
+    */
+  def listGateways(client: AspenClient, service: String, clock: () => Long = () => System.currentTimeMillis())
+  : Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      summaries <- Gateway.describe(loaded, clock)
+    yield
+      lines(summaries.map: g =>
+        val age = g.stampAgeMillis.fold("never")(millis => s"${millis / 1000}s")
+        s"${g.name.getOrElse("-")} ${g.id} $age ${g.queueLength}")
+
+  private def keys(client: AspenClient, service: String): Future[AccessKeys] =
+    given ExecutionContext = client.clientContext
+    Service.load(client, service).map(new AccessKeys(_))
+
+  private def lines(ls: List[String]): String = ls.mkString("\n")

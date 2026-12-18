@@ -175,3 +175,16 @@ class AccessKeysSuite extends AmoebaS3Suite:
     yield
       net.pendingUnknownCommits shouldBe 0
       record shouldBe None
+
+  atest("list returns ids and enabled state in id order"):
+    for
+      (keys, _) <- keysAndProvider()
+      empty <- keys.list()
+      _ <- keys.add("BKEY", "b")
+      _ <- keys.add("AKEY", "a")
+      _ <- keys.add("CKEY", "c")
+      _ <- keys.setEnabled("BKEY", false)
+      listed <- keys.list()
+    yield
+      empty shouldBe Nil
+      listed shouldBe List(("AKEY", true), ("BKEY", false), ("CKEY", true))

@@ -1,0 +1,133 @@
+package io.github.aspen_ddp.amoebas3.cmdline
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
+import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service}
+import io.github.aspen_ddp.aspen.client.Transaction
+
+import java.util.UUID
+import scala.concurrent.duration.DurationInt
+
+/** The administrative commands on the in-memory system */
+class AdminSuite extends AmoebaS3Suite:
+  private val ServiceName = "s3-test"
+
+  private def pool: String = radicle.poolId.uuid.toString
+
+  atest("createService then listServices shows it"):
+    for
+      empty <- Admin.listServices(client)
+      created <- Admin.createService(client, "svc-a", pool, None)
+      listed <- Admin.listServices(client)
+      loaded <- Service.load(client, "svc-a")
+      split <- Admin.createService(client, "svc-b", pool, Some(pool))
+      taken <- Admin.createService(client, "svc-a", pool, None).failed
+      unknown <- Admin.createService(client, "svc-c", "no-such-pool", None).failed
+    yield
+      empty shouldBe ""
+      created should include("svc-a")
+      created should include(loaded.id.toString)
+      listed shouldBe s"svc-a ${loaded.id}"
+      split should include("svc-b")
+      taken.getMessage should include("svc-a")
+      unknown.getMessage should include("no-such-pool")
+
+  atest("createKey's output holds an id and secret that authenticate"):
+    for
+      _ <- newService()
+      out <- Admin.createKey(client, ServiceName)
+      id = "Access key id: (\\S+)".r.findFirstMatchIn(out).get.group(1)
+      secret = "Secret access key: (\\S+)".r.findFirstMatchIn(out).get.group(1)
+      service <- Service.load(client, ServiceName)
+      record <- new AccessKeys(service).get(id)
+    yield
+      record.map(_.secret) shouldBe Some(secret)
+      record.map(_.disabled) shouldBe Some(false)
+
+  atest("listKeys shows ids and enabled state and never a secret"):
+    for
+      _ <- newService()
+      _ <- Admin.addKey(client, ServiceName, "BKEY", "s3cret-of-b-unique")
+      _ <- Admin.addKey(client, ServiceName, "AKEY", "s3cret-of-a-unique")
+      created <- Admin.createKey(client, ServiceName)
+      listed <- Admin.listKeys(client, ServiceName)
+      secret = "Secret access key: (\\S+)".r.findFirstMatchIn(created).get.group(1)
+    yield
+      listed.linesIterator.toList.take(2) shouldBe List("AKEY enabled", "BKEY enabled")
+      listed.linesIterator.size shouldBe 3
+      listed should not include "s3cret-of-b-unique"
+      listed should not include "s3cret-of-a-unique"
+      listed should not include secret
+
+  atest("disable then listKeys shows it disabled"):
+    for
+      _ <- newService()
+      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
+      _ <- Admin.setKeyEnabled(client, ServiceName, "AKEY", false)
+      disabled <- Admin.listKeys(client, ServiceName)
+      _ <- Admin.setKeyEnabled(client, ServiceName, "AKEY", true)
+      enabled <- Admin.listKeys(client, ServiceName)
+    yield
+      disabled shouldBe "AKEY disabled"
+      enabled shouldBe "AKEY enabled"
+
+  atest("removeKey then listKeys omits it"):
+    for
+      _ <- newService()
+      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, "BKEY", "s")
+      _ <- Admin.removeKey(client, ServiceName, "AKEY")
+      listed <- Admin.listKeys(client, ServiceName)
+    yield
+      listed shouldBe "BKEY enabled"
+
+  atest("errors are failed futures with printable messages"):
+    for
+      _ <- newService()
+      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
+      noService <- Admin.listKeys(client, "missing").failed
+      noServiceGateways <- Admin.listGateways(client, "missing").failed
+      noKey <- Admin.removeKey(client, ServiceName, "NOPE").failed
+      noKeyEnable <- Admin.setKeyEnabled(client, ServiceName, "NOPE", true).failed
+      exists <- Admin.addKey(client, ServiceName, "AKEY", "t").failed
+    yield
+      noService shouldBe a[NoSuchService]
+      noService.getMessage should include("missing")
+      noServiceGateways shouldBe a[NoSuchService]
+      noKey shouldBe a[NoSuchAccessKey]
+      noKey.getMessage should include("NOPE")
+      noKeyEnable shouldBe a[NoSuchAccessKey]
+      exists shouldBe a[AccessKeyExists]
+      exists.getMessage should include("AKEY")
+
+  atest("listGateways shows a named gateway's name, id, stamp age and queue length, and '-' for an unnamed one"):
+    for
+      service <- newService()
+      empty <- Admin.listGateways(client, ServiceName)
+      (namedId, _) <- GatewayNames.resolveName(client, ServiceName, "gw-a")
+      named <- Gateway.start(client, GatewayConfig(ServiceName, namedId, gatewayName = Some("gw-a")), resume = false)
+      unnamedId = UUID.randomUUID()
+      unnamed <- Gateway.start(client, GatewayConfig(ServiceName, unnamedId), resume = false)
+      _ <- StampFixtures.foreignStamp(named, 5.seconds)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a queued purge")
+        named.prepareQueueAll(List(
+          InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L,
+          InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L))
+      listed <- Admin.listGateways(client, ServiceName, () => System.currentTimeMillis() + 60000)
+      summaries <- Gateway.describe(service, () => System.currentTimeMillis() + 60000)
+    yield
+      named.stop()
+      unnamed.stop()
+      empty shouldBe ""
+      val lines = listed.linesIterator.toList
+      lines.size shouldBe 2
+      lines should contain(s"- $unnamedId never 0")
+      lines.count(_.matches(s"gw-a $namedId \\d+s 2")) shouldBe 1
+      val byId = summaries.map(s => s.id -> s).toMap
+      byId(namedId).name shouldBe Some("gw-a")
+      byId(namedId).stampAgeMillis.get should be >= 60000L
+      byId(unnamedId).name shouldBe None
+      byId(unnamedId).stampAgeMillis shouldBe None

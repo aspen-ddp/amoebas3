@@ -9,6 +9,7 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRe
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.{ExecutionContext, Future}
 
 /** An access key with this id exists already */
@@ -106,6 +107,14 @@ class AccessKeys(service: Service):
             given Transaction = tx
             service.tree(ServiceTree.AccessKeys, settled = false)
               .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> revision))
+
+  /** Every key's id and whether it is enabled, in id order, from a settled walk of the tree. No secret leaves it */
+  def list(): Future[List[(String, Boolean)]] =
+    val found = new ConcurrentLinkedQueue[(String, Boolean)]()
+    service.tree(ServiceTree.AccessKeys, deadlinePerRead = true).foreach: (_, key, vs) =>
+      found.add((new String(key.bytes, UTF_8), !AccessKeyRecord.parseFrom(vs.value.bytes).disabled))
+      Future.unit
+    .map(_ => found.toArray(Array.empty[(String, Boolean)]).toList)
 
   /** The key's record, from a settled read */
   def get(id: String): Future[Option[AccessKeyRecord]] =
