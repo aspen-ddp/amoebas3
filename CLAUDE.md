@@ -32,8 +32,18 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebas3/`
 
 | Package | Holds |
 |---|---|
-| (root) | `AmoebaS3`, a placeholder until the backend arrives |
+| (root) | `StaticTypeRegistry` (every type amoebas3 registers with Aspen) and `AmoebaS3TypeProvider` (exposes them to hosts) |
+| `service` | `Service` (create, load by name; its root object and trees) and its errors |
 | `credentials` | `AccessKeys` (the service's access-key tree) and `AspenCredentialProvider` (the library's `CredentialProvider` over it) |
+| `gateway` | `Gateway` (register, load, state object, cleanup queue, task executor) and `GatewayConfig` |
+| `tree` | `EntryRootManager` (a tree's root kept in an entry of another tree) and `RootField` |
+| `bucket` | `BucketRegistry` (create, get, list, delete; the bucket guard), `Buckets` (record and state layout), `BucketDeletionTask` |
+| `backend` | `AspenBackend`, the library's `StorageBackend` over a gateway, and the error mapping to `S3Error` |
+
+Aspen hosts run amoebas3 code: `EntryRootManager`'s finalization actions execute on them. Every host must therefore be
+started with `aspen host --load-jars=<version>`, with amoebas3's jar in `<host-directory>/jars/<version>/` beside the
+jars of what Aspen does not bring (async-s3-server's), or one fat jar; the host finds `AmoebaS3TypeProvider` through
+`ServiceLoader`. Tests register the same types on their in-memory hosts through `AmoebaS3Suite.userTypeFactories`
 
 `docs/superpowers/specs/` has the dated designs, `docs/superpowers/plans/` the implementation plans.
 
