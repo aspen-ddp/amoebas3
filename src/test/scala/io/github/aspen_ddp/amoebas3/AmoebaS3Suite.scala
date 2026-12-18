@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 
 import scala.concurrent.Future
+import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Success}
 
 /** The base of amoebas3's suites that run a whole Aspen system in memory, with amoebas3's types on its hosts */
@@ -21,6 +22,11 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
       service <- Service.create(client, name, allocator, allocator)
     yield
       service
+
+  /** `s` with the read deadline `deadline`. Named arguments: several of Service's parameters share a type */
+  def withReadDeadline(s: Service, deadline: FiniteDuration): Service =
+    new Service(client = s.client, id = s.id, name = s.name, root = s.root, indexAllocatorId = s.indexAllocatorId,
+      dataAllocatorId = s.dataAllocatorId, readDeadline = deadline)
 
   /** Runs `f` with a PinAudit of every transaction the client builds meanwhile, failing if any was unpinned and not
     * replay safe

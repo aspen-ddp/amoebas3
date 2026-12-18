@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.gateway
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
@@ -13,7 +14,8 @@ import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.DurationInt
 import scala.util.Success
 
 class GatewaySuite extends AmoebaS3Suite:
@@ -167,3 +169,47 @@ class GatewaySuite extends AmoebaS3Suite:
       err shouldBe GatewayStateMalformed(cfg.gatewayId, empty)
       again shouldBe err
       Gateway.lookup(cfg.gatewayId) shouldBe None
+
+  atest("within: f's value when f completes first, its timeout cancelled"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      f = Promise[Int]()
+      bounded = gateway.within(f.future, 30.seconds)
+      pending = gateway.pendingTimeouts
+      _ = f.success(7)
+      value <- bounded
+    yield
+      (pending, value, gateway.pendingTimeouts) shouldBe (1, 7, 0)
+
+  atest("within: ServiceUnavailable once the limit passes, f still running"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      f = Promise[Int]()
+      err <- gateway.within(f.future, 50.millis).failed
+      running = !f.isCompleted
+      _ = f.success(7)
+    yield
+      err shouldBe a [S3Error.ServiceUnavailable]
+      running shouldBe true
+
+  atest("within on a stopped gateway: f itself, and a bound pending at the stop waits for f alone"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      before = Promise[Int]()
+      pendingAtStop = gateway.within(before.future, 50.millis)
+      _ = gateway.stop()
+      after = Promise[Int]()
+      unbounded = gateway.within(after.future, 50.millis)
+      // Past both limits: neither bound fails
+      _ <- client.after(200.millis)
+      waited = (pendingAtStop.isCompleted, unbounded.isCompleted)
+      _ = before.success(1)
+      _ = after.success(2)
+      values <- pendingAtStop.zip(unbounded)
+    yield
+      (unbounded eq after.future) shouldBe true
+      waited shouldBe (false, false)
+      values shouldBe (1, 2)

@@ -579,15 +579,22 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(4097)))
+        record <- f.record
         segment <- f.entry("k").map(IndexEntries.segment(_).get)
         before = System.currentTimeMillis()
         _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
-        _ <- tombstoneAt(f, "k")
+        tombstone <- tombstoneAt(f, "k")
         queue <- f.queued
         freed <- f.freed
       yield
         queue.size shouldBe 2
         purges(queue).size shouldBe 1
+        val (due, purge) = purges(queue).head
+        purge.bucket shouldBe Bucket
+        purge.creationId.toByteArray shouldBe record.creationId.toByteArray
+        purge.key.toByteArray shouldBe "k".getBytes(UTF_8)
+        purge.deleteId shouldBe tombstone.deleteId
+        due should be >= before + IndexEntries.TombstonePurgeDelay.toMillis
         freed.map(_._2) shouldBe List(Seq(segment))
         freed.head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
 
@@ -684,6 +691,29 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       yield
         results shouldBe ids.map(_ -> Right(DeleteResult()))
         queue.size shouldBe 1
+
+  atest("deleteMany answers a key's failure as its Left, in order, while the other keys are deleted"):
+    audited: _ =>
+      val keys = Vector("a", "refused", "b", "broken", "c")
+      for
+        f <- setup()
+        _ <- keys.foldLeft(Future.unit)((prev, key) => prev.flatMap(_ => f.store.put(putRequest(key, bytesOf(10))))
+          .map(_ => ()))
+        // One key fails with an S3Error, one with another failure
+        store = new ObjectStore(f.gateway, f.buckets):
+          override def delete(request: DeleteObjectRequest) = request.key match
+            case "refused" => Future.failed(S3Error.AccessDenied())
+            case "broken" => Future.failed(new IllegalStateException("broken"))
+            case _ => super.delete(request)
+        results <- store.deleteMany(DeleteObjectsRequest(Bucket, keys.map(ObjectIdentifier(_))))
+        tombstones <- Future.sequence(List("a", "b", "c").map(tombstoneAt(f, _)))
+        kept <- Future.sequence(List("refused", "broken").map(f.entry))
+      yield
+        results.map(_._1.key) shouldBe keys
+        results.map(_._2) shouldBe Vector(Right(DeleteResult()), Left(S3Error.AccessDenied()), Right(DeleteResult()),
+          Left(S3Error.InternalError()), Right(DeleteResult()))
+        tombstones.size shouldBe 3
+        kept.size shouldBe 2
 
   atest("deleteMany with a versionId deletes nothing"):
     audited: _ =>

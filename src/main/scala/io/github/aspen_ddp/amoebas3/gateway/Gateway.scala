@@ -240,6 +240,9 @@ final class Gateway private[gateway] (val service: Service,
         bounded.future
       catch case _: RejectedExecutionException => f
 
+  /** How many timeouts of `within` the timer holds (for tests) */
+  private[gateway] def pendingTimeouts: Int = timer.getQueue.size
+
   /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
   def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)
 

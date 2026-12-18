@@ -24,7 +24,7 @@ import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import scala.concurrent.Future
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.DurationInt
 import scala.jdk.FutureConverters.*
 
 /** AspenBackend behind the library's S3Handler and Netty server, authenticating against the service's access keys,
@@ -50,14 +50,10 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     http.foreach(_.close())
     http = None
 
-  /** `s` with the read deadline `deadline` */
-  private def withDeadline(s: Service, deadline: FiniteDuration): Service =
-    new Service(client, s.id, s.name, s.root, s.indexAllocatorId, s.dataAllocatorId, deadline)
-
   /** `s` with a read deadline of 1 ns: every settled read through it starts past its deadline, and fails ReadTimeout
     * at once
     */
-  private def late(s: Service): Service = withDeadline(s, 1.nanosecond)
+  private def late(s: Service): Service = withReadDeadline(s, 1.nanosecond)
 
   /** A service, a gateway of it, an access key, and a server whose backend is `backendOf(gateway)` and whose
     * credential provider reads the keys through `keysThrough(service)`
@@ -146,7 +142,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
   // for them until its deadline passes
   atest("a settled read that waits out its deadline answers 503"):
     def slow(gateway: Gateway): AspenBackend =
-      new AspenBackend(gateway, new BucketRegistry(withDeadline(gateway.service, 300.millis)))
+      new AspenBackend(gateway, new BucketRegistry(withReadDeadline(gateway.service, 300.millis)))
     for
       (port, credentials, started) <- serve(slow)
       release <- undecided(new BucketRegistry(started.service).create("held", "other").map(_ => ()))
