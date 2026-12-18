@@ -9,8 +9,9 @@ import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
+  ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
@@ -79,8 +80,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         case CleanupEntry.Entry.PurgeInFlight(p) => purgeInFlight(p, finish)
         case CleanupEntry.Entry.PurgeTombstone(p) => purgeTombstone(p, finish)
         case CleanupEntry.Entry.FreeUploadRemainder(r) => freeUploadRemainder(r, finish)
+        case CleanupEntry.Entry.FreeBucket(b) => freeBucket(b, finish)
         case CleanupEntry.Entry.Empty => throw new IllegalStateException("A cleanup entry has no case set")
-        case other => throw new NotImplementedError(s"No handler yet for $other")
 
   /** Stages the end of the entry: for `Remove`, the queue entry deleted under its revision, in one `prepareUpdates` */
   def prepareFinish(finish: Finish)(using Transaction): Future[Unit] = finish match
@@ -91,6 +92,10 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   /** Frees the tree of segments in `rootObject`, its nodes and, with `segments`, its segments: the seam of a test */
   private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean): Future[Unit] =
     TreeFrees.freeSegmentTree(client, rootObject, segments)
+
+  /** Frees the KV tree whose encoded root is `root`, each entry handed to `onEntry` first: the seam of a test */
+  private[cleanup] def freeRecordedTree(root: Array[Byte], onEntry: (Key, ValueState) => Future[Unit]): Future[Unit] =
+    TreeFrees.freeRecordedTree(client, root, onEntry)
 
   /** `FreeData`: every segment freed, a batch to a transaction; the last batch's transaction ends the entry */
   private def freeData(segments: List[DataObjectPointer], finish: Finish): Future[Unit] =
@@ -156,6 +161,34 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
               tree(record, settled = false)
                 .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
 
+  /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
+    * (`freePart`, with nothing taken: the entry falls due after the data grace period, so after the free of any object
+    * that took a part's segments, and a segment freed twice is skipped); then the index tree, each object entry's data
+    * (none should be left: the bucket was empty) handled as a DELETE would queue it; then one transaction frees the
+    * state object and ends the entry. The trees' nodes go as they are walked. Each step reruns after an interruption:
+    * a tree whose nodes are deleted reads as empty, and an object proven deleted is skipped. A value that does not
+    * parse fails its callback, which Aspen's list deletion retries (`TreeFrees.freeRecordedTree`): the entry is never
+    * finished past it, so the data it names is not lost to a damaged value
+    */
+  private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
+    val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })
+    val indexRoot = decoded("index root", b.indexRoot)(bytes => { Root(client, bytes); bytes })
+    val stateObject = decoded("state object", b.stateObject)(KeyValueObjectPointer(_))
+    def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =
+      if UploadKeys.isPartKey(key) then freePart(UploadRecords.parsePart(vs.value.bytes), taken = false)
+      else Future.unit
+    def freeIndexEntry(key: Key, vs: ValueState): Future[Unit] =
+      IndexEntries.parse(vs.value.bytes).value.entry match
+        case Some(entry) =>
+          IndexEntries.dataCleanup(entry).foldLeft(Future.unit): (done, cleanup) =>
+            done.flatMap(_ => handle(cleanup, Finish.Nested))
+        case None => Future.unit
+    for
+      _ <- freeRecordedTree(uploadsRoot, freeUploadsEntry)
+      _ <- freeRecordedTree(indexRoot, freeIndexEntry)
+      _ <- last(finish)(Frees.prepareFree(client, List(stateObject)))
+    yield ()
+
   /** `FreeUploadRemainder`: `taken` decoded (a bit past part 10000 is unparsable), then, in the live bucket of the
     * entry's creation (`inBucket`: otherwise `FreeBucket` frees the parts), the upload's part records freed
     * (`freeParts`). Its upload record is `Ended`, so no part of it can commit: the walk finds the final set
@@ -182,14 +215,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     UploadRecords.walkParts(walk, uploadId, 1)(_ > PartsBatch).flatMap: found =>
       val batch = found.take(PartsBatch)
       val isLast = found.size <= PartsBatch
-      val trees = batch.flatMap: (n, part, _) =>
-        part.data.tree.map(root => (KeyValueObjectPointer(root.toByteArray), !taken(n)))
-      val own = batch.flatMap: (n, part, _) =>
-        part.data match
-          case PartRecord.Data.Segment(segment) if !taken(n) =>
-            Some(DataObjectPointer(segment.toByteArray))
-          case PartRecord.Data.Tree(root) => Some(KeyValueObjectPointer(root.toByteArray))
-          case _ => None
+      val frees = batch.map((n, part, _) => partFrees(part, taken(n)))
+      val trees = frees.flatMap(_._1)
+      val own = frees.flatMap(_._2)
       val freedTrees = trees.foldLeft(Future.unit):
         case (done, (root, segments)) => done.flatMap(_ => freeTree(root, segments))
       for
@@ -205,6 +233,28 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           yield freed + batch.size
         _ <- if isLast then Future.unit else freeParts(tree, uploadId, taken, finish, walk)
       yield ()
+
+  /** What freeing a part record's data takes, its segments kept if `taken` (the completed object took them): a tree
+    * part's tree, with whether its segments go, to free first; then the record's own object (a segment part's segment
+    * unless taken; a tree part's root object)
+    */
+  private def partFrees(part: PartRecord, taken: Boolean)
+      : (Option[(KeyValueObjectPointer, Boolean)], Option[ObjectPointer]) =
+    part.data match
+      case PartRecord.Data.Segment(segment) =>
+        (None, Option.when(!taken)(DataObjectPointer(segment.toByteArray)))
+      case PartRecord.Data.Tree(bytes) =>
+        val root = KeyValueObjectPointer(bytes.toByteArray)
+        (Some((root, !taken)), Some(root))
+      case PartRecord.Data.Empty => (None, None)
+
+  /** Frees a part record's data (`partFrees`) in transactions of its own, leaving the record */
+  private def freePart(part: PartRecord, taken: Boolean): Future[Unit] =
+    val (tree, own) = partFrees(part, taken)
+    for
+      _ <- tree.fold(Future.unit)((root, segments) => freeTree(root, segments))
+      _ <- Frees.free(client, own.toList)
+    yield ()
 
   /** `freeParts` walking `tree` itself. With `Finish.Remove`, finding no records left ends the entry without a
     * write, so `tree` must then be settled

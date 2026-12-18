@@ -32,8 +32,8 @@ import scala.util.{Success, Try}
   *     content write either committed before it, and the scan sees it, or fails on the state key (the bucket guard)
   *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
   *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
-  *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due
-  *     `FreeBucketDelay` from now
+  *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due `freeBucketDelay`
+  *     from now
   *
   * Hosts load the type with the rest of `StaticTypeRegistry` but never run it: only a gateway's executor enrolls it
   */
@@ -43,9 +43,18 @@ object BucketDeletionTask extends DurableTaskFactory:
   /** How long after the record's removal its FreeBucket entry falls due. A drainer frees the bucket's state object and
     * trees, and `BucketRegistry.prepareGuardLive` reads the record, then the state object: a settled read in flight
     * when the record went (its deadline is 10 s) may still read them. Freeing waits past any such read, so a drainer
-    * that honours due times is safe by construction
+    * that honours due times is safe by construction. The entry falls due after `freeBucketDelay`, which is at least
+    * this
     */
   val FreeBucketDelay: FiniteDuration = 60.seconds
+
+  /** How long after the record's removal `gateway`'s FreeBucket entry falls due: `FreeBucketDelay`, or the data grace
+    * period if longer. FreeBucket frees every part record's segments, including those a completed upload's object took;
+    * that object was deleted before the bucket could be, and its own free falls due a grace period after its delete.
+    * Waiting as long means FreeBucket never frees a segment earlier than the object's own free would, so a GET that
+    * read the object's entry before its delete can still read it
+    */
+  def freeBucketDelay(gateway: Gateway): FiniteDuration = FreeBucketDelay.max(gateway.config.dataGracePeriod)
 
   /** How many index keys one page of the emptiness scan reads, each page through a freshly built settled tree */
   val ScanPage = 1000
@@ -202,7 +211,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
             deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))
           _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)),
-            System.currentTimeMillis() + FreeBucketDelay.toMillis)
+            System.currentTimeMillis() + freeBucketDelay(gateway).toMillis)
         yield
           gateway.rememberDeleted(bucketName)
 

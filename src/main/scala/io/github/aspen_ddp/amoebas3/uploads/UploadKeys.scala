@@ -92,6 +92,9 @@ object UploadKeys:
   def partsEnd(id: UUID): Key =
     Key(ByteBuffer.allocate(22).put(PartTag).put(uuid2byte(id)).putInt(-1).put(0.toByte).array())
 
+  /** Whether `k` is a part record's key, rather than an upload record's */
+  def isPartKey(k: Key): Boolean = k.bytes.nonEmpty && k.bytes(0) == PartTag
+
   def partNumberOf(k: Key): Int =
     require(k.bytes.length == 21 && k.bytes(0) == PartTag, "not a part record key")
     ByteBuffer.wrap(k.bytes, 17, 4).getInt

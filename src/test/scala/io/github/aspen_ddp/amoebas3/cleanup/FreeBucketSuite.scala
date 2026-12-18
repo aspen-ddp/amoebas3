@@ -1,0 +1,250 @@
+package io.github.aspen_ddp.amoebas3.cleanup
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+  CreateUploadRequest, DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.client.tkvl.Root
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
+
+import java.security.MessageDigest
+import java.util.UUID
+import scala.concurrent.Future
+import scala.util.Random
+
+class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
+
+  private val Bucket = "bucket-a"
+  private val Owner = "AKEY"
+  /** Segments of 1 MiB, so a part of a few MiB is a tree of several segments */
+  private val MiB = 1 << 20
+  /** Above the inline limit: a part or object of this size is one segment */
+  private val Small = 4096 + 1
+  /** A few entries to a node of a tree of segments */
+  private val NodeSize = 256
+  private val Grace = GatewayConfig("s3-test", UUID.randomUUID()).dataGracePeriod.toMillis
+  /** Past every due time of the bucket's cleanups */
+  private val Later = Grace + IndexEntries.TombstonePurgeDelay.toMillis
+
+  private var gateway: Option[Gateway] = None
+
+  override def subFixtureTeardown(): Unit =
+    gateway.foreach(_.stop())
+    gateway = None
+
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry):
+    val store = new SmallTreeStore(gateway, buckets, MiB, NodeSize)
+    val uploads = new Uploads(gateway, buckets, store)
+
+    /** The drainer's clock */
+    @volatile var now: Long = System.currentTimeMillis()
+
+    def drainer(handlers: Option[CleanupHandlers] = None): CleanupDrainer =
+      CleanupDrainer.create(gateway, buckets, () => now, handlers)
+
+    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+
+    def freeBuckets: Future[List[(Long, CleanupEntry.FreeBucket)]] =
+      queued(gateway).map(_.collect { case (due, CleanupEntry(CleanupEntry.Entry.FreeBucket(b), _)) => (due, b) })
+
+  private def setup(): Future[Fixture] =
+    for
+      service <- newService()
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      _ = gateway = Some(started)
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+    yield
+      Fixture(started, buckets)
+
+  private def bytesOf(n: Int, seed: Int): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(seed).nextBytes(b)
+    b
+
+  private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
+
+  private def put(f: Fixture, key: String, bytes: Array[Byte]): Future[Unit] =
+    f.store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
+
+  private def delete(f: Fixture, key: String): Future[Unit] =
+    f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+
+  /** A new upload of `key` with parts of the sizes given, part n of seed n; its id and the parts' etags */
+  private def uploaded(f: Fixture, key: String, sizes: Seq[Int]): Future[(String, Vector[CompletedPart])] =
+    for
+      info <- f.uploads.create(CreateUploadRequest(Bucket, key, Owner))
+      parts <- sizes.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])): (done, si) =>
+        val (size, i) = si
+        val b = bytesOf(size, i + 1)
+        done.flatMap: acc =>
+          f.uploads.uploadPart(UploadPartRequest(Bucket, key, info.uploadId, i + 1, b.length, ByteStream(b),
+            Future.successful(BodyDigests(b.length, md5(b), None))))
+            .map(p => acc :+ CompletedPart(p.partNumber, p.etag))
+    yield
+      (info.uploadId, parts)
+
+  /** Every object a part record's data holds: its segment, or its tree's segments, nodes and root object */
+  private def partObjects(part: PartRecord): Future[List[ObjectPointer]] = part.data match
+    case PartRecord.Data.Segment(bytes) => Future.successful(List(DataObjectPointer(bytes.toByteArray)))
+    case PartRecord.Data.Tree(bytes) =>
+      val root = KeyValueObjectPointer(bytes.toByteArray)
+      segmentTree(client, root).map(t => root :: t.segments ++ t.nodes)
+    case PartRecord.Data.Empty => Future.successful(Nil)
+
+  /** Every object an object entry's data holds: its segment, or its tree's segments, nodes and root object, and its
+    * part table
+    */
+  private def entryObjects(entry: IndexValue.ObjectEntry): Future[List[ObjectPointer]] =
+    val table = Option.when(!entry.partTable.isEmpty)(DataObjectPointer(entry.partTable.toByteArray)).toList
+    val data = entry.data match
+      case IndexValue.ObjectEntry.Data.Segment(bytes) => Future.successful(List(DataObjectPointer(bytes.toByteArray)))
+      case IndexValue.ObjectEntry.Data.Tree(t) =>
+        val root = KeyValueObjectPointer(t.rootObject.toByteArray)
+        segmentTree(client, root).map(w => root :: w.segments ++ w.nodes)
+      case _ => Future.successful(Nil)
+    data.map(_ ++ table)
+
+  /** The objects of the index entry of `key` */
+  private def objectOf(f: Fixture, key: String): Future[List[ObjectPointer]] =
+    f.record.flatMap: r =>
+      f.buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).flatMap: held =>
+        entryObjects(IndexEntries.parse(held.get.value.bytes).getEntry)
+
+  /** Every part record's objects in the bucket's uploads tree, as `walked` found it */
+  private def partsData(walked: Walked): Future[List[ObjectPointer]] =
+    val parts = walked.entries.filter((k, _) => UploadKeys.isPartKey(k)).map((_, v) => UploadRecords.parsePart(v.bytes))
+    Future.traverse(parts)(partObjects).map(_.flatten)
+
+  private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =
+    Future.traverse(pointers.toList)(provenDeleted(client, _))
+
+  /** The bucket's index and uploads trees, walked from the roots its queued FreeBucket names */
+  private def trees(b: CleanupEntry.FreeBucket): Future[(Walked, Walked)] =
+    for
+      index <- walk(client, Root(client, b.indexRoot.toByteArray))
+      uploads <- walk(client, Root(client, b.uploadsRoot.toByteArray))
+    yield (index, uploads)
+
+  atest("a deleted bucket's trees, part data and state object are freed"):
+    audited: _ =>
+      for
+        f <- setup()
+        (_, _) <- uploaded(f, "live", Seq(2 * MiB + 1, Small))
+        (aborted, _) <- uploaded(f, "aborted", Seq(Small, 3 * MiB + 5))
+        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "aborted", aborted))
+        _ <- put(f, "one", bytesOf(Small, 10))
+        _ <- put(f, "two", bytesOf(2 * MiB + 7, 11))
+        _ <- delete(f, "one")
+        _ <- delete(f, "two")
+        record <- f.record
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        frees <- f.freeBuckets
+        (index, uploads) <- trees(frees.head._2)
+        data <- partsData(uploads)
+        _ <- waitForTransactionsToComplete()
+        _ = f.now = System.currentTimeMillis() + Later
+        _ <- f.drainer().drainOnce()
+        freed <- allProvenDeleted(data ++ index.nodes ++ uploads.nodes :+ Buckets.stateObject(record))
+        queue <- queued(f.gateway)
+      yield
+        frees.size shouldBe 1
+        // Each part: the live upload's tree and segment, the aborted one's segment and tree
+        data.size should be > 8
+        index.entries.map((_, v) => IndexEntries.parse(v.bytes).value.isTombstone) shouldBe List(true, true)
+        index.nodes should not be empty
+        uploads.nodes should not be empty
+        freed should contain only true
+        queue shouldBe empty
+
+  atest("FreeBucket falls due dataGracePeriod after the removal"):
+    for
+      f <- setup()
+      before = System.currentTimeMillis()
+      _ <- f.buckets.delete(Bucket, f.gateway)
+      after = System.currentTimeMillis()
+      frees <- f.freeBuckets
+    yield
+      val delay = BucketDeletionTask.FreeBucketDelay.toMillis.max(Grace)
+      delay shouldBe Grace
+      frees.size shouldBe 1
+      frees.head._1 should (be >= before + delay and be <= after + delay)
+
+  atest("a completed upload's taken segments are not freed early"):
+    audited: _ =>
+      for
+        f <- setup()
+        (id, parts) <- uploaded(f, "k", Seq(5 * MiB + 1000, 2 * MiB + 3))
+        record <- f.record
+        partData <- Future.traverse((1 to 2).toList): n =>
+          f.buckets.uploadsTree(Bucket, record).get(UploadKeys.partKey(UploadKeys.parseId(id).get, n))
+            .flatMap(held => partObjects(UploadRecords.parsePart(held.get.value.bytes)))
+        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", id, parts))
+        objectData <- objectOf(f, "k")
+        _ <- delete(f, "k")
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- waitForTransactionsToComplete()
+        all = (partData.flatten ++ objectData).distinct
+        _ = f.now = System.currentTimeMillis() + BucketDeletionTask.FreeBucketDelay.toMillis
+        _ <- f.drainer().drainOnce()
+        early <- allProvenDeleted(all)
+        remainders <- queued(f.gateway).map(_.collect:
+          case (_, CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(r), _)) => r)
+        _ = f.now = System.currentTimeMillis() + Later
+        _ <- f.drainer().drainOnce()
+        freed <- allProvenDeleted(all)
+        queue <- queued(f.gateway)
+      yield
+        // The object took the parts' segments
+        objectData.size should be > 8
+        early should contain only false
+        // Dropped: the bucket is gone
+        remainders shouldBe empty
+        freed should contain only true
+        queue shouldBe empty
+
+  atest("FreeBucket interrupted and run again completes"):
+    audited: _ =>
+      @volatile var firstPass = true
+      @volatile var calls = 0
+      for
+        f <- setup()
+        (_, _) <- uploaded(f, "live", Seq(2 * MiB + 1, Small))
+        _ <- put(f, "one", bytesOf(Small, 10))
+        _ <- delete(f, "one")
+        record <- f.record
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        frees <- f.freeBuckets
+        (index, uploads) <- trees(frees.head._2)
+        data <- partsData(uploads)
+        _ <- waitForTransactionsToComplete()
+        failing = new CleanupHandlers(f.gateway, f.buckets):
+          override private[cleanup] def freeRecordedTree(root: Array[Byte],
+                                                         onEntry: (Key, ValueState) => Future[Unit]) =
+            calls += 1
+            // The uploads tree is freed first; the index tree's free fails
+            if firstPass && calls == 2 then Future.failed(new Exception("test: interrupted"))
+            else super.freeRecordedTree(root, onEntry)
+        _ = f.now = System.currentTimeMillis() + Later
+        _ <- f.drainer(Some(failing)).drainOnce()
+        _ = firstPass = false
+        between <- f.freeBuckets
+        partsFreed <- allProvenDeleted(data ++ uploads.nodes)
+        stateKept <- provenDeleted(client, Buckets.stateObject(record))
+        _ <- f.drainer().drainOnce()
+        freed <- allProvenDeleted(data ++ index.nodes ++ uploads.nodes :+ Buckets.stateObject(record))
+        queue <- queued(f.gateway)
+      yield
+        between.size shouldBe 1
+        partsFreed should contain only true
+        stateKept shouldBe false
+        freed should contain only true
+        queue shouldBe empty

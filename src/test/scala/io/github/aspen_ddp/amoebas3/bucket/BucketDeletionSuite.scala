@@ -136,9 +136,9 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       gone shouldBe None
       listed shouldBe empty
       queue.map(_._2) shouldBe List(freeBucket(record.get))
-      // Due once a settled read in flight when the record went has passed its deadline
-      queue.head._1 should (be >= before + BucketDeletionTask.FreeBucketDelay.toMillis
-        and be <= after + BucketDeletionTask.FreeBucketDelay.toMillis)
+      // Due once a settled read in flight when the record went has passed its deadline, and the data grace period
+      val delay = BucketDeletionTask.FreeBucketDelay.max(gateway.config.dataGracePeriod).toMillis
+      queue.head._1 should (be >= before + delay and be <= after + delay)
 
   atest("a bucket holding only tombstones deletes"):
     for
