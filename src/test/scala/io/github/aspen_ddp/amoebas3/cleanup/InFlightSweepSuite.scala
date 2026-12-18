@@ -13,7 +13,7 @@ import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart
   GetObjectRequest, HeadObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.io.IOException
@@ -77,10 +77,10 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         live.size shouldBe 1
         live.head
 
-  private def setup(): Future[Fixture] =
+  private def setup(stampInterval: FiniteDuration = 5.seconds): Future[Fixture] =
     for
       service <- newService()
-      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID(), stampInterval = stampInterval))
       _ = gateway = Some(started)
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
@@ -340,6 +340,8 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         key <- abandoned(f, "k")
         retired <- InFlightSweep(f.gateway).sweepOnce()
         entry <- f.inFlightAt(key)
+        // Its Liveness stops with the gateway: nothing stamps after the test
+        _ = f.gateway.stop()
       yield
         f.gateway.stampGuard should not be None
         retired shouldBe 1
@@ -354,10 +356,41 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- StampFixtures.foreignStamp(f.gateway, 5.seconds)
       retired <- InFlightSweep(f.gateway).sweepOnce()
       entries <- Future.traverse(List(first, second))(f.inFlightAt)
+      // Its Liveness stops with the gateway: nothing stamps after the test
+      _ = f.gateway.stop()
     yield
       f.gateway.stampGuard should not be None
       retired shouldBe 0
       entries.map(_.exists(_.value.isObject)) shouldBe List(true, true)
+
+  atest("a long sweep does not make the stamp's holder exit"):
+    val Entries = 300
+    val exits = new AtomicInteger(0)
+    for
+      f <- setup(stampInterval = 150.millis)
+      // Abandoned entries as a crash leaves them; their root objects are only queued, never freed here
+      // One batch after another: batches inserting into one node at once would collide
+      _ <- (0 until Entries).grouped(25).foldLeft(Future.unit): (prior, batch) =>
+        prior.flatMap: _ =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("the test's entries are new keys")
+            val inserts = batch.toList.map: _ =>
+              TKVLInsert(InFlightEntries.key(UUID.randomUUID()),
+                Value(InFlightEntries.objectUpload(f.gateway.stateObject).toByteArray), requireDoesNotExist = true)
+            f.gateway.inFlight(settled = false).prepareUpdates(inserts, Nil)
+      _ <- Liveness(f.gateway, force = false, _ => exits.incrementAndGet()).start(() => ())
+      t0 = System.nanoTime()
+      retired <- InFlightSweep(f.gateway).sweepOnce()
+      sweptMillis = (System.nanoTime() - t0) / 1000000
+      // Its Liveness stops with the gateway: nothing stamps after the test
+      _ = f.gateway.stop()
+    yield
+      exits.get shouldBe 0
+      // The sweep spans many intervals, so its retirements' guards meet many stamps. A retirement whose guard a
+      // stamp moved first is left for the next sweep
+      sweptMillis should be > 4 * 150L
+      retired should be > Entries / 2
 
   atest("a commit racing the sweep: whichever commits first changes the entry, the other changes nothing"):
     audited: _ =>

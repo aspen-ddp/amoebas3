@@ -19,6 +19,9 @@ class LivenessSuite extends AmoebaS3Suite:
 
   override def subFixtureTeardown(): Unit = stopAll()
 
+  /** Stops every gateway of the test, siblings included. A sibling's `stop` also releases its id's claim in this
+    * process, which the gateway it mirrors holds: safe only here, as the test ends
+    */
   private def stopAll(): Unit =
     Iterator.continually(gateways.poll()).takeWhile(_ != null).foreach(_.stop())
 
@@ -44,7 +47,7 @@ class LivenessSuite extends AmoebaS3Suite:
       gateways.add(gateway)
       gateway
 
-  /** Another process's view of `gateway`, stamping every `interval` */
+  /** Another process's view of `gateway`, stamping every `interval`. Stopped by `stopAll` only (see there) */
   private def sibling(gateway: Gateway, interval: FiniteDuration): Gateway =
     val s = new Gateway(gateway.service, gateway.config.copy(stampInterval = interval), gateway.stateObject,
       gateway.executor, Ticker.systemTicker())
@@ -77,7 +80,7 @@ class LivenessSuite extends AmoebaS3Suite:
       yield
         startedIn should be < 400L
         early shouldBe false
-        millisBetween(t0, at) should (be >= 600L and be <= 1200L)
+        millisBetween(t0, at) should (be >= 600L and be <= 900L)
         stamp.map(s => byte2uuid(s._1.processId.toByteArray)) shouldBe Some(liveness.processId)
         stamp.map(_._1.intervalMillis) shouldBe Some(200L)
         gateway.stampGuard should not be None
@@ -145,9 +148,11 @@ class LivenessSuite extends AmoebaS3Suite:
       val forcedExits = Exits()
       val settled = Promise[Long]()
       for
-        gateway <- started(400.millis)
+        gateway <- started(800.millis)
         holding = Liveness(gateway, force = false, holderExits)
         _ <- holding.start(() => ())
+        // The holder's next stamp is then about 600 ms after the forced start: 200 ms of margin for its exit
+        _ <- sleep(200)
         forced = Liveness(sibling(gateway, 200.millis), force = true, forcedExits)
         t0 = System.nanoTime()
         _ <- forced.start(() => settled.success(System.nanoTime()))
@@ -157,10 +162,10 @@ class LivenessSuite extends AmoebaS3Suite:
         stamped <- storedProcess(gateway)
       yield
         startedIn should be < 400L
-        millisBetween(t0, exitedAt) should be <= 700L
+        millisBetween(t0, exitedAt) should be <= 800L
         message should include("taken over")
         holderExits.calls.get shouldBe 1
-        millisBetween(t0, settledAt) should be >= 1200L
+        millisBetween(t0, settledAt) should be >= 2400L
         forcedExits.calls.get shouldBe 0
         stamped shouldBe Some(forced.processId)
 
@@ -183,10 +188,31 @@ class LivenessSuite extends AmoebaS3Suite:
         _ <- sleep(600)
         after <- Liveness.read(gateway.service, gateway.stateObject)
       yield
-        millisBetween(t0, exitedAt) should (be >= 400L and be <= 1000L)
+        millisBetween(t0, exitedAt) should (be >= 400L and be <= 800L)
         message should include("no stamp")
         exits.calls.get shouldBe 1
         after.map(_._2) shouldBe before.map(_._2)
+
+  atest("a stamp that fails while this process holds the stamp is tried again before the next tick"):
+    ending:
+      val exits = Exits()
+      val attempts = new AtomicInteger(0)
+      for
+        gateway <- started(200.millis)
+        liveness = Liveness(gateway, force = false, exits)
+        // After the first stamp, two attempts of every three fail: a holder waiting for its next tick to try again
+        // would miss two stamps in a row, and exit
+        _ = liveness.beforeStamp = () =>
+          val n = attempts.incrementAndGet()
+          if n == 1 || n % 3 == 1 then Future.unit
+          else Future.failed(new IllegalStateException("the stamp collided"))
+        _ <- liveness.start(() => ())
+        _ <- sleep(1500)
+        stamped <- storedProcess(gateway)
+      yield
+        exits.calls.get shouldBe 0
+        attempts.get should be >= 3 * 4
+        stamped shouldBe Some(liveness.processId)
 
   atest("stamps pass PinAudit"):
     ending:

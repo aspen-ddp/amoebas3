@@ -20,6 +20,9 @@ import scala.util.{Failure, Success}
 case class GatewayRunning(id: UUID) extends Exception(s"Gateway $id is running in another process")
 
 object Liveness:
+  /** How soon a stamp that failed while this process still holds the stamp is tried again */
+  private val RetryMillis = 25L
+
   /** The stamp in `stateObject` (a gateway's state object) and the stamp key's revision, by a settled read */
   def read(service: Service, stateObject: KeyValueObjectPointer): Future[Option[(GatewayStamp, ObjectRevision)]] =
     given ExecutionContext = service.client.clientContext
@@ -113,7 +116,10 @@ final class Liveness(gateway: Gateway,
           Future.successful(3 * replaced)
         case Failure(err) =>
           scribe.warn(s"The first stamp of gateway ${gateway.id} failed: $err")
-          def again() = delay(intervalMillis).flatMap(_ => firstStamp(expected, replaced))
+          def again() =
+            scribe.error(s"Gateway ${gateway.id} cannot write its first stamp, so its background work (tasks, " +
+              s"cleanup, the in-flight sweep) has not started; it tries again in $interval: $err")
+            delay(intervalMillis).flatMap(_ => firstStamp(expected, replaced))
           Liveness.read(gateway.service, gateway.stateObject).transformWith:
             case Failure(_) => again()
             case Success(Some((stamp, revision))) if ours(stamp) =>
@@ -152,25 +158,36 @@ final class Liveness(gateway: Gateway,
       case None =>
 
   /** A stamp after the first. A failed one reads the stamp: another process's means this one was taken over; this
-    * process's at another revision committed after all; else the next tick tries again
+    * process's at another revision committed after all; this process's still at the revision it last wrote is tried
+    * again after `RetryMillis`, until the next tick is due. A sweep's retirement guards the stamp key, and a write of
+    * the key collides with it: the writer is preferred only for a short window, which a retry soon after catches,
+    * where waiting for the next tick would lose the interval
     */
-  private def nextStamp(): Future[Unit] =
+  private def nextStamp(until: Long = clock() + intervalMillis): Future[Unit] =
     val expected = synchronized(last)
     write(expected).transformWith:
       case Success(revision) =>
         committed(revision, clock())
         Future.unit
       case Failure(err) =>
-        Liveness.read(gateway.service, gateway.stateObject).map:
-          case Some((stamp, revision)) if ours(stamp) =>
+        Liveness.read(gateway.service, gateway.stateObject).transformWith:
+          case Success(Some((stamp, revision))) if ours(stamp) =>
             if !expected.contains(revision) then
+              // An outcome reported unknown that committed. Its own clock reading, from before the commit, errs
+              // towards exiting early, never late
               committed(revision, stamp.writtenMillis)
+              Future.unit
+            else if !halted.get && clock() + Liveness.RetryMillis < until then
+              delay(Liveness.RetryMillis).flatMap(_ => nextStamp(until))
             else
-              scribe.warn(s"A stamp of gateway ${gateway.id} failed; the next tries again: $err")
-          case _ =>
+              scribe.warn(s"A stamp of gateway ${gateway.id} failed; the next tick tries again: $err")
+              Future.unit
+          case Success(_) =>
             exitOnce(s"Gateway ${gateway.id} was taken over by another process; this process exits")
-        .recover:
-          case readErr => scribe.warn(s"A stamp of gateway ${gateway.id} failed, and its read too: $readErr")
+            Future.unit
+          case Failure(readErr) =>
+            scribe.warn(s"A stamp of gateway ${gateway.id} failed, and its read too: $err; $readErr")
+            Future.unit
 
   /** Writes this process's stamp, requiring the stamp key at `expected`, or absent. A stamp key is never deleted, so
     * a replay of a write over an absent key finds it present: replay-safe
