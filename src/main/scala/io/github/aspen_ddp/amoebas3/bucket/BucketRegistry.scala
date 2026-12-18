@@ -1,0 +1,159 @@
+package io.github.aspen_ddp.amoebas3.bucket
+
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, RootField}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.BucketInfo
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+
+import com.google.protobuf.ByteString
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.{ExecutionContext, Future}
+
+/** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
+  * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
+  * says whether it is live or being deleted.
+  *
+  * A bucket exists while its registry key does: get and list ignore the state. Content writes guard the state key
+  * (`prepareGuardLive`), which DeleteBucket rewrites before it removes the record.
+  *
+  * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
+  */
+class BucketRegistry(service: Service):
+  import Buckets.*
+
+  private val client = service.client
+
+  private given ExecutionContext = client.clientContext
+
+  /** Thrown by a create attempt that found the name taken: the caller then reads whose it is */
+  private case class NameTaken() extends Exception
+
+  /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its record, with two
+    * empty trees whose nodes will come from the service's index allocator, under the name. Fails
+    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has.
+    *
+    * Pinned by the record's insert, which requires the revision of the registry node it goes into
+    * (`prepareSetPinned`): bucket creates are rare. A retry after TransactionOutcomeUnknown accepts the record
+    * holding this call's creation id as its own commit.
+    */
+  def create(name: String, owner: String): Future[BucketInfo] =
+    val creationId = UUID.randomUUID()
+
+    def attempt(): Future[BucketInfo] = client.transact: tx =>
+      given Transaction = tx
+      for
+        allocator <- service.indexAllocator
+        nodes = Service.treeNodeAllocator(client, allocator)
+        indexRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
+        uploadsRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
+        state <- allocator.allocateKeyValueObject(
+          Map(StateKey -> Value(BucketState().withLive(BucketState.Live()).toByteArray)))
+        record = BucketRecord(
+          owner = owner,
+          createdMillis = System.currentTimeMillis(),
+          creationId = ByteString.copyFrom(uuid2byte(creationId)),
+          indexAllocator = ByteString.copyFrom(service.indexAllocatorId.toArray),
+          dataAllocator = ByteString.copyFrom(service.dataAllocatorId.toArray),
+          indexRoot = ByteString.copyFrom(indexRoot.encode()),
+          uploadsRoot = ByteString.copyFrom(uploadsRoot.encode()),
+          stateObject = ByteString.copyFrom(state.toArray))
+        _ <- service.tree(ServiceTree.Buckets, settled = false)
+          .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
+          .recover:
+            case _: KeyAlreadyExists => throw NameTaken()
+      yield
+        info(name, record)
+
+    val retry = StopRetrying.collisionRetry()
+    client.retryStrategy.retryUntilSuccessful(retry.onFailure):
+      if retry.mayHaveCommitted then
+        recognisedCreate(name, creationId).flatMap:
+          case Some(created) => Future.successful(created)
+          case None => attempt()
+      else
+        attempt()
+    .recoverWith:
+      case NameTaken() =>
+        get(name).flatMap:
+          case Some(record) if Buckets.creationId(record) == creationId => Future.successful(info(name, record))
+          case Some(record) if record.owner == owner => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
+          case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
+          // Deleted since the attempt found it: the name is free again
+          case None => create(name, owner)
+
+  /** The bucket the record holding `creationId` under `name` describes, if there is one: the post-state of a create
+    * that chose `creationId`
+    */
+  private[bucket] def recognisedCreate(name: String, creationId: UUID): Future[Option[BucketInfo]] =
+    get(name).map:
+      _.filter(Buckets.creationId(_) == creationId).map(info(name, _))
+
+  /** The bucket's record, from a settled read */
+  def get(name: String): Future[Option[BucketRecord]] =
+    service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
+      _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
+
+  /** The buckets `owner` owns, in name order, from a settled scan of the registry */
+  def list(owner: String): Future[Vector[BucketInfo]] =
+    val entries = ArrayBuffer.empty[(Key, Array[Byte])]
+    service.tree(ServiceTree.Buckets).foreach: (_, key, vs) =>
+      entries += key -> vs.value.bytes
+      Future.unit
+    .map: _ =>
+      entries.iterator.map((key, bytes) => (key, BucketRecord.parseFrom(bytes)))
+        .collect:
+          case (key, record) if record.owner == owner => info(new String(key.bytes, UTF_8), record)
+        .toVector
+
+  /** The bucket's object index. Settled, its reads (the record's included) go through
+    * `settledReaderBy(readDeadline.fromNow)`; write paths take `settled = false`. The tree is the one `record` owns:
+    * once the bucket is deleted or its name reused, it reads as empty and fails every write with HostEntryGone
+    */
+  def indexTree(name: String, record: BucketRecord, settled: Boolean = true): TieredKeyValueList =
+    hostedTree(name, record, RootField.BucketIndex, settled)
+
+  /** The bucket's multipart uploads, as `indexTree` */
+  def uploadsTree(name: String, record: BucketRecord, settled: Boolean = true): TieredKeyValueList =
+    hostedTree(name, record, RootField.BucketUploads, settled)
+
+  private def hostedTree(name: String, record: BucketRecord, field: RootField, settled: Boolean): TieredKeyValueList =
+    val host = service.tree(ServiceTree.Buckets, settled).rootManager
+    val readWith =
+      if settled then Some(client.settledReaderBy(service.readDeadline.fromNow))
+      else None
+    new TieredKeyValueList(client,
+      new EntryRootManager(client, host, registryKey(name), field, creationId(record), TierCache.default(), readWith))
+
+  /** The bucket's state and the state key's revision, from a settled read */
+  def readState(record: BucketRecord): Future[(BucketState, ObjectRevision)] =
+    client.settledReaderBy(service.readDeadline.fromNow).read(stateObject(record)).map: kvos =>
+      val vs = kvos.contents(StateKey)
+      (BucketState.parseFrom(vs.value.bytes), vs.revision)
+
+  /** Holds the bucket live until `tx` commits: a shared guard on its state key at the revision read (settled), so
+    * concurrent content writes do not collide, and a DeleteBucket marking the bucket before the commit aborts `tx`.
+    * Fails NoSuchBucket if there is no bucket of the name, OperationAborted while it is being deleted. Not a pin. The
+    * record is the bucket's, for the trees the write goes on to use
+    */
+  def prepareGuardLive(name: String)(using tx: Transaction): Future[BucketRecord] =
+    get(name).flatMap:
+      case None => Future.failed(S3Error.NoSuchBucket(name))
+      case Some(record) =>
+        readState(record).map: (state, revision) =>
+          state.state match
+            case BucketState.State.Live(_) =>
+              tx.guardKeys(stateObject(record), None, List(SharedKeyGuard.Item.Present(StateKey, revision)))
+              record
+            case BucketState.State.Deleting(_) =>
+              throw S3Error.OperationAborted()
+            case BucketState.State.Empty =>
+              throw new IllegalStateException(s"The state object of bucket $name holds no state")

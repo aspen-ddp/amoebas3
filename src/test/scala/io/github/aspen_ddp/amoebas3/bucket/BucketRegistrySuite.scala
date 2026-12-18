@@ -1,0 +1,201 @@
+package io.github.aspen_ddp.amoebas3.bucket
+
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, IndexValue}
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.BucketInfo
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+
+import com.google.protobuf.ByteString
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.util.UUID
+import scala.concurrent.Future
+import scala.util.{Failure, Random, Success}
+
+class BucketRegistrySuite extends AmoebaS3Suite:
+
+  private def registry(): Future[(Service, BucketRegistry)] =
+    newService().map(service => (service, new BucketRegistry(service)))
+
+  private def objectKey(s: String): Key = Key(s.getBytes(UTF_8))
+
+  private val tombstone = Value(IndexValue().withTombstone(IndexValue.Tombstone(deletedMillis = 1)).toByteArray)
+
+  /** Sets the bucket's state, under the state key's revision as read: a test stand-in for DeleteBucket's mark */
+  private def setState(buckets: BucketRegistry, record: BucketRecord, state: BucketState): Future[Unit] =
+    for
+      (_, revision) <- buckets.readState(record)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Buckets.prepareSetState(record, state, revision)
+        Future.unit
+    yield ()
+
+  private val deleting = BucketState().withDeleting(BucketState.Deleting(requestId = ByteString.copyFrom(Array[Byte](1))))
+
+  /** A content write guarded on the bucket: the guard, then an insert of `key` into its index tree */
+  private def prepareGuardedWrite(buckets: BucketRegistry, name: String, key: String)
+                                 (using tx: Transaction): Future[Unit] =
+    for
+      record <- buckets.prepareGuardLive(name)
+      _ <- buckets.indexTree(name, record, settled = false).prepareUpdates(List(TKVLInsert(objectKey(key), tombstone)), Nil)
+    yield ()
+
+  atest("create then get returns the record with owner and creation time"):
+    for
+      (service, buckets) <- registry()
+      before = System.currentTimeMillis()
+      info <- buckets.create("bucket-a", "AKEY")
+      after = System.currentTimeMillis()
+      record <- buckets.get("bucket-a")
+      (state, _) <- buckets.readState(record.get)
+      index <- buckets.indexTree("bucket-a", record.get).get(objectKey("k"))
+    yield
+      val rec = record.get
+      rec.owner shouldBe "AKEY"
+      rec.createdMillis should (be >= before and be <= after)
+      rec.creationId.size shouldBe 16
+      rec.indexAllocator.toByteArray shouldBe service.indexAllocatorId.toArray
+      rec.dataAllocator.toByteArray shouldBe service.dataAllocatorId.toArray
+      info shouldBe BucketInfo("bucket-a", "AKEY", Instant.ofEpochMilli(rec.createdMillis))
+      state.state.isLive shouldBe true
+      index shouldBe None
+
+  atest("create of a taken name: same owner BucketAlreadyOwnedByYou, other owner BucketAlreadyExists"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      same <- recoverToExceptionIf[S3Error.BucketAlreadyOwnedByYou](buckets.create("bucket-a", "AKEY"))
+      other <- recoverToExceptionIf[S3Error.BucketAlreadyExists](buckets.create("bucket-a", "BKEY"))
+      record <- buckets.get("bucket-a")
+    yield
+      same.bucket shouldBe "bucket-a"
+      other.bucket shouldBe "bucket-a"
+      record.map(_.owner) shouldBe Some("AKEY")
+
+  atest("two concurrent creates of one name: exactly one succeeds"):
+    for
+      (service, buckets) <- registry()
+      // A second gateway's view of the same service
+      second <- Service.load(client, service.name).map(new BucketRegistry(_))
+      results <- Future.sequence(List(
+        buckets.create("bucket-a", "AKEY").transform(Success(_)),
+        second.create("bucket-a", "BKEY").transform(Success(_))))
+      record <- buckets.get("bucket-a")
+    yield
+      val winners = results.collect { case Success(info) => info }
+      val losers = results.collect { case Failure(err) => err }
+      winners.size shouldBe 1
+      losers.size shouldBe 1
+      losers.head shouldBe a [S3Error.BucketAlreadyExists]
+      record.map(_.owner) shouldBe Some(winners.head.owner)
+
+  atest("list returns the owner's buckets in name order"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("charlie", "AKEY")
+      _ <- buckets.create("alpha", "AKEY")
+      _ <- buckets.create("bravo-other", "BKEY")
+      _ <- buckets.create("bravo", "AKEY")
+      a <- buckets.list("AKEY")
+      b <- buckets.list("BKEY")
+      none <- buckets.list("CKEY")
+    yield
+      a.map(_.name) shouldBe Vector("alpha", "bravo", "charlie")
+      a.map(_.owner).distinct shouldBe Vector("AKEY")
+      b.map(_.name) shouldBe Vector("bravo-other")
+      none shouldBe empty
+
+  atest("list returns all of 300 buckets in order"):
+    val names = (0 until 300).map(i => f"bucket-$i%03d").toVector
+    val shuffled = new Random(42).shuffle(names)
+    for
+      (service, buckets) <- registry()
+      _ <- shuffled.foldLeft(Future.unit)((prev, name) => prev.flatMap(_ => buckets.create(name, "AKEY").map(_ => ())))
+      listed <- buckets.list("AKEY")
+      root <- service.tree(ServiceTree.Buckets).rootManager.getRoot()
+    yield
+      withClue("the registry holds more than one node: ")(root.tier should be >= 1)
+      listed.map(_.name) shouldBe names
+
+  atest("get of an unknown name is None"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      found <- buckets.get("bucket-b")
+    yield
+      found shouldBe None
+
+  atest("prepareGuardLive: a test write guarded on a live bucket commits"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        prepareGuardedWrite(buckets, "bucket-a", "object")
+      record <- buckets.get("bucket-a")
+      found <- buckets.indexTree("bucket-a", record.get).get(objectKey("object"))
+    yield
+      found.map(_.value.bytes.toVector) shouldBe Some(tombstone.bytes.toVector)
+
+  atest("prepareGuardLive: a guarded write whose bucket starts deleting before commit aborts"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      tx = client.newTransaction()
+      _ <- prepareGuardedWrite(buckets, "bucket-a", "object")(using tx)
+      _ <- setState(buckets, record.get, deleting)
+      err <- tx.commit().failed
+      found <- buckets.indexTree("bucket-a", record.get).get(objectKey("object"))
+    yield
+      err shouldBe a [TransactionAborted]
+      found shouldBe None
+
+  atest("prepareGuardLive on a deleting bucket fails OperationAborted"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      _ <- setState(buckets, record.get, deleting)
+      tx = client.newTransaction()
+      err <- buckets.prepareGuardLive("bucket-a")(using tx).failed
+    yield
+      err shouldBe a [S3Error.OperationAborted]
+
+  atest("prepareGuardLive on an unknown bucket fails NoSuchBucket"):
+    for
+      (_, buckets) <- registry()
+      tx = client.newTransaction()
+      err <- buckets.prepareGuardLive("bucket-a")(using tx).failed
+    yield
+      err shouldBe S3Error.NoSuchBucket("bucket-a")
+
+  atest("create is pinned"):
+    audited: audit =>
+      for
+        (_, buckets) <- registry()
+        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- buckets.create("bucket-b", "AKEY")
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          prepareGuardedWrite(buckets, "bucket-a", "object")
+      yield
+        audit.built should not be empty
+
+  atest("create's recognition finds its own record by creation id"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      own = Buckets.creationId(record.get)
+      same <- buckets.recognisedCreate("bucket-a", own)
+      other <- buckets.recognisedCreate("bucket-a", UUID.randomUUID())
+      absent <- buckets.recognisedCreate("bucket-b", own)
+    yield
+      (same, other, absent) shouldBe (Some(Buckets.info("bucket-a", record.get)), None, None)
