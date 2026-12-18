@@ -19,7 +19,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.util.Try
+import scala.util.{Success, Try}
 
 /** DeleteBucket's second half, enrolled in the gateway's task executor by the transaction that marks the bucket
   * deleting (`BucketRegistry.delete`). Its state: the gateway's id, the bucket's name and creation id, and the id of
@@ -47,6 +47,15 @@ object BucketDeletionTask extends DurableTaskFactory:
     */
   val FreeBucketDelay: FiniteDuration = 60.seconds
 
+  /** How many index keys one page of the emptiness scan reads, each page through a freshly built settled tree */
+  val ScanPage = 1000
+
+  /** A test seam: called with the gateway's id and the bucket's name before each page of the emptiness scan, which
+    * waits for the future it returns
+    */
+  private[bucket] val NoHook: (UUID, String) => Future[Unit] = (_, _) => Future.unit
+  @volatile private[bucket] var beforePage: (UUID, String) => Future[Unit] = NoHook
+
   // The task's state keys
   private val GatewayKey = "gateway"
   private val NameKey = "name"
@@ -67,7 +76,10 @@ object BucketDeletionTask extends DurableTaskFactory:
     val (_, initial) = Codec.decodeSteppedDurableTaskState(state(SteppedDurableTask.StepStateKey).value.bytes)
     val gatewayId = byte2uuid(initial(GatewayKey))
     Gateway.lookup(gatewayId) match
-      case Some(gateway) => new BucketDeletionTask(pointer, gateway)
+      case Some(gateway) =>
+        val task = new BucketDeletionTask(pointer, gateway, new String(initial(NameKey), UTF_8))
+        gateway.trackDeletion(byte2uuid(initial(RequestKey)), task.completed)
+        task
       case None => new NotStarted(pointer, gatewayId)
 
   /** Enrolls the deletion of the bucket `name`, whose record is `record`, marked by the request `requestId`, in
@@ -93,13 +105,21 @@ object BucketDeletionTask extends DurableTaskFactory:
   private class NotStarted(val taskPointer: DurableTaskPointer, gatewayId: UUID) extends DurableTask:
     val completed: Future[Option[AnyRef]] = Future.failed(GatewayNotStarted(gatewayId))
 
-class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gateway)
+/** A task of `gateway`, which tracks it while it runs and remembers the bucket `bucketName` once the task removed it
+  * or found it gone: its completion comes after that, so a request that waited for it finds the name remembered
+  */
+class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gateway, bucketName: String)
   extends SteppedDurableTask(taskPointer, gateway.service.client):
 
   import BucketDeletionTask.*
 
   // Lazy: SteppedDurableTask's constructor starts the first step, which may run before this class's body
   private lazy val buckets = new BucketRegistry(gateway.service)
+
+  // No result: the outcome was Empty or Gone
+  override lazy val completed: Future[Option[AnyRef]] =
+    super.completed.andThen:
+      case Success(None) => gateway.rememberDeleted(bucketName)
 
   private type State = Map[String, Array[Byte]]
 
@@ -118,16 +138,36 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
   private def inspect(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     ownRecord(state).flatMap:
       case None => Future.successful(Gone)
-      case Some((record, _)) =>
-        @volatile var found = false
-        def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
+      case Some((record, _)) => holdsObject(name(state), record).map(found => if found then NotEmpty else Empty)
+    .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
+
+  /** Whether the bucket's index holds an entry that is not a tombstone, from a scan in pages of `ScanPage` keys. Each
+    * page reads through a tree built for it, as a settled tree's read deadline starts when it is built, so no one
+    * deadline covers the whole index. A page starts at the last key of the one before, which it skips
+    */
+  private def holdsObject(name: String, record: BucketRecord): Future[Boolean] =
+    def page(after: Option[Key]): Future[Boolean] =
+      @volatile var found = false
+      @volatile var seen = 0
+      @volatile var last = after
+      def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
+        if !after.contains(key) then
+          seen += 1
+          last = Some(key)
           if !isTombstone(vs) then
             found = true
-          Future.unit
-        // Built here: a settled tree's read deadline starts when it is built
-        buckets.indexTree(name(state), record).foreach(visit, stopWhen = () => found)
-          .map(_ => if found then NotEmpty else Empty)
-    .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
+        Future.unit
+      val stop = () => found || seen >= ScanPage
+      beforePage(gateway.id, name).flatMap: _ =>
+        val index = buckets.indexTree(name, record)
+        after match
+          case None => index.foreach(visit, stop)
+          case Some(key) => index.foreachFrom(key, visit, stop)
+      .flatMap: _ =>
+        if found then Future.successful(true)
+        else if seen < ScanPage then Future.successful(false)
+        else page(last)
+    page(None)
 
   private def finish(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     given Transaction = tx

@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionO
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
-import io.github.aspen_ddp.aspen.common.util.uuid2byte
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.ByteString
 
@@ -95,15 +95,20 @@ class BucketRegistry(service: Service):
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
     * there is no bucket of the name, BucketNotEmpty if it holds an object, and OperationAborted while another request
-    * deletes it.
+    * deletes it, unless that deletion runs in `gateway`.
     *
     * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin), and enrolls a
-    * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task. The mark comes
-    * before any step removes the record: the bucket guard covers only the state key. A mark reported
-    * TransactionOutcomeUnknown is settled by the executor, which re-reads the task object and runs the task if the
-    * transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark. If
-    * that re-read fails, the retry may find this request's own mark: the task is enrolled and runs when the gateway
-    * next resumes its tasks, and the request fails ServiceUnavailable
+    * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task, or fails
+    * ServiceUnavailable once it has waited `deleteBucketWait`, leaving the task running. The mark comes before any step
+    * removes the record: the bucket guard covers only the state key. A mark reported TransactionOutcomeUnknown is
+    * settled by the executor, which re-reads the task object and runs the task if the transaction enrolled it, and
+    * otherwise fails the task's future as the commit failed, which retries the mark. If that re-read fails, the retry
+    * may find this request's own mark: the task is enrolled and runs when the gateway next resumes its tasks, and the
+    * request fails ServiceUnavailable.
+    *
+    * A retry of a request answered ServiceUnavailable finds either the mark of a deletion running in `gateway`, and
+    * waits for it as the request did, or no record: it succeeds if `gateway` deleted the bucket within
+    * `deletedBucketMemory`
     */
   def delete(name: String, gateway: Gateway): Future[Unit] = delete(name, gateway, UUID.randomUUID())
 
@@ -112,7 +117,9 @@ class BucketRegistry(service: Service):
     /** The task's completion, once the mark committed */
     def mark(): Future[Future[Option[AnyRef]]] =
       get(name).flatMap:
-        case None => Future.failed(S3Error.NoSuchBucket(name))
+        case None =>
+          if gateway.recentlyDeleted(name) then Future.successful(Future.successful(None))
+          else Future.failed(S3Error.NoSuchBucket(name))
         case Some(record) =>
           readState(record).flatMap: (state, revision) =>
             state.state match
@@ -133,14 +140,16 @@ class BucketRegistry(service: Service):
               // when the gateway next resumes its tasks; this request cannot wait for it
               case BucketState.State.Deleting(_) if state == BucketDeletionTask.deleting(requestId) =>
                 Future.failed(S3Error.ServiceUnavailable())
-              // Another request's mark
-              case BucketState.State.Deleting(_) =>
-                Future.failed(S3Error.OperationAborted())
+              // Another request's mark: its deletion runs here, or in another gateway or nowhere yet
+              case BucketState.State.Deleting(deleting) =>
+                gateway.deletionRunning(byte2uuid(deleting.requestId.toByteArray)) match
+                  case Some(completion) => Future.successful(completion)
+                  case None => Future.failed(S3Error.OperationAborted())
               case BucketState.State.Empty =>
                 Future.failed(new IllegalStateException(s"The state object of bucket $name holds no state"))
 
     client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
-      mark().flatten
+      mark().flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
     .flatMap:
       case Some(refused: Throwable) => Future.failed(refused)
       case _ => Future.unit

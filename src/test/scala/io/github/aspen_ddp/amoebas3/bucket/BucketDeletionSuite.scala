@@ -11,13 +11,15 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Val
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
+import com.github.benmanes.caffeine.cache.Ticker
 import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import scala.concurrent.Future
-import scala.concurrent.duration.DurationInt
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.{Failure, Success}
 
 class BucketDeletionSuite extends AmoebaS3Suite:
@@ -30,25 +32,55 @@ class BucketDeletionSuite extends AmoebaS3Suite:
   private def config(id: UUID = UUID.randomUUID()): GatewayConfig = GatewayConfig("s3-test", id)
 
   /** A new service, a gateway of it and its bucket registry */
-  private def setup(): Future[(Gateway, BucketRegistry)] =
+  private def setup(cfg: GatewayConfig = config(), ticker: Ticker = Ticker.systemTicker())
+      : Future[(Gateway, BucketRegistry)] =
     for
       service <- newService()
-      gateway <- Gateway.start(client, config())
+      gateway <- Gateway.start(client, cfg, ticker = ticker)
     yield
       (gateway, new BucketRegistry(service))
+
+  /** A clock that moves only when a test advances it */
+  private class ManualTicker extends Ticker:
+    private val nanos = new AtomicLong(0)
+    def read(): Long = nanos.get()
+    def advance(d: FiniteDuration): Unit = nanos.addAndGet(d.toNanos)
+
+  /** The emptiness scans of `gateway` while `f` runs: each page waits for `release`, and `pages` counts them */
+  private class ScanProbe(gateway: Gateway):
+    val pages = new AtomicInteger(0)
+    private val firstPage = Promise[Unit]()
+    private val released = Promise[Unit]()
+
+    /** Completes when the first page is reached */
+    def reached: Future[Unit] = firstPage.future
+    def release(): Unit = released.trySuccess(())
+
+    def during[A](f: => Future[A]): Future[A] =
+      BucketDeletionTask.beforePage = (gatewayId, _) =>
+        if gatewayId != gateway.id then Future.unit
+        else
+          pages.incrementAndGet()
+          firstPage.trySuccess(())
+          released.future
+      Future.delegate(f).andThen(_ => BucketDeletionTask.beforePage = BucketDeletionTask.NoHook)
 
   /** A content write guarded on the bucket: the guard, then an insert of `key` with `value` into its index tree. The
     * first into a bucket creates the tree's node, a pin; a later one inserts under DoesNotExist alone, which a test's
     * keys, never deleted, make replay safe (A3's writes carry their own pin)
     */
   private def guardedWrite(buckets: BucketRegistry, name: String, key: String, value: Value): Future[Unit] =
+    guardedWrites(buckets, name, List(key), value)
+
+  /** `guardedWrite` of every key, in one transaction */
+  private def guardedWrites(buckets: BucketRegistry, name: String, keys: List[String], value: Value): Future[Unit] =
     client.transact: tx =>
       given Transaction = tx
       tx.replaySafe("test: an insert of a key that is never deleted")
       for
         record <- buckets.prepareGuardLive(name)
         _ <- buckets.indexTree(name, record, settled = false)
-          .prepareUpdates(List(TKVLInsert(objectKey(key), value)), Nil)
+          .prepareUpdates(keys.map(key => TKVLInsert(objectKey(key), value)), Nil)
       yield ()
 
   private def queued(gateway: Gateway): Future[List[(Long, CleanupEntry)]] =
@@ -152,7 +184,7 @@ class BucketDeletionSuite extends AmoebaS3Suite:
         err shouldBe S3Error.BucketNotEmpty("bucket-a")
         state.state.isLive shouldBe true
 
-  atest("a second delete while deleting fails OperationAborted"):
+  atest("a mark of a task not running here answers OperationAborted"):
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", "AKEY")
@@ -306,3 +338,98 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       err shouldBe a [S3Error.ServiceUnavailable]
       still shouldBe record
       state shouldBe BucketDeletionTask.deleting(requestId)
+
+  atest("a deletion slower than deleteBucketWait answers ServiceUnavailable and still finishes"):
+    for
+      (gateway, buckets) <- setup(config().copy(deleteBucketWait = 200.millis))
+      _ <- buckets.create("bucket-a", "AKEY")
+      probe = new ScanProbe(gateway)
+      (err, before) <- probe.during:
+        for
+          err <- buckets.delete("bucket-a", gateway).failed
+          before <- buckets.get("bucket-a")
+          _ = probe.release()
+          _ <- eventually("the deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+        yield (err, before)
+      queue <- queued(gateway)
+    yield
+      err shouldBe a [S3Error.ServiceUnavailable]
+      before should not be None
+      queue.size shouldBe 1
+
+  private val outcomes = List(
+    "success" -> (None: Option[Value]),
+    "BucketNotEmpty" -> Some(entry))
+
+  for (what, content) <- outcomes do
+    atest(s"a retry while the deletion runs here waits on it and gets its result: $what"):
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- content.fold(Future.unit)(guardedWrite(buckets, "bucket-a", "object", _))
+        probe = new ScanProbe(gateway)
+        (first, retry, waited) <- probe.during:
+          val first = buckets.delete("bucket-a", gateway).transform(Success(_))
+          for
+            _ <- probe.reached
+            retry = buckets.delete("bucket-a", gateway).transform(Success(_))
+            _ <- client.after(200.millis)
+            waited = !retry.isCompleted
+            _ = probe.release()
+            f <- first
+            r <- retry
+          yield (f, r, waited)
+        record <- buckets.get("bucket-a")
+      yield
+        waited shouldBe true
+        // One deletion ran: the retry joined it rather than starting its own
+        probe.pages.get shouldBe 1
+        content match
+          case None =>
+            (first, retry) shouldBe (Success(()), Success(()))
+            record shouldBe None
+          case Some(_) =>
+            (first, retry) shouldBe (Failure(S3Error.BucketNotEmpty("bucket-a")),
+              Failure(S3Error.BucketNotEmpty("bucket-a")))
+            record should not be None
+
+  atest("a retry after the deletion finished answers success; after deletedBucketMemory, NoSuchBucket"):
+    val clock = new ManualTicker
+    val cfg = config()
+    for
+      (gateway, buckets) <- setup(cfg, clock)
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.delete("bucket-a", gateway)
+      _ = clock.advance(cfg.deletedBucketMemory - 1.second)
+      retried <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      _ = clock.advance(2.seconds)
+      late <- buckets.delete("bucket-a", gateway).failed
+      neverDeleted <- buckets.delete("bucket-b", gateway).failed
+    yield
+      retried shouldBe Success(())
+      late shouldBe S3Error.NoSuchBucket("bucket-a")
+      neverDeleted shouldBe S3Error.NoSuchBucket("bucket-b")
+
+  for (what, last, deletes) <- List(("an entry", Some(entry), false), ("no entry", None, true)) do
+    atest(s"the emptiness scan crosses pages of tombstones: $what after them"):
+      val count = 3 * BucketDeletionTask.ScanPage
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        keys = (0 until count).map(i => f"deleted-$i%05d").toList
+        _ <- keys.grouped(250).foldLeft(Future.unit): (prev, batch) =>
+          prev.flatMap(_ => guardedWrites(buckets, "bucket-a", batch, tombstone))
+        _ <- last.fold(Future.unit)(guardedWrite(buckets, "bucket-a", "zz-object", _))
+        probe = new ScanProbe(gateway)
+        _ = probe.release()
+        outcome <- probe.during(buckets.delete("bucket-a", gateway).transform(Success(_)))
+        record <- buckets.get("bucket-a")
+      yield
+        if deletes then
+          outcome shouldBe Success(())
+          record shouldBe None
+        else
+          outcome shouldBe Failure(S3Error.BucketNotEmpty("bucket-a"))
+          record should not be None
+        // Three full pages of tombstones, then the page that finds the entry or the end
+        probe.pages.get shouldBe 4

@@ -2,18 +2,24 @@ package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
   TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer,
   Value}
-import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
+import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
+
+import com.github.benmanes.caffeine.cache.Ticker
+import com.github.blemale.scaffeine.Scaffeine
 
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.{RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.FiniteDuration
 
 /** The gateway registry maps a gateway's id to a state object that belongs to another gateway */
 case class GatewayStateMismatch(id: UUID, stateObject: KeyValueObjectPointer)
@@ -53,9 +59,13 @@ object Gateway:
     * its state on a later one, opens its task executor, and records it for `lookup`. Only then, and only with
     * `resume`, does the executor resume its pending tasks, whose factories find the gateway through `lookup`. With
     * `resume` false the caller calls `executor.resumeTasks()` when it chooses. Fails GatewayAlreadyStarted if the
-    * gateway is started or starting in this process, or another process registers it meanwhile
+    * gateway is started or starting in this process, or another process registers it meanwhile. `ticker` is the clock
+    * of the gateway's memory of the buckets it deleted
     */
-  def start(client: AspenClient, config: GatewayConfig, resume: Boolean = true): Future[Gateway] =
+  def start(client: AspenClient,
+            config: GatewayConfig,
+            resume: Boolean = true,
+            ticker: Ticker = Ticker.systemTicker()): Future[Gateway] =
     given ExecutionContext = client.clientContext
     val id = config.gatewayId
     if claimed.putIfAbsent(id, ()).isDefined then
@@ -68,7 +78,7 @@ object Gateway:
           (stateObject, executorObject) <- registerOrLoad(service, allocator, id)
           executor <- SimpleTaskExecutor(client, allocator, executorObject, resume = false)
         yield
-          val gateway = new Gateway(service, config, stateObject, executor)
+          val gateway = new Gateway(service, config, stateObject, executor, ticker)
           started.put(id, gateway)
           if resume then
             executor.resumeTasks()
@@ -147,26 +157,76 @@ object Gateway:
         (stateObject, executorObject)
 
 /** A started gateway of a service: its state object, which holds its cleanup queue and in-flight tree, and the task
-  * executor on the executor object it names.
+  * executor on the executor object it names. In process only, it tracks the bucket deletions it runs and remembers
+  * the buckets they removed, for `deletedBucketMemory`.
   *
   * Each call of `cleanupQueue` and `inFlight` builds the tree: a settled tree's read deadline starts when it is built
   */
 final class Gateway private[gateway] (val service: Service,
                                       val config: GatewayConfig,
                                       val stateObject: KeyValueObjectPointer,
-                                      val executor: SimpleTaskExecutor):
+                                      val executor: SimpleTaskExecutor,
+                                      ticker: Ticker):
   import Gateway.*
 
   val id: UUID = config.gatewayId
 
+  private given ExecutionContext = service.client.clientContext
+
+  /** The completions of the bucket deletions running here, by the id of the request that marked the bucket */
+  private val deletions = TrieMap.empty[UUID, Future[Option[AnyRef]]]
+
+  /** The names of the buckets this gateway's deletions removed */
+  private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
+
+  /** The timer of `within`. Its thread exits when no timeout is pending */
+  private val timer =
+    val t = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory(s"gateway-$id-timer"))
+    t.setRemoveOnCancelPolicy(true)
+    t.setKeepAliveTime(1, TimeUnit.SECONDS)
+    t.allowCoreThreadTimeOut(true)
+    t
+
   /** Ends the gateway in this process as a crash would: its executor stops the tasks it runs, which stay enrolled, and
-    * `lookup` no longer finds it, so a task enrolled after this does not run here. For tests, which restart a gateway
-    * within one process: two executors must never run on one executor object. There is no clean shutdown
+    * `lookup` no longer finds it, so a task enrolled after this does not run here. Its timer stops: a `within` pending
+    * then waits for its future alone. For tests, which restart a gateway within one process: two executors must never
+    * run on one executor object. There is no clean shutdown
     */
   private[amoebas3] def stop(): Unit =
     executor.shutdown()
+    timer.shutdownNow()
     started.remove(id, this)
     claimed.remove(id)
+
+  /** Records a bucket deletion running here, marked by the request `requestId`, until `completion` completes */
+  private[amoebas3] def trackDeletion(requestId: UUID, completion: Future[Option[AnyRef]]): Unit =
+    deletions.put(requestId, completion)
+    completion.onComplete(_ => deletions.remove(requestId, completion))
+
+  /** The completion of the bucket deletion marked by `requestId`, if it is running here */
+  private[amoebas3] def deletionRunning(requestId: UUID): Option[Future[Option[AnyRef]]] = deletions.get(requestId)
+
+  /** Remembers that a deletion of this gateway removed the bucket `name` */
+  private[amoebas3] def rememberDeleted(name: String): Unit = deleted.put(name, ())
+
+  /** Whether a deletion of this gateway removed the bucket `name` within `deletedBucketMemory` */
+  private[amoebas3] def recentlyDeleted(name: String): Boolean = deleted.getIfPresent(name).isDefined
+
+  /** `f`, or ServiceUnavailable if it has not completed within `limit`. `f` keeps running. On a stopped gateway, `f`
+    * itself
+    */
+  private[amoebas3] def within[T](f: Future[T], limit: FiniteDuration): Future[T] =
+    if f.isCompleted then f
+    else
+      val bounded = Promise[T]()
+      try
+        val timeout = timer.schedule((() => bounded.tryFailure(S3Error.ServiceUnavailable())): Runnable,
+          limit.toNanos, TimeUnit.NANOSECONDS)
+        f.onComplete: outcome =>
+          timeout.cancel(false)
+          bounded.tryComplete(outcome)
+        bounded.future
+      catch case _: RejectedExecutionException => f
 
   /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry */
   def cleanupQueue(settled: Boolean = true): TieredKeyValueList = tree(CleanupQueueKey, settled)
