@@ -36,13 +36,19 @@ lists the commands, `./amoebas3 <command> --help` their options.
 `key-add`, `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys; `service-list`
 lists services. A gateway is named on its first `serve`, which registers the name; later starts load it.
 
-A gateway has one process at a time. It writes a liveness stamp (`--stamp-interval`, 5 s by default), and a starting
-`serve` first watches the stamp for twice the longer of its own and the recorded interval: if it changes, the gateway
-runs elsewhere and `serve` exits. It then takes the stamp and waits a settle period (three times the longer of the
-intervals) before starting the gateway's background work (cleanup, the in-flight sweep), so a restarted gateway never
-treats the writes of the process it replaces as abandoned. It answers requests during both. A process that cannot
-keep its stamp exits. After a crash the watch is skipped with `--force`, which takes the stamp at once: use it only
-when the previous process is certainly gone, since two processes running one gateway corrupt its queues.
+A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
+5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded
+interval: if it changes, the gateway runs elsewhere and `serve` exits. It then takes the stamp and waits a settle
+period (three times the longer of the intervals) before starting the gateway's background work (task resumption,
+cleanup, the in-flight sweep), so a restarted gateway never treats the writes of the process it replaces as
+abandoned. It answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps
+committed for two intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the
+crashed process's stamp stays still through the watch.
+
+`--force` takes a running gateway over: the new process stamps at once, without the watch, and the old one, finding
+its stamp replaced, exits within one of its intervals. The new process's background work still waits for the settle
+period, and the in-flight sweep retires entries only under its own stamp, so the overlap does no harm: at worst a
+large write running while both processes are up fails with a 503, losing no data, and its client tries again.
 
 ## Deploying: amoebas3's jar on the Aspen hosts
 

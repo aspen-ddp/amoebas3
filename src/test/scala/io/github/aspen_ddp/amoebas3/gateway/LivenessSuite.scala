@@ -68,21 +68,22 @@ class LivenessSuite extends AmoebaS3Suite:
       val exits = Exits()
       val settled = Promise[Long]()
       for
-        gateway <- started(200.millis)
+        gateway <- started(400.millis)
         liveness = Liveness(gateway, force = false, exits)
         t0 = System.nanoTime()
         _ <- liveness.start(() => settled.trySuccess(System.nanoTime()))
         startedIn = millisSince(t0)
-        _ <- sleep(500 - startedIn)
+        _ <- sleep(1000 - startedIn)
         early = settled.isCompleted
         at <- settled.future
         stamp <- Liveness.read(gateway.service, gateway.stateObject)
       yield
-        startedIn should be < 400L
+        // A watch would take 800 ms
+        startedIn should be < 800L
         early shouldBe false
-        millisBetween(t0, at) should (be >= 600L and be <= 900L)
+        millisBetween(t0, at) should (be >= 1200L and be <= 1800L)
         stamp.map(s => byte2uuid(s._1.processId.toByteArray)) shouldBe Some(liveness.processId)
-        stamp.map(_._1.intervalMillis) shouldBe Some(200L)
+        stamp.map(_._1.intervalMillis) shouldBe Some(400L)
         gateway.stampGuard should not be None
         exits.calls.get shouldBe 0
 
@@ -167,12 +168,12 @@ class LivenessSuite extends AmoebaS3Suite:
       val forcedExits = Exits()
       val settled = Promise[Long]()
       for
-        gateway <- started(800.millis)
+        gateway <- started(1600.millis)
         holding = Liveness(gateway, force = false, holderExits)
         _ <- holding.start(() => ())
-        // The holder's next stamp is then about 600 ms after the forced start: 200 ms of margin for its exit
-        _ <- sleep(200)
-        forced = Liveness(sibling(gateway, 200.millis), force = true, forcedExits)
+        // The holder's next stamp is then about 1200 ms after the forced start: 400 ms of margin for its exit
+        _ <- sleep(400)
+        forced = Liveness(sibling(gateway, 400.millis), force = true, forcedExits)
         t0 = System.nanoTime()
         _ <- forced.start(() => settled.success(System.nanoTime()))
         startedIn = millisSince(t0)
@@ -180,11 +181,12 @@ class LivenessSuite extends AmoebaS3Suite:
         settledAt <- settled.future
         stamped <- storedProcess(gateway)
       yield
-        startedIn should be < 400L
-        millisBetween(t0, exitedAt) should be <= 800L
+        // A watch would take 3200 ms
+        startedIn should be < 800L
+        millisBetween(t0, exitedAt) should be <= 1600L
         message should include("taken over")
         holderExits.calls.get shouldBe 1
-        millisBetween(t0, settledAt) should be >= 2400L
+        millisBetween(t0, settledAt) should be >= 4800L
         forcedExits.calls.get shouldBe 0
         stamped shouldBe Some(forced.processId)
 
@@ -212,12 +214,44 @@ class LivenessSuite extends AmoebaS3Suite:
         exits.calls.get shouldBe 1
         after.map(_._2) shouldBe before.map(_._2)
 
+  /** A holder whose stamps commit `committing` times (its first stamp included) and then fail: it exits two
+    * intervals after its last commit, by the deadline, not at a later tick
+    */
+  private def exitsByTheDeadline(committing: Int): Future[org.scalatest.Assertion] =
+    ending:
+      val exits = Exits()
+      val stamps = new AtomicInteger(0)
+      // When the last attempt that could commit began: its commit, and so the deadline's start, is later
+      @volatile var lastAllowed = 0L
+      for
+        gateway <- started(500.millis)
+        liveness = Liveness(gateway, force = false, exits)
+        _ = liveness.beforeStamp = () =>
+          if stamps.incrementAndGet() <= committing then
+            lastAllowed = System.nanoTime()
+            Future.unit
+          else
+            Future.failed(new IllegalStateException("the stamp cannot commit"))
+        _ <- liveness.start(() => ())
+        (exitedAt, message) <- exits.first.future
+      yield
+        stamps.get should be > committing
+        message should include("no stamp")
+        // By ticks alone, the exit came at the third tick after the last commit's: up to 1500 ms after it
+        millisBetween(lastAllowed, exitedAt) should (be >= 950L and be <= 1400L)
+
+  atest("a holder whose second stamp fails exits two intervals after its first"):
+    exitsByTheDeadline(1)
+
+  atest("a holder whose third stamp fails exits two intervals after its second"):
+    exitsByTheDeadline(2)
+
   atest("a stamp that fails while this process holds the stamp is tried again before the next tick"):
     ending:
       val exits = Exits()
       val attempts = new AtomicInteger(0)
       for
-        gateway <- started(200.millis)
+        gateway <- started(400.millis)
         liveness = Liveness(gateway, force = false, exits)
         // After the first stamp, two attempts of every three fail: a holder waiting for its next tick to try again
         // would miss two stamps in a row, and exit
@@ -226,7 +260,7 @@ class LivenessSuite extends AmoebaS3Suite:
           if n == 1 || n % 3 == 1 then Future.unit
           else Future.failed(new IllegalStateException("the stamp collided"))
         _ <- liveness.start(() => ())
-        _ <- sleep(1500)
+        _ <- sleep(3000)
         stamped <- storedProcess(gateway)
       yield
         exits.calls.get shouldBe 0

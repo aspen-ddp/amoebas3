@@ -22,7 +22,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 import scala.util.Random
 
 class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -389,10 +389,15 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
       entries.map(_.exists(_.value.isObject)) shouldBe List(true, true)
 
   atest("a long sweep does not make the stamp's holder exit"):
-    val Entries = 300
+    val Entries = 2000
+    val Interval = 500L
     val exits = new AtomicInteger(0)
+    // Sweeps until every entry is retired: a retirement whose guard a stamp moved first is left for the next sweep
+    def sweepAll(sweep: InFlightSweep, retired: Int, passes: Int): Future[Int] =
+      if retired >= Entries || passes == 0 then Future.successful(retired)
+      else sweep.sweepOnce().flatMap(n => sweepAll(sweep, retired + n, passes - 1))
     for
-      f <- setup(stampInterval = 150.millis)
+      f <- setup(stampInterval = Interval.millis)
       // Abandoned entries as a crash leaves them; their root objects are only queued, never freed here
       // One batch after another: batches inserting into one node at once would collide
       _ <- (0 until Entries).grouped(25).foldLeft(Future.unit): (prior, batch) =>
@@ -405,17 +410,18 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
                 Value(InFlightEntries.objectUpload(f.gateway.stateObject).toByteArray), requireDoesNotExist = true)
             f.gateway.inFlight(settled = false).prepareUpdates(inserts, Nil)
       _ <- Liveness(f.gateway, force = false, _ => exits.incrementAndGet()).start(() => ())
+      sweep = InFlightSweep(f.gateway)
       t0 = System.nanoTime()
-      retired <- InFlightSweep(f.gateway).sweepOnce()
+      first <- sweep.sweepOnce()
       sweptMillis = (System.nanoTime() - t0) / 1000000
+      retired <- sweepAll(sweep, first, 10)
       // Its Liveness stops with the gateway: nothing stamps after the test
       _ = f.gateway.stop()
     yield
       exits.get shouldBe 0
-      // The sweep spans many intervals, so its retirements' guards meet many stamps. A retirement whose guard a
-      // stamp moved first is left for the next sweep
-      sweptMillis should be > 4 * 150L
-      retired should be > Entries / 2
+      // The first sweep spans many intervals, so its retirements' guards meet many stamps
+      sweptMillis should be > 4 * Interval
+      retired shouldBe Entries
 
   atest("a commit racing the sweep: whichever commits first changes the entry, the other changes nothing"):
     audited: _ =>

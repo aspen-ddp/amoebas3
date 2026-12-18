@@ -68,8 +68,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         text("Endpoint clients reach the gateway by, when it differs from host and port. Default: none").
         action((x, c) => c.copy(publicEndpoint = Some(x))),
       opt[Unit]("force").
-        text("Take the gateway's liveness stamp at once, without watching it first. Only when the process that last " +
-          "ran the gateway is certainly gone: two processes running one gateway corrupt its queues").
+        text("Take the gateway's liveness stamp at once, without watching it first: a takeover of a running " +
+          "gateway, whose old process exits within one of its stamp intervals. Background work still waits for " +
+          "the settle period").
         action((_, c) => c.copy(force = true)),
 
       durationOption("stamp-interval", s"How often the liveness stamp is written. Default: ${d.stampInterval}"):

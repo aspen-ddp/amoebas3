@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid, uuid2byt
 import com.google.protobuf.ByteString
 
 import java.util.UUID
-import java.util.concurrent.{RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{RejectedExecutionException, ScheduledFuture, ScheduledThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.FiniteDuration
@@ -32,9 +32,10 @@ object Liveness:
 /** The liveness stamp of `gateway` in this process, which a random id names. `start` takes the stamp (after a watch
   * of it, unless `force`), then rewrites it every `stampInterval` under the revision it last wrote, and sets the
   * gateway's `stampGuard` to that revision. It calls `exit`, once, when it can no longer hold the stamp: another
-  * process took it over, or no stamp of this process committed for `2 × stampInterval`. Then it stops all its work:
-  * `exit` ends the process (crash-only), but in tests the process lives on. It stops likewise with the gateway
-  * (`Gateway.stop`).
+  * process took it over, or no stamp of this process committed for `2 × stampInterval`. The latter is a deadline
+  * each commit moves, checked when it falls due rather than at a tick, so the holder is gone by then and not up to
+  * an interval later. Then it stops all its work: `exit` ends the process (crash-only), but in tests the process
+  * lives on. It stops likewise with the gateway (`Gateway.stop`).
   *
   * `clock` is the wall clock of the stamp's `written_millis` and of the time since the last committed stamp
   */
@@ -78,6 +79,8 @@ final class Liveness(gateway: Gateway,
   private var lastCommit = 0L
   // Whether a stamp transaction of the ticks is running. Guarded by `this`
   private var stamping = false
+  // The check of the deadline `lastCommit + 2 × stampInterval`, re-armed by each commit. Guarded by `this`
+  private var deadline: Option[ScheduledFuture[?]] = None
 
   gateway.onStop(() => halt())
 
@@ -156,28 +159,40 @@ final class Liveness(gateway: Gateway,
       "Start with --force to take it over")
     Future.failed(GatewayRunning(gateway.id))
 
-  /** A tick: `exit` if no stamp committed for two intervals; else a stamp, unless one is running */
+  /** A tick: a stamp, unless one is running */
   private def tick(): Unit =
     val due = synchronized:
-      if halted.get then None
-      else if clock() - lastCommit >= 2 * intervalMillis then Some(false)
-      else if stamping then None
+      if halted.get || stamping then false
       else
         stamping = true
-        Some(true)
-    due match
-      case Some(false) =>
-        exitOnce(s"Gateway ${gateway.id}: no stamp of this process committed for ${2 * intervalMillis} ms; it can " +
-          "no longer show that it is alive, so it exits")
-      case Some(true) =>
-        nextStamp().onComplete(_ => synchronized { stamping = false })
-      case None =>
+        true
+    if due then
+      nextStamp().onComplete(_ => synchronized { stamping = false })
+
+  /** The deadline's check: `exit` if no stamp committed for two intervals, else the check again when the deadline
+    * (moved by a commit since) falls due
+    */
+  private def checkDeadline(): Unit =
+    val remaining = synchronized:
+      deadline = None
+      val r = lastCommit + 2 * intervalMillis - clock()
+      if r > 0 && !halted.get then
+        deadline = armDeadline(r)
+      r
+    if remaining <= 0 then
+      exitOnce(s"Gateway ${gateway.id}: no stamp of this process committed for ${2 * intervalMillis} ms; it can " +
+        "no longer show that it is alive, so it exits")
+
+  /** Schedules the deadline's check in `millis`. Called under `this` */
+  private def armDeadline(millis: Long): Option[ScheduledFuture[?]] =
+    try Some(scheduler.schedule((() => checkDeadline()): Runnable, millis, TimeUnit.MILLISECONDS))
+    catch case _: RejectedExecutionException => None
 
   /** A stamp after the first. A failed one reads the stamp: another process's means this one was taken over; this
     * process's at another revision committed after all; this process's still at the revision it last wrote is tried
-    * again after `RetryMillis`, until the next tick is due. A sweep's retirement guards the stamp key, and a write of
-    * the key collides with it: the writer is preferred only for a short window, which a retry soon after catches,
-    * where waiting for the next tick would lose the interval
+    * again after `RetryMillis`, until the next tick is due or the deadline ends the process. A sweep's retirement
+    * guards the stamp key, and a write of the key collides with it: the writer is preferred only for a short window,
+    * which a retry soon after catches, where waiting for the next tick would lose the interval
     */
   private def nextStamp(until: Long = clock() + intervalMillis): Future[Unit] =
     val expected = synchronized(last)
@@ -225,6 +240,8 @@ final class Liveness(gateway: Gateway,
     synchronized:
       last = Some(revision)
       lastCommit = at
+      deadline.foreach(_.cancel(false))
+      deadline = armDeadline(math.max(at + 2 * intervalMillis - clock(), 0))
     gateway.stampGuard = Some(SharedKeyGuard.Item.Present(StampKey, revision))
 
   private def ours(stamp: GatewayStamp): Boolean = byte2uuid(stamp.processId.toByteArray) == processId

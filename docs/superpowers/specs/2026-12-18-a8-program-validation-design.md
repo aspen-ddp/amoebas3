@@ -124,6 +124,12 @@ one gateway's requests is no worse than two gateways.
 - The sweep's retiring transaction also requires the stamp key's revision as this process last wrote it. A process
   that has been taken over, frozen or not, cannot retire anything: its retire fails, and its next stamp makes it exit
 - A process that exits without having held the stamp (refused, or failed before stamping) has run no background work
+- A residual of serving at once: while a second process watches the stamp (or before its forced first stamp commits),
+  the holder's sweep may retire that second process's running large writes, which no `liveWrites` of the holder's
+  names. They fail `Retired` (503, ServiceUnavailable) and their staging is queued for cleanup; no data is lost
+- A process frozen past the settle window may, once it resumes, re-run a task step or a drainer step the new holder
+  has run. That is acceptable: Aspen's task executor tolerates a step run twice, and A7's cleanup handlers decide each
+  step from settled reads, so any step may run again
 - `gateway list` shows the stamp's age by the local clock, as information only
 
 ### serve
