@@ -1,0 +1,157 @@
+package io.github.aspen_ddp.amoebas3.objects
+
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, InFlightEntry, StagingState}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, NodeAllocator, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
+
+import com.google.protobuf.ByteString
+
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
+
+object StagedRoot:
+  /** The commit's outcome could not be established: it may have committed, so nothing may be cleaned up */
+  final case class CommitOutcomeUnreadable(cause: Throwable)
+    extends Exception("The outcome of a staged write's commit could not be read", cause)
+
+/** What a tree built across transactions in a root object of its own (`RootObjects`) shares, whether it stores
+  * segments (`Staging`: a large PUT or part) or names segments other records own (a multipart upload's assembly):
+  * the in-flight entry at `writeId` naming the root object from the start until a tombstone replaces it, the commit
+  * that deletes the root object's Staging key, and the failure transaction.
+  *
+  * Only this write's request writes the in-flight key and the Staging key, so their reads recognise its own
+  * transactions: the start by the in-flight entry (naming the root object to use), the commit by the Staging key gone
+  * (`ObjectStore.stagingCommitted`), the failure by its tombstone
+  */
+private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, writeId: UUID):
+  import StagedRoot.*
+
+  private val client = gateway.service.client
+
+  private given ExecutionContext = client.clientContext
+
+  private val inFlightKey = InFlightEntries.key(writeId)
+
+  /** `staging` with the write id, the gateway id and the start time filled in */
+  def state(staging: StagingState): StagingState =
+    staging.copy(
+      writeId = ByteString.copyFrom(uuid2byte(writeId)),
+      gatewayId = ByteString.copyFrom(uuid2byte(gateway.id)),
+      startedMillis = System.currentTimeMillis())
+
+  /** The node allocation of the tree, nodes from the bucket's index allocator `index` */
+  def nodeAllocator(index: ObjectAllocator): NodeAllocator =
+    RootObjects.nodeAllocator(client, index, store.segmentTreeNodeSize)
+
+  /** The tree kept in `rootObject`: read settled, one deadline for all its reads, or for writes unsettled */
+  def tree(rootObject: KeyValueObjectPointer, settled: Boolean): DataObjectTKVL =
+    RootObjects.tree(client, rootObject, Option.when(settled)(client.settledReaderBy(store.readDeadline.fromNow)))
+
+  /** A settled reader giving each read its own deadline, for walks of trees */
+  def walkReader: ObjectReader = PerReadSettledReader(client, store.readDeadline)
+
+  /** Stages the start's in-flight entry (`entry`, naming the root object) at the write id: DoesNotExist, replay safe
+    * as the in-flight tree removes keys only through tombstones
+    */
+  def prepareStart(entry: InFlightEntry)(using tx: Transaction): Future[Unit] =
+    tx.replaySafe("tombstones: a key is absent only after its replay window closed")
+    gateway.inFlight(settled = false)
+      .prepareUpdates(List(TKVLInsert(inFlightKey, Value(entry.toByteArray), requireDoesNotExist = true)), Nil)
+
+  /** The start's recognition, a settled read of the in-flight entry: the root object it names, of either kind (only
+    * this write writes the key); `None` if absent. A tombstone is `IllegalStateException`: nothing ends a write before
+    * its start is known
+    */
+  def startedRoot(): Future[Option[KeyValueObjectPointer]] =
+    gateway.inFlight().get(inFlightKey).map:
+      _.map(vs => rootObjectOf(InFlightEntries.parse(vs.value.bytes)))
+
+  private def rootObjectOf(entry: InFlightEntry): KeyValueObjectPointer = entry.value match
+    case InFlightEntry.Value.Object(upload) => KeyValueObjectPointer(upload.rootObject.toByteArray)
+    case InFlightEntry.Value.Assembly(assembly) => KeyValueObjectPointer(assembly.rootObject.toByteArray)
+    case other => throw new IllegalStateException(s"The in-flight entry of write $writeId is $other before its start")
+
+  /** The commit: settled reads of the revisions it requires (the Staging key's and the in-flight entry's), then one
+    * transaction, retried as `WriteRetries` says, holding `stage`'s writes (given the commit's time; it answers the
+    * result and the cleanups to queue), the Staging key deleted under its revision (the pin, the root object's only
+    * write), the in-flight entry replaced by a committed tombstone under its revision, and one `prepareQueueAll` of the
+    * tombstone's purge and `stage`'s cleanups.
+    *
+    * Recognised by the Staging key gone, answering what the attempt that committed staged. A recognition read that
+    * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up
+    */
+  def commit[T](rootObject: KeyValueObjectPointer)
+               (stage: Long => Transaction ?=> Future[(T, List[(CleanupEntry, Long)])]): Future[T] =
+    // What the latest attempt staged: what a commit recognised answers
+    @volatile var attempted: Option[T] = None
+
+    def attempt(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[T] =
+      client.transact: tx =>
+        given Transaction = tx
+        val now = System.currentTimeMillis()
+        for
+          (result, cleanups) <- stage(now)
+          _ = tx.update(rootObject, None, None, List(KeyRevision(RootObjects.StagingKey, stagingRevision)),
+            List(Delete(RootObjects.StagingKey)))
+          tombstone = Value(InFlightEntries.tombstone(now, committed = true).toByteArray)
+          finished = TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(inFlightRevision))
+          _ <- gateway.inFlight(settled = false).prepareUpdates(List(finished), Nil)
+          purge = InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis)
+          _ <- gateway.prepareQueueAll(purge :: cleanups)
+          _ = attempted = Some(result)
+        yield
+          result
+
+    for
+      stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
+        _.contents.get(RootObjects.StagingKey).map(_.revision).getOrElse:
+          throw new IllegalStateException(s"Root object ${rootObject.id} of a staged write holds no Staging key")
+      inFlightRevision <- gateway.inFlight().get(inFlightKey).map:
+        _.map(_.revision).getOrElse:
+          throw new IllegalStateException(s"The in-flight entry of write $writeId is gone before its commit")
+      recognise = () =>
+        store.stagingCommitted(rootObject, stagingRevision).transform:
+          case Success(true) =>
+            attempted match
+              case Some(result) => Success(Some(result))
+              case None =>
+                Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
+          case Success(false) => Success(None)
+          case Failure(err) => Failure(CommitOutcomeUnreadable(err))
+      result <- WriteRetries.retried(client)(recognise)(() => attempt(stagingRevision, inFlightRevision))
+    yield
+      result
+
+  /** The failure transaction, once the start committed and the commit is known not to have: the in-flight entry
+    * (of either kind) tombstoned (`committed = false`) under its revision as read (settled; the pin, which a commit's
+    * tombstone would fail), its purge queued, and `freed` queued due at once (no reader can have seen the root
+    * object). Retried as `WriteRetries` says, recognised by the failure's tombstone. Fails if it cannot commit, which
+    * leaves the in-flight entry to A7
+    */
+  def abandon(freed: CleanupEntry): Future[Unit] =
+    def held(): Future[Option[(InFlightEntry, ObjectRevision)]] =
+      gateway.inFlight().get(inFlightKey).map(_.map(vs => InFlightEntries.parse(vs.value.bytes) -> vs.revision))
+    def failedTombstone(entry: InFlightEntry): Boolean = entry.value.tombstone.exists(!_.committed)
+    val recognise = () => held().map(_.collect { case (entry, _) if failedTombstone(entry) => () })
+    WriteRetries.retried(client)(recognise): () =>
+      held().flatMap:
+        case Some((entry, revision)) if entry.value.isObject || entry.value.isAssembly =>
+          client.transact: tx =>
+            given Transaction = tx
+            val now = System.currentTimeMillis()
+            val tombstone = Value(InFlightEntries.tombstone(now, committed = false).toByteArray)
+            for
+              _ <- gateway.inFlight(settled = false)
+                .prepareUpdates(List(TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(revision))), Nil)
+              _ <- gateway.prepareQueueAll(List(
+                InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis),
+                freed -> now))
+            yield ()
+        case other =>
+          Future.failed(new IllegalStateException(s"The in-flight entry of failed write $writeId is $other"))

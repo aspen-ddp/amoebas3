@@ -1,25 +1,21 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, StagingState, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, StagingState, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TreeKind}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Delete, KeyValueObjectPointer, ObjectRevision,
-  Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.util.uuid2byte
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, KeyValueObjectPointer, Value}
 
 import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
 
 /** What a staged upload (`Staging`) stores: a large PUT's object, or a large part of a multipart upload. Staging does
   * everything but the commit's own write, which the target stages into the commit's transaction
@@ -41,10 +37,6 @@ private[amoebas3] trait StagingTarget[T]:
                    (using Transaction): Future[(T, List[(CleanupEntry, Long)])]
 
 object Staging:
-  /** The commit's outcome could not be established: it may have committed, so nothing may be cleaned up */
-  private final case class CommitOutcomeUnreadable(cause: Throwable)
-    extends Exception("The outcome of a large PUT's commit could not be read", cause)
-
   /** Reads a body in segments of exact sizes, carrying the bytes of a buffer past a segment's end into the next. One
     * read at a time: a segment's read starts only once the previous one completed
     */
@@ -109,7 +101,8 @@ object Staging:
   * naming the root object to use), a step by a settled read of its offset in the tree, the commit by
   * `ObjectStore.stagingCommitted` (the Staging key gone). The commit recognised answers what its attempt's target
   * answered, even if the key or the part was overwritten since. A commit whose recognition read fails ends the
-  * request ServiceUnavailable, with no cleanup: it may have committed, and A7 finds the Staging key.
+  * request ServiceUnavailable, with no cleanup: it may have committed, and A7 finds the Staging key. The in-flight
+  * entry, the commit's own writes and the failure transaction are `StagedRoot`'s.
   *
   * Any other failure once the start committed runs the failure transaction (`fail`) before the request fails with it.
   * A failure is acted on only once every transaction already issued has settled, since the start's outcome decides
@@ -137,7 +130,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   private val name = staging.bucket
   private val count: Int = ((length + segmentSize - 1) / segmentSize).toInt
   private val lastOffset: Long = (count - 1).toLong * segmentSize
-  private val inFlightKey = InFlightEntries.key(writeId)
+  private val roots = StagedRoot(store, gateway, writeId)
 
   /** The root object, once the start committed: what a failure cleans up */
   @volatile private var started: Option[KeyValueObjectPointer] = None
@@ -168,7 +161,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
       yield
         result
     stored.recoverWith:
-      case CommitOutcomeUnreadable(_) =>
+      case StagedRoot.CommitOutcomeUnreadable(_) =>
         body.cancel()
         Future.failed(S3Error.ServiceUnavailable())
       case err => fail(err)
@@ -179,39 +172,17 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   private def alongside[A, B](transaction: Future[A], read: Future[B]): Future[(A, B)] =
     transaction.flatMap(a => read.map(a -> _))
 
-  /** Cancels the body and, if the start committed, runs the failure transaction: the in-flight entry tombstoned
-    * (`committed = false`) under its revision as read (settled; the pin, which a commit's tombstone would fail), its
-    * purge queued, and FreeObject of the root object queued due at once (no reader can have seen it). Never called
-    * once the commit may have committed. Fails with `cause` whatever the transaction's outcome: one that cannot
-    * commit leaves the in-flight entry to A7. Its own Unknown is recognised by the failure's tombstone
+  /** Cancels the body and, if the start committed, runs the failure transaction (`StagedRoot.abandon`) queuing
+    * FreeObject of the root object, due at once. Never called once the commit may have committed. Fails with `cause`
+    * whatever the transaction's outcome: one that cannot commit leaves the in-flight entry to A7
     */
   private def fail(cause: Throwable): Future[Nothing] =
     body.cancel()
     val cleaned = started match
       case None => Future.unit
       case Some(rootObject) =>
-        def held(): Future[Option[(InFlightEntry, ObjectRevision)]] =
-          gateway.inFlight().get(inFlightKey).map(_.map(vs => InFlightEntries.parse(vs.value.bytes) -> vs.revision))
-        def failedTombstone(entry: InFlightEntry): Boolean = entry.value.tombstone.exists(!_.committed)
-        val recognise = () => held().map(_.collect { case (entry, _) if failedTombstone(entry) => () })
-        WriteRetries.retried(client)(recognise): () =>
-          held().flatMap:
-            case Some((InFlightEntry(InFlightEntry.Value.Object(_), _), revision)) =>
-              client.transact: tx =>
-                given Transaction = tx
-                val now = System.currentTimeMillis()
-                val tombstone = Value(InFlightEntries.tombstone(now, committed = false).toByteArray)
-                val freeObject = CleanupEntry(CleanupEntry.Entry.FreeObject(
-                  CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray))))
-                for
-                  _ <- gateway.inFlight(settled = false)
-                    .prepareUpdates(List(TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(revision))), Nil)
-                  _ <- gateway.prepareQueueAll(List(
-                    InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis),
-                    freeObject -> now))
-                yield ()
-            case other =>
-              Future.failed(new IllegalStateException(s"The in-flight entry of failed upload $writeId is $other"))
+        roots.abandon(CleanupEntry(CleanupEntry.Entry.FreeObject(
+          CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray)))))
     cleaned.transformWith(_ => Future.failed(cause))
 
   /** Stages segments `segment` to `count - 2`, `bytes` holding the first of them, and answers the last segment's
@@ -227,35 +198,20 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
 
   /** The start's transaction: segment 0, the tree, the root object and the in-flight entry. Answers the root object */
   private def start(bytes: Array[Byte]): Future[KeyValueObjectPointer] =
-    val state = staging.copy(
-      writeId = ByteString.copyFrom(uuid2byte(writeId)),
-      gatewayId = ByteString.copyFrom(uuid2byte(gateway.id)),
-      startedMillis = System.currentTimeMillis())
-    // This upload's in-flight entry names the root object of the start that committed
-    val recognise = () =>
-      gateway.inFlight().get(inFlightKey).map:
-        _.map(vs => InFlightEntries.parse(vs.value.bytes).value) match
-          case None => None
-          case Some(InFlightEntry.Value.Object(upload)) => Some(KeyValueObjectPointer(upload.rootObject.toByteArray))
-          case Some(other) =>
-            throw new IllegalStateException(s"The in-flight entry of upload $writeId is $other before its start")
-    WriteRetries.retried(client)(recognise): () =>
+    val state = roots.state(staging)
+    WriteRetries.retried(client)(() => roots.startedRoot()): () =>
       client.transact: tx =>
         given Transaction = tx
         for
           data <- store.dataAllocator(record)
           index <- indexAllocator
           segment <- data.allocateDataObject(DataBuffer(bytes))
-          nodes = RootObjects.nodeAllocator(client, index, store.segmentTreeNodeSize)
-          root <- Root.create(client, ByteArrayKeyOrdering, nodes,
+          root <- Root.create(client, ByteArrayKeyOrdering, roots.nodeAllocator(index),
             Map(RootObjects.offsetKey(0) -> Value(segment.toArray)), TreeKind.DataObjects)
           rootObject <- index.allocateKeyValueObject(Map(
             RootObjects.TreeKey -> Value(root.encode()),
             RootObjects.StagingKey -> Value(state.toByteArray)))
-          _ = tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-          entry = Value(InFlightEntries.objectUpload(rootObject).toByteArray)
-          _ <- gateway.inFlight(settled = false)
-            .prepareUpdates(List(TKVLInsert(inFlightKey, entry, requireDoesNotExist = true)), Nil)
+          _ <- roots.prepareStart(InFlightEntries.objectUpload(rootObject))
         yield
           rootObject
     .map: rootObject =>
@@ -266,9 +222,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
   /** A staging step's transaction: the segment's allocation and its insert into the tree */
   private def step(rootObject: KeyValueObjectPointer, segment: Int, bytes: Array[Byte]): Future[Unit] =
     val offset = offsetOf(segment)
-    val recognise = () =>
-      RootObjects.tree(client, rootObject, Some(client.settledReaderBy(store.readDeadline.fromNow)))
-        .get(RootObjects.offsetKey(offset)).map(_.map(_ => ()))
+    val recognise = () => roots.tree(rootObject, settled = true).get(RootObjects.offsetKey(offset)).map(_.map(_ => ()))
     WriteRetries.retried(client)(recognise): () =>
       client.transact: tx =>
         given Transaction = tx
@@ -280,63 +234,28 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
         yield ()
     .map(_ => store.staged(offset))
 
-  /** The commit's transaction, after settled reads of the revisions it requires: the Staging key's and the in-flight
-    * entry's
+  /** The commit (`StagedRoot.commit`): the bucket held live, the last segment set into the tree and the target's
+    * writes
     */
   private def commit(rootObject: KeyValueObjectPointer, bytes: Array[Byte], digests: BodyDigests): Future[T] =
     val tree = TreeData(ByteString.copyFrom(rootObject.toArray), segmentSize, uniform = true)
-    // What the latest attempt's target answered: what a commit recognised answers
-    @volatile var attempted: Option[T] = None
-
-    def attempt(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[T] =
-      client.transact: tx =>
-        given Transaction = tx
-        buckets.prepareGuardLive(name).flatMap: live =>
-          // The bucket the upload started in is gone if the name now holds another incarnation: its allocators and
-          // the root object staged into it are not the new bucket's
-          val sameBucket =
-            if Buckets.creationId(live) != Buckets.creationId(record) then
-              Future.failed(S3Error.NoSuchBucket(name))
-            else
-              Future.unit
+    roots.commit(rootObject): now =>
+      buckets.prepareGuardLive(name).flatMap: live =>
+        // The bucket the upload started in is gone if the name now holds another incarnation: its allocators and
+        // the root object staged into it are not the new bucket's
+        if Buckets.creationId(live) != Buckets.creationId(record) then
+          Future.failed(S3Error.NoSuchBucket(name))
+        else
           buckets.answeringGone(name, live):
             for
-              _ <- sameBucket
               data <- store.dataAllocator(live)
               finalSegment <- SameAllocator(data).allocatorFor(bytes.length)
               pointer <- finalSegment.allocateDataObject(DataBuffer(bytes))
               _ <- RootObjects.tree(client, rootObject, None)
                 .set(RootObjects.offsetKey(lastOffset), Value(pointer.toArray), requireDoesNotExist = true)
-              now = System.currentTimeMillis()
-              (result, cleanups) <- target.prepareCommit(live, tree, digests, now)
-              _ = tx.update(rootObject, None, None, List(KeyRevision(RootObjects.StagingKey, stagingRevision)),
-                List(Delete(RootObjects.StagingKey)))
-              tombstone = Value(InFlightEntries.tombstone(now, committed = true).toByteArray)
-              finished = TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(inFlightRevision))
-              _ <- gateway.inFlight(settled = false).prepareUpdates(List(finished), Nil)
-              purge = InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis)
-              _ <- gateway.prepareQueueAll(purge :: cleanups)
-              _ = attempted = Some(result)
+              committed <- target.prepareCommit(live, tree, digests, now)
             yield
-              result
-
-    for
-      stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
-        _.contents.get(RootObjects.StagingKey).map(_.revision).getOrElse:
-          throw new IllegalStateException(s"Root object ${rootObject.id} of a staging upload holds no Staging key")
-      inFlightRevision <- gateway.inFlight().get(inFlightKey).map:
-        _.map(_.revision).getOrElse:
-          throw new IllegalStateException(s"The in-flight entry of upload $writeId is gone before its commit")
-      recognise = () =>
-        store.stagingCommitted(rootObject, stagingRevision).transform:
-          case Success(true) =>
-            attempted match
-              case Some(result) => Success(Some(result))
-              case None =>
-                Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
-          case Success(false) => Success(None)
-          case Failure(err) => Failure(CommitOutcomeUnreadable(err))
-      result <- WriteRetries.retried(client)(recognise)(() => attempt(stagingRevision, inFlightRevision))
-    yield
+              committed
+    .map: result =>
       store.staged(lastOffset)
       result

@@ -47,6 +47,11 @@ object Uploads:
                                                  parts: Map[Int, (PartRecord, ObjectRevision)],
                                                  completion: Completion)
 
+  /** What an assembly's commit found changed since Complete's read: the upload record or a listed part record. The
+    * assembly is abandoned and Complete starts again from its first step
+    */
+  private final class AssemblyLost extends Exception("The upload or a listed part changed during the assembly")
+
 /** The multipart uploads of a service's buckets, in each bucket's uploads tree (`UploadKeys`, `UploadRecords`).
   * Every read of a bucket record, an upload record or a part record is settled.
   *
@@ -54,7 +59,7 @@ object Uploads:
   * tombstone, which names the request that ended it so that the request's retry recognises its commit; the tombstone's
   * purge goes into `gateway`'s cleanup queue, with the `FreeUploadRemainder` that deletes the upload's part records
   */
-class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
+class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val objects: ObjectStore):
   import Uploads.*
 
   private val client = gateway.service.client
@@ -108,35 +113,58 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
     *     request (`Multipart.retried`, a retry of a completion that committed); else NoSuchUpload
     *  1. A settled walk of the upload's part records, keeping each one's revision; `Multipart.complete` gives the
     *     `Completion` or the error
-    *  1. The layout (`layoutOf`): empty, or one part of one segment, which the entry names. Anything else is
-    *     assembled into a tree (not implemented yet: NotImplemented)
+    *  1. The layout (`layoutOf`): empty, or one part of one segment, which the entry names; else an `Assembly`
+    *     builds the object's tree from the listed parts' segments
     *  1. One transaction: the bucket held live (`prepareGuardLive`; NoSuchBucket for another incarnation), the
-    *     writes of `commitComplete` and one `prepareQueueAll` of its cleanups
+    *     writes of `commitComplete` and one `prepareQueueAll` of its cleanups; for an assembly, its commit's
+    *     transaction (`StagedRoot.commit`), which adds the Staging key's delete and the in-flight tombstone
     *
     * Retried as `WriteRetries` says, each attempt from step 1: a part re-uploaded since its read fails the commit
     * (`KeyNotAtRevision`), and the next attempt's `Multipart.complete` answers InvalidPart. After
     * TransactionOutcomeUnknown or KeyAlreadyExists, a settled read of the upload record decides: `Ended` by `endId`,
     * the attempt committed and answers what it computed; `Live` at the revision it required, it did not; anything
-    * else is answered by step 2
+    * else is answered by step 2.
+    *
+    * An assembly's commit retries within the assembly, recognised by its Staging key gone (only the commit that also
+    * writes the `Ended` record with `endId` removes it). Each of its attempts after the first first checks (settled
+    * reads) that the upload record and every listed part record are still at the revisions step 1 read; if not, the
+    * assembly is lost: it runs its failure transaction (FreeTree of its tree, none of the parts' segments) and
+    * Complete starts again from step 1, which answers as step 2 does (an upload another request ended), InvalidPart
+    * (a part re-uploaded), or assembles again. Each assembly has a write id of its own in the in-flight tree
     */
   private[uploads] def complete(r: CompleteUploadRequest, endId: UUID, writeId: UUID): Future[ObjectInfo] =
     val name = r.bucket
     // The latest attempt's commit: what a retry recognises it by, and what it answered
     @volatile var attempted: Option[(CompleteRead, ObjectInfo)] = None
 
-    def commit(read: CompleteRead, layout: Layout): Future[ObjectInfo] = client.transact: tx =>
-      given Transaction = tx
+    // Stages the commit of `read` into the caller's transaction: the bucket held live, then `commitComplete`
+    def prepare(read: CompleteRead, layout: Layout, now: Long)
+               (using Transaction): Future[(ObjectInfo, List[(CleanupEntry, Long)])] =
       buckets.prepareGuardLive(name).flatMap: live =>
         if Buckets.creationId(live) != Buckets.creationId(read.record) then
           Future.failed(S3Error.NoSuchBucket(name))
         else
-          buckets.answeringGone(name, live):
-            for
-              (info, cleanups) <- commitComplete(r, live, read, endId, writeId, layout, System.currentTimeMillis())
-              _ = attempted = Some(read -> info)
-              _ <- gateway.prepareQueueAll(cleanups)
-            yield
-              info
+          buckets.answeringGone(name, live)(commitComplete(r, live, read, endId, writeId, layout, now))
+
+    def commit(read: CompleteRead, layout: Layout): Future[ObjectInfo] = client.transact: tx =>
+      given Transaction = tx
+      for
+        (info, cleanups) <- prepare(read, layout, System.currentTimeMillis())
+        _ = attempted = Some(read -> info)
+        _ <- gateway.prepareQueueAll(cleanups)
+      yield
+        info
+
+    def assemble(read: CompleteRead): Future[ObjectInfo] =
+      val listed = read.completion.parts.map(p => read.parts(p.partNumber)._1)
+      val offsets = listed.scanLeft(0L)(_ + _.size)
+      // The first attempt of the commit relies on its requirements; a later one checks what they require first
+      @volatile var retry = false
+      val assembly = Assembly(this, gateway, name, r.key, read.record, offsets.zip(listed), UUID.randomUUID(), read.id)
+      assembly.run: (tree, now) =>
+        val current = if retry then unchanged(r, read) else Future.unit
+        retry = true
+        current.flatMap(_ => prepare(read, Layout.Assembled(tree), now))
 
     def attempt(): Future[ObjectInfo] =
       attempted = None
@@ -151,7 +179,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
                 _ <- completeRead()
                 info <- layoutOf(read) match
                   case Some(layout) => commit(read, layout)
-                  case None => Future.failed(S3Error.NotImplemented("Completing into a tree is not implemented yet"))
+                  case None =>
+                    assemble(read).recoverWith:
+                      case _: AssemblyLost => attempt()
               yield
                 info
 
@@ -167,6 +197,23 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
             case _ => retriedAnswer(r, read.record).map(Some(_))
 
     WriteRetries.retried(client)(recognise)(attempt)
+
+  /** Succeeds if the upload record and every part record `read` lists are still at the revisions it read (settled
+    * reads); else fails AssemblyLost
+    */
+  private def unchanged(r: CompleteUploadRequest, read: CompleteRead): Future[Unit] =
+    for
+      upload <- buckets.uploadsTree(r.bucket, read.record).get(UploadKeys.uploadKey(r.key, read.id))
+      parts <- walkParts(r.bucket, read.record, read.id, 1)(_ => false)
+    yield
+      val revisions = parts.map((n, _, revision) => n -> revision).toMap
+      val held = upload.exists(_.revision == read.uploadRevision) && read.completion.parts.forall: p =>
+        revisions.get(p.partNumber).contains(read.parts(p.partNumber)._2)
+      if !held then
+        throw AssemblyLost()
+
+  /** How many segment pointers an assembly sets into its tree per transaction. A seam: tests take several steps */
+  private[uploads] def assemblyBatch: Int = 100
 
   /** Called between Complete's read of the parts and its commit. A seam: tests race other writes here */
   private[uploads] def completeRead(): Future[Unit] = Future.unit
@@ -201,7 +248,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
         case None => throw S3Error.NoSuchUpload(r.uploadId)
 
   /** The layout of the object `read` completes to without an assembly: empty, or the segment of its one listed part.
-    * `None` if it needs one
+    * `None` if it needs one (`Assembly`)
     */
   private def layoutOf(read: CompleteRead): Option[Layout] =
     val c = read.completion

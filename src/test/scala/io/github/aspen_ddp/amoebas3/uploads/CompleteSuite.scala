@@ -2,22 +2,23 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, UploadRecord}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
+  UploadRecord}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key}
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
 
@@ -25,8 +26,9 @@ class CompleteSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
   private val Owner = "AKEY"
-  // Parts at Multipart.MinPartSize would be 5 MiB: objects here are one part or empty, each part one segment
-  private val Segment = IndexEntries.MaxSegmentSize
+  // Segments of 1 MiB: a part of Multipart.MinPartSize (5 MiB) is staged in five
+  private val Segment = 1 << 20
+  private val MiB5 = (5 << 20)
 
   private var gateway: Option[Gateway] = None
 
@@ -34,7 +36,8 @@ class CompleteSuite extends AmoebaS3Suite:
     gateway.foreach(_.stop())
     gateway = None
 
-  private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore, uploads: Uploads):
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore, uploads: Uploads,
+                             dataAllocations: AtomicInteger):
     def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
 
     /** The uploads tree's entries, from a settled walk */
@@ -68,7 +71,9 @@ class CompleteSuite extends AmoebaS3Suite:
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
         acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
 
-  private def setup(beforeCommit: () => Future[Unit] = () => Future.unit): Future[Fixture] =
+  /** Segments of `Segment` bytes, counting the uses of the data allocator; an assembly of `batch` pointers a step */
+  private def setup(beforeCommit: () => Future[Unit] = () => Future.unit, batch: Int = 100): Future[Fixture] =
+    val dataAllocations = new AtomicInteger(0)
     for
       service <- newService()
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
@@ -78,9 +83,13 @@ class CompleteSuite extends AmoebaS3Suite:
     yield
       val objects = new ObjectStore(started, buckets):
         override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(Segment)
+        override private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
+          dataAllocations.incrementAndGet()
+          super.dataAllocator(record)
       val uploads = new Uploads(started, buckets, objects):
         override private[uploads] def completeRead(): Future[Unit] = beforeCommit()
-      Fixture(started, buckets, objects, uploads)
+        override private[uploads] def assemblyBatch: Int = batch
+      Fixture(started, buckets, objects, uploads, dataAllocations)
 
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
@@ -150,6 +159,47 @@ class CompleteSuite extends AmoebaS3Suite:
 
   private def purges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeTombstone)] =
     queue.collect { case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => due -> p }
+
+  private def frees(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.FreeTree)] =
+    queue.collect { case (due, CleanupEntry(CleanupEntry.Entry.FreeTree(t), _)) => due -> t }
+
+  /** A tree of segments' entries, (offset, encoded pointer) in offset order, from a settled walk */
+  private def treeEntries(rootObject: KeyValueObjectPointer): Future[Vector[(Long, Seq[Byte])]] =
+    RootObjects.tree(client, rootObject, Some(client.settledReader))
+      .foldLeft(Vector.empty[(Long, Seq[Byte])]): (acc, contents) =>
+        acc ++ contents.map((k, v) => RootObjects.offsetOf(k) -> v.bytes.toSeq)
+      .map(_.sortBy(_._1))
+
+  /** A part's segments, (offset in the part, encoded pointer) */
+  private def segmentsOf(part: PartRecord): Future[Vector[(Long, Seq[Byte])]] = part.data match
+    case PartRecord.Data.Segment(bytes) => Future.successful(Vector(0L -> bytes.toByteArray.toSeq))
+    case PartRecord.Data.Tree(rootObject) => treeEntries(KeyValueObjectPointer(rootObject.toByteArray))
+    case PartRecord.Data.Empty => Future.successful(Vector.empty)
+
+  /** The tree an assembly of `parts` makes: each part's segments at its object offset plus their own */
+  private def assembledFrom(parts: Seq[PartRecord]): Future[Vector[(Long, Seq[Byte])]] =
+    val offsets = parts.scanLeft(0L)(_ + _.size)
+    Future.sequence(parts.map(segmentsOf)).map: segments =>
+      segments.zip(offsets).flatMap((s, at) => s.map((offset, pointer) => (at + offset) -> pointer)).toVector
+
+  /** Uploads parts of the sizes given to a new upload of `key`, part n of seed n; answers the upload id, the parts'
+    * infos, bytes and records
+    */
+  private def uploaded(f: Fixture, key: String, sizes: Int*)
+      : Future[(String, Vector[PartInfo], Vector[Array[Byte]], Vector[PartRecord])] =
+    val bytes = sizes.zipWithIndex.map((size, i) => bytesOf(size, i + 1)).toVector
+    for
+      info <- f.uploads.create(createRequest(key))
+      parts <- Future.sequence(bytes.zipWithIndex.map((b, i) =>
+        f.uploads.uploadPart(partRequest(key, info.uploadId, i + 1, b))))
+      records <- Future.sequence(bytes.indices.map(i => f.partRecord(info.uploadId, i + 1).map(_.get)))
+    yield
+      (info.uploadId, parts, bytes, records.toVector)
+
+  /** The in-flight tree's entries, from a settled walk */
+  private def inFlightEntries(f: Fixture): Future[List[InFlightEntry]] =
+    f.gateway.inFlight().foldLeft(List.empty[InFlightEntry]): (acc, contents) =>
+      acc ++ contents.values.map(vs => InFlightEntries.parse(vs.value.bytes))
 
   private def partTableOf(entry: IndexValue.ObjectEntry): Future[Vector[(Long, Option[Checksum])]] =
     client.read(IndexEntries.partTable(entry).getOrElse(fail("no part table")))
@@ -423,3 +473,192 @@ class CompleteSuite extends AmoebaS3Suite:
       yield
         err shouldBe a [S3Error.NotImplemented]
         upload.flatMap(_.value.live) should not be empty
+
+  atest("parts that are multiples of the segment size assemble into a uniform tree whose keys are object offsets and " +
+    "whose pointers are the parts' own segments"):
+    audited: _ =>
+      for
+        f <- setup()
+        (id, parts, bytes, records) <- uploaded(f, "k", MiB5, MiB5, 1000)
+        _ = f.dataAllocations.set(0)
+        done <- f.uploads.complete(completeRequest("k", id, parts*))
+        allocations = f.dataAllocations.get
+        stored <- f.entry("k")
+        entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
+        tree = IndexEntries.tree(entry).getOrElse(fail(s"not a tree: ${entry.data}"))
+        rootObject = KeyValueObjectPointer(tree.rootObject.toByteArray)
+        entries <- treeEntries(rootObject)
+        expected <- assembledFrom(records)
+        rootContents <- client.settledReader.read(rootObject).map(_.contents)
+        table <- partTableOf(entry)
+        queue <- f.queued
+        inFlight <- inFlightEntries(f)
+        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        body <- ByteStream.readAll(got.body, 11 << 20)
+      yield
+        tree.uniform shouldBe true
+        tree.segmentSize shouldBe Segment
+        entries.map(_._1) shouldBe ((0 until 10).map(_.toLong * Segment) :+ 10L * Segment)
+        entries shouldBe expected
+        allocations shouldBe 0
+        rootContents.keySet shouldBe Set(RootObjects.TreeKey)
+        table.map(_._1) shouldBe Vector(MiB5.toLong, MiB5.toLong, 1000L)
+        done.etag shouldBe multipartEtag(bytes*)
+        done.size shouldBe 2L * MiB5 + 1000
+        done.partsCount shouldBe Some(3)
+        got.info shouldBe done
+        body.toSeq shouldBe bytes.flatten
+        frees(queue) shouldBe empty
+        queue.collect { case (_, CleanupEntry(e, _)) if e.isFreeData || e.isFreeObject => e } shouldBe empty
+        remainders(queue).map(r => UploadRecords.takenParts(r._2.taken)) shouldBe List(Set(1, 2, 3))
+        inFlight.forall(_.value.isTombstone) shouldBe true
+
+  atest("unaligned parts assemble into a non-uniform tree"):
+    audited: _ =>
+      for
+        f <- setup()
+        (id, parts, bytes, records) <- uploaded(f, "k", MiB5 + 1000, MiB5 + 1000, 1000)
+        done <- f.uploads.complete(completeRequest("k", id, parts*))
+        stored <- f.entry("k")
+        entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
+        tree = IndexEntries.tree(entry).getOrElse(fail(s"not a tree: ${entry.data}"))
+        entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+        expected <- assembledFrom(records)
+      yield
+        tree.uniform shouldBe false
+        tree.segmentSize shouldBe Segment
+        val second = MiB5 + 1000L
+        entries.map(_._1) shouldBe
+          ((0 to 5).map(_.toLong * Segment) ++ (0 to 5).map(second + _.toLong * Segment) :+ 2 * second)
+        entries shouldBe expected
+        done.size shouldBe 2 * second + 1000
+        done.etag shouldBe multipartEtag(bytes*)
+
+  atest("a re-upload of a listed part during assembly fails InvalidPart, keeps the old object, queues FreeTree of " +
+    "the assembly and nothing of the parts"):
+    audited: _ =>
+      val old = bytesOf(5000, 9)
+      val raced = Promise[Unit]()
+      @volatile var fixture: Option[Fixture] = None
+      @volatile var id = ""
+      def reupload(): Future[Unit] =
+        if raced.isCompleted then
+          Future.unit
+        else
+          raced.success(())
+          fixture.get.uploads.uploadPart(partRequest("k", id, 1, bytesOf(MiB5, 7))).map(_ => ())
+      for
+        f <- setup(() => reupload())
+        _ = fixture = Some(f)
+        _ <- f.objects.put(PutObjectRequest(Bucket, "k", old.length, ByteStream(old),
+          Future.successful(BodyDigests(old.length, md5(old), None)), Owner))
+        before <- f.entry("k")
+        (uploadId, parts, _, records) <- uploaded(f, "k", MiB5, 1000)
+        _ = id = uploadId
+        queueBefore <- f.queued
+        err <- f.uploads.complete(completeRequest("k", uploadId, parts*)).failed
+        after = System.currentTimeMillis()
+        stored <- f.entry("k")
+        upload <- f.uploadRecord("k", uploadId)
+        queue <- f.queued.map(_.filterNot(queueBefore.contains))
+        inFlight <- inFlightEntries(f)
+      yield
+        err shouldBe a [S3Error.InvalidPart]
+        stored shouldBe before
+        upload.flatMap(_.value.live) should not be empty
+        val freedTrees = frees(queue)
+        freedTrees.size shouldBe 1
+        freedTrees.head._1 should be <= after
+        val replacedPart = records.head.data.tree.getOrElse(fail("part 1 is not staged"))
+        freedTrees.head._2.rootObject should not be replacedPart
+        // The re-upload queues the part it replaced; the assembly queues none of the parts' data
+        queue.collect { case (_, CleanupEntry(CleanupEntry.Entry.FreeObject(o), _)) => o.rootObject } shouldBe
+          List(replacedPart)
+        queue.collect { case (_, CleanupEntry(e, _)) if e.isFreeData => e } shouldBe empty
+        inFlight.count(_.value.tombstone.exists(!_.committed)) shouldBe 1
+        inFlight.forall(_.value.isTombstone) shouldBe true
+
+  atest("two concurrent completes of one upload answer the same object, one FreeTree queued"):
+    audited: _ =>
+      val arrived = new AtomicInteger(0)
+      val both = Promise[Unit]()
+      def barrier(): Future[Unit] =
+        if arrived.incrementAndGet() >= 2 then
+          both.trySuccess(())
+        both.future
+      for
+        f <- setup(() => barrier())
+        (id, parts, bytes, _) <- uploaded(f, "k", MiB5, 1000)
+        request = completeRequest("k", id, parts*)
+        (one, two) <- f.uploads.complete(request).zip(f.uploads.complete(request))
+        stored <- f.entry("k")
+        queue <- f.queued
+        inFlight <- inFlightEntries(f)
+      yield
+        one shouldBe two
+        stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe Some(one)
+        one.etag shouldBe multipartEtag(bytes*)
+        frees(queue).size shouldBe 1
+        remainders(queue).size shouldBe 1
+        inFlight.count(_.value.tombstone.exists(!_.committed)) shouldBe 1
+
+  atest("assembly start, a step and the commit reported Unknown each commit once"):
+    audited: _ =>
+      val start: TransactionDescription => Boolean = txd =>
+        keyRequirements(txd).exists:
+          case KeyValueUpdate.DoesNotExist(k) => k.bytes.length == 16
+          case _ => false
+      val step: TransactionDescription => Boolean = txd =>
+        !txd.requirements.exists(_.isInstanceOf[KeyValueUpdate]) && txd.requirements.exists(_.isInstanceOf[DataUpdate])
+      def commit(key: String, id: String): TransactionDescription => Boolean = txd =>
+        val uploadKey = UploadKeys.uploadKey(key, UploadKeys.parseId(id).get)
+        keyRequirements(txd).exists:
+          case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
+          case _ => false
+      def completed(f: Fixture, key: String, matching: String => TransactionDescription => Boolean)
+          : Future[(Boolean, ObjectInfo, Option[IndexValue], Vector[(Long, Seq[Byte])], Vector[(Long, Seq[Byte])])] =
+        for
+          (id, parts, _, records) <- uploaded(f, key, MiB5, 1000)
+          reported <- nextReportedUnknown(matching(id))
+          done <- f.uploads.complete(completeRequest(key, id, parts*))
+          stored <- f.entry(key)
+          tree = stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).getOrElse(fail(s"not a tree: $stored"))
+          entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+          expected <- assembledFrom(records)
+        yield
+          (reported(), done, stored, entries, expected)
+      for
+        f <- setup(batch = 3)
+        a <- completed(f, "a", _ => start)
+        b <- completed(f, "b", _ => step)
+        c <- completed(f, "c", id => commit("c", id))
+        queue <- f.queued
+        inFlight <- inFlightEntries(f)
+      yield
+        for ((reported, done, stored, entries, expected), key) <- List(a -> "a", b -> "b", c -> "c") do
+          withClue(s"$key: "):
+            reported shouldBe true
+            stored.flatMap(_.value.entry).map(IndexEntries.info(key, _)) shouldBe Some(done)
+            entries shouldBe expected
+        net.pendingUnknownCommits shouldBe 0
+        frees(queue) shouldBe empty
+        remainders(queue).size shouldBe 3
+        inFlight.forall(_.value.tombstone.exists(_.committed)) shouldBe true
+
+  atest("an assembly spanning several step transactions"):
+    audited: _ =>
+      for
+        f <- setup(batch = 3)
+        (id, parts, bytes, records) <- uploaded(f, "k", MiB5, MiB5, 1000)
+        done <- f.uploads.complete(completeRequest("k", id, parts*))
+        stored <- f.entry("k")
+        tree = stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).getOrElse(fail(s"not a tree: $stored"))
+        entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+        expected <- assembledFrom(records)
+        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        body <- ByteStream.readAll(got.body, 11 << 20)
+      yield
+        entries.size shouldBe 11
+        entries shouldBe expected
+        got.info shouldBe done
+        body.toSeq shouldBe bytes.flatten
