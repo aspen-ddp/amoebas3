@@ -23,6 +23,9 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   * @param cleanupBatch how many due entries the drainer takes from each read of the cleanup queue
   * @param cleanupPollInterval how long the drainer waits, at most, between passes over the cleanup queue
   * @param inFlightSweepInterval how often the gateway's in-flight entries are swept for abandoned writes
+  * @param gatewayName the gateway's name, registered (`GatewayNames`) on its first start, which resolved it to
+  *                    `gatewayId`. A later start does not touch the name. None for a gateway known by id only
+  * @param stampInterval how often the gateway writes its liveness stamp
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
@@ -34,4 +37,6 @@ final case class GatewayConfig(serviceName: String,
                                cleanupParallelism: Int = 4,
                                cleanupBatch: Int = 64,
                                cleanupPollInterval: FiniteDuration = 5.seconds,
-                               inFlightSweepInterval: FiniteDuration = 1.minute)
+                               inFlightSweepInterval: FiniteDuration = 1.minute,
+                               gatewayName: Option[String] = None,
+                               stampInterval: FiniteDuration = 5.seconds)

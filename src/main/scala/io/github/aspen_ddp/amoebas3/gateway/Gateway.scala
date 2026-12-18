@@ -69,7 +69,11 @@ object Gateway:
     * `resume`, does the executor resume its pending tasks, whose factories find the gateway through `lookup`. With
     * `resume` false the caller calls `executor.resumeTasks()` when it chooses. Fails GatewayAlreadyStarted if the
     * gateway is started or starting in this process, or another process registers it meanwhile. `ticker` is the clock
-    * of the gateway's memory of the buckets it deleted
+    * of the gateway's memory of the buckets it deleted.
+    *
+    * With `config.gatewayName`, a first start registers the name to the gateway's id in the transaction that registers
+    * the gateway, failing GatewayNameTaken if another process registered the name meanwhile; a later start does not
+    * touch the name. An invalid name fails InvalidGatewayName before any read
     */
   def start(client: AspenClient,
             config: GatewayConfig,
@@ -77,14 +81,18 @@ object Gateway:
             ticker: Ticker = Ticker.systemTicker()): Future[Gateway] =
     given ExecutionContext = client.clientContext
     val id = config.gatewayId
-    if claimed.putIfAbsent(id, ()).isDefined then
+    val invalidName = config.gatewayName.flatMap: n =>
+      GatewayNames.validate(n).left.toOption.map(why => InvalidGatewayName(n, why))
+    if invalidName.isDefined then
+      Future.failed(invalidName.get)
+    else if claimed.putIfAbsent(id, ()).isDefined then
       Future.failed(GatewayAlreadyStarted(id))
     else
       val starting =
         for
           service <- Service.load(client, config.serviceName, config.readDeadline)
           allocator <- service.indexAllocator
-          (stateObject, executorObject) <- registerOrLoad(service, allocator, id)
+          (stateObject, executorObject) <- registerOrLoad(service, allocator, id, config.gatewayName)
           executor <- SimpleTaskExecutor(client, allocator, executorObject, resume = false)
         yield
           val gateway = new Gateway(service, config, stateObject, executor, ticker)
@@ -104,12 +112,13 @@ object Gateway:
     */
   private def registerOrLoad(service: Service,
                              allocator: ObjectAllocator,
-                             id: UUID): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
+                             id: UUID,
+                             name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
     given ExecutionContext = service.client.clientContext
     service.client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
       service.tree(ServiceTree.Gateways).get(registryKey(id)).flatMap:
         case Some(vs) => load(service, id, KeyValueObjectPointer(vs.value.bytes))
-        case None => register(service, allocator, id)
+        case None => register(service, allocator, id, name)
 
   private def registryKey(id: UUID): Key = Key(uuid2byte(id))
 
@@ -128,7 +137,9 @@ object Gateway:
 
   /** Registers the gateway in one transaction: allocates its executor object (empty) and its state object, holding
     * its id, the executor object's pointer and the roots of its empty cleanup queue and in-flight tree, and inserts
-    * id -> state object into the gateway registry.
+    * id -> state object into the gateway registry. With `name`, also registers name -> id in the service's namespace
+    * of gateway names (`GatewayNames.namespace`); a name found taken fails GatewayNameTaken: the caller's lookup of it
+    * found it free, so another process registered it meanwhile.
     *
     * Pinned by that insert, which requires the revision of the registry node it goes into (`prepareSetPinned`). An
     * insert finding the id taken fails GatewayAlreadyStarted: the settled read before it found the id free, so another
@@ -138,7 +149,8 @@ object Gateway:
     */
   private def register(service: Service,
                        allocator: ObjectAllocator,
-                       id: UUID): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
+                       id: UUID,
+                       name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
     val client = service.client
     given ExecutionContext = client.clientContext
     client.transact: tx =>
@@ -149,7 +161,12 @@ object Gateway:
       def emptyTree(key: Key): Future[(Key, Value)] =
         Root.create(client, ByteArrayKeyOrdering, nodes).map(root => key -> Value(root.encode()))
 
+      def registerName(n: String): Future[Unit] =
+        Future.delegate(client.prepareRegisterId(GatewayNames.namespace(service.id), n, id)).recover:
+          case _: KeyAlreadyExists => throw GatewayNameTaken(n)
+
       for
+        _ <- name.fold(Future.unit)(registerName)
         executorObject <- allocator.allocateKeyValueObject(Map())
         queue <- emptyTree(CleanupQueueKey)
         inFlight <- emptyTree(InFlightKey)

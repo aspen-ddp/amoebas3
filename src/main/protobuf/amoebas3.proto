@@ -14,6 +14,16 @@ message AccessKeyRecord {
   bool disabled = 3;
 }
 
+// A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway
+message GatewayStamp {
+  // The process that wrote it (16 UUID bytes), chosen at each start
+  bytes process_id = 1;
+  // How often that process rewrites it
+  int64 interval_millis = 2;
+  // When it was written, by the writer's clock
+  int64 written_millis = 3;
+}
+
 // A bucket, under its name in the service's bucket registry
 message BucketRecord {
   // The access key id that created the bucket
