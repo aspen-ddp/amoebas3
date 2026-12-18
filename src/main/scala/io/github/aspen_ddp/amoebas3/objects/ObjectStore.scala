@@ -208,8 +208,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * segment (due after the gateway's `dataGracePeriod`). No bucket guard: a delete adds nothing, and a tombstone does
     * not make a bucket being deleted non-empty. After TransactionOutcomeUnknown the retry reads the key: the entry
     * the attempt required, at its revision, means it did not commit; anything else is success, as the object is gone
-    * (a tombstone, an absent key), or the client's view is that of this delete followed by another request's PUT. A
-    * tree found gone (HostEntryGone) is answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
+    * (a tombstone, an absent key), or the client's view is that of this delete followed by another request's PUT.
+    * That retry reads through the record the attempt read: should the bucket have been deleted meanwhile, its tree
+    * reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt may have
+    * committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
+    * answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
     refuseVersion(request.versionId):
