@@ -9,6 +9,7 @@ import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ReadTimeout, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.Root
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
@@ -38,13 +39,14 @@ class LargeObjectSuite extends AmoebaS3Suite:
     gateway = None
 
   /** An ObjectStore of small segments and tree nodes, recording each segment's commit */
-  private class SmallSegments(gateway: Gateway, buckets: BucketRegistry, nodeSize: Int = 16 * 1024)
+  private class SmallSegments(gateway: Gateway, buckets: BucketRegistry, nodeSize: Int = 16 * 1024,
+                                   segment: Int = Segment)
       extends ObjectStore(gateway, buckets):
     val committed = new AtomicLong(0)
-    override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(Segment)
+    override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(segment)
     override private[objects] def segmentTreeNodeSize: Int = nodeSize
     override private[objects] def staged(offset: Long): Unit =
-      committed.accumulateAndGet(offset + Segment, math.max)
+      committed.accumulateAndGet(offset + segment, math.max)
 
     // Runs before each recognition of a commit's outcome: a test writes or fails there
     @volatile var beforeStagingCommitted: KeyValueObjectPointer => Future[Unit] = _ => Future.unit
@@ -104,7 +106,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
         acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
 
-  private def setup(nodeSize: Int = 16 * 1024): Future[Fixture] =
+  private def setup(nodeSize: Int = 16 * 1024, segment: Int = Segment): Future[Fixture] =
     for
       service <- newService()
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
@@ -112,7 +114,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
     yield
-      Fixture(started, buckets, new SmallSegments(started, buckets, nodeSize))
+      Fixture(started, buckets, new SmallSegments(started, buckets, nodeSize, segment))
 
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
@@ -944,3 +946,34 @@ class LargeObjectSuite extends AmoebaS3Suite:
       yield
         net.pendingUnknownCommits shouldBe 0
         failed.err shouldBe broken
+
+  atest("a tree split several tiers deep reads whole before and after its finalization actions land"):
+    audited: _ =>
+      val segment = 4096 + 1
+      val bytes = bytesOf(300 * segment, 7)
+      def readWhole(f: Fixture): Future[Array[Byte]] =
+        val get = f.store.get(GetObjectRequest(Bucket, "deep", _ => Right(None)))
+        get.flatMap: data =>
+          val out = new ByteArrayOutputStream()
+          def loop(): Future[Array[Byte]] =
+            data.body.read().flatMap:
+              case None => Future.successful(out.toByteArray)
+              case Some(buf) =>
+                val chunk = new Array[Byte](buf.remaining())
+                buf.get(chunk)
+                out.write(chunk)
+                loop()
+          loop()
+      for
+        f <- setup(nodeSize = 256, segment = segment)
+        _ <- f.store.put(putRequest("deep", bytes))
+        straightAfter <- readWhole(f)
+        _ <- waitForTransactionsToComplete()
+        settled <- readWhole(f)
+        contents <- f.rootObjectContents("deep")
+        stored <- f.segments("deep")
+      yield
+        straightAfter.toSeq shouldBe bytes.toSeq
+        settled.toSeq shouldBe bytes.toSeq
+        stored.size shouldBe 300
+        Root(client, contents(RootObjects.TreeKey)).tier should be >= 2

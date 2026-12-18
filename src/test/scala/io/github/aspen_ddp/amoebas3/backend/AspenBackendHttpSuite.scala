@@ -101,6 +101,62 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       created
     sender.sendAsync(request, HttpResponse.BodyHandlers.ofString()).asScala
 
+  private val Chunk = 64 * 1024
+
+  /** `method path` signed as an SDK signs it, `extra` headers signed with it. With `chunked`, the body is `Some` bytes
+    * sent as aws-chunked with every chunk signed (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), else the plain signed body
+    */
+  private def sendBytes(port: Int, method: String, path: String, credentials: Credentials,
+                        body: Option[Array[Byte]] = None, chunked: Boolean = false,
+                        extra: Seq[(String, String)] = Nil): Future[HttpResponse[Array[Byte]]] =
+    val amzDate = AmzDate.format(Instant.now())
+    val date = amzDate.take(8)
+    val host = s"127.0.0.1:$port"
+    val payload =
+      if chunked then "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+      else SigV4.sha256Hex(body.getOrElse(Array.emptyByteArray))
+    val chunkedHeaders =
+      if chunked then
+        Seq("content-encoding" -> "aws-chunked", "x-amz-decoded-content-length" -> body.get.length.toString)
+      else
+        Nil
+    val all = Seq("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate) ++ chunkedHeaders ++ extra
+    val headers = Headers(all*)
+    val signed = all.map(_._1).sorted
+    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, "", headers, signed, payload)
+    val scope = SigV4.scope(date, Region, "s3")
+    val signingKey = SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3")
+    val seed = SigV4.signature(signingKey, SigV4.stringToSign(amzDate, scope, canonical))
+    val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
+      s"SignedHeaders=${signed.mkString(";")}, Signature=$seed"
+    val sent =
+      if chunked then
+        val out = new java.io.ByteArrayOutputStream()
+        var previous = seed
+        def chunk(bytes: Array[Byte]): Unit =
+          previous = SigV4.signature(signingKey,
+            SigV4.chunkStringToSign(amzDate, scope, previous, SigV4.sha256Hex(bytes)))
+          out.write(s"${bytes.length.toHexString};chunk-signature=$previous\r\n".getBytes(UTF_8))
+          if bytes.nonEmpty then
+            out.write(bytes)
+            out.write("\r\n".getBytes(UTF_8))
+        body.get.grouped(Chunk).foreach(chunk)
+        chunk(Array.emptyByteArray)
+        out.write("\r\n".getBytes(UTF_8))
+        Some(out.toByteArray)
+      else
+        body
+    val builder = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
+      .method(method, sent.filter(_.nonEmpty).fold(HttpRequest.BodyPublishers.noBody())(
+        HttpRequest.BodyPublishers.ofByteArray))
+      .header("Authorization", authorization)
+    all.filterNot(_._1 == "host").foreach((name, value) => builder.header(name, value))
+    val sender = http.getOrElse:
+      val created = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+      http = Some(created)
+      created
+    sender.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofByteArray()).asScala
+
   atest("a SigV4-signed CreateBucket through the Netty server succeeds with a key from AccessKeys"):
     audited: _ =>
       for
@@ -220,3 +276,34 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     yield
       listed.statusCode() shouldBe 503
       listed.body() should include("<Code>ServiceUnavailable</Code>")
+
+  // Real 8 MiB segments: the object is 2 segments + 1 byte, sent in 64 KiB signed chunks
+  atest("a PUT of 2 segments + 1 byte with an aws-chunked signed body, and ranged GETs across its boundaries"):
+    audited: _ =>
+      val segment = 8 * 1024 * 1024
+      val bytes = new Array[Byte](2 * segment + 1)
+      new scala.util.Random(11).nextBytes(bytes)
+      val md5 = MessageDigest.getInstance("MD5").digest(bytes).map(b => f"${b & 0xFF}%02x").mkString
+      def ranged(port: Int, credentials: Credentials, from: Int, to: Int) =
+        sendBytes(port, "GET", "/large/key", credentials, extra = Seq("range" -> s"bytes=$from-$to"))
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/large", credentials)
+        put <- sendBytes(port, "PUT", "/large/key", credentials, Some(bytes), chunked = true)
+        head <- sendBytes(port, "HEAD", "/large/key", credentials)
+        first <- ranged(port, credentials, segment - 8, segment + 7)
+        second <- ranged(port, credentials, 2 * segment - 8, 2 * segment)
+        sixteen <- ranged(port, credentials, 8388600, 8388615)
+        whole <- sendBytes(port, "GET", "/large/key", credentials)
+      yield
+        withClue(new String(put.body(), UTF_8))(put.statusCode() shouldBe 200)
+        put.headers().firstValue("ETag").orElse("") shouldBe s"\"$md5\""
+        head.headers().firstValue("Content-Length").orElse("") shouldBe bytes.length.toString
+        first.statusCode() shouldBe 206
+        first.body().toSeq shouldBe bytes.slice(segment - 8, segment + 8).toSeq
+        second.statusCode() shouldBe 206
+        second.body().toSeq shouldBe bytes.slice(2 * segment - 8, 2 * segment + 1).toSeq
+        sixteen.statusCode() shouldBe 206
+        sixteen.body().toSeq shouldBe bytes.slice(8388600, 8388616).toSeq
+        whole.statusCode() shouldBe 200
+        whole.body().toSeq shouldBe bytes.toSeq
