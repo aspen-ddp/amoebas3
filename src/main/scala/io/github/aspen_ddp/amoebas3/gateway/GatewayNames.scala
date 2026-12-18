@@ -5,6 +5,7 @@ import io.github.aspen_ddp.aspen.client.AspenClient
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 
 /** The name is not 1 to 64 characters of ASCII letters, digits, '.', '_' and '-' */
 case class InvalidGatewayName(name: String, why: String)
@@ -57,13 +58,17 @@ object GatewayNames:
   /** The gateway id of `name` in the service `serviceName`: the registered id and true, or a new random id and false
     * when the name is not registered yet. The caller starts the gateway with `gatewayId = id` and
     * `gatewayName = Some(name)`, which registers a new id with the gateway; on GatewayNameTaken it resolves the name
-    * again, now registered. Fails InvalidGatewayName before any read
+    * again, now registered. Fails InvalidGatewayName before any read. `readDeadline` bounds each settled read of the
+    * service's metadata
     */
-  def resolveName(client: AspenClient, serviceName: String, name: String): Future[(UUID, Boolean)] =
+  def resolveName(client: AspenClient,
+                  serviceName: String,
+                  name: String,
+                  readDeadline: FiniteDuration = Service.DefaultReadDeadline): Future[(UUID, Boolean)] =
     given ExecutionContext = client.clientContext
     for
       n <- validated(name)
-      service <- Service.load(client, serviceName)
+      service <- Service.load(client, serviceName, readDeadline)
       found <- lookup(service, n)
     yield
       found match

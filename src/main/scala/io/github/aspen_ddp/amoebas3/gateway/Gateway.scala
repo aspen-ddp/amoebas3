@@ -72,8 +72,9 @@ object Gateway:
     * of the gateway's memory of the buckets it deleted.
     *
     * With `config.gatewayName`, a first start registers the name to the gateway's id in the transaction that registers
-    * the gateway, failing GatewayNameTaken if another process registered the name meanwhile; a later start does not
-    * touch the name. An invalid name fails InvalidGatewayName before any read
+    * the gateway, failing GatewayNameTaken if another process registered the name meanwhile; a later start (the load
+    * path) does not touch the name, nor check that it is registered to this id. An invalid name fails
+    * InvalidGatewayName before any read
     */
   def start(client: AspenClient,
             config: GatewayConfig,

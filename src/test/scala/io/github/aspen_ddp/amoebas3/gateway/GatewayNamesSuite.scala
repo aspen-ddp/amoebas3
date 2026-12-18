@@ -52,6 +52,21 @@ class GatewayNamesSuite extends AmoebaS3Suite:
       outcomes.flatMap(_.failed.toOption) shouldBe List(GatewayNameTaken("gw"))
       (resolved, registered) shouldBe (winner.id, true)
 
+  atest("a named first start reported TransactionOutcomeUnknown finds its own registration on retry"):
+    for
+      service <- newService()
+      (id, _) <- GatewayNames.resolveName(client, "s3-test", "gw-1")
+      _ <- waitForTransactionsToComplete()
+      _ = net.reportCommitAsUnknown(_ => true)
+      gateway <- Gateway.start(client, config(id, "gw-1"))
+      found <- GatewayNames.lookup(service, "gw-1")
+      listed <- GatewayNames.list(service)
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      gateway.id shouldBe id
+      found shouldBe Some(id)
+      listed shouldBe List("gw-1" -> id)
+
   atest("an invalid name fails InvalidGatewayName before any transaction"):
     val id = UUID.randomUUID()
     for
