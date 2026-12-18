@@ -199,7 +199,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
             freed <- Frees.prepareFree(client, own)
             _ <-
               if batch.isEmpty then Future.unit
-              else tree.prepareUpdates(Nil, Nil, deletesAtRevision = batch.toList.map((n, _, rev) => UploadKeys.partKey(uploadId, n) -> rev))
+              else
+                val deletes = batch.toList.map((n, _, revision) => UploadKeys.partKey(uploadId, n) -> revision)
+                tree.prepareUpdates(Nil, Nil, deletesAtRevision = deletes)
           yield freed + batch.size
         _ <- if isLast then Future.unit else freeParts(tree, uploadId, taken, finish, walk)
       yield ()
