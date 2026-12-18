@@ -131,8 +131,9 @@ class BucketRegistry(service: Service):
                 prepared.failed.foreach(err => tx.abort(err))
                 // Tracked before the commit: another request may read the mark as soon as it commits, before this
                 // client hears of it and the executor creates the task (which tracks it again). A request that joins
-                // it gets what this one does: a commit that failed (an abort, an unknown outcome the executor could
-                // not settle) is retried, and finds the mark again or the bucket live
+                // it gets the task's outcome. If the mark could not be settled (an unknown outcome whose follow-up
+                // read failed), this request ends ServiceUnavailable on its own mark, while a joiner's wait fails, it
+                // tries again, finds the mark not running here and, after its re-read, answers OperationAborted
                 gateway.trackDeletion(requestId, prepared.flatten)
                 for
                   completion <- prepared

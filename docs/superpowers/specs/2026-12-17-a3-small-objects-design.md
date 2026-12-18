@@ -185,8 +185,8 @@ Due times as in A1: tombstones 60 s after the delete, data after `dataGracePerio
   tasks removed, for `GatewayConfig.deletedBucketMemory` (default 5 minutes; a Scaffeine cache with
   `expireAfterWrite`), from when the finish step prepares the record's removal (only a name with no record consults
   it, and the record goes only by that commit). A DeleteBucket that finds no record for a remembered name answers
-  success. A name created again since has a record and is handled as any bucket. The memory is lost on restart, which only brings back the
-  404 for a retry spanning a restart (decided with the user: option 1 of the builder check)
+  success. A name created again since has a record and is handled as any bucket. The memory is lost on restart,
+  which only brings back the 404 for a retry spanning a restart (decided with the user: option 1 of the builder check)
 - The inspect step scans the index tree in pages of a fixed number of keys (my call: 1000), each through a freshly
   built settled tree (`foreachFrom` the last key seen, `stopWhen` at the page's end or at the first object entry),
   so no single read deadline covers the whole index

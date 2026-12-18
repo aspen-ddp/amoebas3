@@ -99,15 +99,20 @@ class BucketDeletionSuite extends AmoebaS3Suite:
     case _: S3Error.OperationAborted | _: S3Error.NoSuchBucket | _: TransactionAborted | _: HostEntryGone => true
     case _ => false
 
-  /** Waits (real time, up to 30 s) until `cond` holds */
-  private def eventually(what: String)(cond: => Future[Boolean]): Future[Unit] =
-    val until = System.nanoTime() + 30_000_000_000L
+  /** Waits (real time, up to `limit`) until `cond` holds */
+  private def eventually(what: String, limit: FiniteDuration = 30.seconds)(cond: => Future[Boolean]): Future[Unit] =
+    val until = System.nanoTime() + limit.toNanos
     def loop(): Future[Unit] =
       cond.flatMap: holds =>
         if holds then Future.unit
         else if System.nanoTime() > until then Future.failed(new AssertionError(s"Never happened: $what"))
         else client.after(20.millis).flatMap(_ => loop())
     loop()
+
+  /** `f`, or a failure naming `what` if it has not completed within `limit` (real time) */
+  private def bounded[A](what: String, limit: FiniteDuration)(f: Future[A]): Future[A] =
+    val timeout = client.after(limit).flatMap(_ => Future.failed(new AssertionError(s"Not done in $limit: $what")))
+    Future.firstCompletedOf(List(f, timeout))
 
   /** Whether some task object listed by the executor object still holds a task */
   private def taskPending(executorObject: KeyValueObjectPointer): Future[Boolean] =
@@ -460,31 +465,40 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       case _ => false
     def release(): Unit =
       net.dropClientResponse = _ => false
-      held.synchronized(held.toList).foreach(net.sendClientResponse)
-    for
-      (gateway, buckets) <- setup()
-      _ <- buckets.create("bucket-a", "AKEY")
-      // A deletion first, so the executor reuses its task object: the mark is the only transaction held
-      _ <- buckets.create("warm-up", "AKEY")
-      _ <- buckets.delete("warm-up", gateway)
-      _ <- waitForTransactionsToComplete()
-      _ = hold()
-      first = buckets.delete("bucket-a", gateway, requestId).transform(Success(_))
-      record <- buckets.get("bucket-a")
-      _ <- eventually("the mark is read"):
-        buckets.readState(record.get).map(_._1 == BucketDeletionTask.deleting(requestId))
-      tracked = gateway.deletionRunning(requestId).isDefined
-      retry = buckets.delete("bucket-a", gateway).transform(Success(_))
-      _ <- client.after(200.millis)
-      waited = !retry.isCompleted
-      _ = release()
-      f <- first
-      r <- retry
-      after <- buckets.get("bucket-a")
-    yield
-      (tracked, waited) shouldBe (true, true)
-      (f, r) shouldBe (Success(()), Success(()))
-      after shouldBe None
+      held.synchronized:
+        val responses = held.toList
+        held.clear()
+        responses
+      .foreach(net.sendClientResponse)
+    // Bounded: another transaction in DeleteBucket's enrolment would be held too, and the mark never committed
+    val why = "the mark must be the only transaction while client responses are held"
+    val outcome =
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        // A deletion first, so the executor reuses its task object: the mark is the only transaction held
+        _ <- buckets.create("warm-up", "AKEY")
+        _ <- buckets.delete("warm-up", gateway)
+        _ <- waitForTransactionsToComplete()
+        _ = hold()
+        first = buckets.delete("bucket-a", gateway, requestId).transform(Success(_))
+        record <- buckets.get("bucket-a")
+        _ <- eventually(s"the mark is read ($why)", 10.seconds):
+          buckets.readState(record.get).map(_._1 == BucketDeletionTask.deleting(requestId))
+        tracked = gateway.deletionRunning(requestId).isDefined
+        retry = buckets.delete("bucket-a", gateway).transform(Success(_))
+        _ <- client.after(200.millis)
+        waited = !retry.isCompleted
+        _ = release()
+        f <- bounded(s"the first delete after the release ($why)", 10.seconds)(first)
+        r <- bounded(s"the retry after the release ($why)", 10.seconds)(retry)
+        after <- buckets.get("bucket-a")
+      yield
+        (tracked, waited) shouldBe (true, true)
+        (f, r) shouldBe (Success(()), Success(()))
+        after shouldBe None
+    // Released whatever happened, so a failure leaves nothing held
+    outcome.andThen(_ => release())
 
   for (what, last, deletes) <- List(("an entry", Some(entry), false), ("no entry", None, true)) do
     atest(s"the emptiness scan crosses pages of tombstones: $what after them"):
