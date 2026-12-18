@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.credentials
 
-import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.asyncs3.auth.{CredentialProvider, Credentials}
 
 import com.github.benmanes.caffeine.cache.Ticker
@@ -29,4 +29,4 @@ class AspenCredentialProvider(keys: AccessKeys,
           val found = record.filterNot(_.disabled).map(r => Credentials(accessKeyId, r.secret))
           found.foreach(c => hits.put(accessKeyId, c))
           found
-        .transform(identity, AspenBackend.toS3Error)
+        .transform(identity, S3Errors.toS3Error)

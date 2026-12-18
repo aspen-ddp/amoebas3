@@ -115,7 +115,7 @@ class BucketRegistry(service: Service):
   /** `delete`, marking the bucket with `requestId` */
   private[bucket] def delete(name: String, gateway: Gateway, requestId: UUID): Future[Unit] =
     /** The task's completion, once the mark committed */
-    def mark(): Future[Future[Option[AnyRef]]] =
+    def mark(reread: Boolean): Future[Future[Option[AnyRef]]] =
       get(name).flatMap:
         case None =>
           if gateway.recentlyDeleted(name) then Future.successful(Future.successful(None))
@@ -140,16 +140,21 @@ class BucketRegistry(service: Service):
               // when the gateway next resumes its tasks; this request cannot wait for it
               case BucketState.State.Deleting(_) if state == BucketDeletionTask.deleting(requestId) =>
                 Future.failed(S3Error.ServiceUnavailable())
-              // Another request's mark: its deletion runs here, or in another gateway or nowhere yet
+              // Another request's mark: its deletion runs here, or in another gateway or nowhere yet. The task may
+              // have completed since the read: it remembers the name before it leaves the gateway's running
+              // deletions, so a remembered name means the deletion succeeded, and otherwise one re-read decides
               case BucketState.State.Deleting(deleting) =>
                 gateway.deletionRunning(byte2uuid(deleting.requestId.toByteArray)) match
                   case Some(completion) => Future.successful(completion)
-                  case None => Future.failed(S3Error.OperationAborted())
+                  case None =>
+                    if gateway.recentlyDeleted(name) then Future.successful(Future.successful(None))
+                    else if !reread then mark(reread = true)
+                    else Future.failed(S3Error.OperationAborted())
               case BucketState.State.Empty =>
                 Future.failed(new IllegalStateException(s"The state object of bucket $name holds no state"))
 
     client.retryStrategy.retryUntilSuccessful(StopRetrying.unlessCollision):
-      mark().flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
+      mark(reread = false).flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
     .flatMap:
       case Some(refused: Throwable) => Future.failed(refused)
       case _ => Future.unit

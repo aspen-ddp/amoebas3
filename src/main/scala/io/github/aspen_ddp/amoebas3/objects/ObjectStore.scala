@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
@@ -303,7 +303,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               Future.unit
             else
               delete(DeleteObjectRequest(request.bucket, ids(i).key))
-                .transform(outcome => Success(outcome.toEither.left.map(AspenBackend.toS3Error)))
+                .transform(outcome => Success(outcome.toEither.left.map(S3Errors.toS3Error)))
                 .flatMap: result =>
                   results(i) = result
                   worker()

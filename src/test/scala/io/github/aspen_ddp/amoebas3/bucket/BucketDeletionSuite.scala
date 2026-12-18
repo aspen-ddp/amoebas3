@@ -204,6 +204,23 @@ class BucketDeletionSuite extends AmoebaS3Suite:
       still shouldBe record
       state shouldBe other
 
+  atest("a mark whose task just completed answers success, the name being remembered as deleted"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      // Another request's mark, whose task completed (and left the running deletions) after this request read it
+      (_, revision) <- buckets.readState(record.get)
+      other = BucketState().withDeleting(BucketState.Deleting(ByteString.copyFrom(uuid2byte(UUID.randomUUID()))))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Buckets.prepareSetState(record.get, other, revision)
+        Future.unit
+      _ = gateway.rememberDeleted("bucket-a")
+      _ <- buckets.delete("bucket-a", gateway, UUID.randomUUID())
+    yield
+      succeed
+
   atest("deleting an unknown bucket fails NoSuchBucket"):
     for
       (gateway, buckets) <- setup()

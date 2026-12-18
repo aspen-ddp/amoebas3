@@ -32,7 +32,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebas3/`
 
 | Package | Holds |
 |---|---|
-| (root) | `StaticTypeRegistry` (every type amoebas3 registers with Aspen) and `AmoebaS3TypeProvider` (exposes them to hosts) |
+| (root) | `StaticTypeRegistry` (every type amoebas3 registers with Aspen), `AmoebaS3TypeProvider` (exposes them to hosts) and `S3Errors` (a failure to its S3 error) |
 | `service` | `Service` (create, load by name; its root object and trees) and its errors |
 | `credentials` | `AccessKeys` (the service's access-key tree) and `AspenCredentialProvider` (the library's `CredentialProvider` over it) |
 | `gateway` | `Gateway` (register, load, state object, cleanup queue of `FreeBucket`, `PurgeTombstone` and `FreeData` entries, task executor; in process, the bucket deletions it runs and a memory of recently deleted buckets) and `GatewayConfig` |

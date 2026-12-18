@@ -236,7 +236,8 @@ as every push does
 
 Constraints A2's code relies on, or leaves open, that later chunks must keep:
 
-- **Mapping HostEntryGone on write paths (A3+).** *Done in A3 (see its design).* A write into a bucket tree that fails `HostEntryGone` maps it after
+- **Mapping HostEntryGone on write paths (A3+).** *Done in A3 (see its design).*
+  A write into a bucket tree that fails `HostEntryGone` maps it after
   a settled re-read of the bucket's record: no record -> `NoSuchBucket`, a record whose state is `deleting` ->
   `OperationAborted`. `AspenBackend.toS3Error`'s direct `HostEntryGone` -> `OperationAborted` is a fallback only
 - **Two roots of one registry leaf in one transaction.** One transaction cannot update two roots held in the same
@@ -248,7 +249,8 @@ Constraints A2's code relies on, or leaves open, that later chunks must keep:
   a drainer that frees early breaks that
 - **The test helper `guardedWrite`.** `BucketDeletionSuite.guardedWrite` declares its transaction `replaySafe`, which
   holds only for the test's never-deleted keys. Real write paths must not copy it: they carry their own pin
-- **DeleteBucket has no time bound yet.** *Done in A3 (see its design).* A failing step of `BucketDeletionTask` retries forever, and the inspect
+- **DeleteBucket has no time bound yet.** *Done in A3 (see its design).*
+  A failing step of `BucketDeletionTask` retries forever, and the inspect
   step's emptiness scan runs under a single 10 s read deadline however large the index is. A3 must bound how long
   the request waits for the task, and the scan
 - **TKVL scans swallow callback failures.** Aspen's `TieredKeyValueList.foreach` (and its range and fold variants)
