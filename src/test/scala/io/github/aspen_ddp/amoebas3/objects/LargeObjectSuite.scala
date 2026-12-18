@@ -5,16 +5,19 @@ import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, TreeData}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
-import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.{Executors, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Future, Promise}
 import scala.util.Random
@@ -39,6 +42,16 @@ class LargeObjectSuite extends AmoebaS3Suite:
     override private[objects] def segmentTreeNodeSize: Int = nodeSize
     override private[objects] def staged(offset: Long): Unit =
       committed.accumulateAndGet(offset + Segment, math.max)
+
+    // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
+    val issued = new AtomicInteger(0)
+    val consumed = new AtomicInteger(0)
+    val mostAhead = new AtomicInteger(0)
+    override private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                              segmentBytes: Int): Future[ByteBuffer] =
+      val ahead = issued.incrementAndGet() - consumed.get
+      mostAhead.accumulateAndGet(ahead, math.max)
+      super.readSegment(pointer, offset, length, segmentBytes)
 
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, store: SmallSegments):
     def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
@@ -365,3 +378,129 @@ class LargeObjectSuite extends AmoebaS3Suite:
         newRecord.creationId should not be oldRecord.creationId
         err shouldBe S3Error.NoSuchBucket(Bucket)
         stored shouldBe None
+
+  private val timer = Executors.newSingleThreadScheduledExecutor: r =>
+    val t = new Thread(r, "large-object-suite-timer")
+    t.setDaemon(true)
+    t
+
+  private def pause(millis: Long): Future[Unit] =
+    val p = Promise[Unit]()
+    timer.schedule((() => p.success(())): Runnable, millis, TimeUnit.MILLISECONDS)
+    p.future
+
+  private def get(f: Fixture, key: String, range: Option[ByteRange] = None,
+                  partNumber: Option[Int] = None): Future[ObjectData] =
+    f.store.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+
+  /** Reads `body` to its end; every buffer is read-only and no larger than one segment */
+  private def readAll(body: ByteStream): Future[Array[Byte]] =
+    val out = new ByteArrayOutputStream()
+    def loop(): Future[Array[Byte]] =
+      body.read().flatMap:
+        case None => Future.successful(out.toByteArray)
+        case Some(buf) =>
+          buf.isReadOnly shouldBe true
+          buf.remaining() should be <= Segment
+          val chunk = new Array[Byte](buf.remaining())
+          buf.get(chunk)
+          out.write(chunk)
+          loop()
+    loop()
+
+  atest("GET of a large object: whole, partNumber 1, the first and last byte, a range inside one segment, one " +
+    "across a boundary, one across three segments"):
+    audited: _ =>
+      val size = 5 * Segment + 3
+      val bytes = bytesOf(size)
+      val ranges = List(
+        "first byte" -> ByteRange(0, 0),
+        "last byte" -> ByteRange(size - 1L, size - 1L),
+        "the last two segments' edge" -> ByteRange(5L * Segment - 2, size - 1L),
+        "inside one segment" -> ByteRange(100, 5000),
+        "the second segment whole" -> ByteRange(Segment, 2L * Segment - 1),
+        "across a boundary" -> ByteRange(Segment - 100L, Segment + 200L),
+        "across three segments" -> ByteRange(Segment - 1L, 2L * Segment + 10))
+      for
+        f <- setup()
+        info <- f.store.put(putRequest("k", bytes))
+        whole <- get(f, "k")
+        wholeBytes <- readAll(whole.body)
+        part <- get(f, "k", partNumber = Some(1))
+        partBytes <- readAll(part.body)
+        results <- Future.sequence(ranges.map: (name, range) =>
+          get(f, "k", Some(range)).flatMap(d => readAll(d.body).map(b => (name, range, d.range, b))))
+      yield
+        whole.info shouldBe info
+        whole.range shouldBe None
+        wholeBytes shouldBe bytes
+        part.range shouldBe None
+        partBytes shouldBe bytes
+        results.foreach: (name, range, served, read) =>
+          withClue(s"$name: "):
+            served shouldBe Some(range)
+            read shouldBe bytes.slice(range.first.toInt, range.last.toInt + 1)
+        succeed
+
+  atest("a GET reads at most one segment ahead of its consumer"):
+    audited: _ =>
+      val bytes = bytesOf(8 * Segment + 5)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        data <- get(f, "k")
+        out = new ByteArrayOutputStream()
+        _ <-
+          def loop(): Future[Unit] =
+            data.body.read().flatMap:
+              case None => Future.unit
+              case Some(buf) =>
+                f.store.consumed.incrementAndGet()
+                val chunk = new Array[Byte](buf.remaining())
+                buf.get(chunk)
+                out.write(chunk)
+                pause(100).flatMap(_ => loop())
+          loop()
+      yield
+        out.toByteArray shouldBe bytes
+        f.store.issued.get shouldBe 9
+        f.store.mostAhead.get should be <= 2
+
+  atest("a cancelled GET reads no further segments"):
+    audited: _ =>
+      val bytes = bytesOf(8 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        data <- get(f, "k")
+        first <- data.body.read()
+        _ = data.body.cancel()
+        issuedAtCancel = f.store.issued.get
+        _ <- pause(300)
+        err <- data.body.read().failed
+      yield
+        first.map(_.remaining()) shouldBe Some(Segment)
+        issuedAtCancel should be <= 2
+        f.store.issued.get shouldBe issuedAtCancel
+        err shouldBe a [StreamAborted]
+
+  atest("a segment freed under a GET fails the stream"):
+    audited: _ =>
+      val bytes = bytesOf(5 * Segment)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        data <- get(f, "k")
+        first <- data.body.read()
+        pointers <- f.treeOf("k").flatMap: t =>
+          RootObjects.tree(client, rootObjectOf(t), Some(client.settledReader)).get(RootObjects.offsetKey(2L * Segment))
+        _ <- client.read(DataObjectPointer(pointers.get.bytes)).flatMap: state =>
+          client.transact: tx =>
+            tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
+            Future.unit
+        second <- data.body.read()
+        failure <- readAll(data.body).failed
+      yield
+        first.map(_.remaining()) shouldBe Some(Segment)
+        second.map(_.remaining()) shouldBe Some(Segment)
+        failure shouldBe a [InvalidObject]

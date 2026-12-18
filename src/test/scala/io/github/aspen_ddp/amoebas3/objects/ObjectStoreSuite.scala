@@ -730,3 +730,25 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         writes.get shouldBe 2
         result shouldBe DeleteResult()
         queue.size shouldBe 1
+
+  atest("a range of a single-segment object is read with readRange"):
+    audited: _ =>
+      for
+        f <- setup()
+        segmentSize <- f.record.flatMap(f.store.segmentSize)
+        bytes = bytesOf(segmentSize, 3)
+        _ <- f.store.put(putRequest("large", bytes))
+        reads = new java.util.concurrent.ConcurrentLinkedQueue[(Int, Int, Int)]
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                                    segmentBytes: Int): Future[ByteBuffer] =
+            reads.add((offset, length, segmentBytes))
+            super.readSegment(pointer, offset, length, segmentBytes)
+        data <- store.get(GetObjectRequest(Bucket, "large", _ => Right(Some(ByteRange(1000, 1999)))))
+        ranged <- readAll(data.body)
+        whole <- store.get(GetObjectRequest(Bucket, "large"))
+        wholeBytes <- readAll(whole.body)
+      yield
+        ranged shouldBe bytes.slice(1000, 2000)
+        wholeBytes shouldBe bytes
+        reads.toArray.toList shouldBe List((1000, 1000, segmentSize), (0, segmentSize, segmentSize))

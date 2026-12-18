@@ -10,8 +10,8 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, StopRetrying, Transaction, TransactionAborted,
-  TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, RangeReadNotSupported, StopRetrying, Transaction,
+  TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer,
@@ -356,7 +356,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                   throw S3Error.InvalidRange("partNumber=1", 0)
                 None
               case Some(_) => throw S3Error.InvalidPart()
-            served(entry, range).map(buffer => ObjectData(info, range, BufferStream(buffer)))
+            served(entry, range).map(body => ObjectData(info, range, body))
 
   /** The object's info. Fails NoSuchBucket, NoSuchKey for an absent or deleted key, NotImplemented for a version */
   def head(request: HeadObjectRequest): Future[ObjectInfo] =
@@ -394,23 +394,48 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       throw S3Error.InvalidRange(s"bytes=${range.first}-${range.last}", size)
     range
 
-  /** The bytes of `range` (`None`: all of them), read-only */
-  private def served(entry: IndexValue.ObjectEntry, range: Option[ByteRange]): Future[ByteBuffer] =
-    val first = range.fold(0L)(_.first).toInt
-    val length = range.fold(entry.size)(_.length).toInt
+  /** The bytes of `range` (`None`: all of them), read-only. A tree of segments is served segment by segment, one
+    * ahead, from a settled tree opened for this request
+    */
+  private def served(entry: IndexValue.ObjectEntry, range: Option[ByteRange]): Future[ByteStream] =
+    val first = range.fold(0L)(_.first)
+    val length = range.fold(entry.size)(_.length)
     entry.data match
       case IndexValue.ObjectEntry.Data.Inline(bytes) =>
-        Future.successful(bytes.substring(first, first + length).asReadOnlyByteBuffer())
+        val start = first.toInt
+        Future.successful(BufferStream(bytes.substring(start, start + length.toInt).asReadOnlyByteBuffer()))
       case IndexValue.ObjectEntry.Data.Segment(pointer) =>
-        client.read(DataObjectPointer(pointer.toByteArray)).map: segment =>
-          if segment.size != entry.size then
-            throw new IllegalStateException(s"A segment holds ${segment.size} bytes, its entry ${entry.size}")
-          segment.data.slice(first, length).asReadOnlyBuffer()
-      case IndexValue.ObjectEntry.Data.Tree(_) =>
-        // Task 3: the segment reader serves trees
-        Future.failed(S3Error.NotImplemented("GET of objects larger than one segment is not implemented yet"))
+        readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
+          .map(BufferStream(_))
+      case IndexValue.ObjectEntry.Data.Tree(t) =>
+        val tree = RootObjects.tree(client, KeyValueObjectPointer(t.rootObject.toByteArray),
+          Some(client.settledReaderBy(gateway.service.readDeadline.fromNow)))
+        Future.successful(SegmentStream(this, tree, t.segmentSize, entry.size, first, first + length - 1))
       case IndexValue.ObjectEntry.Data.Empty =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
+
+  /** `length` bytes from `offset` of the segment `pointer`, which holds `segmentBytes`: read whole and cut when the
+    * range is the whole segment; else a range read, or, where the object's IDA does not support range reads, a whole
+    * read cut. A segment of another size is `IllegalStateException`. Read-only. A seam: tests watch the reads
+    */
+  private[objects] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                   segmentBytes: Int): Future[ByteBuffer] =
+    def whole(): Future[ByteBuffer] =
+      client.read(pointer).map: segment =>
+        if segment.size != segmentBytes then
+          throw new IllegalStateException(s"A segment holds ${segment.size} bytes, its layout $segmentBytes")
+        segment.data.slice(offset, length).asReadOnlyBuffer()
+    if offset == 0 && length == segmentBytes then
+      whole()
+    else
+      client.readRange(pointer, offset, Some(length))
+        .map: state =>
+          if state.objectLength.exists(_ != segmentBytes) || state.data.size != length then
+            throw new IllegalStateException(s"A range of $length bytes at $offset of a segment of $segmentBytes " +
+              s"read ${state.data.size} bytes of ${state.objectLength}")
+          state.data.asReadOnlyBuffer()
+        .recoverWith:
+          case _: RangeReadNotSupported => whole()
 
   /** The entry's data: inline, or a new segment holding `bytes` */
   private def content(record: BucketRecord, bytes: Array[Byte])(using Transaction)
