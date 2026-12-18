@@ -299,7 +299,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           mayHaveCommitted = true
           Future.unit
         case _: TransactionAborted | _: StaleWritePath => Future.unit
-        case _: KeyNotAtRevision => Future.unit
+        // The queue's first node created by another write since this one read the queue empty
+        case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
         case _ => Future.failed(StopRetrying(err))
 
       client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):

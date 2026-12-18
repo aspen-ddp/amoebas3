@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.gateway
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
+import io.github.aspen_ddp.amoebas3.tree.{FirstNodeRace, PerReadSettledReader}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
@@ -162,7 +162,7 @@ object Gateway:
                              id: UUID,
                              name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
     given ExecutionContext = service.client.clientContext
-    val onFailure = RetryCounters.counting("gateway.register")(StopRetrying.unlessCollision)
+    val onFailure = RetryCounters.counting("gateway.register")(FirstNodeRace.retried(StopRetrying.unlessCollision))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
       service.tree(ServiceTree.Gateways).get(registryKey(id)).flatMap:
         case Some(vs) => load(service, id, KeyValueObjectPointer(vs.value.bytes))

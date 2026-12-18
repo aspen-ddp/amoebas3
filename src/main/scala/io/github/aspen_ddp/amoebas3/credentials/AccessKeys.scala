@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.credentials
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.amoebas3.tree.FirstNodeRace
 import io.github.aspen_ddp.asyncs3.auth.Credentials
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.PutRequirement
@@ -65,7 +66,8 @@ class AccessKeys(service: Service):
           case _: KeyAlreadyExists => throw AccessKeyExists(id)
 
     val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.add")(retry.onFailure)):
+    val onFailure = RetryCounters.counting("keys.add")(FirstNodeRace.retried(retry.onFailure))
+    service.client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
         recognisedAdd(id, secret).flatMap:
           case true => Future.unit

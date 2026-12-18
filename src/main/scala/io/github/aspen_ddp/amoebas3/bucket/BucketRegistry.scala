@@ -4,7 +4,8 @@ import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, FirstNodeRace, HostEntryGone, PerReadSettledReader,
+  RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
@@ -82,7 +83,8 @@ class BucketRegistry(service: Service):
         info(name, record)
 
     val retry = StopRetrying.collisionRetry()
-    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.create")(retry.onFailure)):
+    val onFailure = RetryCounters.counting("bucket.create")(FirstNodeRace.retried(retry.onFailure))
+    client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
         recognisedCreate(name, creationId).flatMap:
           case Some(created) => Future.successful(created)

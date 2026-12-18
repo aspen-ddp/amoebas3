@@ -46,6 +46,19 @@ class GatewaySuite extends AmoebaS3Suite:
   private def registered(service: Service, id: UUID): Future[Option[KeyValueObjectPointer]] =
     service.tree(ServiceTree.Gateways).get(Key(uuid2byte(id))).map(_.map(vs => KeyValueObjectPointer(vs.value.bytes)))
 
+  atest("concurrent first starts on a fresh service, its registry empty, all succeed"):
+    // Started a millisecond apart, so some read the registry empty just before another's first node commits
+    val configs = (0 until 16).map(_ => config()).toList
+    for
+      service <- newService()
+      started <- Future.traverse(configs.zipWithIndex): (cfg, i) =>
+        client.after(i.millis).flatMap(_ => Gateway.start(client, cfg))
+      inRegistry <- Future.traverse(configs)(cfg => registered(service, cfg.gatewayId))
+    yield
+      started.foreach(_.stop())
+      started.map(_.id) shouldBe configs.map(_.gatewayId)
+      inRegistry.map(_.isDefined) shouldBe configs.map(_ => true)
+
   atest("first start registers the gateway with an empty queue and in-flight tree"):
     val cfg = config()
     for

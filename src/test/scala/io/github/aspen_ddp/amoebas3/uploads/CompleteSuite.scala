@@ -75,7 +75,8 @@ class CompleteSuite extends AmoebaS3Suite:
 
     def queued: Future[List[(Long, CleanupEntry)]] =
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+        acc ++ contents.toList.map: (k, vs) =>
+          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
 
   /** Segments of `Segment` bytes, counting the uses of the data allocator and the segment reads; an assembly of
     * `batch` pointers a step

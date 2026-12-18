@@ -20,6 +20,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.DurationInt
 import scala.util.Random
 
 class ObjectStoreSuite extends AmoebaS3Suite:
@@ -55,7 +56,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
 
     def queued: Future[List[(Long, CleanupEntry)]] =
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+        acc ++ contents.toList.map: (k, vs) =>
+          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
 
     def freed: Future[List[(Long, Seq[DataObjectPointer])]] =
       queued.map(_.collect:
@@ -581,6 +583,23 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         due should be >= before + IndexEntries.TombstonePurgeDelay.toMillis
         freed.map(_._2) shouldBe List(Seq(segment))
         freed.head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
+
+  atest("concurrent first DELETEs on a fresh gateway, its queue empty, all succeed"):
+    // Each queues its tombstone's purge: the first queueing transactions race to create the queue's first node
+    val keys = (0 until 32).map(i => s"k-$i").toList
+    for
+      f <- setup()
+      _ <- keys.foldLeft(Future.unit): (acc, k) =>
+        acc.flatMap(_ => f.store.put(putRequest(k, bytesOf(10))).map(_ => ()))
+      before <- f.queued
+      // Started a millisecond apart, so some read the queue empty just before another's first node commits
+      results <- Future.traverse(keys.zipWithIndex): (k, i) =>
+        client.after(i.millis).flatMap(_ => f.store.delete(DeleteObjectRequest(Bucket, k)))
+      queue <- f.queued
+    yield
+      before shouldBe empty
+      results shouldBe keys.map(_ => DeleteResult())
+      queue.size shouldBe 32
 
   atest("DELETE of an absent key, a tombstone, or with no bucket"):
     audited: _ =>

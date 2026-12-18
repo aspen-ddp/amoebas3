@@ -30,6 +30,17 @@ class AccessKeysSuite extends AmoebaS3Suite:
   private def nextCommitReportedUnknown(): Future[Unit] =
     waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(_ => true))
 
+  atest("concurrent first adds on a fresh service, its key tree empty, all succeed"):
+    // Started a millisecond apart, so some read the tree empty just before another's first node commits
+    val ids = (0 until 32).map(i => f"KEY$i%02d").toList
+    for
+      (keys, _) <- keysAndProvider()
+      _ <- Future.traverse(ids.zipWithIndex): (id, i) =>
+        client.after(i.millis).flatMap(_ => keys.add(id, "s3cret"))
+      listed <- keys.list()
+    yield
+      listed shouldBe ids.map(_ -> true)
+
   atest("add then lookup returns the credentials"):
     for
       (keys, provider) <- keysAndProvider()

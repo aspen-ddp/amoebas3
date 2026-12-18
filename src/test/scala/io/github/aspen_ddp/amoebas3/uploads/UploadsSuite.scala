@@ -53,7 +53,8 @@ class UploadsSuite extends AmoebaS3Suite:
 
     def queued: Future[List[(Long, CleanupEntry)]] =
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+        acc ++ contents.toList.map: (k, vs) =>
+          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
 
     def partRecord(id: String, number: Int): Future[Option[PartRecord]] =
       record.flatMap: r =>

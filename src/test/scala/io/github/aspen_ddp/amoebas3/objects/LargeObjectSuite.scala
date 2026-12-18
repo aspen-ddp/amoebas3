@@ -124,7 +124,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
 
     def queued: Future[List[(Long, CleanupEntry)]] =
       gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.map((k, vs) => (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes)))
+        acc ++ contents.toList.map: (k, vs) =>
+          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
 
   private def setup(nodeSize: Int = 16 * 1024, segment: Int = Segment): Future[Fixture] =
     for

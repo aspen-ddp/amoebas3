@@ -49,6 +49,18 @@ class BucketRegistrySuite extends AmoebaS3Suite:
         .prepareUpdates(List(TKVLInsert(objectKey(key), tombstone)), Nil)
     yield ()
 
+  atest("concurrent first creates on a fresh service, its registry empty, all succeed"):
+    // Started a millisecond apart, so some read the registry empty just before another's first node commits
+    val names = (0 until 32).map(i => f"bucket-$i%02d").toList
+    for
+      (_, buckets) <- registry()
+      created <- Future.traverse(names.zipWithIndex): (name, i) =>
+        client.after(i.millis).flatMap(_ => buckets.create(name, "AKEY"))
+      listed <- buckets.list("AKEY")
+    yield
+      created.map(_.name) shouldBe names
+      listed.map(_.name) shouldBe names
+
   atest("create then get returns the record with owner and creation time"):
     for
       (service, buckets) <- registry()
