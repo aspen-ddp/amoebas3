@@ -16,7 +16,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.util.Random
 
 class LargeObjectSuite extends AmoebaS3Suite:
@@ -116,6 +116,11 @@ class LargeObjectSuite extends AmoebaS3Suite:
     queue.collect:
       case (due, CleanupEntry(CleanupEntry.Entry.FreeObject(fo), _)) =>
         (due, KeyValueObjectPointer(fo.rootObject.toByteArray))
+
+  private def freeData(queue: List[(Long, CleanupEntry)]): List[(Long, Seq[DataObjectPointer])] =
+    queue.collect:
+      case (due, CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) =>
+        (due, fd.segments.map(b => DataObjectPointer(b.toByteArray)))
 
   private def inFlightPurges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeInFlight)] =
     queue.collect:
@@ -222,7 +227,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
         entry.data.isSegment shouldBe true
         queue shouldBe empty
 
-  atest("overwrites queue the replaced data: large over inline, inline over large, large over large"):
+  atest("overwrites queue the replaced data: large over inline, inline over large, large over single-segment, " +
+    "large over large"):
     audited: _ =>
       for
         f <- setup()
@@ -233,23 +239,33 @@ class LargeObjectSuite extends AmoebaS3Suite:
         first <- f.treeOf("k")
         before1 = System.currentTimeMillis()
         _ <- f.store.put(putRequest("k", bytesOf(50, 3)))
+        after1 = System.currentTimeMillis()
         afterInlineOverLarge <- f.queued
-        _ <- f.store.put(putRequest("k", bytesOf(3 * Segment, 4)))
-        second <- f.treeOf("k")
+        _ <- f.store.put(putRequest("k", bytesOf(Segment, 4)))
+        single <- f.entry("k").map(IndexEntries.segment(_).get)
         before2 = System.currentTimeMillis()
-        _ <- f.store.put(putRequest("k", bytesOf(2 * Segment + 1, 5)))
+        _ <- f.store.put(putRequest("k", bytesOf(3 * Segment, 5)))
+        after2 = System.currentTimeMillis()
+        afterLargeOverSingle <- f.queued
+        second <- f.treeOf("k")
+        before3 = System.currentTimeMillis()
+        _ <- f.store.put(putRequest("k", bytesOf(2 * Segment + 1, 6)))
+        after3 = System.currentTimeMillis()
         afterLargeOverLarge <- f.queued
         stored <- f.treeBytes("k")
       yield
         freeObjects(afterLargeOverInline) shouldBe empty
         afterLargeOverInline.size shouldBe 1
         freeObjects(afterInlineOverLarge).map(_._2) shouldBe List(rootObjectOf(first))
-        freeObjects(afterInlineOverLarge).head._1 should be >= before1 + g
+        freeObjects(afterInlineOverLarge).head._1 should (be >= before1 + g and be <= after1 + g)
+        val freedData = freeData(afterLargeOverSingle)
+        freedData.map(_._2) shouldBe List(Seq(single))
+        freedData.head._1 should (be >= before2 + g and be <= after2 + g)
         val freed = freeObjects(afterLargeOverLarge)
         freed.map(_._2).toSet shouldBe Set(rootObjectOf(first), rootObjectOf(second))
-        freed.find(_._2 == rootObjectOf(second)).get._1 should be >= before2 + g
+        freed.find(_._2 == rootObjectOf(second)).get._1 should (be >= before3 + g and be <= after3 + g)
         inFlightPurges(afterLargeOverLarge).size shouldBe 3
-        stored shouldBe bytesOf(2 * Segment + 1, 5)
+        stored shouldBe bytesOf(2 * Segment + 1, 6)
 
   atest("DELETE of a large object queues FreeObject and the tombstone's purge"):
     audited: _ =>
@@ -260,12 +276,14 @@ class LargeObjectSuite extends AmoebaS3Suite:
         queuedBefore <- f.queued
         before = System.currentTimeMillis()
         _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        after = System.currentTimeMillis()
         queue <- f.queued
       yield
         val added = queue.filterNot(queuedBefore.contains)
         added.size shouldBe 2
         freeObjects(added).map(_._2) shouldBe List(rootObjectOf(tree))
-        freeObjects(added).head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
+        val g = f.gateway.config.dataGracePeriod.toMillis
+        freeObjects(added).head._1 should (be >= before + g and be <= after + g)
         added.count(_._2.entry.isPurgeTombstone) shouldBe 1
 
   atest("two racing large PUTs of one key both succeed; the survivor reads whole and the loser's root object is " +
@@ -314,3 +332,36 @@ class LargeObjectSuite extends AmoebaS3Suite:
         longErr shouldBe a [S3Error.IncompleteBody]
         short.cancelled shouldBe true
         long.cancelled shouldBe true
+
+  atest("a large PUT whose bucket is deleted and recreated under its name mid-body fails NoSuchBucket and writes " +
+    "nothing into the new bucket"):
+    audited: _ =>
+      val bytes = bytesOf(4 * Segment)
+      val reading = Promise[Unit]()
+      val gate = Promise[Unit]()
+      val body = new ByteStream:
+        private val inner = ByteStream(bytes.grouped(Segment).toSeq*)
+        private val reads = new AtomicLong(0)
+        def read(): Future[Option[ByteBuffer]] =
+          // The first two segments flow, so the start is issued in the old bucket; then the body waits
+          if reads.incrementAndGet() <= 2 then
+            inner.read()
+          else
+            reading.trySuccess(())
+            gate.future.flatMap(_ => inner.read())
+        def cancel(): Unit = inner.cancel()
+      for
+        f <- setup()
+        oldRecord <- f.record
+        put = f.store.put(putRequest("k", bytes, Some(body)))
+        _ <- reading.future
+        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.create(Bucket, Owner)
+        newRecord <- f.record
+        _ = gate.success(())
+        err <- put.failed
+        stored <- f.buckets.indexTree(Bucket, newRecord).get(IndexEntries.indexKey("k"))
+      yield
+        newRecord.creationId should not be oldRecord.creationId
+        err shouldBe S3Error.NoSuchBucket(Bucket)
+        stored shouldBe None

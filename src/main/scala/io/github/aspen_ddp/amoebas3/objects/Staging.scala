@@ -71,10 +71,11 @@ object Staging:
   *     replay safe (the in-flight tree removes keys only through tombstones)
   *  1. **Steps**: segments 1 to `n - 2`, each allocated and set into the tree under DoesNotExist. The tree has one
   *     writer, and its node writes require the node's revision (the pin)
-  *  1. **Commit**: the bucket held live, the last segment set into the tree, the index entry (`tree` data) written as
-  *     A3's PUT writes it, the Staging key deleted under its revision (the pin, and the root object's only write), the
-  *     in-flight entry replaced by a committed tombstone under its revision, and one `prepareQueueAll` of the
-  *     tombstone's purge and the replaced entry's data
+  *  1. **Commit**: the bucket held live, failing NoSuchBucket if it is not the incarnation the upload started in;
+  *     the last segment set into the tree; the index entry (`tree` data) written as A3's PUT writes it; the Staging
+  *     key deleted under its revision (the pin, and the root object's only write); the in-flight entry replaced by a
+  *     committed tombstone under its revision; and one `prepareQueueAll` of the tombstone's purge and the replaced
+  *     entry's data
   *
   * A segment's bytes are read from the body before its transaction starts, so a slow client never holds one open,
   * and the next segment's read starts when a transaction is issued: at most two segments are held, one in a
@@ -200,8 +201,16 @@ private[objects] final class Staging(store: ObjectStore,
       client.transact: tx =>
         given Transaction = tx
         buckets.prepareGuardLive(name).flatMap: live =>
+          // The bucket the upload started in is gone if the name now holds another incarnation: its allocators and
+          // the root object staged into it are not the new bucket's
+          val sameBucket =
+            if Buckets.creationId(live) != Buckets.creationId(record) then
+              Future.failed(S3Error.NoSuchBucket(name))
+            else
+              Future.unit
           val written =
             for
+              _ <- sameBucket
               held <- buckets.indexTree(name, live).get(key)
               replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
               data <- store.dataAllocator(live)
