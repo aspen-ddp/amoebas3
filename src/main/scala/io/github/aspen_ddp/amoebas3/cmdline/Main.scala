@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.StaticTypeRegistry
+import io.github.aspen_ddp.amoebas3.bench.{BenchSettings, Patterns, Sizes}
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
@@ -113,6 +114,41 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         validate(nonEmpty("Gateway name")),
     )
 
+  private def benchArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    import p.*
+    val d = BenchOptions()
+    val patterns = Patterns.names :+ "all"
+    clientArgs(p) ::: List(
+      opt[String]("service").required().valueName("<name>").text("Name of the service to benchmark").
+        action((x, c) => c.copy(service = x)).
+        validate(nonEmpty("Service name")),
+      opt[Int]("gateways").valueName("<1|2>").
+        text("Gateways of rising-keys and one-upload. Default: 1, and with all, both 1 and 2").
+        validate(x => if x == 1 || x == 2 then success else failure("--gateways must be 1 or 2")).
+        action((x, c) => c.copy(bench = c.bench.copy(gateways = Some(x)))),
+      opt[Seq[Int]]("concurrency").valueName("<n,n,...>").
+        text(s"Writer counts to run. Default: ${d.concurrency.mkString(",")}").
+        validate(xs => if xs.nonEmpty && xs.forall(_ > 0) then success else failure("--concurrency must be positive")).
+        action((x, c) => c.copy(bench = c.bench.copy(concurrency = x.toList))),
+      opt[FiniteDuration]("duration").valueName("<duration>").
+        text(s"Measured window of a point. Default: ${d.duration}").
+        action((x, c) => c.copy(bench = c.bench.copy(duration = x))),
+      opt[FiniteDuration]("warmup").valueName("<duration>").text(s"Warm-up of a point. Default: ${d.warmup}").
+        action((x, c) => c.copy(bench = c.bench.copy(warmup = x))),
+      opt[Int]("repeat").valueName("<count>").text(s"Runs of each point. Default: ${d.repeat}").
+        validate(x => if x > 0 then success else failure("--repeat must be positive")).
+        action((x, c) => c.copy(bench = c.bench.copy(repeat = x))),
+      opt[Int]("keys").valueName("<count>").text(s"Keys delete-objects prefills. Default: ${d.keys}").
+        validate(x => if x > 0 then success else failure("--keys must be positive")).
+        action((x, c) => c.copy(bench = c.bench.copy(keys = x))),
+      opt[String]("out").valueName("<dir>").text(s"Directory of the jsonl results. Default: ${d.out}").
+        action((x, c) => c.copy(bench = c.bench.copy(out = x))),
+      arg[String]("<pattern>").text(s"One of ${patterns.mkString(", ")}").
+        action((x, c) => c.copy(benchPattern = x)).
+        validate(x => if patterns.contains(x) then success
+                      else failure(s"unknown pattern '$x': one of ${patterns.mkString(", ")}")),
+    )
+
   private def serviceCreateArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
     import p.*
     clientArgs(p) ::: List(
@@ -162,7 +198,25 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.listKeys(_, c.service))),
     Command("gateway-list", "Lists the gateways of a service, with their stamps and queues", serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),
+    Command("bench", "Runs the collision benchmarks against a service", benchArgs, runBench),
   )
+
+  /** Runs the benchmarks and exits 0 when they ran, whatever the verdicts; 1 on a failure to set up */
+  private def runBench(c: AmoebaS3Args): Int =
+    configureLogging()
+    val (client, network, _) = createAspenClient(c.session, c.client.networkCacheDir, StaticTypeRegistry.factories)
+    network.startIoThread(client)
+    val o = c.bench
+    val patterns = if c.benchPattern == "all" then Patterns.names else List(c.benchPattern)
+    val counts = if c.benchPattern == "all" && o.gateways.isEmpty then Some(List(1, 2)) else None
+    val settings = BenchSettings(o.concurrency, o.warmup, o.duration, o.repeat, o.gateways.getOrElse(1),
+      os.Path(o.out, os.pwd))
+    val ran = Bench.run(client, c.service, patterns, settings, System.out, Sizes(keys = o.keys), counts)
+    Try(Await.result(ran, Duration.Inf)) match
+      case Success(code) => code
+      case Failure(err) =>
+        Console.err.println(s"Error: ${err.getMessage}")
+        1
 
   /** Runs `command` against the system and prints the text it yields, or its failure */
   private def admin(c: AmoebaS3Args)(command: AspenClient => Future[String]): Int =

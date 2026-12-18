@@ -56,9 +56,38 @@ class MainSuite extends AnyFunSuite with Matchers:
     for name <- List("key-disable", "key-enable", "key-remove") do
       parse(name, "svc", "AKID").get.keyId shouldBe "AKID"
 
-  test("the commands are these ten, in this order"):
+  test("bench parses its options"):
+    val c = parse("bench", "rising-keys", "--service", "svc", "--gateways", "2", "--concurrency", "1,4,16",
+      "--duration", "10s", "--warmup", "2s", "--repeat", "5", "--keys", "500", "--out", "/tmp/b").get
+    c.benchPattern shouldBe "rising-keys"
+    c.service shouldBe "svc"
+    c.bench.gateways shouldBe Some(2)
+    c.bench.concurrency shouldBe List(1, 4, 16)
+    c.bench.duration shouldBe 10.seconds
+    c.bench.warmup shouldBe 2.seconds
+    c.bench.repeat shouldBe 5
+    c.bench.keys shouldBe 500
+    c.bench.out shouldBe "/tmp/b"
+    val d = parse("bench", "all", "--service", "svc").get
+    d.bench.gateways shouldBe None
+    d.bench.concurrency shouldBe List(1, 2, 4, 8, 16, 32, 64)
+    d.bench.repeat shouldBe 3
+    d.bench.keys shouldBe 20000
+
+  test("bench rejects an unknown pattern"):
+    parse("bench", "nonsense", "--service", "svc") shouldBe None
+    val help = Main.helpRequest(Seq("bench", "--help")).get
+    for n <- List("rising-keys", "one-upload", "queue", "delete-objects", "large-puts", "all") do help should include(n)
+
+  test("bench rejects bad gateways, concurrency and repeat"):
+    parse("bench", "queue", "--service", "s", "--gateways", "3") shouldBe None
+    parse("bench", "queue", "--service", "s", "--concurrency", "0,1") shouldBe None
+    parse("bench", "queue", "--service", "s", "--repeat", "0") shouldBe None
+    parse("bench", "queue") shouldBe None
+
+  test("the commands are these eleven, in this order"):
     Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "key-create", "key-add",
-      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list")
+      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list", "bench")
 
   test("every command has a description in --help"):
     val help = Main.helpRequest(Seq("--help")).get

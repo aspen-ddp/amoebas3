@@ -3,6 +3,17 @@ package io.github.aspen_ddp.amoebas3.cmdline
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
 import io.github.aspen_ddp.aspen.cmdline.{ClientArgs, ProgramArgs}
 
+import scala.concurrent.duration.*
+
+/** `bench`'s options. `gateways` is None when not given: `all` then runs the two-gateway patterns at 1 and at 2 */
+case class BenchOptions(gateways: Option[Int] = None,
+                        concurrency: List[Int] = List(1, 2, 4, 8, 16, 32, 64),
+                        duration: FiniteDuration = 30.seconds,
+                        warmup: FiniteDuration = 5.seconds,
+                        repeat: Int = 3,
+                        keys: Int = 20000,
+                        out: String = "target/bench")
+
 /** The options of every `amoebas3` command. `gateway` accumulates `serve`'s settings of the gateway's configuration */
 case class AmoebaS3Args(mode: String = "",
                         client: ClientArgs = ClientArgs(),
@@ -17,6 +28,8 @@ case class AmoebaS3Args(mode: String = "",
                         region: String = "us-east-1",
                         publicEndpoint: Option[String] = None,
                         force: Boolean = false,
+                        benchPattern: String = "",
+                        bench: BenchOptions = BenchOptions(),
                         gateway: GatewayConfig => GatewayConfig = identity) extends ProgramArgs[AmoebaS3Args]:
   def withMode(mode: String): AmoebaS3Args = copy(mode = mode)
   def withClient(client: ClientArgs): AmoebaS3Args = copy(client = client)
