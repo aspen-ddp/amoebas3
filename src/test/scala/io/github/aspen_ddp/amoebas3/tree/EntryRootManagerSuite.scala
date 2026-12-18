@@ -110,16 +110,28 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
     yield
       (tier, onode, cachedTier, cachedNode, found) shouldBe (0, None, 0, None, None)
 
-  /** On a gone host, a root update fails HostEntryGone, and the initial node's creation stages nothing */
-  private def expectNoWrites(rm: EntryRootManager): Future[Unit] =
+  /** On a gone host, a root update and the initial node's creation fail HostEntryGone, and a write through the tree
+    * fails with it and commits nothing: the host entry is as it was and the tree still reads as empty
+    */
+  private def expectNoWrites(service: Service, rm: EntryRootManager): Future[Unit] =
     val update = client.newTransaction()
     val create = client.newTransaction()
     for
-      failed <- rm.prepareRootUpdate(1, None)(using update).failed
-      _ <- rm.createInitialNode(Map(key(1) -> value(1)))(using create)
+      hostBefore <- registry(service).get(hostKey)
+      updateFailed <- rm.prepareRootUpdate(1, None)(using update).failed
+      createFailed <- rm.createInitialNode(Map(key(1) -> value(1)))(using create).failed
+      writeFailed <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: an insert of a key no other write touches")
+        new TieredKeyValueList(client, rm).prepareUpdates(List(TKVLInsert(key(1), value(1))), Nil)
+      .failed
+      hostAfter <- registry(service).get(hostKey)
+      _ <- expectEmpty(rm)
     yield
-      failed shouldBe a [HostEntryGone]
-      create.isEmpty shouldBe true
+      updateFailed shouldBe a [HostEntryGone]
+      createFailed shouldBe a [HostEntryGone]
+      writeFailed shouldBe a [HostEntryGone]
+      hostAfter.map(_.revision) shouldBe hostBefore.map(_.revision)
 
   atest("inserts split the hosted tree several tiers deep and the record's root follows"):
     for
@@ -135,6 +147,26 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       stored.map(_._1) shouldBe Some(owner)
       assert(stored.get._2.tier >= 2)
       (found, walked) shouldBe (2000, 2000)
+
+  atest("deletes join a tier-1 tree back to tier 0"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 60, batch = 10)
+      _ <- settle()
+      before <- storedRoot(service)
+      _ = assert(before.get._2.tier == 1)
+      _ <- delete(indexTree(service, owner), 5, 60, batch = 10)
+      _ <- settle()
+      after <- storedRoot(service)
+      fresh = indexTree(service, owner)
+      kept <- Future.sequence((0 until 5).map(i => fresh.get(key(i)).map(_.map(_.value.bytes.toList))))
+      gone <- Future.sequence((5 until 60).map(i => fresh.get(key(i))))
+      walked <- fresh.foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      after.map(s => (s._1, s._2.tier)) shouldBe Some((owner, 0))
+      kept shouldBe (0 until 5).map(i => Some(value(i).bytes.toList))
+      gone.flatten shouldBe empty
+      walked shouldBe 5
 
   // Ignored: deleting every key of this tier-2 tree never settles. The suspected Aspen TKVL root-reduction bug: a join
   // finalization action reduces the root from tier 2 straight to tier 0, then another action retries forever. It
@@ -159,7 +191,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       service <- newService()
       rm = manager(service, UUID.randomUUID())
       _ <- expectEmpty(rm)
-      _ <- expectNoWrites(rm)
+      _ <- expectNoWrites(service, rm)
     yield
       succeed
 
@@ -170,7 +202,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       _ <- putHost(service, tombstone.toByteArray)
       rm = manager(service, UUID.randomUUID())
       _ <- expectEmpty(rm)
-      _ <- expectNoWrites(rm)
+      _ <- expectNoWrites(service, rm)
     yield
       succeed
 
@@ -181,7 +213,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       _ <- settle()
       rm = manager(service, UUID.randomUUID())
       _ <- expectEmpty(rm)
-      _ <- expectNoWrites(rm)
+      _ <- expectNoWrites(service, rm)
       // The owner's tree is untouched
       found <- indexTree(service, owner).get(key(1))
     yield

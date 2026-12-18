@@ -125,8 +125,9 @@ class EntryRootManager(client: AspenClient,
   /** As KVObjectRootManager's: a fresh read finding a root node fails InitialNodeAlreadyExists, aborting and staging
     * nothing; the nodes are allocated, then the host entry is rewritten at its revision as read, which holds the tree
     * empty until commit. A transaction already updating the host entry's node fails RootAlreadyModified, aborting. A
-    * gone tree stages nothing: the caller's batch sees an empty tree, and every caller has read its entry (settled)
-    * before writing the tree
+    * gone tree fails HostEntryGone, aborting: the gone read is an ordinary one, which can miss a committed write of the
+    * entry not yet applied (a bucket just created), and staging nothing would add no requirement to catch that, so the
+    * caller's transaction could commit without its puts. Callers map the failure after a settled re-read of the entry
     */
   def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =
     def onSplit(newMinimum: Key, newNode: ObjectPointer): Future[Unit] =
@@ -134,7 +135,7 @@ class EntryRootManager(client: AspenClient,
       Future.unit
 
     readForWrite().flatMap:
-      case None => Future.unit
+      case None => tx.abortAndThrow(HostEntryGone(hostKey))
       case Some((vs, root)) =>
         if root.orootObject.isDefined then
           tx.abortAndThrow(InitialNodeAlreadyExists())
