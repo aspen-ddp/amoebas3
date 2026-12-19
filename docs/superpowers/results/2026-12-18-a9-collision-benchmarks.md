@@ -10,7 +10,7 @@ Runs of 2026-12-18 and 2026-12-19, by the design in
 | 1. rising-keys (1 and 2 gateways) | **change called for** | 54% of the control at 1 writer, 12-22% from 8 writers on; collides at `object.put` |
 | 2. one-upload (1 and 2 gateways) | fine | 93-104% of the control at every concurrency |
 | 3. queue | fine | 75-94% of the control |
-| 4. delete-objects | **incomplete; leans to change called for** | 131% at 1 writer, 62% at 2 (one repeat); at 4 the hosts ran out of memory |
+| 4. delete-objects | **no change of its own; the queue's cap** | both sides delete about 25-27 keys/s; requests of 1000 keys outlast the window from 4 writers on |
 | 5. large-puts | fine | 106-154% of the control |
 | warp check | passes | warp PUT 180.7 obj/s against the rising-keys control's 186.2 keys/s, both at 16 writers |
 
@@ -25,8 +25,10 @@ Beyond the verdicts, the runs found:
   2, 3 and 5 are "fine" because hot and control share the same cap, not because the cap is high
 - **Aspen's hosts died of OutOfMemoryError twice.** Under 32 MiB PUTs, from the object cache's default (fixed in
   Aspen d4aa5347; the FalsePin reported then was a store missing a lost prepare's data, mislabelled, also fixed).
-  Under delete-objects' prefill, from an unbounded backlog of allocation-tree inserts on the hosts: open, and why
-  delete-objects is incomplete
+  Under delete-objects' prefill, from a burst of allocation finalization actions all running at once on the hosts
+  (fixed in Aspen 83fe3c91, FinalizationGates)
+- **A TKVL ordering issue in Aspen, open**: running TKVL's split finalization actions in limited batches, instead of
+  all at once, leaves a split node unindexed by its upper tier (TKVLBatchSuite)
 - **A production race**: concurrent first DELETEs (and first bucket creates, access-key adds and gateway
   registrations) on a fresh gateway or service could fail InternalError. Fixed in f370a76
 
@@ -37,8 +39,8 @@ Beyond the verdicts, the runs found:
   device each on that one drive; metadata pool `validation-pool` (replication 3/2/2, RocksDB); data pool
   `validation-data` (FSIF, random-access-reed-solomon 3/2/2, objects up to 8 MiB, 65536 slots per store). The bench
   runs its gateways in its own JVM (`-Xmx2g`); stamp interval 2 s, data grace period 5 s, cleanup poll 1 s
-- amoebas3: commits through c9e83c5. Aspen: d4aa5347 for the large-puts, one-upload (2 gateways), delete-objects and
-  warp runs; ec0a45cb (before the cache fix) for rising-keys, one-upload (1 gateway) and queue, whose objects are
+- amoebas3: commits through 8daee7d. Aspen: d4aa5347 for the large-puts, one-upload (2 gateways) and warp runs,
+  83fe3c91 for delete-objects; ec0a45cb (before the cache fix) for rising-keys, one-upload (1 gateway) and queue, whose objects are
   inline or 64 KiB-1 MiB and never came near the heap
 - warp v1.8.2
 
@@ -49,7 +51,8 @@ scripts/bench.sh all                                  # run 1, 2026-12-18 14:20:
 scripts/bench.sh large-puts                           # 2026-12-19 09:38
 scripts/bench.sh one-upload --gateways 2              # 2026-12-19 10:53
 scripts/warp.sh                                       # 2026-12-19 11:31
-scripts/bench.sh delete-objects --repeat 1            # 2026-12-19 12:01, stopped at 13:05 (hosts out of memory)
+scripts/bench.sh delete-objects --repeat 1            # 2026-12-19 13:47 (Aspen 83fe3c91); an attempt at 12:01 ran
+                                                      # the hosts out of memory
 AMOEBAS3_CLUSTER_DIR=/dev/shm/amoebas3-cluster \
   scripts/bench.sh rising-keys --concurrency 1,16 --repeat 1 --duration 20s   # the tmpfs comparison
 ```
@@ -138,21 +141,25 @@ right end of the cleanup queue and allocates from the bitmap, and the pattern's 
 
 ### 4. delete-objects: DeleteObjects of 1000 keys, against single DELETEs at 16 × the writers
 
-One repeat. An operation is a DeleteObjects of 1000 keys on the hot side and one DELETE on the control's, so keys per
-second and retries per *key* are the comparison (the design's rule for this pattern).
+One repeat, Aspen 83fe3c91. An operation is a DeleteObjects of 1000 keys on the hot side and one DELETE on the
+control's, so keys per second and retries per *key* are the comparison (the design's rule for this pattern).
 
 | conc (hot / ctl writers) | hot keys/s | ctl keys/s | ratio | hot p50 per request | ctl p50 | hot retry/key | ctl retry/key |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 / 16 | 33.3 | 25.5 | 130.8% | 25.1 s | 619 ms | 0.58 | 0.53 |
-| 2 / 32 | 16.7 | 26.7 | 62.4% | 73.5 s | 1190 ms | 1.50 | 0.94 |
-| 4 / 64 | - | - | - | - | - | - | - |
-| 8 / 128 | - | - | - | - | - | - | - |
+| 1 / 16 | 25.0 | 25.8 | 96.9% | 38.3 s | 600 ms | 0.59 | 0.52 |
+| 2 / 32 | 16.7 | 26.6 | 62.7% | 74.3 s | 1196 ms | 1.53 | 0.99 |
+| 4 / 64 | invalid | 27.3 | - | > 180 s | 2341 ms | - | 1.41 |
+| 8 / 128 | invalid | 21.3 | - | > 180 s | 5821 ms | - | 1.55 |
 
-All retries are `object.delete` aborts: every deleted key inserts at the right end of the gateway's cleanup queue,
-the shared object of both sides. At 2 writers each request took over a minute and only 2 completed in the window, so
-the 62% is coarse; with that caveat it is below 70%, and a change is likely called for (DeleteObjects' keys compete
-with each other at the queue's end). At 4 writers both points failed SlowDown ("Please reduce your request rate")
-and the 8-writer point ReadTimeout: the hosts were out of memory, see "Hosts out of memory, twice" below.
+Verdict: **no change of DeleteObjects' own; it runs at the cleanup queue's cap, as single DELETEs do.** Every deleted
+key inserts at the right end of the gateway's cleanup queue, the one shared object of both sides, and both delete
+about 25-27 keys/s: at 2 writers the two requests deleted 2000 keys in 74 s, 27 keys/s, the control's rate. The 63%
+at 2 writers and the invalid points from 4 on are the measurement's granularity, not a collision penalty: a request
+of 1000 keys shares the cap with the others in flight, so it takes about 38 s × the writers, and from 4 writers none
+completes within the 120 s window and its 60 s grace. The retries per key differ by 0.07 and 0.54, under the rule's 1.
+By the letter of the rule the pattern is invalid; what it shows is the queue's cap, which the options below address.
+
+The first attempt (12:01, Aspen d4aa5347) ran the hosts out of memory at 4 writers: see below.
 
 ### 5. large-puts: 32 MiB PUTs (4 segments, staged), against the same at distinct keys
 
@@ -197,14 +204,18 @@ saw no retries to judge.
    lost a prepare and reported the commit's update as FalsePin. Fixed: Aspen d4aa5347 (the default is a quarter of
    the heap; a store without an update's data reports MissingObjectUpdate) and `cluster.sh` 8ee7ccc. The rerun of
    large-puts at every concurrency had no OutOfMemoryError
-2. **delete-objects at 4 writers, open.** With the cache bounded at 512 MB, all three hosts ran out of memory again.
+2. **delete-objects at 4 writers, fixed.** With the cache bounded at 512 MB, all three hosts ran out of memory again.
    The heap dump of host-b held 5.5 million client-side key-value entries, kept by host-side reads
    (`SimpleReadDriver` under `BackgroundTaskManager`) and TKVL batch updates (`ListBatch`, `TierEngine`) of the
    metadata pool's allocation tree (its root node: 11154 slow-read reports). The mechanism, inferred: the prefill
    splits index nodes at hundreds per minute; each new node's allocation queues a finalization action on a host that
    inserts into the allocation tree; those inserts share the tree's node, so they commit at the shared-object cap;
    the backlog grows without bound, and each pending action holds its own decoded copies (one per store reply) of a
-   1 MiB node. An Aspen problem: host-side background work has no bound and no back-pressure
+   1 MiB node. Fixed in Aspen 83fe3c91: a host runs at most 16 AllocationFinalizationActions at once
+   (`FinalizationGates`, host config `finalization-concurrency`); the rest wait holding only their description, and
+   their transactions' CRL entries make CRL admission the back-pressure. The rerun reached 8 writers with no
+   OutOfMemoryError. Limiting TKVL's split and join actions the same way exposed an ordering issue in TKVL (a split
+   node left unindexed by its upper tier, TKVLBatchSuite), so those are not limited; the issue is open
 
 ## Rising keys: why
 
@@ -259,7 +270,8 @@ a sharded FSIF allocation bitmap (Aspen), and option 4.
 - One bench JVM drives all writers and runs the gateways; warp, a separate client, agrees with it at 16 writers
 - Run 1's rising-keys, one-upload (1 gateway) and queue ran while other work loaded the machine (load average up to
   about 25 on 24 threads); their verdicts are far from the thresholds, so they were not rerun
-- delete-objects ran one repeat, not three, and only its 1- and 2-writer points completed. Its teardown no longer
+- delete-objects ran one repeat, not three, and its hot points from 4 writers on cannot complete a request in the
+  window. Its teardown no longer
   deletes the prefill's leftover inline keys (8daee7d): at the queue's capped rate that took longer than a point
 - Background work (drainer, frees, stamps, splits on the hosts) is not in the retry counts; warp has no warm-up
 - The jsonl files under `target/bench/` are appended to; points of aborted attempts were moved aside
