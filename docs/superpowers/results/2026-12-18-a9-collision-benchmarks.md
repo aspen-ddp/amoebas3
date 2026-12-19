@@ -211,8 +211,9 @@ saw no retries to judge.
    splits index nodes at hundreds per minute; each new node's allocation queues a finalization action on a host that
    inserts into the allocation tree; those inserts share the tree's node, so they commit at the shared-object cap;
    the backlog grows without bound, and each pending action holds its own decoded copies (one per store reply) of a
-   1 MiB node. Fixed in Aspen 83fe3c91: a host runs at most 16 AllocationFinalizationActions at once
-   (`FinalizationGates`, host config `finalization-concurrency`); the rest wait holding only their description, and
+   1 MiB node. Fixed in Aspen 83fe3c91 and 401e8285: a host runs at most 16 AllocationFinalizationActions of a
+   pool at once (`FinalizationGates`, host config `finalization-concurrency`; per pool, so that an action never
+   waits behind one writing another pool's tree in a lower admission tier); the rest wait holding only their description, and
    their transactions' CRL entries make CRL admission the back-pressure. The rerun reached 8 writers with no
    OutOfMemoryError. Limiting TKVL's split and join actions the same way exposed an ordering issue in TKVL (a split
    node left unindexed by its upper tier, TKVLBatchSuite), so those are not limited; the issue is open

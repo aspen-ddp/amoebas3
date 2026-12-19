@@ -46,8 +46,10 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
   atest("every pattern runs: hot and control points are valid"):
     def run(name: String): Future[List[Point]] =
       val (hot, control) = patterns(name)
-      // A consumable pattern takes no warm-up
-      val s = settings.copy(warmup = Patterns.warmup(name, settings.warmup))
+      // A consumable pattern takes no warm-up. delete-objects measures a longer window, as the bench does
+      // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms
+      val s = settings.copy(warmup = Patterns.warmup(name, settings.warmup),
+        duration = if name == "delete-objects" then 3.seconds else settings.duration)
       for
         h <- Runner.point(name, hot, 1, 2, 1, s)
         c <- Runner.point(name, control, 1, Patterns.controlConcurrency(name, 2), 1, s)
