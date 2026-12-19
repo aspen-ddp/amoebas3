@@ -14,6 +14,7 @@ import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyA
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import com.google.protobuf.ByteString
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -246,6 +247,16 @@ class BucketRegistry(service: Service):
                   deadlinePerRead: Boolean = false): TieredKeyValueList =
     hostedTree(name, record, RootField.BucketUploads, settled, deadlinePerRead)
 
+  /** The tier caches of write-path trees, one per bucket incarnation and tree: a recreated bucket has a new creation
+    * id, so it never meets its predecessor's nodes
+    */
+  private val writeTierCaches: Cache[(String, UUID, RootField), TierCache] =
+    Scaffeine().maximumSize(BucketRegistry.WriteTierCaches).build[(String, UUID, RootField), TierCache]()
+
+  /** The tier cache that write-path trees of `field` of the bucket `name` that `record` describes share */
+  private[bucket] def writeTierCache(name: String, record: BucketRecord, field: RootField): TierCache =
+    writeTierCaches.get((name, creationId(record), field), _ => TierCache.default())
+
   private def hostedTree(name: String, record: BucketRecord, field: RootField, settled: Boolean,
                          deadlinePerRead: Boolean = false): TieredKeyValueList =
     val host = service.tree(ServiceTree.Buckets, settled, deadlinePerRead).rootManager
@@ -254,7 +265,8 @@ class BucketRegistry(service: Service):
       else if deadlinePerRead then Some(new PerReadSettledReader(client, service.readDeadline))
       else Some(client.settledReaderBy(service.readDeadline.fromNow))
     new TieredKeyValueList(client,
-      new EntryRootManager(client, host, registryKey(name), field, creationId(record), TierCache.default(), readWith))
+      new EntryRootManager(client, host, registryKey(name), field, creationId(record),
+        if settled then TierCache.default() else writeTierCache(name, record, field), readWith))
 
   /** The bucket's state and the state key's revision, from a settled read */
   def readState(record: BucketRecord): Future[(BucketState, ObjectRevision)] =
@@ -280,3 +292,7 @@ class BucketRegistry(service: Service):
               throw S3Error.OperationAborted()
             case BucketState.State.Empty =>
               throw new IllegalStateException(s"The state object of bucket $name holds no state")
+
+object BucketRegistry:
+  /** The write-path tier caches kept, the least recently used evicted */
+  private val WriteTierCaches = 1024

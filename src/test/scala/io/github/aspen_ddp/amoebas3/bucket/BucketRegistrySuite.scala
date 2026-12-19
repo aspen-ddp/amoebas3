@@ -2,6 +2,8 @@ package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
@@ -272,3 +274,46 @@ class BucketRegistrySuite extends AmoebaS3Suite:
       other shouldBe Some(S3Error.NoSuchBucket("bucket-a"))
       none shouldBe Some(S3Error.NoSuchBucket("bucket-b"))
       marked.get shouldBe a [S3Error.OperationAborted]
+
+  private def guardedWrite(buckets: BucketRegistry, name: String, key: String): Future[Unit] =
+    client.transact: tx =>
+      tx.replaySafe("test: an insert of a key that is never deleted")
+      prepareGuardedWrite(buckets, name, key)(using tx)
+
+  atest("write-path index trees of one bucket share a tier cache"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-b", "AKEY")
+      a <- buckets.get("bucket-a").map(_.get)
+      b <- buckets.get("bucket-b").map(_.get)
+    yield
+      val index = buckets.writeTierCache("bucket-a", a, RootField.BucketIndex)
+      buckets.writeTierCache("bucket-a", a, RootField.BucketIndex) should be theSameInstanceAs index
+      buckets.writeTierCache("bucket-a", a, RootField.BucketUploads) should not be theSameInstanceAs (index)
+      buckets.writeTierCache("bucket-b", b, RootField.BucketIndex) should not be theSameInstanceAs (index)
+
+  // The index's nodes come from the service's allocator and are too large to reach tier 1 here, so this checks the
+  // cache's identity per incarnation and that the new bucket's writes stay in its own tree
+  atest("a recreated bucket of the same name gets a new tier cache and writes into its new tree"):
+    for
+      (_, buckets) <- registry()
+      gateway <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      _ <- buckets.create("bucket-a", "AKEY")
+      old <- buckets.get("bucket-a").map(_.get)
+      _ <- guardedWrite(buckets, "bucket-a", "one")
+      _ <- guardedWrite(buckets, "bucket-a", "two")
+      oldCache = buckets.writeTierCache("bucket-a", old, RootField.BucketIndex)
+      _ <- buckets.delete("bucket-a", gateway)
+      _ <- buckets.create("bucket-a", "AKEY")
+      fresh <- buckets.get("bucket-a").map(_.get)
+      _ <- guardedWrite(buckets, "bucket-a", "three")
+      one <- buckets.indexTree("bucket-a", fresh).get(objectKey("one"))
+      three <- buckets.indexTree("bucket-a", fresh).get(objectKey("three"))
+      listed <- buckets.indexTree("bucket-a", fresh).foldLeft(List.empty[String]): (acc, node) =>
+        acc ++ node.keys.map(k => new String(k.bytes, UTF_8))
+    yield
+      buckets.writeTierCache("bucket-a", fresh, RootField.BucketIndex) should not be theSameInstanceAs (oldCache)
+      one shouldBe None
+      three should not be None
+      listed shouldBe List("three")
