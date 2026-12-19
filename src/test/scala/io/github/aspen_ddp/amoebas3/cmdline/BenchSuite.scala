@@ -23,12 +23,13 @@ class BenchSuite extends AnyFunSuite:
     def op(writer: Int): Future[Long] = Future.successful(1L)
     def teardown(): Future[Unit] = Future.unit
 
-  private def run(patterns: List[String], concurrency: List[Int])
+  private def run(patterns: List[String], concurrency: List[Int],
+                  shortest: Map[String, FiniteDuration] = Map.empty)
                  (variants: (String, Int) => (Variant, Variant)): (Int, String, os.Path) =
     val out = os.temp.dir()
     val bytes = new ByteArrayOutputStream()
     val settings = BenchSettings(concurrency = concurrency, warmup = Duration.Zero, duration = 100.millis,
-      repeat = 1, out = out)
+      repeat = 1, out = out, shortestWindows = shortest)
     val code = Await.result(Bench.runWith(patterns, settings, new PrintStream(bytes, true), None)(variants),
       30.seconds)
     (code, bytes.toString, out)
@@ -57,3 +58,18 @@ class BenchSuite extends AnyFunSuite:
       points)
     val notes = printed.linesIterator.filter(_.contains("skips concurrencies 16, 32")).toList
     assert(notes.size == 1, printed)
+
+  test("a pattern with a shortest window measures that, and says so"):
+    val (code, printed, out) = run(List("delete-objects", "queue"), List(1),
+      shortest = Map("delete-objects" -> 400.millis)): (_, _) =>
+      (Fake("hot"), Fake("control"))
+    assert(code == 0, printed)
+    def seconds(file: String) =
+      lines(out / file).map(l => """"seconds":([0-9.]+)""".r.findFirstMatchIn(l).get.group(1).toDouble)
+    assert(seconds("delete-objects-g1.jsonl").forall(_ >= 0.35), seconds("delete-objects-g1.jsonl"))
+    assert(seconds("queue-g1.jsonl").forall(_ < 0.35), seconds("queue-g1.jsonl"))
+    assert(printed.contains("delete-objects measures windows of 400 milliseconds, not 100 milliseconds"), printed)
+    assert(!printed.contains("queue measures windows"), printed)
+
+  test("ShortestWindows: delete-objects measures at least 120 s"):
+    assert(BenchSettings.ShortestWindows == Map("delete-objects" -> 120.seconds))

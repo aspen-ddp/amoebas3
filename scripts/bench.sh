@@ -14,13 +14,14 @@ dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 
 mkdir -p "$repo_root/target/bench"
 
-# The bench runs in the background, so that the trap, however the script ends (an error, Ctrl-C, a kill), kills it
-# before taking the cluster down: no bench JVM is left behind writing to hosts that are gone
-bench_pid=
+# Each step (the cluster's start, the bench) runs in the background and is waited for, so that a signal is acted on at
+# once (bash defers traps while a foreground child runs) and the trap, however the script ends (an error, Ctrl-C, a
+# kill), stops it before taking the cluster down: no bench JVM is left behind writing to hosts that are gone
+child_pid=
 cleanup() {
-  if [[ -n $bench_pid ]] && kill -0 "$bench_pid" 2>/dev/null; then
-    kill "$bench_pid" 2>/dev/null || true
-    wait "$bench_pid" 2>/dev/null || true
+  if [[ -n $child_pid ]] && kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
   fi
   "$repo_root/scripts/cluster.sh" down
 }
@@ -28,13 +29,20 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$repo_root/scripts/cluster.sh" up > /dev/null
+# Runs its arguments as the current child; answers their status
+step() {
+  local status=0
+  "$@" &
+  child_pid=$!
+  wait "$child_pid" || status=$?
+  child_pid=
+  return $status
+}
 
-# The launcher execs java: $bench_pid is the bench's JVM. Its output goes through the tee
-"$repo_root/amoebas3" bench "$@" --service validation --config "$dir/aspen-client-config.yaml" \
-  > >(tee "$repo_root/target/bench/bench.log") 2>&1 &
-bench_pid=$!
+step "$repo_root/scripts/cluster.sh" up > /dev/null
+
+# The launcher execs java: the child is the bench's JVM. Its output goes through the tee
 status=0
-wait "$bench_pid" || status=$?
-bench_pid=
+step "$repo_root/amoebas3" bench "$@" --service validation --config "$dir/aspen-client-config.yaml" \
+  > >(tee "$repo_root/target/bench/bench.log") 2>&1 || status=$?
 exit $status

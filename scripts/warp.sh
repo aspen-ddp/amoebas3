@@ -27,9 +27,34 @@ fi
 out=$repo_root/target/warp
 mkdir -p "$out"
 
-trap '"$repo_root/scripts/cluster.sh" down' EXIT
-up=$("$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY")
-endpoint=$(sed -n 's/^S3_ENDPOINT=//p' <<< "$up")
+# Each step (the cluster's start, a benchmark) runs in the background and is waited for, so that a signal is acted on
+# at once (bash defers traps while a foreground child runs) and the trap stops it before taking the cluster down: no
+# warp process is left behind
+child_pid=
+cleanup() {
+  if [[ -n $child_pid ]] && kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  "$repo_root/scripts/cluster.sh" down
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Runs its arguments as the current child; answers their status
+step() {
+  local status=0
+  "$@" &
+  child_pid=$!
+  wait "$child_pid" || status=$?
+  child_pid=
+  return $status
+}
+
+up_file=$out/cluster-up.txt
+step "$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY" > "$up_file"
+endpoint=$(sed -n 's/^S3_ENDPOINT=//p' "$up_file")
 host=${endpoint#http://}
 
 common=(--host "$host" --access-key "$SMOKE_ACCESS_KEY" --secret-key "$SMOKE_SECRET_KEY" --region us-east-1
@@ -41,8 +66,8 @@ run() {
   local name=$1
   shift
   echo "== warp $name"
-  "$warp" "$name" "${common[@]}" "$@" --benchdata "$out/$name" 2>&1 | tee "$out/$name.txt" || status=1
-  [[ ${PIPESTATUS[0]} -eq 0 ]] || status=1
+  # The child is warp itself; its output goes through the tee
+  step "$warp" "$name" "${common[@]}" "$@" --benchdata "$out/$name" > >(tee "$out/$name.txt") 2>&1 || status=1
 }
 
 run put "${sized[@]}" --obj.size 1KiB

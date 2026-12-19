@@ -13,7 +13,15 @@ import scala.util.{Failure, Success, Try}
 final case class BenchSettings(concurrency: List[Int] = List(1, 2, 4, 8, 16, 32, 64),
                                warmup: FiniteDuration = 5.seconds, duration: FiniteDuration = 30.seconds,
                                repeat: Int = 3, gateways: Int = 1, out: os.Path = os.pwd / "target" / "bench",
-                               inFlightGrace: FiniteDuration = 60.seconds)
+                               inFlightGrace: FiniteDuration = 60.seconds,
+                               phaseBound: FiniteDuration = 15.minutes,
+                               shortestWindows: Map[String, FiniteDuration] = BenchSettings.ShortestWindows)
+
+object BenchSettings:
+  /** The shortest window a pattern's points measure, where it has one: one DeleteObjects of 1000 keys takes tens of
+    * seconds when the cleanup queue's end is hot, and a window shorter than one request measures nothing
+    */
+  val ShortestWindows: Map[String, FiniteDuration] = Map("delete-objects" -> 120.seconds)
 
 /** One side of a point: `op(writer)` is one operation of writer `writer` (0 until concurrency) */
 trait Variant:
@@ -54,7 +62,8 @@ final case class Point(pattern: String, variant: String, gateways: Int, concurre
   * which are not counted if they end after the window; those still in flight `inFlightGrace` after it make the
   * point invalid ("operations still in flight") and it completes without them. A point is invalid when failures
   * exceed 1% of the operations (checked at its end, and from `MinSample` operations on it stops at that moment) or no
-  * operation completed.
+  * operation completed. Setup and teardown each fail the point when they take longer than `phaseBound` (a cluster
+  * that stopped answering), so that the run goes on.
   *
   * The caller (the bench command) alternates the variants per repeat: hot 1, control 1, hot 2, control 2, ... so that
   * drift of the cluster over a run falls on both alike. That loop is not here: `point` is one run of one variant.
@@ -69,11 +78,21 @@ object Runner:
       val t = new Thread(r, "bench-clock")
       t.setDaemon(true)
       t)
-    variant.setup(concurrency)
+    def bounded(what: String, f: => Future[Unit]): Future[Unit] =
+      val timeout = Promise[Unit]()
+      val timer = scheduler.schedule((() =>
+        timeout.tryFailure(new RuntimeException(s"$what did not finish within ${settings.phaseBound}"))): Runnable,
+        settings.phaseBound.toNanos, TimeUnit.NANOSECONDS)
+      val work = Future.delegate(f)
+      work.onComplete(_ => timer.cancel(false))
+      Future.firstCompletedOf(List(work, timeout.future))
+
+    bounded("setup", variant.setup(concurrency))
       .flatMap(_ => measure(pattern, variant, gateways, concurrency, run, settings, scheduler))
       .transformWith: result =>
-        scheduler.shutdownNow()
-        variant.teardown().transform(td => td.flatMap(_ => result))
+        bounded("teardown", variant.teardown()).transform: td =>
+          scheduler.shutdownNow()
+          td.flatMap(_ => result)
 
   private def measure(pattern: String, variant: Variant, gateways: Int, concurrency: Int, run: Int,
                       settings: BenchSettings, scheduler: ScheduledExecutorService)

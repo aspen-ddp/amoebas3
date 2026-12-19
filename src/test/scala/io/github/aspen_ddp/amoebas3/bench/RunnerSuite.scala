@@ -75,6 +75,19 @@ class RunnerSuite extends AnyFunSuite:
     assert((System.nanoTime() - started) / 1e9 < 2.0)
     assert(p.invalid.exists(_.contains("in flight")), p.invalid)
 
+  test("a setup or teardown that does not finish fails the point after the phase bound"):
+    def hanging(inSetup: Boolean) = new Variant:
+      val name = "hot"
+      def setup(concurrency: Int): Future[Unit] = if inSetup then Promise[Unit]().future else Future.unit
+      def op(writer: Int): Future[Long] = Future.successful(1L)
+      def teardown(): Future[Unit] = if inSetup then Future.unit else Promise[Unit]().future
+    val s = settings(0.millis, 100.millis).copy(phaseBound = 300.millis)
+    for (inSetup, what) <- List(true -> "setup", false -> "teardown") do
+      val started = System.nanoTime()
+      val r = Await.ready(Runner.point("p1", hanging(inSetup), 1, 1, 1, s), 10.seconds).value.get
+      assert((System.nanoTime() - started) / 1e9 < 3.0)
+      assert(r.failed.toOption.exists(_.getMessage == s"$what did not finish within 300 milliseconds"), r)
+
   test("a point in which no operation completed is invalid"):
     val v = Fake("hot", _ => Future.successful(0L))
     val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(50.millis, 100.millis)), 10.seconds)

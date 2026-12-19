@@ -5,17 +5,20 @@
 #
 #   scripts/cluster.sh up [--segment-count N] [--key ID:SECRET ...]
 #                                                 wipe the cluster directory, build, start the hosts, create the pools
-#                                                 (metadata, and FSIF object data), the service "validation" and its keys, start gateway "validation";
+#                                                 (metadata, and FSIF object data), the service "validation"
+#                                                 and its keys, start gateway "validation";
 #                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout
 #   scripts/cluster.sh status                     which processes run, and the endpoint
 #   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
 #
 # A failure anywhere in "up" kills what it started and exits non-zero. Progress goes to stderr.
 #
-# Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen). Under the cluster
-# directory: host-X/ (each host's directory, logs in host-X/logs/host.log), host-X.out and gateway.out (process
-# output), build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml (the client
-# config for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml).
+# Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen), AMOEBAS3_HOST_HEAP (each
+# host's -Xmx, default 2g). Under the cluster directory: host-X/ (each host's directory, logs in host-X/logs/host.log),
+# host-X.out and gateway.out (process output), host-X.hprof or gateway.hprof (a heap dump, on OutOfMemoryError),
+# build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml (the client config
+# for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml). "up" first copies the last
+# run's logs and heap dumps, not its storage, to <cluster directory>.prev.
 #
 # The hosts run Aspen from the classpath its ./aspen launcher caches (from $ASPEN_DIR's compiled classes); amoebas3's
 # jars reach them through --load-jars. Ports: the hosts use 7750-7752, 7760-7762 and 7770-7772.
@@ -25,6 +28,7 @@ repo_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 [[ $dir == /* ]] || dir="$PWD/$dir"
 aspen_dir=${ASPEN_DIR:-$repo_root/../aspen}
+host_heap=${AMOEBAS3_HOST_HEAP:-2g}
 [[ $aspen_dir == /* ]] || aspen_dir="$PWD/$aspen_dir"
 
 client="$dir/aspen-client-config.yaml"
@@ -139,7 +143,8 @@ install_jars() {
 start_host() {
   local h=$1
   local cp; cp=$(cat "$aspen_dir/target/aspen-classpath")
-  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g -cp "$cp" \
+  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx"$host_heap" \
+    -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/$h.hprof" -cp "$cp" \
     io.github.aspen_ddp.aspen.cmdline.Main host --load-jars="$jar_version" "$dir/$h" >> "$dir/$h.out" 2>&1 &
   echo $! > "$(pidfile "$h")"
   disown
@@ -164,7 +169,8 @@ host_ports() {
 
 start_gateway() {
   local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
-  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g -cp "$cp" \
+  "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g \
+    -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/gateway.hprof" -cp "$cp" \
     io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 "$service" "$gateway" \
     > "$dir/gateway.out" 2>&1 &
   echo $! > "$(pidfile gateway)"
@@ -182,6 +188,18 @@ start_gateway() {
     sleep 0.2
   done
   die "the gateway is not listening after 120 s; see $dir/gateway.out"
+}
+
+# The last run's logs and heap dumps, without its storage, go to $dir.prev before "up" wipes $dir: a chained run
+# must not destroy the evidence of the one before it
+keep_logs() {
+  [[ -d $dir ]] || return 0
+  local prev="$dir.prev"
+  rm -rf "$prev"
+  mkdir -p "$prev"
+  (cd "$dir" && find . \( -name '*.out' -o -name '*.log' -o -name '*.hprof' -o -path '*/logs/*' \) -type f \
+    -exec cp --parents {} "$prev/" \;)
+  log "kept the last run's logs in $prev"
 }
 
 up_done=0
@@ -215,6 +233,7 @@ cmd_up() {
 
   trap up_cleanup EXIT
   cmd_down
+  keep_logs
   rm -rf "$dir"
   mkdir -p "$dir"
 

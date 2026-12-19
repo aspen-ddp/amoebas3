@@ -66,7 +66,9 @@ keys and smoke scripts.
   devices (`validation-pool`, replication, for metadata; `validation-data`, FSIF with the random-access-reed-solomon
   IDA, width 3, read/write threshold 2, objects up to 8 MiB and N slots per store, default 65536, for object data),
   service `validation` with the keys given, and gateway `validation`, and prints
-  `S3_ENDPOINT=http://127.0.0.1:<port>`. `status` shows what runs; `down` kills the gateway and the hosts, keeping
+  `S3_ENDPOINT=http://127.0.0.1:<port>`. It first copies the last run's logs and heap dumps (not its storage) to
+  `target/cluster.prev`; hosts dump their heap on OutOfMemoryError, and `AMOEBAS3_HOST_HEAP` sets their `-Xmx` (default
+  2g). `status` shows what runs; `down` kills the gateway and the hosts, keeping
   their directories and logs. The cluster can stay up for manual poking with
   `./amoebas3 ... --config target/cluster/aspen-client-config.yaml`
 - `scripts/bench.sh [bench args]` brings up such a cluster, runs `./amoebas3 bench <args> --service validation` against

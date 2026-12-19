@@ -19,7 +19,8 @@ object Bench:
     * summary line per pattern and gateway count are printed to `out`, then the `stamp.retry` and `stamp.exit` totals.
     * `gatewayCounts` are the counts rising-keys and one-upload run at (default: the settings' count); the other
     * patterns run once, with their own gateways, recorded as 1. A pattern with a largest concurrency
-    * (`Patterns.maxConcurrency`) skips the larger ones, saying so. A point that fails (its setup, say) is recorded as
+    * (`Patterns.maxConcurrency`) skips the larger ones, saying so; one with a longer shortest window
+    * (`BenchSettings.shortestWindows`) measures that, saying so. A point that fails (its setup, say) is recorded as
     * invalid, its reason the failure, and the run goes on. The verdict is data: the result is 0 whenever the runs
     * were made, and 1 on a failure to start or record them
     */
@@ -55,7 +56,10 @@ object Bench:
     val file = settings.out / s"$name-g$gateways.jsonl"
     os.makeDir.all(settings.out)
     val (hot, control) = variants(name, gateways)
-    val measured = settings.copy(warmup = Patterns.warmup(name, settings.warmup))
+    val measured = settings.copy(warmup = Patterns.warmup(name, settings.warmup),
+      duration = settings.shortestWindows.get(name).filter(_ > settings.duration).getOrElse(settings.duration))
+    if measured.duration != settings.duration then
+      out.println(s"$name measures windows of ${measured.duration}, not ${settings.duration}")
     val max = Patterns.maxConcurrency(name)
     val (concurrency, skipped) = settings.concurrency.partition(c => max.forall(c <= _))
     max.foreach: m =>
