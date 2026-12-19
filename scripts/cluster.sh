@@ -35,6 +35,7 @@ host_heap=${AMOEBAS3_HOST_HEAP:-2g}
 # it, a quarter of the machine's memory, which filled a small heap with 4 MiB FSIF slices until OutOfMemoryError)
 if [[ ${BASH_REMATCH[2]} == [gG] ]]; then heap_mb=$(( BASH_REMATCH[1] * 1024 )); else heap_mb=${BASH_REMATCH[1]}; fi
 host_cache_mb=${AMOEBAS3_HOST_CACHE_MB:-$(( heap_mb / 4 ))}
+[[ $host_cache_mb =~ ^[1-9][0-9]*$ ]] || { echo "AMOEBAS3_HOST_CACHE_MB must be a positive number of MB" >&2; exit 1; }
 [[ $aspen_dir == /* ]] || aspen_dir="$PWD/$aspen_dir"
 
 client="$dir/aspen-client-config.yaml"
@@ -205,8 +206,16 @@ keep_logs() {
   local prev="$dir.prev"
   rm -rf "$prev"
   mkdir -p "$prev"
-  (cd "$dir" && find . \( -name '*.out' -o -name '*.log' -o -name '*.hprof' -o -path '*/logs/*' \) -type f \
-    -exec cp --parents {} "$prev/" \;)
+  # Only the top level's process output, setup logs and heap dumps, and each host's logs/ directory: a store's RocksDB
+  # write-ahead files are *.log too
+  (cd "$dir" && find . -maxdepth 1 -type f \( -name '*.out' -o -name '*.log' -o -name '*.hprof' \) \
+    -exec cp {} "$prev/" \;)
+  local h
+  for h in "$dir"/host-*/logs; do
+    [[ -d $h ]] || continue
+    mkdir -p "$prev/$(basename "$(dirname "$h")")"
+    cp -r "$h" "$prev/$(basename "$(dirname "$h")")/"
+  done
   log "kept the last run's logs in $prev"
 }
 
