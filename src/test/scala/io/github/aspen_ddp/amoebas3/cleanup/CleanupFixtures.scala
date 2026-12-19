@@ -9,8 +9,10 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Obj
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries */
-case class Walked(tier: Int, nodes: List[ObjectPointer], entries: List[(Key, Value)]):
+/** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries (the leftmost tier-0
+  * node's among them counted) */
+case class Walked(tier: Int, nodes: List[ObjectPointer], entries: List[(Key, Value)],
+                  firstLeafEntries: Int = 0):
   /** The segments a tree of segments' entries name */
   def segments: List[ObjectPointer] = entries.map((_, v) => ObjectPointer(v.bytes))
 
@@ -43,7 +45,7 @@ trait CleanupFixtures:
       tierList(Some((Key.AbsoluteMinimum, leftmost)), Nil).flatMap: list =>
         val all = nodes ++ list.map(_.pointer)
         if tier == 0 then
-          Future.successful(Walked(root.tier, all, list.flatMap(_.entries)))
+          Future.successful(Walked(root.tier, all, list.flatMap(_.entries), list.head.entries.size))
         else
           val first = list.head
           val down = first.get(Key.AbsoluteMinimum).getOrElse(first.entries.head._2)

@@ -194,15 +194,21 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
   atest("freeRecordedTree fails, rather than retrying, when a callback past the first node fails, and resumes"):
     audited: _ =>
       val calls = new AtomicInteger(0)
-      val failing = (_: Key, _: ValueState) =>
-        if calls.incrementAndGet() == 20 then Future.failed(new Exception("test: interrupted")) else Future.unit
       for
         (recorded, tree) <- recordedIndexTree(indexKeys)
+        // A callback a few entries past the first node's, whatever the node size
+        failAt = tree.firstLeafEntries + 3
+        failing = (_: Key, _: ValueState) =>
+          if calls.incrementAndGet() == failAt then Future.failed(new Exception("test: interrupted"))
+          else Future.unit
         err <- TreeFrees.freeRecordedTree(client, recorded, failing).failed
         failedAt = calls.get
         _ <- TreeFrees.freeRecordedTree(client, recorded, (_, _) => Future.unit)
         nodes <- allProvenDeleted(tree.nodes)
       yield
         err.getMessage shouldBe "test: interrupted"
-        failedAt shouldBe 20
+        tree.firstLeafEntries should be < indexKeys.size
+        // The entries of a node may run together, so more than the failing one can have been called, but not the
+        // nodes after it
+        failedAt should (be >= failAt and be < indexKeys.size)
         nodes should contain only true
