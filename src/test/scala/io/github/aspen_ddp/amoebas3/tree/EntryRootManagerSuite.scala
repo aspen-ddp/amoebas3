@@ -151,18 +151,19 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       (found, walked) shouldBe (2000, 2000)
 
   atest("deletes join a tier-1 tree back to tier 0"):
+    // 40 keys fit one tier-1 root
     for
       (service, owner) <- bucket()
-      _ <- insert(indexTree(service, owner), 0, 60, batch = 10)
+      _ <- insert(indexTree(service, owner), 0, 40, batch = 10)
       _ <- settle()
       before <- storedRoot(service)
       _ = assert(before.get._2.tier == 1)
-      _ <- delete(indexTree(service, owner), 5, 60, batch = 10)
+      _ <- delete(indexTree(service, owner), 5, 40, batch = 10)
       _ <- settle()
       after <- storedRoot(service)
       fresh = indexTree(service, owner)
       kept <- Future.sequence((0 until 5).map(i => fresh.get(key(i)).map(_.map(_.value.bytes.toList))))
-      gone <- Future.sequence((5 until 60).map(i => fresh.get(key(i))))
+      gone <- Future.sequence((5 until 40).map(i => fresh.get(key(i))))
       walked <- fresh.foldLeft(0)((n, contents) => n + contents.size)
     yield
       after.map(s => (s._1, s._2.tier)) shouldBe Some((owner, 0))
