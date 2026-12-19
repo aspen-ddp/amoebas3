@@ -268,9 +268,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *  - one `prepareUpdates` on the uploads tree: the `Ended` tombstone (`completed`, `endId`) at the upload record,
     *    requiring its revision as read (the pin), guarding every listed part record at the revision read
     *  - the part table, allocated by `partTableAllocator`
-    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says), over an entry or tombstone requiring
-    *    the key's revision as read (settled), at an absent key under DoesNotExist (the upload record's pin makes the
-    *    transaction safe to replay)
+    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
+    *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
+    *    DoesNotExist (the upload record's pin makes the transaction safe to replay)
     *
     * Answers the object's info and the cleanups for the caller's one `prepareQueueAll`: the upload tombstone's purge
     * (due after `IndexEntries.TombstonePurgeDelay`), the `FreeUploadRemainder` taking the listed parts (due at once,
@@ -295,13 +295,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       encoded = PartTables.encode(c.parts)
       allocator <- partTableAllocator(live, encoded.length)
       table <- allocator.allocateDataObject(DataBuffer(encoded))
-      held <- buckets.indexTree(name, live).get(key)
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data, table)
-      value = Value(IndexValue().withEntry(entry).toByteArray)
-      insert = held match
-        case Some(vs) => TKVLInsert(key, value, requiredRevision = Some(vs.revision))
-        case None => TKVLInsert(key, value, requireDoesNotExist = true)
-      _ <- objects.indexWrite(name, live, insert)
+      held <- objects.stageEntry(name, live, key, Value(IndexValue().withEntry(entry).toByteArray))
     yield
       val replaced = objects.dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes)))
       val cleanups =

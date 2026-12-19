@@ -12,9 +12,10 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, RangeReadNotSupported, StopRetrying,
   Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer,
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer,
   ObjectRevision, Value}
 
 import com.google.protobuf.ByteString
@@ -80,13 +81,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * never holds one open. A failed body or digest commits nothing; digests whose length differs from the request's
     * fail IncompleteBody.
     *
-    * One transaction holds the bucket live (`prepareGuardLive`), reads the key (settled), allocates the segment if the
-    * object is not inline, and writes the entry: over an entry or a tombstone requiring the key's revision as read (a
-    * pin), queuing free data for a replaced segment; at an absent key under DoesNotExist, replay safe because a key is
-    * absent only once the replay window of whatever deleted it has closed (A1). After TransactionOutcomeUnknown the
-    * retry reads the key: this write id is the PUT's commit; the state the attempt required means it did not commit;
-    * anything else fails InternalError, as the attempt may have committed and been overwritten. A tree found gone
-    * (HostEntryGone) is answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
+    * One transaction holds the bucket live (`prepareGuardLive`), allocates the segment if the object is not inline,
+    * and stages the entry (`stageEntry`, one read of the index leaf for a new key): over an entry or a tombstone
+    * requiring the key's revision as a settled read confirmed it (a pin), queuing free data for a replaced segment; at
+    * an absent key under DoesNotExist, replay safe because a key is absent only once the replay window of whatever
+    * deleted it has closed (A1). After TransactionOutcomeUnknown the retry reads the key: this write id is the PUT's
+    * commit; the state the attempt required means it did not commit; anything else fails InternalError, as the attempt
+    * may have committed and been overwritten. A tree found gone (HostEntryGone) is answered by
+    * `BucketRegistry.whyGone`, and tried again if the bucket is live
     */
   private[objects] def put(request: PutObjectRequest, writeId: UUID): Future[ObjectInfo] =
     val accepted =
@@ -133,15 +135,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                      (using Transaction): Future[(ObjectInfo, List[(CleanupEntry, Long)])] =
       val name = request.bucket
       val key = IndexEntries.indexKey(request.key)
+      val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
+        writeId, now, IndexValue.ObjectEntry.Data.Tree(tree))
       for
-        held <- buckets.indexTree(name, live).get(key)
-        entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
-          writeId, now, IndexValue.ObjectEntry.Data.Tree(tree))
-        value = Value(IndexValue().withEntry(entry).toByteArray)
-        insert = held match
-          case Some(vs) => TKVLInsert(key, value, requiredRevision = Some(vs.revision))
-          case None => TKVLInsert(key, value, requireDoesNotExist = true)
-        _ <- indexWrite(name, live, insert)
+        held <- stageEntry(name, live, key, Value(IndexValue().withEntry(entry).toByteArray))
       yield
         val replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
         val freed = dataCleanupOf(replaced).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
@@ -152,34 +149,34 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                     writeId: UUID): Future[ObjectInfo] =
     val name = request.bucket
     val key = IndexEntries.indexKey(request.key)
-    // The record and the key's revision the latest attempt read: what a retry recognises an uncommitted attempt by
+    // The record and the key's revision the latest attempt required: what a retry recognises an uncommitted attempt by
     @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
 
-    def attempt(): Future[ObjectInfo] = client.transact: tx =>
-      given Transaction = tx
-      buckets.prepareGuardLive(name).flatMap: record =>
-        buckets.answeringGone(name, record):
-          for
-            held <- buckets.indexTree(name, record).get(key)
-            _ = attempted = Some((record, held.map(_.revision)))
-            replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
-            data <- content(record, bytes)
-            entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
-              writeId, System.currentTimeMillis(), data)
-            insert = held match
-              case Some(vs) =>
-                TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requiredRevision = Some(vs.revision))
-              case None =>
-                tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-                TKVLInsert(key, Value(IndexValue().withEntry(entry).toByteArray), requireDoesNotExist = true)
-            _ <- indexWrite(name, record, insert)
-            _ <- dataCleanupOf(replaced) match
-              case Nil => Future.unit
-              case cleanups =>
-                val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
-                gateway.prepareQueueAll(cleanups.map(_ -> due))
-          yield
-            IndexEntries.info(request.key, entry)
+    // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
+    // earlier attempt read: an attempt that fails before then never reaches its commit
+    def attempt(): Future[ObjectInfo] =
+      attempted = None
+      client.transact: tx =>
+        given Transaction = tx
+        buckets.prepareGuardLive(name).flatMap: record =>
+          buckets.answeringGone(name, record):
+            for
+              data <- content(record, bytes)
+              entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
+                request.metadata, writeId, System.currentTimeMillis(), data)
+              held <- stageEntry(name, record, key, Value(IndexValue().withEntry(entry).toByteArray))
+              _ =
+                if held.isEmpty then
+                  tx.replaySafe("tombstones: a key is absent only after its replay window closed")
+                attempted = Some((record, held.map(_.revision)))
+              _ <- dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes))) match
+                case Nil => Future.unit
+                case cleanups =>
+                  val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
+                  gateway.prepareQueueAll(cleanups.map(_ -> due))
+              _ <- putPrepared()
+            yield
+              IndexEntries.info(request.key, entry)
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -208,10 +205,39 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
         case _ => attempt()
 
-  /** Stages `insert` into the index of the bucket `record` describes. A seam: tests interleave other writes here */
+  /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
+    * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
+    * the key holds and stages the matching requirement: its revision, or DoesNotExist. A held entry is then read
+    * settled (`confirmHeld`) and must be at the revision the leaf read reported; if not, that read was stale and the
+    * transaction is aborted with KeyNotAtRevision, an ordinary retry. So the revision a held entry is replaced at is
+    * always one a settled read confirmed, which is what recognition after an unknown outcome compares against
+    */
+  private[amoebas3] def stageEntry(name: String, record: BucketRecord, key: Key, value: Value)
+                                  (using tx: Transaction): Future[Option[ValueState]] =
+    indexWrite(name, record, TKVLInsert(key, value)).flatMap:
+      case None => Future.successful(None)
+      case Some(reported) =>
+        confirmHeld(name, record, key).map: confirmed =>
+          if !confirmed.exists(_.revision == reported.revision) then
+            tx.abortAndThrow(KeyNotAtRevision(key, reported.revision))
+          confirmed
+
+  /** Stages `insert` into the index of the bucket `record` describes, yielding what the leaf it read held at its key.
+    * A seam: tests interleave other writes here
+    */
   private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                  (using Transaction): Future[Unit] =
-    buckets.indexTree(name, record, settled = false).prepareUpdates(List(insert), Nil)
+                                  (using Transaction): Future[Option[ValueState]] =
+    buckets.indexTree(name, record, settled = false).prepareUpdatesReporting(List(insert), Nil)
+      .map(_.getOrElse(insert.key, None))
+
+  /** A settled read of `key` in the index of the bucket `record` describes: `stageEntry`'s confirmation of a held
+    * key. A seam: tests count it, or write the key before it
+    */
+  private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key): Future[Option[ValueState]] =
+    buckets.indexTree(name, record).get(key)
+
+  /** Called once a PUT's attempt is staged, before its transaction is sent. A seam: tests fail an attempt here */
+  private[objects] def putPrepared(): Future[Unit] = Future.unit
 
   /** Called in the prepare of each staged write's failure transaction (`StagedRoot.abandon`). A seam: tests fail
     * the transaction here

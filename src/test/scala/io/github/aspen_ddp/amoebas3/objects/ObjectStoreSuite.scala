@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -9,16 +9,19 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.ida.Replication
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 import scala.util.Random
@@ -502,7 +505,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         // The attempt reported Unknown is recognised as not committed; the next attempt then collides with another
-        // request's write of the key between its read and its write
+        // request's write of the key between its read of the index leaf and its commit
         store = new ObjectStore(f.gateway, f.buckets):
           override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String,
                                                       writeId: UUID, required: Option[ObjectRevision]) =
@@ -510,10 +513,9 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             else super.recognisedPut(name, record, key, writeId, required)
           override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                                     (using Transaction) =
-            val before =
-              if writes.incrementAndGet() == 2 then f.store.put(putRequest("k", bytesOf(4097, 2))).map(_ => ())
-              else Future.unit
-            before.flatMap(_ => super.indexWrite(name, record, insert))
+            super.indexWrite(name, record, insert).flatMap: held =>
+              if writes.incrementAndGet() == 2 then f.store.put(putRequest("k", bytesOf(4097, 2))).map(_ => held)
+              else Future.successful(held)
         _ <- nextCommitReportedUnknown()
         info <- store.put(putRequest("k", bytes), writeId)
         entry <- f.entry("k")
@@ -523,6 +525,119 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         writes.get shouldBe 3
         info.etag shouldBe hex(md5(bytes))
         IndexEntries.writeId(entry) shouldBe writeId
+        read shouldBe bytes
+
+  /** An ObjectStore counting its settled confirmations of a held key and its index writes */
+  private class CountingStore(gateway: Gateway, buckets: BucketRegistry) extends ObjectStore(gateway, buckets):
+    val confirms = new AtomicInteger
+    val writes = new AtomicInteger
+    override private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key) =
+      confirms.incrementAndGet()
+      super.confirmHeld(name, record, key)
+    override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                              (using Transaction) =
+      writes.incrementAndGet()
+      super.indexWrite(name, record, insert)
+
+  /** An Unknown outcome for a transaction never sent */
+  private def unknown(): TransactionOutcomeUnknown =
+    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
+      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
+
+  atest("a PUT of a new key does no settled read of it"):
+    audited: _ =>
+      val bytes = bytesOf(4097)
+      for
+        f <- setup()
+        store = new CountingStore(f.gateway, f.buckets)
+        info <- store.put(putRequest("k", bytes))
+        (_, read) <- getBytes(f, "k")
+      yield
+        store.confirms.get shouldBe 0
+        store.writes.get shouldBe 1
+        info.etag shouldBe hex(md5(bytes))
+        read shouldBe bytes
+
+  atest("an overwrite confirms the held revision once per attempt"):
+    audited: _ =>
+      val bytes = bytesOf(10, 2)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097, 1)))
+        replaced <- f.entry("k").map(IndexEntries.segment(_).get)
+        store = new CountingStore(f.gateway, f.buckets)
+        _ <- store.put(putRequest("k", bytes))
+        freed <- f.freed
+        (_, read) <- getBytes(f, "k")
+      yield
+        store.confirms.get shouldBe 1
+        store.writes.get shouldBe 1
+        freed.map(_._2) shouldBe List(Seq(replaced))
+        read shouldBe bytes
+
+  atest("an overwrite whose node read is stale retries and succeeds"):
+    audited: _ =>
+      val bytes = bytesOf(10, 3)
+      val competing = new AtomicReference[Option[DataObjectPointer]](None)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097, 1)))
+        first <- f.entry("k").map(IndexEntries.segment(_).get)
+        // Between the attempt's node read and its confirmation, another request overwrites the key
+        store = new CountingStore(f.gateway, f.buckets):
+          override private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key) =
+            val before =
+              if confirms.get == 0 then
+                for
+                  _ <- f.store.put(putRequest("k", bytesOf(4097, 2)))
+                  segment <- f.entry("k").map(IndexEntries.segment(_).get)
+                yield
+                  competing.set(Some(segment))
+              else
+                Future.unit
+            before.flatMap(_ => super.confirmHeld(name, record, key))
+        counted = RetryCounters.snapshot()
+        info <- store.put(putRequest("k", bytes))
+        retries = RetryCounters.delta(counted, RetryCounters.snapshot())
+        freed <- f.freed
+        (_, read) <- getBytes(f, "k")
+      yield
+        store.confirms.get should be >= 2
+        // Process-wide counts: another suite running at once may add to them
+        retries.getOrElse(("object.put", RetryCounters.Kind.KeyChanged), 0L) should be >= 1L
+        info.etag shouldBe hex(md5(bytes))
+        read shouldBe bytes
+        freed.map(_._2).toSet shouldBe Set(Seq(first), Seq(competing.get.get))
+
+  atest("recognition after an unknown outcome still answers from the confirmed revision"):
+    audited: _ =>
+      val writeId = UUID.randomUUID()
+      val bytes = bytesOf(4097, 2)
+      val prepared = new AtomicInteger
+      val recognitions = new AtomicInteger
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097, 1)))
+        replaced <- f.entry("k").map(IndexEntries.segment(_).get)
+        // The overwrite's first attempt fails Unknown once staged, never sent: its retry finds the key at the
+        // revision the attempt confirmed and required, so it did not commit
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def putPrepared(): Future[Unit] =
+            if prepared.incrementAndGet() == 1 then Future.failed(unknown()) else Future.unit
+          override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String,
+                                                      writeId: UUID, required: Option[ObjectRevision]) =
+            recognitions.incrementAndGet()
+            super.recognisedPut(name, record, key, writeId, required)
+        info <- store.put(putRequest("k", bytes), writeId)
+        entry <- f.entry("k")
+        freed <- f.freed
+        (_, read) <- getBytes(f, "k")
+      yield
+        prepared.get shouldBe 2
+        recognitions.get shouldBe 1
+        info.etag shouldBe hex(md5(bytes))
+        IndexEntries.writeId(entry) shouldBe writeId
+        freed.map(_._2) shouldBe List(Seq(replaced))
         read shouldBe bytes
 
   private def purges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeTombstone)] =

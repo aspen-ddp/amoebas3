@@ -12,6 +12,7 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   GetObjectRequest, HeadObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -47,7 +48,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
     @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
     @volatile var inFailure: () => Future[Unit] = () => Future.unit
     override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                              (using Transaction): Future[Unit] =
+                                              (using Transaction): Future[Option[ValueState]] =
       inIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
     override private[amoebas3] def failurePrepared(): Future[Unit] = inFailure().flatMap(_ => super.failurePrepared())
 

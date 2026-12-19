@@ -10,6 +10,7 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectAllocator, RangeReadNotSupported, ReadTimeout,
   Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, SplitFinalizationAction, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
@@ -71,7 +72,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       inDataAllocator().flatMap(_ => super.dataAllocator(record))
     @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
     override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                              (using Transaction): Future[Unit] =
+                                              (using Transaction): Future[Option[ValueState]] =
       inIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
 
     // The segment reads issued, those handed to a consumer (counted by the test), and the most issued ahead of them
