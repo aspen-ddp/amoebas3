@@ -207,7 +207,9 @@ object Patterns:
           prefill(ctx, prefillKeys(sizes, hotConcurrency), payload).map: keys =>
             new Workload:
               def op(writer: Int): Future[Long] = delete(keys)(writer)
-              override def finish(): Future[Unit] = deleteAll(ctx, take(keys, Int.MaxValue))
+              // The prefill's leftover keys stay in the point's bucket, used by no other point: they are inline
+              // (sizes.small), holding no data slot, and deleting tens of thousands of them at the cleanup queue's
+              // capped rate would take longer than the point (BenchSettings.phaseBound)
         both((1, 1), (true, true))(
           ctx => deleting(ctx, ctx.concurrency)(keys => w => deleteBatch(ctx, w, keys, sizes.deleteBatch)),
           // The control runs `controlConcurrency` writers for its hot concurrency
