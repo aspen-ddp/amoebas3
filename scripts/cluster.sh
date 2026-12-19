@@ -14,8 +14,9 @@
 # A failure anywhere in "up" kills what it started and exits non-zero. Progress goes to stderr.
 #
 # Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen), AMOEBAS3_HOST_HEAP (each
-# host's -Xmx, default 2g). Under the cluster directory: host-X/ (each host's directory, logs in host-X/logs/host.log),
-# host-X.out and gateway.out (process output), host-X.hprof or gateway.hprof (a heap dump, on OutOfMemoryError),
+# host's -Xmx, default 2g), AMOEBAS3_HOST_CACHE_MB (each host's object cache, default a quarter of its heap). Under
+# the cluster directory: host-X/ (each host's directory, logs in host-X/logs/host.log), host-X.out and gateway.out
+# (process output), host-X.hprof or gateway.hprof (a heap dump, on OutOfMemoryError),
 # build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml (the client config
 # for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml). "up" first copies the last
 # run's logs and heap dumps, not its storage, to <cluster directory>.prev.
@@ -29,6 +30,11 @@ dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 [[ $dir == /* ]] || dir="$PWD/$dir"
 aspen_dir=${ASPEN_DIR:-$repo_root/../aspen}
 host_heap=${AMOEBAS3_HOST_HEAP:-2g}
+[[ $host_heap =~ ^([1-9][0-9]*)([gGmM])$ ]] || { echo "AMOEBAS3_HOST_HEAP must be like 2g or 4096m" >&2; exit 1; }
+# Aspen's default object cache is a quarter of the machine's memory, not of the heap: three hosts on one machine with
+# a small heap would fill it with cached slices (4 MiB each on the FSIF pool) and die of OutOfMemoryError
+if [[ ${BASH_REMATCH[2]} == [gG] ]]; then heap_mb=$(( BASH_REMATCH[1] * 1024 )); else heap_mb=${BASH_REMATCH[1]}; fi
+host_cache_mb=${AMOEBAS3_HOST_CACHE_MB:-$(( heap_mb / 4 ))}
 [[ $aspen_dir == /* ]] || aspen_dir="$PWD/$aspen_dir"
 
 client="$dir/aspen-client-config.yaml"
@@ -142,6 +148,8 @@ install_jars() {
 
 start_host() {
   local h=$1
+  grep -q '^object-cache-mb:' "$dir/$h/aspen-host-config.yaml" \
+    || echo "object-cache-mb: $host_cache_mb" >> "$dir/$h/aspen-host-config.yaml"
   local cp; cp=$(cat "$aspen_dir/target/aspen-classpath")
   "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx"$host_heap" \
     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/$h.hprof" -cp "$cp" \
