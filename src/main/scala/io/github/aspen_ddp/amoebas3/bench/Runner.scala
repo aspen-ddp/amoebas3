@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.bench
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
+import io.github.aspen_ddp.aspen.client.tkvl.{SplitCounters, SplitCounts}
 
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -37,12 +38,14 @@ trait Variant:
   def teardown(): Future[Unit]
 
 /** The result of one run of one variant at one concurrency. `failures` and `retries` are of the measured window;
-  * `retries` is the counters' delta over it
+  * `retries` is the counters' delta over it, and `splits` the TKVL split counters' (process-wide, so every tree
+  * the process splits in the window, not only the point's)
   */
 final case class Point(pattern: String, variant: String, gateways: Int, concurrency: Int, run: Int,
                        ops: Long, keys: Long, failures: Long, seconds: Double,
                        p50Millis: Double, p99Millis: Double,
-                       retries: Map[(String, Kind), Long], invalid: Option[String]):
+                       retries: Map[(String, Kind), Long], invalid: Option[String],
+                       splits: SplitCounts = SplitCounts(0, 0, 0)):
   def opsPerSecond: Double = if seconds > 0 then ops / seconds else 0.0
   def keysPerSecond: Double = if seconds > 0 then keys / seconds else 0.0
 
@@ -110,6 +113,8 @@ object Runner:
     val invalid = new AtomicReference[Option[String]](None)
     val startSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
     val endSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
+    val startSplits = new AtomicReference[Option[SplitCounts]](None)
+    val endSplits = new AtomicReference[Option[SplitCounts]](None)
     val endNanos = new AtomicLong(0L)
     val active = new AtomicInteger(concurrency)
     val latencies = Array.fill(concurrency)(new ArrayBuffer[Long]())
@@ -117,10 +122,12 @@ object Runner:
     val done = Promise[Unit]()
 
     def takeStart(): Unit =
-      startSnapshot.compareAndSet(None, Some(RetryCounters.snapshot()))
+      if startSnapshot.compareAndSet(None, Some(RetryCounters.snapshot())) then
+        startSplits.set(Some(SplitCounters.snapshot()))
 
     def takeEnd(): Unit =
       if endSnapshot.compareAndSet(None, Some(RetryCounters.snapshot())) then
+        endSplits.set(Some(SplitCounters.snapshot()))
         endNanos.set(math.min(System.nanoTime(), windowEnd))
 
     scheduler.schedule((() => takeStart()): Runnable, settings.warmup.toNanos, TimeUnit.NANOSECONDS)
@@ -186,6 +193,8 @@ object Runner:
     done.future.map: _ =>
       val start = startSnapshot.get().getOrElse(Map.empty)
       val end = endSnapshot.get().getOrElse(start)
+      val splitsAtStart = startSplits.get().getOrElse(SplitCounts(0, 0, 0))
+      val splits = endSplits.get().getOrElse(splitsAtStart) - splitsAtStart
       val seconds = math.max(0L, endNanos.get() - measureStart).toDouble / 1e9
       val sorted = latencies.iterator.flatMap(_.iterator).toArray
       java.util.Arrays.sort(sorted)
@@ -194,7 +203,7 @@ object Runner:
       val rate = if fails * 100 > all then Some(s"$fails of $all operations failed (more than 1%)") else None
       val reason = invalid.get().orElse(rate).orElse(if ops.get() == 0 then Some("no operation completed") else None)
       Point(pattern, variant.name, gateways, concurrency, run, ops.get(), keys.get(), failures.get(), seconds,
-        percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason)
+        percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason, splits)
 
   /** Of a sorted array of nanoseconds, in milliseconds (nearest rank) */
   private def percentile(sorted: Array[Long], p: Double): Double =

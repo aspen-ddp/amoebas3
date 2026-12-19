@@ -62,6 +62,16 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
       points.map(p => (p.pattern, p.variant)) shouldBe Patterns.names.flatMap(n => List((n, "hot"), (n, "control")))
       points.filter(p => p.invalid.isDefined || p.ops == 0) shouldBe empty
 
+  atest("a run records split counts over its window"):
+    val (hot, _) = patterns("rising-keys")
+    for
+      _ <- newService(ServiceName)
+      p <- Runner.point("rising-keys", hot, 1, 2, 1, settings.copy(duration = 3.seconds))
+    yield
+      p.invalid shouldBe None
+      (p.splits.end + p.splits.balanced) should be > 0L
+      Report.jsonLine(p) should include (""""splits":{""")
+
   atest("two-gateway runs start distinct gateways"):
     val gateways = new BenchGateways(client, ServiceName, 2, drainer = true, quick)
     val run =
