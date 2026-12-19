@@ -31,8 +31,8 @@ dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 aspen_dir=${ASPEN_DIR:-$repo_root/../aspen}
 host_heap=${AMOEBAS3_HOST_HEAP:-2g}
 [[ $host_heap =~ ^([1-9][0-9]*)([gGmM])$ ]] || { echo "AMOEBAS3_HOST_HEAP must be like 2g or 4096m" >&2; exit 1; }
-# Aspen's default object cache is a quarter of the machine's memory, not of the heap: three hosts on one machine with
-# a small heap would fill it with cached slices (4 MiB each on the FSIF pool) and die of OutOfMemoryError
+# Each host's object cache, written into its config: a quarter of its heap, Aspen's own default since d4aa5347 (before
+# it, a quarter of the machine's memory, which filled a small heap with 4 MiB FSIF slices until OutOfMemoryError)
 if [[ ${BASH_REMATCH[2]} == [gG] ]]; then heap_mb=$(( BASH_REMATCH[1] * 1024 )); else heap_mb=${BASH_REMATCH[1]}; fi
 host_cache_mb=${AMOEBAS3_HOST_CACHE_MB:-$(( heap_mb / 4 ))}
 [[ $aspen_dir == /* ]] || aspen_dir="$PWD/$aspen_dir"
