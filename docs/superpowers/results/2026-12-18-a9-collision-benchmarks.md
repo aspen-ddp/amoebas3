@@ -40,8 +40,8 @@ Beyond the verdicts, the runs found:
   `validation-data` (FSIF, random-access-reed-solomon 3/2/2, objects up to 8 MiB, 65536 slots per store). The bench
   runs its gateways in its own JVM (`-Xmx2g`); stamp interval 2 s, data grace period 5 s, cleanup poll 1 s
 - amoebas3: commits through 8daee7d. Aspen: d4aa5347 for the large-puts, one-upload (2 gateways) and warp runs,
-  83fe3c91 for delete-objects; ec0a45cb (before the cache fix) for rising-keys, one-upload (1 gateway) and queue, whose objects are
-  inline or 64 KiB-1 MiB and never came near the heap
+  83fe3c91 for delete-objects; ec0a45cb (before the cache fix) for rising-keys, one-upload (1 gateway) and queue,
+  whose objects are inline or 64 KiB-1 MiB and never came near the heap
 - warp v1.8.2
 
 ## Command lines
