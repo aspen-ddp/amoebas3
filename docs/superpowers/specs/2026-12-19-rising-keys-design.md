@@ -154,8 +154,8 @@ still guards the bucket live (`prepareGuardLive`).
   `prepareUpdates` (a competing write of a reported key aborts); fails on a data-object tree, staging nothing
 - amoebas3: the existing PUT, large PUT, Complete and recognition tests pass unchanged; a PUT over an existing key
   still queues the old data; one test asserts a small PUT of a new key reads the index leaf once per attempt
-  (through a counting reader or the seam the builder prefers); a write-path tree built twice for one bucket shares its tier cache, and a
-  recreated bucket of the same name does not
+  (through a counting reader or the seam the builder prefers); a write-path tree built twice for one bucket shares
+  its tier cache, and a recreated bucket of the same name does not
 - Bench: `scripts/bench.sh rising-keys` before and after, reporting end and balanced splits per point, results
   appended to the A9 results document, with the number of index leaves at the end of a run if cheaply available
 
