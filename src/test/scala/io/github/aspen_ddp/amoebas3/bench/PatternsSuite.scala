@@ -19,10 +19,10 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
     deleteBatch = 50, queueKeys = 4)
 
   /** Gateways that settle, free data and drain quickly. The stamp interval leaves a loaded suite room: a stamp not
-    * committed within two intervals exits the gateway
+    * committed within two intervals exits the gateway (the slowest seen in full runs took about 220 ms)
     */
   private val quick: GatewayConfig => GatewayConfig =
-    _.copy(stampInterval = 1500.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
+    _.copy(stampInterval = 500.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
 
   private def patterns(name: String, partLimit: Int = 10000, sizes: Sizes = small,
                        tuning: GatewayConfig => GatewayConfig = quick): (Variant, Variant) =
