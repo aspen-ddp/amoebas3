@@ -134,8 +134,8 @@ attempt's outcome is Unknown, recognition finds the other write's entry and answ
 The old flow answered InternalError too when the other first PUT committed between its settled read and its commit;
 the change adds only the commit-to-apply lag slice. This is accepted, because settling absence would restore the
 second read for every new key. Proving "not committed" by comparing timestamps is unsound: a transaction's
-timestamp is set when the transaction is built, not when it commits. New keys, every rising key among them, cost one leaf read; overwrites keep today's
-two. A failed key check is an ordinary abort (`Checked`), which the retry already treats as "try again".
+timestamp is set when the transaction is built, not when it commits. New keys, every rising key among them, cost one leaf read; overwrites keep
+today's two. A failed key check is an ordinary abort (`Checked`), which the retry already treats as "try again".
 `recognisedPut` keeps its settled read.
 
 ### amoebas3: tier caches that outlive a PUT
