@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, LruTierCache, NoCache, Root,
   RootChanged, RootId, TierCache, TieredKeyValueList, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectId, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
 import com.google.protobuf.ByteString
@@ -200,11 +200,17 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       before <- storedRoot(service)
       rm = manager(service, owner)
       tx = client.newTransaction()
-      failed <- rm.prepareRootUpdate(RootId(0, None), 0, None)(using tx).failed
+      // The stored root's tier, but another root object: `matches` must compare the id
+      stored = before.get._2.orootObject.get
+      other = new KeyValueObjectPointer(ObjectId(UUID.randomUUID()), stored.poolId, stored.storePointer)
+      from = RootId(before.get._2.tier, Some(other))
+      failed <- rm.prepareRootUpdate(from, 0, None)(using tx).failed
       after <- storedRoot(service)
       walked <- indexTree(service, owner).foldLeft(0)((n, contents) => n + contents.size)
     yield
       failed shouldBe a [RootChanged]
+      assert(tx.isEmpty)
+      tx.result.value.flatMap(_.failed.toOption).exists(_.isInstanceOf[RootChanged]) shouldBe true
       assert(before.get._2.orootObject.isDefined)
       failed.asInstanceOf[RootChanged].found shouldBe RootId(before.get._2.tier, before.get._2.orootObject)
       after.map(s => (s._1, s._2.tier, s._2.orootObject)) shouldBe before.map(s => (s._1, s._2.tier, s._2.orootObject))

@@ -14,8 +14,10 @@ Each decides from one fresh read of the root. `RootManager.prepareRootUpdate` th
 and requires only that second read's revision, so a root changed between the two reads is overwritten unseen:
 
 - **A stale growth** replaces a tier-1 root with another tier-1 root and drops the first one's entries.
-- **A stale reduction** deletes the old root, which growth leaves unchanged, and names its child. That drops the new
-  upper root and its sibling.
+- A growth must first split the root, which rewrites its right link, so a reduction decided before the growth already
+  aborts on its delete-as-read of the root. The reduction hazards are a root replaced without being rewritten (caught
+  by `from`) and a root with a right link whose growth has not committed (the join guard).
+- `deleteTree` racing a growth left the grown root allocated, which `from` closes.
 
 Leaves stay reachable through their right links, so no data is lost, but lookups walk the orphaned nodes. With end
 splits, a 60-key tree in EntryRootManagerSuite never reached tier 2 (4 of 4 runs). A temporary guard fixed it, which
