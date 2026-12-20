@@ -64,11 +64,17 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
 
   atest("a run records split counts over its window"):
     val (hot, _) = patterns("rising-keys")
+    // A split depends on how many keys a window gets in, which depends on the load. The window is not what a
+    // test can bound, so points of 3 s run until one holds a split, at most 5 (a point is valid whatever its keys)
+    def untilSplit(left: Int): Future[Point] =
+      Runner.point("rising-keys", hot, 1, 2, 1, settings.copy(duration = 3.seconds)).flatMap: p =>
+        p.invalid shouldBe None
+        if p.splits.end + p.splits.balanced > 0L || left <= 1 then Future.successful(p)
+        else untilSplit(left - 1)
     for
       _ <- newService(ServiceName)
-      p <- Runner.point("rising-keys", hot, 1, 2, 1, settings.copy(duration = 3.seconds))
+      p <- untilSplit(5)
     yield
-      p.invalid shouldBe None
       (p.splits.end + p.splits.balanced) should be > 0L
       Report.jsonLine(p) should include (""""splits":{""")
 

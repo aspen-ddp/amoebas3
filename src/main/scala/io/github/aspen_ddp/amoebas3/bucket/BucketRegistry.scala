@@ -295,4 +295,4 @@ class BucketRegistry(service: Service):
 
 object BucketRegistry:
   /** The write-path tier caches kept, the least recently used evicted */
-  private val WriteTierCaches = 1024
+  private val WriteTierCaches = 256

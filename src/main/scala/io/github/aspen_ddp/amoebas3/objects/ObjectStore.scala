@@ -85,7 +85,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * and stages the entry (`stageEntry`, one read of the index leaf for a new key): over an entry or a tombstone
     * requiring the key's revision as a settled read confirmed it (a pin), queuing free data for a replaced segment; at
     * an absent key under DoesNotExist, replay safe because a key is absent only once the replay window of whatever
-    * deleted it has closed (A1). After TransactionOutcomeUnknown the retry reads the key: this write id is the PUT's
+    * deleted it has closed (A1). That absence comes from the unsettled leaf read: if another first PUT of the key
+    * committed before that read but no store had applied it yet, the attempt's DoesNotExist is what rejects it, and
+    * when its own outcome is Unknown the recognition finds the other write's entry and answers InternalError (a
+    * retryable 500). After TransactionOutcomeUnknown the retry reads the key: this write id is the PUT's
     * commit; the state the attempt required means it did not commit; anything else fails InternalError, as the attempt
     * may have committed and been overwritten. A tree found gone (HostEntryGone) is answered by
     * `BucketRegistry.whyGone`, and tried again if the bucket is live
@@ -210,7 +213,12 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * the key holds and stages the matching requirement: its revision, or DoesNotExist. A held entry is then read
     * settled (`confirmHeld`) and must be at the revision the leaf read reported; if not, that read was stale and the
     * transaction is aborted with KeyNotAtRevision, an ordinary retry. So the revision a held entry is replaced at is
-    * always one a settled read confirmed, which is what recognition after an unknown outcome compares against
+    * one a settled read confirmed, which is what recognition after an unknown outcome compares against. An absent
+    * key is the exception: its DoesNotExist comes from the unsettled leaf read, so a first PUT of the same key that
+    * committed before that read, but that no store had applied yet, is found by recognition after an Unknown outcome
+    * as another write's entry, and the PUT answers InternalError (a retryable 500). The old flow answered the same
+    * when the other PUT committed between its settled read and its commit; only the commit-to-apply lag is added.
+    * Settling absence would remove it at the price of the second read for every new key
     */
   private[amoebas3] def stageEntry(name: String, record: BucketRecord, key: Key, value: Value)
                                   (using tx: Transaction): Future[Option[ValueState]] =

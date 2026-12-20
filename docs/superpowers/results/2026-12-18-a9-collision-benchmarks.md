@@ -256,16 +256,28 @@ of upper tiers, planned on the hosts, are not counted), as end/balanced.
 
 Reading:
 
+- **Two of the spec's goals were missed.** The 1-writer ratio fell (53.9% to 49.9%): the hot run gained 9% but the
+  control gained 18%. Retries per PUT rose at 8, 16 and 32 writers (1.120 to 1.230, 1.576 to 1.841, 1.545 to
+  1.622) and fell only at 1, 2, 4 and 64. Whether those retry differences are beyond the noise of 3 repeats is not
+  established: there is one run each side, 3 repeats, medians
 - **The read changes help every PUT, so the control gains most.** The control (random keys) rose 18% at 1 writer
   and 64% at 16; the hot run 9% and 8%. The ratio, which the verdict uses, fell for that reason: the hot run
   improved too, but less
 - **At 1 writer the end split does what it was for**: every split is an end split (32/0), retries per PUT fell
-  from 0.071 to 0.026. The hot p50 (63.5 ms) is still twice the control's (31.9 ms) although only one PUT in 13
-  splits: consecutive PUTs to one leaf wait for the previous commit's cycle on that object, which is the
+  63%, from 0.071 to 0.026. The hot p50 (63.5 ms) is still twice the control's (31.9 ms) although only one PUT in
+  13 splits: consecutive PUTs to one leaf wait for the previous commit's cycle on that object, which is the
   per-object cap, not the tree
-- **From 8 writers on the strict rule rarely fires** (107 end against 758 balanced at 8 writers, 74 against 1559 at
-  16): a lower key whose attempt aborted retries with a newer timestamp, and its node then splits balanced. This
-  is the measurement the design asked for before any loosening of the rule. Retries per PUT stay at 1.2-1.8
+- **From 8 writers on, balanced splits dominate (107 end against 758 balanced at 8 writers, 74 against 1559 at
+  16), and the counts allow two readings:**
+  - (a) The strict rule rarely fires because a retried lower key commits with a newer timestamp, so its node no
+    longer qualifies for an end split
+  - (b) An end split leaves its left node 100% full, so every late key must split it (balanced), and concurrent
+    attempts on that full node take the whole-node lock and abort each other. At 8 writers about 750 PUTs planned
+    865 splits with about 920 retries, nearly every retried attempt planning a split; a balanced split used to
+    leave half-full nodes that absorb late keys
+
+  Under (b) loosening the rule would make high-concurrency retries worse. Before anyone loosens it, measure
+  committed splits (not only planned) or leaf fill at the end of a run
 - The hot run's throughput from 8 writers on is unchanged within noise (25-42 keys/s): one object commits one
   transaction at a time, and only fewer durable writes per commit (option 4) or batching (option 3) raise that
 

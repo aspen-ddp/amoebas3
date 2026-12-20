@@ -9,8 +9,8 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Obj
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries (the leftmost tier-0
-  * node's among them counted) */
+/** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries.
+  * `firstLeafEntries` is the number of entries in the leftmost tier-0 node */
 case class Walked(tier: Int, nodes: List[ObjectPointer], entries: List[(Key, Value)],
                   firstLeafEntries: Int = 0):
   /** The segments a tree of segments' entries name */

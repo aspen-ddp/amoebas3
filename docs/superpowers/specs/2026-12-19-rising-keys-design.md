@@ -126,9 +126,15 @@ Each:
   one the node read reported; if they differ the node read was stale, and the attempt fails as an ordinary abort
   (the retry reads again). It then records that revision and queues the replaced entry's data for cleanup, as today.
 
-So the revision recognition compares against is always one a settled read confirmed, as today: a write-path read
-can miss a commit no store has applied yet, and recognising against such a revision would turn some unknown
-outcomes into InternalError. New keys, every rising key among them, cost one leaf read; overwrites keep today's
+So the revision recognition compares against, for a held entry, is one a settled read confirmed, as today: a
+write-path read can miss a commit no store has applied yet, and recognising against such a revision would turn some
+unknown outcomes into InternalError. An absent key is the exception: its DoesNotExist comes from the unsettled leaf
+read. If another first PUT of the same key committed before that read but no store had applied it yet, and this
+attempt's outcome is Unknown, recognition finds the other write's entry and answers InternalError (a retryable 500).
+The old flow answered InternalError too when the other first PUT committed between its settled read and its commit;
+the change adds only the commit-to-apply lag slice. This is accepted, because settling absence would restore the
+second read for every new key. Proving "not committed" by comparing timestamps is unsound: a transaction's
+timestamp is set when the transaction is built, not when it commits. New keys, every rising key among them, cost one leaf read; overwrites keep today's
 two. A failed key check is an ordinary abort (`Checked`), which the retry already treats as "try again".
 `recognisedPut` keeps its settled read.
 
