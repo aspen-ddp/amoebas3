@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, LruTierCache, NoCache, Root,
-  TierCache, TieredKeyValueList, TKVLInsert}
+  RootChanged, RootId, TierCache, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
@@ -119,7 +119,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
     val create = client.newTransaction()
     for
       hostBefore <- registry(service).get(hostKey)
-      updateFailed <- rm.prepareRootUpdate(1, None)(using update).failed
+      updateFailed <- rm.prepareRootUpdate(RootId(0, None), 1, None)(using update).failed
       createFailed <- rm.createInitialNode(Map(key(1) -> value(1)))(using create).failed
       writeFailed <- client.transact: tx =>
         given Transaction = tx
@@ -169,6 +169,45 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       after.map(s => (s._1, s._2.tier)) shouldBe Some((owner, 0))
       kept shouldBe (0 until 5).map(i => Some(value(i).bytes.toList))
       gone.flatten shouldBe empty
+      walked shouldBe 5
+
+  atest("deletes join a tier-2 tree back to tier 0"):
+    // 60 keys, ten to a transaction, take the tree to tier 2
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 60, batch = 10)
+      _ <- settle()
+      before <- storedRoot(service)
+      _ = assert(before.get._2.tier == 2, s"before tier == ${before.get._2.tier}")
+      _ <- delete(indexTree(service, owner), 5, 60, batch = 10)
+      _ <- settle()
+      after <- storedRoot(service)
+      fresh = indexTree(service, owner)
+      kept <- Future.sequence((0 until 5).map(i => fresh.get(key(i)).map(_.map(_.value.bytes.toList))))
+      gone <- Future.sequence((5 until 60).map(i => fresh.get(key(i))))
+      walked <- fresh.foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      after.map(s => (s._1, s._2.tier)) shouldBe Some((owner, 0))
+      kept shouldBe (0 until 5).map(i => Some(value(i).bytes.toList))
+      gone.flatten shouldBe empty
+      walked shouldBe 5
+
+  atest("prepareRootUpdate refuses a root other than the one decided from, staging nothing"):
+    for
+      (service, owner) <- bucket()
+      _ <- insert(indexTree(service, owner), 0, 5)
+      _ <- settle()
+      before <- storedRoot(service)
+      rm = manager(service, owner)
+      tx = client.newTransaction()
+      failed <- rm.prepareRootUpdate(RootId(0, None), 0, None)(using tx).failed
+      after <- storedRoot(service)
+      walked <- indexTree(service, owner).foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      failed shouldBe a [RootChanged]
+      assert(before.get._2.orootObject.isDefined)
+      failed.asInstanceOf[RootChanged].found shouldBe RootId(before.get._2.tier, before.get._2.orootObject)
+      after.map(s => (s._1, s._2.tier, s._2.orootObject)) shouldBe before.map(s => (s._1, s._2.tier, s._2.orootObject))
       walked shouldBe 5
 
   atest("deletes join it back down"):

@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.tree
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NoCache, NodeEncoding, Root, RootManager, RootManagerTypeId,
+import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NoCache, NodeEncoding, Root, RootId, RootManager, RootManagerTypeId,
   RootState, TierCache}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, ObjectPointer, ObjectRevision, Value}
 
@@ -53,7 +53,8 @@ final class RecordedRootManager(client: AspenClient, root: Root) extends RootMan
 
   def getMaxNodeSize(tier: Int): Future[Int] = Future.successful(root.nodeAllocator.getMaxNodeSize(tier))
 
-  def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+  def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction)
+      : Future[Unit] =
     Future.unit
 
   def createInitialNode(contents: Map[Key, Value])(using tx: Transaction): Future[Unit] =

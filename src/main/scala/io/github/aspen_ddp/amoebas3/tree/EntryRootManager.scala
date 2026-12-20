@@ -4,7 +4,8 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, M
   ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, ListNode, NoCache, NodeAllocator,
-  NodeEncoding, Root, RootAlreadyModified, RootManager, RootManagerFactory, RootManagerTypeId, RootState,
+  NodeEncoding, Root, RootAlreadyModified, RootChanged, RootId, RootManager,
+  RootManagerFactory, RootManagerTypeId, RootState,
   SplitFinalizationAction, TierCache, TieredKeyValueList, TKVLInsert, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyOrdering, ObjectPointer, ObjectRevision,
   Value}
@@ -111,16 +112,24 @@ class EntryRootManager(client: AspenClient,
     val updated = field.write(vs.value, root)
     writeHostTree.prepareUpdates(List(TKVLInsert(hostKey, updated, requiredRevision = Some(vs.revision))), Nil)
 
-  /** A gone tree fails HostEntryGone, aborting the transaction: staging nothing would leave a split finalization
+  /** The root as stored in the host entry, read fresh, must be the one `from` the caller decided from (its tier and root
+    * object id): any other fails RootChanged, aborting and staging nothing; otherwise the new root is staged against
+    * that same read's revision.
+    *
+    * A gone tree fails HostEntryGone, aborting the transaction: staging nothing would leave a split finalization
     * action's new-root transaction holding only its allocation, which fails UnpinnedTransaction, an error the retry
     * strategy never retries. Nor may a join finalization action's root reduction commit without it: that
     * transaction deletes the old root nodes, which the record would still name. An ordinary failure is retried, and the
     * retry reads the tree as empty and finishes
     */
-  def prepareRootUpdate(newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction): Future[Unit] =
+  def prepareRootUpdate(from: RootId, newTier: Int, onewRoot: Option[ObjectPointer])(using tx: Transaction)
+      : Future[Unit] =
     readForWrite().flatMap:
       case None => tx.abortAndThrow(HostEntryGone(hostKey))
-      case Some((vs, root)) => stageRoot(vs, root.copy(tier = newTier, orootObject = onewRoot))
+      case Some((vs, root)) =>
+        if !from.matches(root.tier, root.orootObject) then
+          tx.abortAndThrow(RootChanged(from, RootId(root.tier, root.orootObject)))
+        stageRoot(vs, root.copy(tier = newTier, orootObject = onewRoot))
 
   /** As KVObjectRootManager's: a fresh read finding a root node fails InitialNodeAlreadyExists, aborting and staging
     * nothing; the nodes are allocated, then the host entry is rewritten at its revision as read, which holds the tree
