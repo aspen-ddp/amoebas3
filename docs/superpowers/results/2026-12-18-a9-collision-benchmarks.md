@@ -7,7 +7,7 @@ Runs of 2026-12-18 and 2026-12-19, by the design in
 
 | Pattern | Verdict | In one line |
 |---|---|---|
-| 1. rising-keys (1 and 2 gateways) | **change called for** | 54% of the control at 1 writer, 12-22% from 8 writers on; collides at `object.put` |
+| 1. rising-keys (1 and 2 gateways) | **change called for** | 54% of the control at 1 writer, 12-22% from 8 writers on; collides at `object.put`. After split-on-append and one read per PUT: see "Rising keys after the changes" |
 | 2. one-upload (1 and 2 gateways) | fine | 93-104% of the control at every concurrency |
 | 3. queue | fine | 75-94% of the control |
 | 4. delete-objects | **no change of its own; the queue's cap** | both sides delete about 25-27 keys/s; requests of 1000 keys outlast the window from 4 writers on |
@@ -232,6 +232,42 @@ On top of that cap:
 
 Even on tmpfs a single rising-key writer keeps only 50% of the random-key control's rate, so part of the cost is
 amoebas3's and the tree's, not the disk's.
+
+## Rising keys after the changes
+
+Split-on-append in Aspen's TKVL (Aspen 4cb8b535, e944092a, 5dfdc4c8), its reporting insert (8c6a7fe6), and in
+amoebas3 the write-path tier caches (46dfad0) and one leaf read per PUT of a new key (7254c9a). Both runs on
+2026-12-19, 1 gateway, the default points (30 s windows, 3 repeats), nothing else loading the machine: before on
+amoebas3 1f25f68 and Aspen 4afe8ba2, after on amoebas3 06fe32c and Aspen 8c6a7fe6. Splits are the TKVL splits the
+gateway's process planned in the window (counted at planning, so an aborted attempt's split counts too; the splits
+of upper tiers, planned on the hosts, are not counted), as end/balanced.
+
+| conc | hot before | hot after | ctl before | ctl after | ratio before | ratio after | hot retry/op before | after | hot splits end/bal |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 12.9 | 14.1 | 23.9 | 28.2 | 53.9% | 49.9% | 0.071 | 0.026 | 32/0 |
+| 2 | 17.5 | 19.5 | 43.2 | 57.3 | 40.4% | 34.1% | 0.269 | 0.155 | 85/26 |
+| 4 | 20.5 | 23.6 | 70.1 | 100.5 | 29.2% | 23.4% | 0.645 | 0.565 | 148/137 |
+| 8 | 24.0 | 25.0 | 108.0 | 176.0 | 22.3% | 14.2% | 1.120 | 1.230 | 107/758 |
+| 16 | 29.0 | 31.4 | 178.3 | 292.4 | 16.3% | 10.8% | 1.576 | 1.841 | 74/1559 |
+| 32 | 35.4 | 36.8 | 243.0 | 266.3 | 14.6% | 13.8% | 1.545 | 1.622 | 36/876 |
+| 64 | 43.6 | 42.4 | 204.7 | 218.4 | 21.3% | 19.4% | 1.881 | 1.834 | 103/1010 |
+
+(keys/s; the verdict is still "a change is called for" at every concurrency.)
+
+Reading:
+
+- **The read changes help every PUT, so the control gains most.** The control (random keys) rose 18% at 1 writer
+  and 64% at 16; the hot run 9% and 8%. The ratio, which the verdict uses, fell for that reason: the hot run
+  improved too, but less
+- **At 1 writer the end split does what it was for**: every split is an end split (32/0), retries per PUT fell
+  from 0.071 to 0.026. The hot p50 (63.5 ms) is still twice the control's (31.9 ms) although only one PUT in 13
+  splits: consecutive PUTs to one leaf wait for the previous commit's cycle on that object, which is the
+  per-object cap, not the tree
+- **From 8 writers on the strict rule rarely fires** (107 end against 758 balanced at 8 writers, 74 against 1559 at
+  16): a lower key whose attempt aborted retries with a newer timestamp, and its node then splits balanced. This
+  is the measurement the design asked for before any loosening of the rule. Retries per PUT stay at 1.2-1.8
+- The hot run's throughput from 8 writers on is unchanged within noise (25-42 keys/s): one object commits one
+  transaction at a time, and only fewer durable writes per commit (option 4) or batching (option 3) raise that
 
 ## Disk or code: the tmpfs comparison
 
