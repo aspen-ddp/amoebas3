@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebas3.tree
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NoCache, NodeEncoding, Root, RootId, RootManager, RootManagerTypeId,
-  RootState, TierCache}
+import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NoCache, NodeEncoding, Root, RootId, RootManager,
+  RootManagerTypeId, RootState, TierCache}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, ObjectPointer, ObjectRevision, Value}
 
 import java.util.UUID

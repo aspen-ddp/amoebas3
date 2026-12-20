@@ -112,8 +112,8 @@ class EntryRootManager(client: AspenClient,
     val updated = field.write(vs.value, root)
     writeHostTree.prepareUpdates(List(TKVLInsert(hostKey, updated, requiredRevision = Some(vs.revision))), Nil)
 
-  /** The root as stored in the host entry, read fresh, must be the one `from` the caller decided from (its tier and root
-    * object id): any other fails RootChanged, aborting and staging nothing; otherwise the new root is staged against
+  /** The root as stored in the host entry, read fresh, must be the one `from` the caller decided from (its
+    * tier and root object id): any other fails RootChanged, aborting and staging nothing; otherwise the new root is staged against
     * that same read's revision.
     *
     * A gone tree fails HostEntryGone, aborting the transaction: staging nothing would leave a split finalization
