@@ -1,6 +1,6 @@
 # Conditional writes
 
-Date: 2026-12-22. Status: draft. Item 1 of Phase 2 (`Todo.txt`).
+Date: 2026-12-22. Status: approved. Item 1 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository.
 
