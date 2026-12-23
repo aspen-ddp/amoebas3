@@ -2,8 +2,8 @@
 #
 # Runs ceph's s3-tests against amoebas3 on three real Aspen hosts: brings up scripts/cluster.sh with the s3-tests keys,
 # runs async-s3-server's runner against its endpoint with amoebas3's exceptions list, and takes the cluster down on exit
-# however it ends. Exits with the runner's status: 0 when every test of the library's Phase 1 pass list passed or is
-# listed in scripts/s3-tests/exceptions.txt.
+# however it ends. Exits with the runner's status: 0 when every test of the library's pass lists (Phase 1 and Phase 2)
+# passed or is listed in scripts/s3-tests/exceptions.txt.
 #
 #   scripts/s3-tests.sh                  # the full run
 #   scripts/s3-tests.sh -k bucket_list   # extra arguments go to pytest; only the pass-listed tests that ran are checked

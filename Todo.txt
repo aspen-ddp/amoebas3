@@ -16,21 +16,9 @@ Rules for every item
 - All of this is built before any real deployment, so the order follows dependencies. Run applications locally where
   that helps testing
 - Done means: L's in-memory backend and A both implement it, the testkit's conformance suite covers it, the s3-tests it
-  should pass are on a Phase 2 pass list (started by item 1) and pass on scripts/cluster.sh's three hosts, and the
+  should pass are on L's scripts/s3-tests/phase2-pass-list.txt and pass on scripts/cluster.sh's three hosts, and the
   CLAUDE.md files are up to date
 
-
-1. Conditional writes
-   L: `If-Match` and `If-None-Match: *` already reach the backend as a WritePrecondition; implement them in the
-      in-memory backend. Add the conditions of DeleteObject (`If-Match`, `x-amz-if-match-last-modified-time`,
-      `x-amz-if-match-size`) and DeleteObjects (`ETag`, `LastModifiedTime`, `Size` per object)
-   A: preconditions on small PUT, large PUT and Complete, now refused with NotImplemented; conditional deletes
-   To settle in the design:
-   - Unknown outcomes. A small PUT that cannot tell whether it committed answers 500, and the client's retry of a
-     conditional PUT that did win then gets 412. Decide how far the gateway can avoid telling a winner it lost
-   - A new key's absence comes from an unsettled read: a condition must be judged on settled state
-   - When a large PUT checks: early, to refuse before the body is read, and again in the commit
-   Test: concurrent `If-None-Match: *` writers through several gateways have exactly one winner
 
 2. Shared root objects and CopyObject
    A, first: the root object gets the refcount, and what every copy shares moves into it from the index entry (part

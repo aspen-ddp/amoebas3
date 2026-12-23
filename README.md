@@ -12,6 +12,8 @@ Work in progress. Implemented so far:
   and its buckets
 - Buckets, objects of any size (PUT, GET with ranges, HEAD, DELETE, DeleteObjects, ListObjects V1 and V2) and
   multipart uploads, validated with ceph's s3-tests and client smoke tests on real Aspen hosts (below)
+- Conditional writes and deletes: `If-None-Match: *` and `If-Match` on PUT and CompleteMultipartUpload; `If-Match`,
+  `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects
 
 The `amoebas3` program creates services, manages access keys and serves a gateway: see Running below.
 
@@ -67,7 +69,7 @@ version loaded on the next start. The host finds amoebas3's types through `Servi
 
 `sbt test` runs everything on Aspen's in-memory system. These scripts run amoebas3 on three real Aspen hosts on this
 machine; they need an Aspen checkout at `../aspen` (`ASPEN_DIR`) and async-s3-server at `../async-s3-server`
-(`ASYNC_S3_DIR`), whose s3-tests runner, pass list and client smoke scripts they use.
+(`ASYNC_S3_DIR`), whose s3-tests runner, pass lists and client smoke scripts they use.
 
 ```
 scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF data pools, service and gateway;
@@ -80,8 +82,8 @@ scripts/smoke.sh rclone                       # one client's smoke test on a fre
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 
-`scripts/s3-tests.sh` passes when every test of the library's Phase 1 pass list passes, except those listed in
-`scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason.
+`scripts/s3-tests.sh` passes when every test of the library's pass lists (Phase 1 and Phase 2) passes, except those
+listed in `scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason.
 
 ## Pool configuration
 
