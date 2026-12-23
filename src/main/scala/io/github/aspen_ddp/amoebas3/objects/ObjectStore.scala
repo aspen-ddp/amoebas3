@@ -40,6 +40,15 @@ object ObjectStore:
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
     case Unknowable
 
+  /** What a delete's retry after TransactionOutcomeUnknown finds at its key */
+  enum DeleteRecognition:
+    /** The entry the attempt required: it did not commit, and the delete tries again */
+    case NotCommitted
+    /** A tombstone or an absent key: the object is gone, by this delete or another */
+    case Gone
+    /** Another entry: the attempt may or may not have committed before it was written */
+    case Replaced
+
   /** A write's precondition is false on settled state. `error` is what the request answers unless its caller knows
     * better
     */
@@ -339,22 +348,26 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   /** Deletes the object `request` names: see `delete(request, deleteId)` */
   def delete(request: DeleteObjectRequest): Future[DeleteResult] = delete(request, UUID.randomUUID())
 
-  /** Deletes the object, its tombstone marked with `deleteId`. Fails NotImplemented for a version or a condition,
-    * NoSuchBucket. An absent key or a tombstone is success, with no write.
+  /** Deletes the object, its tombstone marked with `deleteId`. Fails NotImplemented for a version, NoSuchBucket, and
+    * as `DeleteCondition.check` for a condition false on the object, which writes nothing. An absent key or a tombstone
+    * is success whatever the condition, with no write.
     *
     * An object entry is replaced by a tombstone in one transaction, requiring the key's revision as read (settled; a
     * pin), which queues the tombstone's purge (due after `IndexEntries.TombstonePurgeDelay`) and the free data of a
-    * segment (due after the gateway's `dataGracePeriod`). No bucket guard: a delete adds nothing, and a tombstone does
-    * not make a bucket being deleted non-empty. After TransactionOutcomeUnknown the retry reads the key: the entry
-    * the attempt required, at its revision, means it did not commit; anything else is success, as the object is gone
-    * (a tombstone, an absent key), or the client's view is that of this delete followed by another request's PUT.
-    * That retry reads through the record the attempt read: should the bucket have been deleted meanwhile, its tree
-    * reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt may have
-    * committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
+    * segment (due after the gateway's `dataGracePeriod`). The condition is judged on that same read, so on the entry
+    * the transaction requires; an entry changed since is read and judged again. No bucket guard: a delete adds nothing,
+    * and a tombstone does not make a bucket being deleted non-empty. After TransactionOutcomeUnknown the retry reads
+    * the key (`recognisedDelete`): the entry the attempt required, at its revision, means it did not commit, and the
+    * delete tries again; a tombstone or an absent key is success, as the object is gone. Another entry is success
+    * without a condition, the client's view being that of this delete followed by another request's PUT; with one it
+    * fails InternalError, never the condition's error, as whether the object the condition held on was deleted is
+    * unknown. That retry reads through the record the attempt read: should the bucket have been deleted meanwhile, its
+    * tree reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt may
+    * have committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
     * answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
-    refuseVersion(request.versionId, request.condition):
+    refuseVersion(request.versionId):
       val name = request.bucket
       val key = IndexEntries.indexKey(request.key)
       // The record and the entry's revision the latest attempt required: what a retry recognises it by
@@ -368,8 +381,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               buckets.indexTree(name, record).get(key).flatMap: held =>
                 held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
                   case Some((IndexValue.Value.Entry(entry), revision)) =>
-                    attempted = Some((record, revision))
-                    tombstone(name, record, request.key, entry, revision, deleteId)
+                    request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
+                      case Some(Left(err)) => Future.failed(err)
+                      case _ =>
+                        attempted = Some((record, revision))
+                        tombstone(name, record, request.key, entry, revision, deleteId)
                   case _ => Future.unit
             deleted.map(_ => DeleteResult())
 
@@ -388,12 +404,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
         (mayHaveCommitted, attempted) match
           case (true, Some((record, required))) =>
-            stillHeld(name, record, request.key, required).flatMap: held =>
-              if held then
+            recognisedDelete(name, record, request.key, required).flatMap:
+              case DeleteRecognition.NotCommitted =>
                 mayHaveCommitted = false
                 attempt()
-              else
-                Future.successful(DeleteResult())
+              case DeleteRecognition.Gone => Future.successful(DeleteResult())
+              case DeleteRecognition.Replaced =>
+                if request.condition.isEmpty then
+                  Future.successful(DeleteResult())
+                else
+                  Future.failed(S3Error.InternalError())
           case _ => attempt()
 
   /** The transaction of `delete`: replaces `entry`, at `revision` of `key`, by a tombstone and queues its cleanup */
@@ -416,21 +436,24 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         _ <- gateway.prepareQueueAll(cleanup)
       yield ()
 
-  /** Whether `key` of the bucket `record` describes still holds the entry at `required` (a settled read): a delete
-    * that required it did not commit
+  /** What a retry of a delete that required the entry at `required` finds at `key` of the bucket `record` describes (a
+    * settled read)
     */
-  private[objects] def stillHeld(name: String, record: BucketRecord, key: String,
-                                 required: ObjectRevision): Future[Boolean] =
-    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map(_.exists(_.revision == required))
+  private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
+                                        required: ObjectRevision): Future[DeleteRecognition] =
+    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map:
+      case Some(vs) if vs.revision == required => DeleteRecognition.NotCommitted
+      case Some(vs) if IndexEntries.parse(vs.value.bytes).value.isEntry => DeleteRecognition.Replaced
+      case _ => DeleteRecognition.Gone
 
-  /** Deletes each object `request` names, as `delete`, at most `DeleteConcurrency` at once, answering one result per
-    * identifier in order, a key's failure as its `Left`. Fails the whole call, before deleting anything,
-    * NotImplemented if any identifier names a version or sets a condition, and NoSuchBucket
+  /** Deletes each object `request` names, as `delete` under the identifier's condition, at most `DeleteConcurrency` at
+    * once, answering one result per identifier in order, a key's failure (a false condition included) as its `Left`.
+    * Fails the whole call, before deleting anything, NotImplemented if any identifier names a version, and NoSuchBucket
     */
   def deleteMany(request: DeleteObjectsRequest)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
     val ids = request.objects
-    refuseVersion(ids.flatMap(_.versionId).headOption, ids.flatMap(_.condition).headOption):
+    refuseVersion(ids.flatMap(_.versionId).headOption):
       buckets.get(request.bucket).flatMap:
         case None => Future.failed(S3Error.NoSuchBucket(request.bucket))
         case Some(_) =>
@@ -441,7 +464,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             if i >= ids.size then
               Future.unit
             else
-              delete(DeleteObjectRequest(request.bucket, ids(i).key))
+              delete(DeleteObjectRequest(request.bucket, ids(i).key, condition = ids(i).condition))
                 .transform(outcome => Success(outcome.toEither.left.map(S3Errors.toS3Error)))
                 .flatMap: result =>
                   results(i) = result
@@ -524,13 +547,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
 
-  /** `f`, unless the request names a version or, for a delete, sets a condition: NotImplemented */
-  private def refuseVersion[T](versionId: Option[String], condition: Option[DeleteCondition] = None)
-                              (f: => Future[T]): Future[T] =
+  /** `f`, unless the request names a version: NotImplemented */
+  private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
     if versionId.isDefined then
       Future.failed(S3Error.NotImplemented("Versioning is not implemented"))
-    else if condition.isDefined then
-      Future.failed(S3Error.NotImplemented("Conditional deletes are not implemented"))
     else
       Future.delegate(f)
 
