@@ -102,14 +102,17 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   def complete(r: CompleteUploadRequest): Future[ObjectInfo] = complete(r, UUID.randomUUID(), UUID.randomUUID())
 
   /** Completes the upload into the object at `r.key`, the upload's tombstone marked with `endId` and the object's
-    * entry with `writeId`. Fails NoSuchBucket, NotImplemented for a precondition, OperationAborted while the bucket is
-    * being deleted, and as `Multipart.complete` and `Multipart.retried` say.
+    * entry with `writeId`. Fails NoSuchBucket, OperationAborted while the bucket is being deleted, as
+    * `WritePrecondition.check` for a precondition false while the upload is live (which leaves the upload and its parts
+    * as they were), and as `Multipart.complete` and `Multipart.retried` say.
     *
     *  1. Settled reads of the bucket record and of the upload record
     *  1. An upload absent or `Ended`: the object at the key, if it is the one these parts produced, answers the
     *     request (`Multipart.retried`, a retry of a completion that committed); else NoSuchUpload
     *  1. A settled walk of the upload's part records, keeping each one's revision; `Multipart.complete` gives the
     *     `Completion` or the error
+    *  1. The precondition, if any, judged on a settled read of the key (`ObjectStore.checkEarly`), before an assembly
+    *     is built for nothing. The commit judges it again, on the value it replaces (`ObjectStore.stageEntry`)
     *  1. The layout (`layoutOf`): empty, or one part of one segment, which the entry names; else an `Assembly`
     *     builds the object's tree from the listed parts' segments
     *  1. One transaction: the bucket held live (`prepareGuardLive`; NoSuchBucket for another incarnation), the
@@ -128,6 +131,12 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * assembly is lost: it runs its failure transaction (FreeTree of its tree, none of the parts' segments) and
     * Complete starts again from step 1, which answers as step 2 does (an upload another request ended), InvalidPart
     * (a part re-uploaded), or assembles again. Each assembly has a write id of its own in the in-flight tree
+    *
+    * A precondition found false, early or at the commit (an assembly then runs its failure transaction first), is not
+    * the answer yet: a client that timed out may have repeated this request, and the object that fails the condition
+    * may be the one its other Complete just made of this upload. So the upload record is read again (settled). Still
+    * at the revision step 1 read, no Complete of the upload had committed when the precondition was judged, and its
+    * error is the answer; else Complete starts again from step 1, which answers as step 2 does
     */
   private[uploads] def complete(r: CompleteUploadRequest, endId: UUID, writeId: UUID): Future[ObjectInfo] =
     val name = r.bucket
@@ -167,21 +176,29 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     def attempt(): Future[ObjectInfo] =
       attempted = None
       withBucket(name): record =>
-        if r.precondition.isDefined then
-          Future.failed(S3Error.NotImplemented("Conditional writes are not implemented"))
-        else
-          readCompletion(r, record).flatMap:
-            case None => retriedAnswer(r, record)
-            case Some(read) =>
+        readCompletion(r, record).flatMap:
+          case None => retriedAnswer(r, record)
+          case Some(read) =>
+            val completed =
               for
                 _ <- completeRead()
+                _ <- objects.checkEarly(name, record, r.key, r.precondition)
                 info <- layoutOf(read) match
                   case Some(layout) => commit(read, layout)
-                  case None =>
-                    assemble(read).recoverWith:
-                      case _: AssemblyLost => attempt()
+                  case None => assemble(read)
               yield
                 info
+            completed.recoverWith:
+              case _: AssemblyLost => attempt()
+              case ObjectStore.ConditionFailed(err) => conditionFailed(read, err)
+
+    // The answer to a condition found false: `err` only if the upload is still as `read` found it
+    def conditionFailed(read: CompleteRead, err: S3Error): Future[ObjectInfo] =
+      buckets.uploadsTree(name, read.record).get(UploadKeys.uploadKey(r.key, read.id)).flatMap: upload =>
+        if upload.exists(_.revision == read.uploadRevision) then
+          Future.failed(err)
+        else
+          attempt()
 
     def recognise(): Future[Option[ObjectInfo]] = attempted match
       case None => Future.successful(None)
@@ -270,7 +287,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *  - the part table, allocated by `partTableAllocator`
     *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
     *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
-    *    DoesNotExist (the upload record's pin makes the transaction safe to replay)
+    *    DoesNotExist (the upload record's pin makes the transaction safe to replay). The request's precondition false
+    *    there aborts the transaction with ConditionFailed
     *
     * Answers the object's info and the cleanups for the caller's one `prepareQueueAll`: the upload tombstone's purge
     * (due after `IndexEntries.TombstonePurgeDelay`), the `FreeUploadRemainder` taking the listed parts (due at once,
@@ -295,7 +313,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       allocator <- partTableAllocator(live, encoded.length)
       table <- allocator.allocateDataObject(DataBuffer(encoded))
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data, table)
-      held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray))
+      held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray), r.precondition)
     yield
       val replaced = objects.dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes)))
       val cleanups =

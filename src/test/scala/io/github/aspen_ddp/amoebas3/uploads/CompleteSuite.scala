@@ -12,7 +12,9 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
@@ -20,13 +22,16 @@ import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate,
   TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
+import org.scalatest.Assertion
+import org.scalatest.Inspectors.forAll
+
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
-import scala.util.Random
+import scala.util.{Failure, Random, Success}
 
 class CompleteSuite extends AmoebaS3Suite:
 
@@ -42,9 +47,23 @@ class CompleteSuite extends AmoebaS3Suite:
     gateway.foreach(_.stop())
     gateway = None
 
-  private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore, uploads: Uploads,
+  /** An ObjectStore of segments of `Segment` bytes */
+  private class Segments(gateway: Gateway, buckets: BucketRegistry) extends ObjectStore(gateway, buckets):
+    override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(Segment)
+
+    // Runs inside the prepare of each transaction that writes the index, before that write is staged (for a Complete,
+    // after its uploads write): a test writes there
+    @volatile var inIndexWrite: () => Future[Unit] = () => Future.unit
+    override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                              (using Transaction): Future[Option[ValueState]] =
+      inIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
+
+  private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: Segments, uploads: Uploads,
                              dataAllocations: AtomicInteger, segmentReads: AtomicInteger):
     def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+
+    /** Uploads over the same buckets that no seam of this fixture's reaches: what another request runs through */
+    val others: Uploads = new Uploads(gateway, buckets, new Segments(gateway, buckets))
 
     /** The uploads tree's entries, from a settled walk */
     def entries: Future[Map[Key, Seq[Byte]]] =
@@ -91,8 +110,7 @@ class CompleteSuite extends AmoebaS3Suite:
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
     yield
-      val objects = new ObjectStore(started, buckets):
-        override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(Segment)
+      val objects = new Segments(started, buckets):
         override private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
           dataAllocations.incrementAndGet()
           super.dataAllocator(record)
@@ -121,6 +139,10 @@ class CompleteSuite extends AmoebaS3Suite:
     UploadPartRequest(Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)))
 
+  private def putRequest(key: String, bytes: Array[Byte]): PutObjectRequest =
+    PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)
+
   private def completeRequest(key: String, id: String, parts: PartInfo*): CompleteUploadRequest =
     CompleteUploadRequest(Bucket, key, id, parts.map(p => CompletedPart(p.partNumber, p.etag)).toVector)
 
@@ -137,6 +159,13 @@ class CompleteSuite extends AmoebaS3Suite:
   /** The key requirements of `txd`'s updates of KV objects */
   private def keyRequirements(txd: TransactionDescription): List[KeyValueUpdate.KeyRequirement] =
     txd.requirements.collect { case u: KeyValueUpdate => u.requirements }.flatten
+
+  /** Whether a transaction is the commit of a Complete of the upload `id` of `key`: it requires the upload's record */
+  private def isCommitOf(key: String, id: String)(txd: TransactionDescription): Boolean =
+    val uploadKey = UploadKeys.uploadKey(key, UploadKeys.parseId(id).get)
+    keyRequirements(txd).exists:
+      case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
+      case _ => false
 
   /** Reports the next transaction `matching` Unknown though it commits, once the others completed, and answers whether
     * one was reported
@@ -417,11 +446,7 @@ class CompleteSuite extends AmoebaS3Suite:
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
         part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
-        uploadKey = UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get)
-        reported <- nextReportedUnknown: txd =>
-          keyRequirements(txd).exists:
-            case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
-            case _ => false
+        reported <- nextReportedUnknown(isCommitOf("k", info.uploadId))
         done <- f.uploads.complete(completeRequest("k", info.uploadId, part), endId, UUID.randomUUID())
         stored <- f.entry("k")
         upload <- f.uploadRecord("k", info.uploadId)
@@ -444,11 +469,7 @@ class CompleteSuite extends AmoebaS3Suite:
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
         part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
-        uploadKey = UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get)
-        reported <- nextReportedUnknown: txd =>
-          keyRequirements(txd).exists:
-            case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
-            case _ => false
+        reported <- nextReportedUnknown(isCommitOf("k", info.uploadId))
         _ = tclient.beforeRetry =
           case _: TransactionOutcomeUnknown if overwritten.compareAndSet(false, true) =>
             f.objects.put(PutObjectRequest(Bucket, "k", other.length, ByteStream(other),
@@ -569,18 +590,233 @@ class CompleteSuite extends AmoebaS3Suite:
         err shouldBe a [S3Error.OperationAborted]
         upload.flatMap(_.value.live) should not be empty
 
-  atest("a precondition fails NotImplemented"):
+  // Conditional Completes
+
+  // The parts' sizes of an upload committed in one transaction, and of one that needs an assembly
+  private val Shapes = List("one segment" -> Seq(100), "assembled" -> Seq(MiB5, 1000))
+
+  /** `run` on each of `cases`, one after the other, named by `clue` */
+  private def inTurn[A](cases: Seq[A])(clue: A => String)(run: A => Future[Assertion]): Future[Assertion] =
+    cases.foldLeft(Future.successful(succeed)): (prev, c) =>
+      prev.flatMap(_ => run(c)).transform:
+        case Failure(err) => Failure(new RuntimeException(s"${clue(c)}: $err", err))
+        case done => done
+
+  /** A seam's hook that runs `action` the first time it is called */
+  private def once(action: () => Future[Unit]): () => Future[Unit] =
+    val called = new AtomicBoolean(false)
+    () => if called.compareAndSet(false, true) then action() else Future.unit
+
+  private def partRecords(f: Fixture, id: String, count: Int): Future[Seq[Option[PartRecord]]] =
+    Future.sequence((1 to count).map(f.partRecord(id, _)))
+
+  atest("a Complete whose condition is false fails, its upload left usable"):
+    audited: _ =>
+      val conditions = List(
+        ("If-None-Match over an object", true, WritePrecondition.IfNoneMatch),
+        ("If-Match of another ETag", true, WritePrecondition.IfMatch("0" * 32)),
+        ("If-Match over no object", false, WritePrecondition.IfMatch("*")))
+      val cases = for shape <- Shapes; condition <- conditions yield (shape, condition)
+      setup().flatMap: f =>
+        inTurn(cases)((shape, condition) => s"${shape._1}, ${condition._1}"):
+          case ((shape, sizes), (_, over, precondition)) =>
+            val key = s"$shape-$over-$precondition"
+            for
+              _ <- if over then f.objects.put(putRequest(key, bytesOf(50, 9))) else Future.unit
+              (id, parts, bytes, records) <- uploaded(f, key, sizes*)
+              request = completeRequest(key, id, parts*)
+              indexBefore <- f.index
+              queueBefore <- f.queued
+              inFlightBefore <- inFlightEntries(f)
+              err <- f.uploads.complete(request.copy(precondition = Some(precondition))).failed
+              index <- f.index
+              queue <- f.queued
+              inFlight <- inFlightEntries(f)
+              upload <- f.uploadRecord(key, id)
+              recordsAfter <- partRecords(f, id, parts.size)
+              done <- f.uploads.complete(request)
+              body <- get(f, key).flatMap(readAll)
+            yield
+              if over then
+                err shouldBe a [S3Error.PreconditionFailed]
+              else
+                err shouldBe a [S3Error.NoSuchKey]
+              index shouldBe indexBefore
+              queue shouldBe queueBefore
+              // No assembly started: it would have left an entry or a tombstone
+              inFlight shouldBe inFlightBefore
+              upload.flatMap(_.value.live) should not be empty
+              recordsAfter.flatten shouldBe records
+              done.etag shouldBe multipartEtag(bytes*)
+              body.toSeq shouldBe bytes.flatten
+
+  atest("a condition that turns false during the assembly fails 412, frees the tree and leaves the upload usable"):
+    audited: _ =>
+      val other = bytesOf(50, 9)
+      for
+        f <- setup()
+        (id, parts, bytes, records) <- uploaded(f, "k", MiB5, 1000)
+        request = completeRequest("k", id, parts*)
+        queueBefore <- f.queued
+        _ = f.objects.inIndexWrite = once(() => f.others.objects.put(putRequest("k", other)).map(_ => ()))
+        err <- f.uploads.complete(request.copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        kept <- get(f, "k").flatMap(readAll)
+        queue <- f.queued.map(_.filterNot(queueBefore.contains))
+        inFlight <- inFlightEntries(f)
+        upload <- f.uploadRecord("k", id)
+        recordsAfter <- partRecords(f, id, parts.size)
+        done <- f.uploads.complete(request.copy(precondition = Some(WritePrecondition.IfMatch(hex(md5(other))))))
+        body <- get(f, "k").flatMap(readAll)
+      yield
+        err shouldBe a [S3Error.PreconditionFailed]
+        kept.toSeq shouldBe other.toSeq
+        frees(queue).size shouldBe 1
+        queue.collect { case (_, CleanupEntry(e, _)) if e.isFreeData || e.isFreeObject => e } shouldBe empty
+        remainders(queue) shouldBe empty
+        inFlight.count(_.value.tombstone.exists(!_.committed)) shouldBe 1
+        inFlight.forall(_.value.isTombstone) shouldBe true
+        upload.flatMap(_.value.live) should not be empty
+        recordsAfter.flatten shouldBe records
+        done.etag shouldBe multipartEtag(bytes*)
+        body.toSeq shouldBe bytes.flatten
+
+  atest("a condition that turns false between the early check and the commit of one segment fails 412"):
+    audited: _ =>
+      val other = bytesOf(50, 9)
+      for
+        f <- setup()
+        (id, parts, _, records) <- uploaded(f, "k", 100)
+        _ = f.objects.inIndexWrite = once(() => f.others.objects.put(putRequest("k", other)).map(_ => ()))
+        err <- f.uploads.complete(completeRequest("k", id, parts*)
+          .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        kept <- get(f, "k").flatMap(readAll)
+        queue <- f.queued
+        upload <- f.uploadRecord("k", id)
+        recordsAfter <- partRecords(f, id, parts.size)
+      yield
+        err shouldBe a [S3Error.PreconditionFailed]
+        kept.toSeq shouldBe other.toSeq
+        queue shouldBe empty
+        upload.flatMap(_.value.live) should not be empty
+        recordsAfter.flatten shouldBe records
+
+  /** For each shape, a Complete under `If-None-Match: *` of a new key and one under `If-Match` of the ETag of an object
+    * put before. `overtake` is given the fixture, and the same request to run through `Fixture.others` once, where it
+    * arranges. Both must answer the one object; an assembled Complete frees `trees` trees
+    */
+  private def overtaken(f: Fixture, trees: Int)(overtake: (() => Future[Unit]) => Unit): Future[Assertion] =
+    val cases = for shape <- Shapes; over <- List(false, true) yield (shape, over)
+    inTurn(cases)((shape, over) => s"${shape._1}, ${if over then "If-Match" else "If-None-Match"}"):
+      case ((shape, sizes), over) =>
+        val key = s"$shape-$over"
+        val repeat = Promise[ObjectInfo]()
+        for
+          precondition <-
+            if over then
+              f.others.objects.put(putRequest(key, bytesOf(50, 9))).map(old => WritePrecondition.IfMatch(old.etag))
+            else
+              Future.successful(WritePrecondition.IfNoneMatch)
+          (id, parts, bytes, _) <- uploaded(f, key, sizes*)
+          request = completeRequest(key, id, parts*).copy(precondition = Some(precondition))
+          queueBefore <- f.queued
+          _ = overtake(once(() => repeat.completeWith(f.others.complete(request)).future.map(_ => ())))
+          done <- f.uploads.complete(request)
+          stored <- f.entry(key)
+          queue <- f.queued.map(_.filterNot(queueBefore.contains))
+        yield
+          repeat.future.value shouldBe Some(Success(done))
+          done.etag shouldBe multipartEtag(bytes*)
+          stored.flatMap(_.value.entry).map(IndexEntries.info(key, _)) shouldBe Some(done)
+          remainders(queue).size shouldBe 1
+          frees(queue).size shouldBe (if sizes.size > 1 then trees else 0)
+
+  atest("a Complete overtaken at its read by its own repeat answers the object"):
+    audited: _ =>
+      @volatile var atRead: () => Future[Unit] = () => Future.unit
+      // The early check stops it before an assembly is built
+      setup(() => atRead()).flatMap(f => overtaken(f, trees = 0)(repeat => atRead = repeat))
+
+  atest("a Complete overtaken between its uploads write and its index write answers the object"):
+    audited: _ =>
+      setup().flatMap(f => overtaken(f, trees = 1)(repeat => f.objects.inIndexWrite = repeat))
+
+  atest("a Complete whose upload is aborted while its condition turns false fails NoSuchUpload"):
+    audited: _ =>
+      @volatile var atRead: () => Future[Unit] = () => Future.unit
+      for
+        f <- setup(() => atRead())
+        (id, parts, _, _) <- uploaded(f, "k", 100)
+        _ = atRead = once: () =>
+          for
+            _ <- f.others.objects.put(putRequest("k", bytesOf(50, 9)))
+            _ <- f.others.abort(AbortUploadRequest(Bucket, "k", id))
+          yield ()
+        err <- f.uploads.complete(completeRequest("k", id, parts*)
+          .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
+      yield
+        err shouldBe a [S3Error.NoSuchUpload]
+
+  atest("a conditional Complete reported Unknown though it committed answers the object"):
+    audited: _ =>
+      setup().flatMap: f =>
+        inTurn(Shapes)(_._1): (key, sizes) =>
+          for
+            (id, parts, bytes, _) <- uploaded(f, key, sizes*)
+            queueBefore <- f.queued
+            reported <- nextReportedUnknown(isCommitOf(key, id))
+            done <- f.uploads.complete(completeRequest(key, id, parts*)
+              .copy(precondition = Some(WritePrecondition.IfNoneMatch)))
+            stored <- f.entry(key)
+            queue <- f.queued.map(_.filterNot(queueBefore.contains))
+          yield
+            reported() shouldBe true
+            net.pendingUnknownCommits shouldBe 0
+            done.etag shouldBe multipartEtag(bytes*)
+            stored.flatMap(_.value.entry).map(IndexEntries.info(key, _)) shouldBe Some(done)
+            remainders(queue).size shouldBe 1
+            frees(queue) shouldBe empty
+
+  /** 4 Completes of different uploads of "k", of distinct contents, under `precondition`, each past its early check
+    * before any commits: one succeeds and is what the key holds; the others fail PreconditionFailed, their uploads live
+    */
+  private def raceCompletes(f: Fixture, precondition: WritePrecondition): Future[Assertion] =
+    val arrived = new AtomicInteger(0)
+    val all = Promise[Unit]()
+    for
+      uploads <- Future.sequence((1 to 4).map: n =>
+        for
+          info <- f.uploads.create(createRequest("k"))
+          part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100, n)))
+        yield
+          info.uploadId -> part)
+      _ = f.objects.inIndexWrite = () =>
+        if arrived.incrementAndGet() >= 4 then
+          all.trySuccess(())
+        all.future
+      outcomes <- Future.sequence(uploads.map: (id, part) =>
+        f.uploads.complete(completeRequest("k", id, part).copy(precondition = Some(precondition)))
+          .transform(Success(_)))
+      records <- Future.sequence(uploads.map((id, _) => f.uploadRecord("k", id)))
+      stored <- f.entry("k")
+    yield
+      val winners = outcomes.collect { case Success(info) => info }
+      winners.size shouldBe 1
+      stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe winners.headOption
+      forAll(outcomes.collect { case Failure(err) => err })(_ shouldBe a [S3Error.PreconditionFailed])
+      records.map(_.exists(_.value.isLive)) shouldBe outcomes.map(_.isFailure)
+
+  atest("4 conditional Completes of different uploads of one key: one succeeds, 3 fail PreconditionFailed"):
+    audited: _ =>
+      setup().flatMap(raceCompletes(_, WritePrecondition.IfNoneMatch))
+
+  atest("4 Completes of different uploads with If-Match on one ETag: one succeeds, 3 fail PreconditionFailed"):
     audited: _ =>
       for
         f <- setup()
-        info <- f.uploads.create(createRequest("k"))
-        part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
-        err <- f.uploads.complete(completeRequest("k", info.uploadId, part)
-          .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
-        upload <- f.uploadRecord("k", info.uploadId)
+        old <- f.objects.put(putRequest("k", bytesOf(50, 9)))
+        raced <- raceCompletes(f, WritePrecondition.IfMatch(old.etag))
       yield
-        err shouldBe a [S3Error.NotImplemented]
-        upload.flatMap(_.value.live) should not be empty
+        raced
 
   atest("parts that are multiples of the segment size assemble into a uniform tree whose keys are object offsets and " +
     "whose pointers are the parts' own segments"):
@@ -718,11 +954,6 @@ class CompleteSuite extends AmoebaS3Suite:
           case _ => false
       val step: TransactionDescription => Boolean = txd =>
         !txd.requirements.exists(_.isInstanceOf[KeyValueUpdate]) && txd.requirements.exists(_.isInstanceOf[DataUpdate])
-      def commit(key: String, id: String): TransactionDescription => Boolean = txd =>
-        val uploadKey = UploadKeys.uploadKey(key, UploadKeys.parseId(id).get)
-        keyRequirements(txd).exists:
-          case KeyValueUpdate.KeyRevision(k, _) => k == uploadKey
-          case _ => false
       def completed(f: Fixture, key: String, matching: String => TransactionDescription => Boolean)
           : Future[(Boolean, ObjectInfo, Option[IndexValue], Vector[(Long, Seq[Byte])], Vector[(Long, Seq[Byte])])] =
         for
@@ -739,7 +970,7 @@ class CompleteSuite extends AmoebaS3Suite:
         f <- setup(batch = 3)
         a <- completed(f, "a", _ => start)
         b <- completed(f, "b", _ => step)
-        c <- completed(f, "c", id => commit("c", id))
+        c <- completed(f, "c", id => isCommitOf("c", id))
         queue <- f.queued
         inFlight <- inFlightEntries(f)
       yield
