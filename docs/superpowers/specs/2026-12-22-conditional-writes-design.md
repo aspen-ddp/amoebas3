@@ -42,8 +42,8 @@ How a client's retry of a write that already won is answered. The user chose the
 
 - **Chosen: nothing special.** The retry sees its own object and gets 412, which is what AWS most likely does (its
   documentation is silent). Simplest; an application that needs to know reads the object back and compares
-- Recognise SDK retries by storing `amz-sdk-invocation-id` in the index entry. Costs a few bytes per object; departs from
-  S3 in a way clients cannot rely on elsewhere
+- Recognise SDK retries by `amz-sdk-invocation-id`, stored in the index entry. Costs a few bytes per object; departs
+  from S3 in a way clients cannot rely on elsewhere
 - That, plus a commit marker written in each conditional PUT's transaction, so that a small PUT with an unknown outcome
   whose key was since overwritten is decided rather than answered 500. Adds writes to the gateway's in-flight tree and
   cleanup queue, whose throughput is already the limit (A9), for a rare case
@@ -108,8 +108,8 @@ Complete (`commitComplete`) all go through it.
 - **Small PUT**: as today. Its own write id is success; the state it required means it did not commit, and it tries
   again, judging the condition afresh; anything else is 500, never 412, since the attempt may have won and been
   overwritten
-- **Large PUT, Complete**: as today; the Staging key, or the upload record, proves the commit. A condition is judged again
-  only by an attempt that follows a proven non-commit
+- **Large PUT, Complete**: as today, the Staging key, or the upload record, proves the commit. The condition is judged
+  again only by an attempt that follows a proven non-commit
 - **Delete**: today anything but the entry required counts as success. With a condition, another live entry at the key
   proves nothing, so it is 500. A tombstone or an absent key is still success
 
@@ -152,14 +152,14 @@ collision reads and checks again. `deleteMany` passes each identifier's conditio
   `completePrepared`):
   - several gateways race `If-None-Match: *`, and `If-Match` on one ETag: one winner, all others 412, for small PUT,
     large PUT and Complete (the `If-Match` writers with different contents)
-  - two Completes of one upload overlap, the first committing at the `completeRead` seam and between the second's uploads
-    write and index write: both answer success, with and without an assembly
+  - two Completes of one upload overlap, the first committing at the `completeRead` seam or between the second's
+    uploads write and index write: both answer success, with and without an assembly
   - lagging stores: a stale leaf read never yields a wrong 412 or 404
   - each row of "Unknown outcomes", with the attempt having committed and not
   - a condition that turns false between the early check and the commit; nothing staged is left behind
   - `PinAudit` stays clean
-- **s3-tests**: a `phase2-pass-list.txt` in L beside Phase 1's, checked by the same runner. This item adds the ceph tests
-  below, run against both the in-memory server and `scripts/cluster.sh`'s hosts:
+- **s3-tests**: a `phase2-pass-list.txt` in L beside Phase 1's, checked by the same runner. This item adds these ceph
+  tests, run against both the in-memory server and `scripts/cluster.sh`'s hosts:
   - `test_put_object_ifmatch_{good,failed,overwrite_existed_good,nonexisted_failed}`,
     `test_put_object_ifnonmatch_{nonexisted_good,overwrite_existed_failed}`
   - `test_atomic_conditional_write_1mb`, `test_atomic_dual_conditional_write_1mb`
