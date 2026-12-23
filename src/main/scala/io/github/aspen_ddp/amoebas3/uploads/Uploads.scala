@@ -285,7 +285,6 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val ended = TKVLInsert(uploadKey, Value(UploadRecords.ended(endId, now, completed = true).toByteArray),
       requiredRevision = Some(read.uploadRevision))
     val listed = c.parts.toList.map(p => UploadKeys.partKey(read.id, p.partNumber) -> read.parts(p.partNumber)._2)
-    val key = IndexEntries.indexKey(r.key)
     val data = layout match
       case Layout.Empty => IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)
       case Layout.OneSegment(segment) => IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
@@ -296,7 +295,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       allocator <- partTableAllocator(live, encoded.length)
       table <- allocator.allocateDataObject(DataBuffer(encoded))
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data, table)
-      held <- objects.stageEntry(name, live, key, Value(IndexValue().withEntry(entry).toByteArray))
+      held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray))
     yield
       val replaced = objects.dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes)))
       val cleanups =

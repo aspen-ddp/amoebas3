@@ -22,6 +22,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.{Success, Try}
 
 /** What a settled read of an object sees while a writer's change is undecided */
 class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
@@ -186,6 +187,49 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         err shouldBe a [ReadTimeout]
         answered shouldBe a [S3Error.ServiceUnavailable]
         listed.objects.map(_.key) shouldBe Vector("a", "b")
+
+  /** An `If-None-Match: *` PUT of "key" started while `write` is undecided: whether it waited for the write, and its
+    * outcome
+    */
+  private def putUnder(store: ObjectStore, write: => Future[Unit]): Future[(Boolean, Try[ObjectInfo])] =
+    for
+      release <- undecided(write)
+      put = store.put(putRequest("key", "conditional").copy(precondition = Some(WritePrecondition.IfNoneMatch)))
+      // As for GET: a bounded chance to complete, well inside the deadline, which it must not take
+      _ <- client.after(200.millis)
+      waited = !put.isCompleted
+      _ = release()
+      outcome <- put.transform(Success(_))
+      _ <- waitForTransactionsToComplete()
+    yield
+      (waited, outcome)
+
+  private def textOf(store: ObjectStore, key: String): Future[String] =
+    store.get(GetObjectRequest(Bucket, key, _ => Right(None))).flatMap(data => readAll(data.body))
+
+  atest("a conditional PUT under an undecided first PUT waits, then judges it"):
+    audited: _ =>
+      for
+        (store, _) <- setup(10.seconds)
+        (waited, outcome) <- putUnder(store, store.put(putRequest("key", "first")).map(_ => ()))
+        text <- textOf(store, "key")
+      yield
+        waited shouldBe true
+        outcome.failed.get shouldBe a [S3Error.PreconditionFailed]
+        text shouldBe "first"
+
+  atest("If-None-Match: * under an undecided delete waits, then succeeds"):
+    audited: _ =>
+      for
+        (store, _) <- setup(10.seconds)
+        _ <- store.put(putRequest("key", "old"))
+        _ <- waitForTransactionsToComplete()
+        (waited, outcome) <- putUnder(store, store.delete(DeleteObjectRequest(Bucket, "key")).map(_ => ()))
+        text <- textOf(store, "key")
+      yield
+        waited shouldBe true
+        outcome.isSuccess shouldBe true
+        text shouldBe "conditional"
 
   /** A listing of the bucket started while `write` is undecided: whether it waited for the write, and its keys */
   private def listUnder(store: ObjectStore, write: => Future[Unit]): Future[(Boolean, Vector[String])] =

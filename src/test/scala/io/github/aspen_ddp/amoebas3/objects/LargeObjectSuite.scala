@@ -19,6 +19,8 @@ import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, FinalizationAct
   TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
+import org.scalatest.Inspectors.forAll
+
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -28,7 +30,7 @@ import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Future, Promise}
-import scala.util.Random
+import scala.util.{Failure, Random, Success}
 
 class LargeObjectSuite extends AmoebaS3Suite:
 
@@ -147,18 +149,22 @@ class LargeObjectSuite extends AmoebaS3Suite:
     new Random(seed).nextBytes(b)
     b
 
-  /** A body that records whether it was cancelled */
+  /** A body that records its reads and whether it was cancelled */
   private class RecordingStream(bytes: Array[Byte]) extends ByteStream:
     private val inner = ByteStream(bytes)
+    val reads = new AtomicInteger(0)
     @volatile var cancelled = false
-    def read(): Future[Option[ByteBuffer]] = inner.read()
+    def read(): Future[Option[ByteBuffer]] =
+      reads.incrementAndGet()
+      inner.read()
     def cancel(): Unit =
       cancelled = true
       inner.cancel()
 
-  private def putRequest(key: String, bytes: Array[Byte], body: Option[ByteStream] = None): PutObjectRequest =
+  private def putRequest(key: String, bytes: Array[Byte], body: Option[ByteStream] = None,
+                         precondition: Option[WritePrecondition] = None): PutObjectRequest =
     PutObjectRequest(Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
-      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, precondition = precondition)
 
   private def freeObjects(queue: List[(Long, CleanupEntry)]): List[(Long, KeyValueObjectPointer)] =
     queue.collect:
@@ -953,6 +959,101 @@ class LargeObjectSuite extends AmoebaS3Suite:
       yield
         deleted.err shouldBe S3Error.NoSuchBucket(Bucket)
         marked.err shouldBe a [S3Error.OperationAborted]
+
+  // Conditional PUTs
+
+  atest("a large PUT refused early cancels its body unread and stages nothing"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val body = RecordingStream(bytes)
+      val writeId = UUID.randomUUID()
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(100, 1)))
+        failed <- failedPut(f, putRequest("k", bytes, Some(body), Some(WritePrecondition.IfNoneMatch)), writeId)
+      yield
+        failed.err shouldBe a [S3Error.PreconditionFailed]
+        body.cancelled shouldBe true
+        body.reads.get shouldBe 0
+        failed.inFlight shouldBe None
+        failed.added shouldBe empty
+        f.store.committed.get shouldBe 0
+
+  atest("a large PUT whose condition turns false at its commit cleans up"):
+    audited: _ =>
+      val others = bytesOf(100, 3)
+      val writeId = UUID.randomUUID()
+      val stored = new AtomicBoolean(false)
+      for
+        f <- setup()
+        // Another request stores the key while the commit is prepared, before it reads the index
+        _ = f.store.inIndexWrite = () =>
+          if stored.compareAndSet(false, true) then
+            f.store.put(putRequest("k", others)).map(_ => ())
+          else
+            Future.unit
+        failed <- failedPut(f, putRequest("k", bytesOf(3 * Segment, 2),
+          precondition = Some(WritePrecondition.IfNoneMatch)), writeId)
+        _ <- cleanedUp(f, failed, writeId)
+        entry <- f.entry("k")
+      yield
+        stored.get shouldBe true
+        failed.err shouldBe a [S3Error.PreconditionFailed]
+        entry.data.inline.map(_.toByteArray.toSeq) shouldBe Some(others.toSeq)
+
+  atest("a large conditional PUT reported Unknown at its commit answers success, though overwritten since"):
+    audited: _ =>
+      val bytes = bytesOf(3 * Segment, 2)
+      val others = bytesOf(100, 3)
+      val writeId = UUID.randomUUID()
+      val overwritten = new AtomicBoolean(false)
+      for
+        f <- setup()
+        _ = f.store.beforeStagingCommitted = _ =>
+          if overwritten.compareAndSet(false, true) then
+            f.store.put(putRequest("k", others)).map(_ => ())
+          else
+            Future.unit
+        _ <- nextReportedUnknown(isCommit)
+        info <- f.store.put(putRequest("k", bytes, precondition = Some(WritePrecondition.IfNoneMatch)), writeId)
+        entry <- f.entry("k")
+        inFlight <- f.inFlight(writeId)
+        queue <- f.queued
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        overwritten.get shouldBe true
+        info.etag shouldBe hex(md5(bytes))
+        entry.data.inline.map(_.toByteArray.toSeq) shouldBe Some(others.toSeq)
+        inFlightTombstone(inFlight) shouldBe Some(true)
+        freeObjects(queue).size shouldBe 1
+
+  atest("4 large If-None-Match: * PUTs of one key: one succeeds"):
+    audited: _ =>
+      val objects = Vector.tabulate(4)(i => bytesOf(4 * Segment, 10 + i))
+      val gate = Promise[Unit]()
+      val readings = objects.map(_ => Promise[Unit]())
+      for
+        f <- setup()
+        // Each passed its early check, and staged a segment or more, before any commits
+        puts = objects.zip(readings).map: (bytes, reading) =>
+          f.store.put(putRequest("k", bytes, Some(PausingStream(bytes, reading, gate.future)),
+            Some(WritePrecondition.IfNoneMatch))).transform(Success(_))
+        _ <- Future.sequence(readings.map(_.future))
+        _ = gate.success(())
+        outcomes <- Future.sequence(puts)
+        stored <- f.treeBytes("k")
+        surviving <- f.treeOf("k")
+        queue <- f.queued
+      yield
+        val winners = outcomes.zip(objects).collect { case (Success(_), bytes) => bytes }
+        winners.size shouldBe 1
+        stored shouldBe winners.head
+        forAll(outcomes.collect { case Failure(err) => err })(_ shouldBe a [S3Error.PreconditionFailed])
+        // Each loser's root object, and not the winner's
+        val freed = freeObjects(queue).map(_._2)
+        freed.toSet.size shouldBe 3
+        freed.size shouldBe 3
+        freed should not contain rootObjectOf(surviving)
 
   atest("a failure transaction reported Unknown is recognised by its tombstone"):
     audited: _ =>

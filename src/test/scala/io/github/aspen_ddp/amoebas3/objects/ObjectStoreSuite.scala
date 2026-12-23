@@ -16,6 +16,9 @@ import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
+import org.scalatest.Assertion
+import org.scalatest.Inspectors.forAll
+
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
@@ -24,7 +27,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
-import scala.util.Random
+import scala.util.{Failure, Random, Success, Try}
 
 class ObjectStoreSuite extends AmoebaS3Suite:
   import ObjectStore.PutRecognition
@@ -32,11 +35,12 @@ class ObjectStoreSuite extends AmoebaS3Suite:
   private val Bucket = "bucket-a"
   private val Owner = "AKEY"
 
-  private var gateway: Option[Gateway] = None
+  /** Every gateway the test started */
+  private var gateways = List.empty[Gateway]
 
   override def subFixtureTeardown(): Unit =
-    gateway.foreach(_.stop())
-    gateway = None
+    gateways.foreach(_.stop())
+    gateways = Nil
 
   /** What a test works with: a fresh service, its gateway, bucket registry and object store, and one bucket */
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
@@ -76,11 +80,16 @@ class ObjectStoreSuite extends AmoebaS3Suite:
           buckets.indexTree(Bucket, r, settled = false)
             .prepareUpdates(List(TKVLInsert(IndexEntries.indexKey(key), Value(value.toByteArray))), Nil)
 
+  /** Another gateway of the test's service */
+  private def startGateway(): Future[Gateway] =
+    Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID())).map: started =>
+      gateways = started :: gateways
+      started
+
   private def setup(): Future[Fixture] =
     for
       service <- newService()
-      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
-      _ = gateway = Some(started)
+      started <- startGateway()
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
     yield
@@ -95,19 +104,35 @@ class ObjectStoreSuite extends AmoebaS3Suite:
     new Random(seed).nextBytes(b)
     b
 
-  /** A body that records whether it was cancelled */
+  /** A body that records its reads and whether it was cancelled */
   private class RecordingStream(bytes: Array[Byte]) extends ByteStream:
     private val inner = ByteStream(bytes)
+    val reads = new AtomicInteger
     @volatile var cancelled = false
-    def read(): Future[Option[ByteBuffer]] = inner.read()
+    def read(): Future[Option[ByteBuffer]] =
+      reads.incrementAndGet()
+      inner.read()
     def cancel(): Unit =
       cancelled = true
       inner.cancel()
 
+  /** A body served once `open` is called; `reading` completes when its first read is issued */
+  private class GatedStream(bytes: Array[Byte]) extends ByteStream:
+    private val inner = ByteStream(bytes)
+    private val firstRead = Promise[Unit]()
+    private val gate = Promise[Unit]()
+    def reading: Future[Unit] = firstRead.future
+    def open(): Unit = gate.success(())
+    def read(): Future[Option[ByteBuffer]] =
+      firstRead.trySuccess(())
+      gate.future.flatMap(_ => inner.read())
+    def cancel(): Unit = inner.cancel()
+
   private def putRequest(key: String, bytes: Array[Byte], metadata: ObjectMetadata = ObjectMetadata(),
-                         body: Option[ByteStream] = None): PutObjectRequest =
+                         body: Option[ByteStream] = None,
+                         precondition: Option[WritePrecondition] = None): PutObjectRequest =
     PutObjectRequest(Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
-      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, metadata)
+      Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, metadata, precondition)
 
   private def readAll(body: ByteStream): Future[Array[Byte]] =
     val out = new ByteArrayOutputStream()
@@ -278,23 +303,15 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         headNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
         putNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
 
-  atest("a precondition is NotImplemented"):
+  atest("GET and HEAD with a versionId are NotImplemented"):
     audited: _ =>
-      val bytes = bytesOf(5)
-      val body = new RecordingStream(bytes)
       for
         f <- setup()
-        err <- f.store.put(putRequest("k", bytes, body = Some(body))
-          .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
         versioned <- f.store.get(GetObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
         versionedHead <- f.store.head(HeadObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
-        stored <- f.stored("k")
       yield
-        err shouldBe a [S3Error.NotImplemented]
-        body.cancelled shouldBe true
         versioned shouldBe a [S3Error.NotImplemented]
         versionedHead shouldBe a [S3Error.NotImplemented]
-        stored shouldBe None
 
   atest("a PUT whose digests fail or disagree with its length commits nothing"):
     audited: _ =>
@@ -369,20 +386,13 @@ class ObjectStoreSuite extends AmoebaS3Suite:
   atest("a PUT whose bucket was deleted while it read its body fails NoSuchBucket"):
     audited: _ =>
       val bytes = bytesOf(5000)
-      val reading = Promise[Unit]()
-      val gate = Promise[Unit]()
-      val body = new ByteStream:
-        private val inner = ByteStream(bytes)
-        def read(): Future[Option[ByteBuffer]] =
-          reading.trySuccess(())
-          gate.future.flatMap(_ => inner.read())
-        def cancel(): Unit = inner.cancel()
+      val body = GatedStream(bytes)
       for
         f <- setup()
         put = f.store.put(putRequest("k", bytes, body = Some(body)))
-        _ <- reading.future
+        _ <- body.reading
         _ <- f.buckets.delete(Bucket, f.gateway)
-        _ = gate.success(())
+        _ = body.open()
         err <- put.failed
       yield
         err shouldBe S3Error.NoSuchBucket(Bucket)
@@ -640,6 +650,249 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         freed.map(_._2) shouldBe List(Seq(replaced))
         read shouldBe bytes
 
+  // Conditional PUTs
+
+  atest("a conditional PUT over an entry, a tombstone and an absent key"):
+    audited: _ =>
+      val old = bytesOf(10, 1)
+      val updated = bytesOf(20, 2)
+      val etag = hex(md5(old))
+      val conditions = List(WritePrecondition.IfNoneMatch, WritePrecondition.IfMatch(etag),
+        WritePrecondition.IfMatch("*"), WritePrecondition.IfMatch("bad"))
+      // Each condition over each state, judged by the early check, and by the commit alone
+      val cases =
+        for
+          early <- List(true, false)
+          state <- List("entry", "tombstone", "absent")
+          condition <- conditions
+        yield
+          (early, state, condition)
+      def expected(key: String, state: String, condition: WritePrecondition, outcome: Try[ObjectInfo]): Unit =
+        (state, condition) match
+          case ("entry", WritePrecondition.IfNoneMatch | WritePrecondition.IfMatch("bad")) =>
+            outcome.failed.get shouldBe a [S3Error.PreconditionFailed]
+          case ("entry", _) | (_, WritePrecondition.IfNoneMatch) =>
+            outcome.get.etag shouldBe hex(md5(updated))
+          case _ =>
+            outcome.failed.get shouldBe S3Error.NoSuchKey(key)
+      for
+        f <- setup()
+        commitOnly = new ObjectStore(f.gateway, f.buckets):
+          override private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
+                                                    precondition: Option[WritePrecondition]) = Future.unit
+        done <- cases.zipWithIndex.foldLeft(Future.successful(0)): (prev, c) =>
+          prev.flatMap: n =>
+            val ((early, state, condition), i) = c
+            val key = s"k-$i"
+            val store = if early then f.store else commitOnly
+            for
+              _ <- if state == "absent" then Future.unit else f.store.put(putRequest(key, old)).map(_ => ())
+              _ <-
+                if state == "tombstone" then f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+                else Future.unit
+              before <- f.stored(key)
+              outcome <- store.put(putRequest(key, updated, precondition = Some(condition))).transform(Success(_))
+              after <- f.stored(key)
+              read <- if outcome.isSuccess then getBytes(f, key).map(_._2) else Future.successful(updated)
+            yield
+              withClue(s"$condition over $state, early check $early: "):
+                expected(key, state, condition, outcome)
+                read shouldBe updated
+                if outcome.isFailure then
+                  after shouldBe before
+              n + 1
+      yield
+        done shouldBe 24
+
+  atest("a PUT refused early cancels its body unread and writes nothing"):
+    audited: _ =>
+      val bytes = bytesOf(4097, 2)
+      val body = new RecordingStream(bytes)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(4097, 1)))
+        before <- f.stored("k")
+        queuedBefore <- f.queued
+        err <- f.store.put(putRequest("k", bytes, body = Some(body),
+          precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        after <- f.stored("k")
+        queue <- f.queued
+      yield
+        err shouldBe a [S3Error.PreconditionFailed]
+        body.cancelled shouldBe true
+        body.reads.get shouldBe 0
+        after shouldBe before
+        queue shouldBe queuedBefore
+
+  atest("a condition that turns false between the early check and the commit fails, and nothing is written"):
+    audited: _ =>
+      val bytes = bytesOf(4097, 2)
+
+      /** A PUT of `key` under `condition` that runs `meanwhile` once it reads its body: its error, once checked that
+        * it left the key and the queue as `meanwhile` did
+        */
+      def raced(f: Fixture, key: String, condition: WritePrecondition)(meanwhile: => Future[Any]): Future[Throwable] =
+        val body = GatedStream(bytes)
+        val put = f.store.put(putRequest(key, bytes, body = Some(body), precondition = Some(condition)))
+        for
+          _ <- body.reading
+          _ <- meanwhile
+          before <- f.stored(key)
+          queuedBefore <- f.queued
+          _ = body.open()
+          err <- put.failed
+          after <- f.stored(key)
+          queue <- f.queued
+        yield
+          after shouldBe before
+          queue shouldBe queuedBefore
+          err
+
+      val old = bytesOf(10, 1)
+      val sameObject = WritePrecondition.IfMatch(hex(md5(old)))
+      for
+        f <- setup()
+        created <- raced(f, "created", WritePrecondition.IfNoneMatch)(f.store.put(putRequest("created", old)))
+        _ <- f.store.put(putRequest("deleted", old))
+        deleted <- raced(f, "deleted", sameObject)(f.store.delete(DeleteObjectRequest(Bucket, "deleted")))
+        _ <- f.store.put(putRequest("replaced", old))
+        replaced <- raced(f, "replaced", sameObject)(f.store.put(putRequest("replaced", bytesOf(10, 3))))
+      yield
+        created shouldBe a [S3Error.PreconditionFailed]
+        deleted shouldBe S3Error.NoSuchKey("deleted")
+        replaced shouldBe a [S3Error.PreconditionFailed]
+
+  atest("a stale leaf read showing no key does not fail If-Match"):
+    audited: _ =>
+      val old = bytesOf(10, 1)
+      val bytes = bytesOf(10, 2)
+      val writes = new AtomicInteger
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", old))
+        store = new ObjectStore(f.gateway, f.buckets):
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
+            if writes.incrementAndGet() == 1 then Future.successful(None)
+            else super.indexWrite(name, record, insert)
+        _ <- store.put(putRequest("k", bytes, precondition = Some(WritePrecondition.IfMatch(hex(md5(old))))))
+        (_, read) <- getBytes(f, "k")
+      yield
+        writes.get shouldBe 2
+        read shouldBe bytes
+
+  atest("a winning If-None-Match: * confirms nothing at its commit"):
+    audited: _ =>
+      val bytes = bytesOf(4097)
+      for
+        f <- setup()
+        store = new CountingStore(f.gateway, f.buckets)
+        _ <- store.put(putRequest("k", bytes, precondition = Some(WritePrecondition.IfNoneMatch)))
+        (_, read) <- getBytes(f, "k")
+      yield
+        store.confirms.get shouldBe 0
+        store.writes.get shouldBe 1
+        read shouldBe bytes
+
+  atest("a conditional PUT reported Unknown though it committed answers success"):
+    audited: _ =>
+      val first = bytesOf(4097, 1)
+      val second = bytesOf(4097, 2)
+      for
+        f <- setup()
+        _ <- nextCommitReportedUnknown()
+        created <- f.store.put(putRequest("k", first, precondition = Some(WritePrecondition.IfNoneMatch)))
+        pendingAfterFirst = net.pendingUnknownCommits
+        _ <- nextCommitReportedUnknown()
+        replaced <- f.store.put(putRequest("k", second, precondition = Some(WritePrecondition.IfMatch(created.etag))))
+        (_, read) <- getBytes(f, "k")
+        freed <- f.freed
+      yield
+        pendingAfterFirst shouldBe 0
+        net.pendingUnknownCommits shouldBe 0
+        created.etag shouldBe hex(md5(first))
+        replaced.etag shouldBe hex(md5(second))
+        read shouldBe second
+        freed.size shouldBe 1
+
+  atest("a conditional PUT that fails Unknown without committing is judged again"):
+    audited: _ =>
+      val bytes = bytesOf(10, 1)
+      val others = bytesOf(10, 2)
+
+      /** An `If-None-Match: *` PUT of `key` whose first attempt fails Unknown, never sent, after `beforeFailure`;
+        * `afterRecognition` runs between its recognition and the next attempt
+        */
+      def put(f: Fixture, key: String, beforeFailure: () => Future[Any] = () => Future.unit,
+              afterRecognition: () => Future[Any] = () => Future.unit): Future[Try[ObjectInfo]] =
+        val prepared = new AtomicInteger
+        val store = new ObjectStore(f.gateway, f.buckets):
+          override private[objects] def putPrepared(): Future[Unit] =
+            if prepared.incrementAndGet() == 1 then beforeFailure().flatMap(_ => Future.failed(unknown()))
+            else Future.unit
+          override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String,
+                                                      writeId: UUID, required: Option[ObjectRevision]) =
+            super.recognisedPut(name, record, key, writeId, required)
+              .flatMap(found => afterRecognition().map(_ => found))
+        store.put(putRequest(key, bytes, precondition = Some(WritePrecondition.IfNoneMatch))).transform(Success(_))
+
+      for
+        f <- setup()
+        alone <- put(f, "alone")
+        // The key holds another writer's entry at the recognition: this PUT may have won and been overwritten
+        overtaken <- put(f, "overtaken", beforeFailure = () => f.store.put(putRequest("overtaken", others)))
+        // The recognition proves the attempt did not commit; the next one finds the key held
+        lost <- put(f, "lost", afterRecognition = () => f.store.put(putRequest("lost", others)))
+        (_, aloneRead) <- getBytes(f, "alone")
+        (_, overtakenRead) <- getBytes(f, "overtaken")
+        (_, lostRead) <- getBytes(f, "lost")
+      yield
+        alone.get.etag shouldBe hex(md5(bytes))
+        overtaken.failed.get shouldBe a [S3Error.InternalError]
+        lost.failed.get shouldBe a [S3Error.PreconditionFailed]
+        aloneRead shouldBe bytes
+        overtakenRead shouldBe others
+        lostRead shouldBe others
+
+  /** 16 PUTs of `key` with distinct bodies under `condition`, through 4 gateways of `f`'s service, each with its own
+    * bucket registry; all passed the early check before any reads its body. One succeeds, and the key holds its
+    * bytes; the others fail PreconditionFailed
+    */
+  private def oneWinner(f: Fixture, key: String, condition: WritePrecondition): Future[Assertion] =
+    val bodies = Vector.tabulate(16)(i => GatedStream(bytesOf(100, 100 + i)))
+    for
+      others <- Future.sequence(List.fill(3)(startGateway()))
+      stores = f.store :: others.map(g => new ObjectStore(g, new BucketRegistry(g.service)))
+      puts = bodies.zipWithIndex.map: (body, i) =>
+        stores(i % 4).put(putRequest(key, bytesOf(100, 100 + i), body = Some(body), precondition = Some(condition)))
+          .transform(Success(_))
+      _ <- Future.sequence(bodies.map(_.reading))
+      _ = bodies.foreach(_.open())
+      outcomes <- Future.sequence(puts)
+      (_, read) <- getBytes(f, key)
+    yield
+      val winners = outcomes.zipWithIndex.collect { case (Success(_), i) => i }
+      winners.size shouldBe 1
+      read shouldBe bytesOf(100, 100 + winners.head)
+      forAll(outcomes.collect { case Failure(err) => err })(_ shouldBe a [S3Error.PreconditionFailed])
+
+  atest("16 If-None-Match: * PUTs through 4 gateways: one succeeds, 15 fail PreconditionFailed"):
+    audited: _ =>
+      for
+        f <- setup()
+        result <- oneWinner(f, "k", WritePrecondition.IfNoneMatch)
+      yield
+        result
+
+  atest("16 If-Match PUTs on one ETag through 4 gateways: one succeeds, 15 fail PreconditionFailed"):
+    audited: _ =>
+      for
+        f <- setup()
+        old <- f.store.put(putRequest("k", bytesOf(100, 1)))
+        result <- oneWinner(f, "k", WritePrecondition.IfMatch(old.etag))
+      yield
+        result
+
   private def purges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeTombstone)] =
     queue.collect:
       case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => (due, p)
@@ -736,7 +989,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         absentAfter shouldBe None
         queue shouldBe empty
 
-  atest("a versionId is NotImplemented"):
+  atest("a DELETE with a versionId is NotImplemented"):
     audited: _ =>
       for
         f <- setup()
@@ -745,6 +998,22 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         _ <- f.entry("k")
       yield
         err shouldBe a [S3Error.NotImplemented]
+
+  atest("a conditional delete is NotImplemented and deletes nothing"):
+    audited: _ =>
+      val condition = Some(DeleteCondition(etag = Some("*")))
+      val ids = Vector(ObjectIdentifier("a"), ObjectIdentifier("b", condition = condition))
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("a", bytesOf(10)))
+        _ <- f.store.put(putRequest("b", bytesOf(10)))
+        one <- f.store.delete(DeleteObjectRequest(Bucket, "b", condition = condition)).failed
+        many <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids)).failed
+        _ <- f.entry("a")
+        _ <- f.entry("b")
+      yield
+        one shouldBe a [S3Error.NotImplemented]
+        many shouldBe a [S3Error.NotImplemented]
 
   atest("a DELETE reported Unknown succeeds and queues once"):
     audited: _ =>
