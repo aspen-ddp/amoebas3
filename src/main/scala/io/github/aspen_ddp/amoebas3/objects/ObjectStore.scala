@@ -259,8 +259,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** Fails ConditionFailed if `precondition` is false now, from a settled read of `key` in the index of the bucket
     * `record` describes; no read without one. What it finds may change before the write commits: `stageEntry` decides.
-    * The tree of a bucket deleted since `record` was read reads empty, so `IfMatch` then fails with NoSuchKey, where a
-    * write without a condition answers NoSuchBucket; nothing is written either way
+    * The tree of a bucket deleted since `record` was read reads empty, so `IfMatch` then fails with NoSuchKey. A PUT
+    * answers that, where one without a condition answers NoSuchBucket; a Complete reads the upload again, finds it gone
+    * and starts over, which answers NoSuchBucket. Nothing is written either way
     */
   private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
                                    precondition: Option[WritePrecondition]): Future[Unit] =

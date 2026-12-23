@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, S3Errors}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
@@ -11,7 +11,7 @@ import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.TestNetwork
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ReadTimeout, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -31,7 +31,7 @@ import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
-import scala.util.{Failure, Random, Success}
+import scala.util.{Failure, Random, Success, Try}
 
 class CompleteSuite extends AmoebaS3Suite:
 
@@ -179,6 +179,11 @@ class CompleteSuite extends AmoebaS3Suite:
           reported.set(txd)
         m
       () => reported.get != null
+
+  /** An Unknown outcome for a transaction never sent */
+  private def unknown(): TransactionOutcomeUnknown =
+    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
+      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
 
   /** A body serving its first chunk, then waiting for `gate`; `reading` completes once it waits */
   private class PausingStream(bytes: Array[Byte], reading: Promise[Unit], gate: Future[Unit]) extends ByteStream:
@@ -500,8 +505,7 @@ class CompleteSuite extends AmoebaS3Suite:
         failingFirst = new Uploads(f.gateway, f.buckets, f.objects):
           override private[uploads] def completePrepared(): Future[Unit] =
             if prepared.incrementAndGet() == 1 then
-              Future.failed(TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()),
-                HLCTimestamp.now, radicle, 0, Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty)))
+              Future.failed(unknown())
             else
               Future.unit
         done <- failingFirst.complete(completeRequest("k", info.uploadId, part))
@@ -775,6 +779,75 @@ class CompleteSuite extends AmoebaS3Suite:
             stored.flatMap(_.value.entry).map(IndexEntries.info(key, _)) shouldBe Some(done)
             remainders(queue).size shouldBe 1
             frees(queue) shouldBe empty
+
+  atest("a conditional Complete that fails Unknown without committing is judged again"):
+    audited: _ =>
+      val other = bytesOf(50, 9)
+
+      /** A Complete of the upload `id` under `If-None-Match: *` whose first attempt fails Unknown, never sent, after
+        * `beforeFailure`: its outcome and how many attempts were staged
+        */
+      def complete(f: Fixture, key: String, id: String, parts: Vector[PartInfo])
+                  (beforeFailure: => Future[Any]): Future[(Try[ObjectInfo], Int)] =
+        val prepared = new AtomicInteger(0)
+        val failingFirst = new Uploads(f.gateway, f.buckets, f.objects):
+          override private[uploads] def completePrepared(): Future[Unit] =
+            if prepared.incrementAndGet() == 1 then
+              beforeFailure.flatMap(_ => Future.failed(unknown()))
+            else
+              Future.unit
+        failingFirst.complete(completeRequest(key, id, parts*)
+          .copy(precondition = Some(WritePrecondition.IfNoneMatch)))
+          .transform(outcome => Success((outcome, prepared.get)))
+
+      for
+        f <- setup()
+        (aloneId, aloneParts, aloneBytes, _) <- uploaded(f, "alone", 100)
+        (alone, aloneAttempts) <- complete(f, "alone", aloneId, aloneParts)(Future.unit)
+        aloneBody <- get(f, "alone").flatMap(readAll)
+        (lostId, lostParts, _, lostRecords) <- uploaded(f, "lost", 100)
+        // Another request's PUT takes the key before the retry
+        (lost, lostAttempts) <- complete(f, "lost", lostId, lostParts)(f.others.objects.put(putRequest("lost", other)))
+        lostBody <- get(f, "lost").flatMap(readAll)
+        upload <- f.uploadRecord("lost", lostId)
+        recordsAfter <- partRecords(f, lostId, lostParts.size)
+      yield
+        aloneAttempts shouldBe 2
+        alone.get.etag shouldBe multipartEtag(aloneBytes*)
+        aloneBody.toSeq shouldBe aloneBytes.flatten
+        // The early check of the second attempt refused it
+        lostAttempts shouldBe 1
+        lost.failed.get shouldBe a [S3Error.PreconditionFailed]
+        lostBody.toSeq shouldBe other.toSeq
+        upload.flatMap(_.value.live) should not be empty
+        recordsAfter.flatten shouldBe lostRecords
+
+  atest("a false condition is not answered when the re-read of the upload record fails"):
+    audited: _ =>
+      val conditions = List(true -> WritePrecondition.IfNoneMatch, false -> WritePrecondition.IfMatch("*"))
+      setup().flatMap: f =>
+        inTurn(conditions)((_, condition) => condition.toString): (over, condition) =>
+          val key = condition.toString
+          // Set between the reads of the upload and the condition's check, so the next read of it is the re-read
+          val failing = new AtomicBoolean(false)
+          val refused = new AtomicInteger(0)
+          val buckets = new BucketRegistry(f.gateway.service):
+            override def uploadsTree(name: String, record: BucketRecord, settled: Boolean, deadlinePerRead: Boolean) =
+              if failing.get then
+                refused.incrementAndGet()
+                throw new ReadTimeout(radicle)
+              super.uploadsTree(name, record, settled, deadlinePerRead)
+          val uploads = new Uploads(f.gateway, buckets, f.objects):
+            override private[uploads] def completeRead(): Future[Unit] =
+              failing.set(true)
+              Future.unit
+          for
+            _ <- if over then f.objects.put(putRequest(key, bytesOf(50, 9))) else Future.unit
+            (id, parts, _, _) <- uploaded(f, key, 100)
+            err <- uploads.complete(completeRequest(key, id, parts*).copy(precondition = Some(condition))).failed
+          yield
+            refused.get shouldBe 1
+            S3Errors.toS3Error(err) shouldBe a [S3Error.ServiceUnavailable]
 
   /** 4 Completes of different uploads of "k", of distinct contents, under `precondition`, each past its early check
     * before any commits: one succeeds and is what the key holds; the others fail PreconditionFailed, their uploads live
