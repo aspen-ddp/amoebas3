@@ -247,13 +247,20 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         Future.successful(None)
       else
         confirmHeld(name, record, indexKey).map: confirmed =>
-          if confirmed.map(_.revision) != reported.map(_.revision) then
-            reported.orElse(confirmed).foreach(vs => tx.abortAndThrow(KeyNotAtRevision(indexKey, vs.revision)))
-          judge(key, confirmed, precondition).foreach(failed => tx.abortAndThrow(failed))
-          confirmed
+          (reported, confirmed) match
+            case (Some(read), held) if !held.exists(_.revision == read.revision) =>
+              tx.abortAndThrow(KeyNotAtRevision(indexKey, read.revision))
+            case (None, Some(held)) =>
+              // The leaf read reported no revision to name: the one it missed
+              tx.abortAndThrow(KeyNotAtRevision(indexKey, held.revision))
+            case (Some(_), _) | (None, None) =>
+              judge(key, confirmed, precondition).foreach(failed => tx.abortAndThrow(failed))
+              confirmed
 
   /** Fails ConditionFailed if `precondition` is false now, from a settled read of `key` in the index of the bucket
-    * `record` describes; no read without one. What it finds may change before the write commits: `stageEntry` decides
+    * `record` describes; no read without one. What it finds may change before the write commits: `stageEntry` decides.
+    * The tree of a bucket deleted since `record` was read reads empty, so `IfMatch` then fails with NoSuchKey, where a
+    * write without a condition answers NoSuchBucket; nothing is written either way
     */
   private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
                                    precondition: Option[WritePrecondition]): Future[Unit] =

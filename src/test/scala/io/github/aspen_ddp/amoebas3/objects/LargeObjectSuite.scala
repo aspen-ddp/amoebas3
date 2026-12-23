@@ -19,6 +19,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, FinalizationAct
   TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
+import org.scalatest.Assertion
 import org.scalatest.Inspectors.forAll
 
 import java.io.ByteArrayOutputStream
@@ -1027,33 +1028,46 @@ class LargeObjectSuite extends AmoebaS3Suite:
         inFlightTombstone(inFlight) shouldBe Some(true)
         freeObjects(queue).size shouldBe 1
 
+  /** Large PUTs of "k" with distinct contents, racing under `precondition`: each passed its early check, and staged a
+    * segment or more, before any commits. One succeeds and is what the key holds; the others fail PreconditionFailed,
+    * and their root objects, not the winner's, are queued to be freed
+    */
+  private def raceLarge(f: Fixture, precondition: WritePrecondition): Future[Assertion] =
+    val objects = Vector.tabulate(4)(i => bytesOf(4 * Segment, 10 + i))
+    val gate = Promise[Unit]()
+    val readings = objects.map(_ => Promise[Unit]())
+    val puts = objects.zip(readings).map: (bytes, reading) =>
+      f.store.put(putRequest("k", bytes, Some(PausingStream(bytes, reading, gate.future)), Some(precondition)))
+        .transform(Success(_))
+    for
+      _ <- Future.sequence(readings.map(_.future))
+      _ = gate.success(())
+      outcomes <- Future.sequence(puts)
+      stored <- f.treeBytes("k")
+      surviving <- f.treeOf("k")
+      queue <- f.queued
+    yield
+      val winners = outcomes.zip(objects).collect { case (Success(_), bytes) => bytes }
+      winners.size shouldBe 1
+      stored shouldBe winners.head
+      forAll(outcomes.collect { case Failure(err) => err })(_ shouldBe a [S3Error.PreconditionFailed])
+      val freed = freeObjects(queue).map(_._2)
+      freed.toSet.size shouldBe 3
+      freed.size shouldBe 3
+      freed should not contain rootObjectOf(surviving)
+
   atest("4 large If-None-Match: * PUTs of one key: one succeeds"):
     audited: _ =>
-      val objects = Vector.tabulate(4)(i => bytesOf(4 * Segment, 10 + i))
-      val gate = Promise[Unit]()
-      val readings = objects.map(_ => Promise[Unit]())
+      setup().flatMap(raceLarge(_, WritePrecondition.IfNoneMatch))
+
+  atest("4 large If-Match PUTs of distinct contents on one ETag: one succeeds, the others' root objects are freed"):
+    audited: _ =>
       for
         f <- setup()
-        // Each passed its early check, and staged a segment or more, before any commits
-        puts = objects.zip(readings).map: (bytes, reading) =>
-          f.store.put(putRequest("k", bytes, Some(PausingStream(bytes, reading, gate.future)),
-            Some(WritePrecondition.IfNoneMatch))).transform(Success(_))
-        _ <- Future.sequence(readings.map(_.future))
-        _ = gate.success(())
-        outcomes <- Future.sequence(puts)
-        stored <- f.treeBytes("k")
-        surviving <- f.treeOf("k")
-        queue <- f.queued
+        old <- f.store.put(putRequest("k", bytesOf(100, 1)))
+        raced <- raceLarge(f, WritePrecondition.IfMatch(old.etag))
       yield
-        val winners = outcomes.zip(objects).collect { case (Success(_), bytes) => bytes }
-        winners.size shouldBe 1
-        stored shouldBe winners.head
-        forAll(outcomes.collect { case Failure(err) => err })(_ shouldBe a [S3Error.PreconditionFailed])
-        // Each loser's root object, and not the winner's
-        val freed = freeObjects(queue).map(_._2)
-        freed.toSet.size shouldBe 3
-        freed.size shouldBe 3
-        freed should not contain rootObjectOf(surviving)
+        raced
 
   atest("a failure transaction reported Unknown is recognised by its tombstone"):
     audited: _ =>
