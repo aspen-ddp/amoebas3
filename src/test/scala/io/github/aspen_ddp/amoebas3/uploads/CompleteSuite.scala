@@ -760,6 +760,36 @@ class CompleteSuite extends AmoebaS3Suite:
       yield
         err shouldBe a [S3Error.NoSuchUpload]
 
+  atest("a Complete under If-Match whose bucket is deleted before its early check fails NoSuchBucket and writes " +
+    "nothing"):
+    audited: _ =>
+      @volatile var atRead: () => Future[Unit] = () => Future.unit
+      setup(() => atRead()).flatMap: f =>
+        inTurn(Shapes)(_._1): (key, sizes) =>
+          val queuedByDelete = new AtomicReference(List.empty[(Long, CleanupEntry)])
+          val reads = new AtomicInteger(0)
+          for
+            (id, parts, _, _) <- uploaded(f, key, sizes*)
+            inFlightBefore <- inFlightEntries(f)
+            _ = atRead = () =>
+              reads.incrementAndGet()
+              for
+                _ <- f.buckets.delete(Bucket, f.gateway)
+                queue <- f.queued
+              yield
+                queuedByDelete.set(queue)
+            err <- f.uploads.complete(completeRequest(key, id, parts*)
+              .copy(precondition = Some(WritePrecondition.IfMatch("*")))).failed
+            queue <- f.queued
+            // An assembly started would have left an entry or a tombstone
+            inFlight <- inFlightEntries(f)
+            _ <- f.buckets.create(Bucket, Owner)
+          yield
+            err shouldBe S3Error.NoSuchBucket(Bucket)
+            reads.get shouldBe 1
+            queue shouldBe queuedByDelete.get
+            inFlight shouldBe inFlightBefore
+
   atest("a conditional Complete reported Unknown though it committed answers the object"):
     audited: _ =>
       setup().flatMap: f =>

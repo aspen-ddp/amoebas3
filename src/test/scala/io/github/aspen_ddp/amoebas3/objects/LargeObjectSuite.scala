@@ -1028,6 +1028,33 @@ class LargeObjectSuite extends AmoebaS3Suite:
         inFlightTombstone(inFlight) shouldBe Some(true)
         freeObjects(queue).size shouldBe 1
 
+  atest("a large conditional PUT whose commit fails Unknown without committing, another PUT taking the key before " +
+    "the retry, fails PreconditionFailed and cleans up"):
+    audited: _ =>
+      val others = bytesOf(100, 3)
+      val writeId = UUID.randomUUID()
+      // The index writes: the commit's first attempt, which fails before it is sent, the other PUT's, the retry's
+      val (indexWrites, written) = failingCalls(Set(1))
+      val recognitions = new AtomicInteger(0)
+      for
+        f <- setup()
+        _ = f.store.inIndexWrite = indexWrites
+        _ = f.store.beforeStagingCommitted = _ =>
+          if recognitions.incrementAndGet() == 1 then
+            f.store.put(putRequest("k", others)).map(_ => ())
+          else
+            Future.unit
+        failed <- failedPut(f, putRequest("k", bytesOf(3 * Segment, 2),
+          precondition = Some(WritePrecondition.IfNoneMatch)), writeId)
+        _ <- cleanedUp(f, failed, writeId)
+        entry <- f.entry("k")
+      yield
+        failed.err shouldBe a [S3Error.PreconditionFailed]
+        recognitions.get shouldBe 1
+        written.get should be >= 3
+        failed.added.size shouldBe 2
+        entry.data.inline.map(_.toByteArray.toSeq) shouldBe Some(others.toSeq)
+
   /** Large PUTs of "k" with distinct contents, racing under `precondition`: each passed its early check, and staged a
     * segment or more, before any commits. One succeeds and is what the key holds; the others fail PreconditionFailed,
     * and their root objects, not the winner's, are queued to be freed

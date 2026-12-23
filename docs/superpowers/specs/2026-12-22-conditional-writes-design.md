@@ -66,9 +66,14 @@ How a client's retry of a write that already won is answered. The user chose the
 - A lost race is judged again on the new state and answered 412 or 404. AWS sometimes answers 409
   `ConditionalRequestConflict`; amoebas3 never does
 - ETags may be quoted or not. Times compare at whole seconds, as `Last-Modified` shows them
-- `If-None-Match` other than `*` stays `NotImplemented`. `If-Match` together with `If-None-Match` on a write is
-  `InvalidRequest`: they contradict each other (today `If-Match` is silently dropped). An unparsable time or size is
-  `InvalidArgument` in a header and `MalformedXML` in a DeleteObjects body, which then deletes nothing
+- Refused with `NotImplemented`: `If-None-Match` other than `*` and `If-Unmodified-Since` on PUT and Complete;
+  `If-None-Match` and `If-Unmodified-Since` on DELETE
+- Ignored: `If-Modified-Since` on PUT, Complete and DELETE (RFC 9110 gives it no meaning outside GET and HEAD); every
+  condition header on DeleteObjects, whose conditions are in its XML, and on CreateMultipartUpload and UploadPart,
+  which replace no object. S3 defines none there
+- `If-Match` together with `If-None-Match` on a write is `InvalidRequest`: they contradict each other (today `If-Match`
+  is silently dropped). An unparsable time or size is `InvalidArgument` in a header and `MalformedXML` in a
+  DeleteObjects body, which then deletes nothing
 - A Complete whose condition fails leaves the upload and its parts as they were: the client can complete it again with
   another condition, or abort it
 - A Complete repeated after it succeeded, or while the first is still running, still answers success, whatever its

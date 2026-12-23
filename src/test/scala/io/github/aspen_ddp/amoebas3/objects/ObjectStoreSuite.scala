@@ -782,6 +782,127 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         writes.get shouldBe 2
         read shouldBe bytes
 
+  /** A PUT of `bytes` at "k" under `condition`, not checked early, before whose first confirmation of the held key
+    * `change` runs: its outcome, and how many index writes and confirmations it made
+    */
+  private def changedAtConfirm(f: Fixture, bytes: Array[Byte], condition: WritePrecondition)
+                              (change: => Future[Any]): Future[(Try[ObjectInfo], Int, Int)] =
+    val store = new CountingStore(f.gateway, f.buckets):
+      override private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
+                                                precondition: Option[WritePrecondition]) = Future.unit
+      override private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key) =
+        val before =
+          if confirms.get == 0 then
+            // Applied everywhere, so that the next attempt's leaf read is not stale
+            change.flatMap(_ => waitForTransactionsToComplete())
+          else
+            Future.unit
+        before.flatMap(_ => super.confirmHeld(name, record, key))
+    store.put(putRequest("k", bytes, precondition = Some(condition)))
+      .transform(outcome => Success((outcome, store.writes.get, store.confirms.get)))
+
+  atest("If-None-Match: * is not judged on a leaf read whose entry was deleted before its confirmation"):
+    audited: _ =>
+      val bytes = bytesOf(10, 2)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10, 1)))
+        (outcome, writes, confirms) <- changedAtConfirm(f, bytes, WritePrecondition.IfNoneMatch):
+          f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        info <- Future.fromTry(outcome)
+        (_, read) <- getBytes(f, "k")
+      yield
+        info.etag shouldBe hex(md5(bytes))
+        // One retry, over the tombstone
+        writes shouldBe 2
+        confirms shouldBe 2
+        read shouldBe bytes
+
+  atest("If-Match is not judged on a confirmed value the leaf read did not report: only the retry fails it"):
+    audited: _ =>
+      val others = bytesOf(10, 3)
+      for
+        f <- setup()
+        old <- f.store.put(putRequest("k", bytesOf(10, 1)))
+        (outcome, writes, confirms) <- changedAtConfirm(f, bytesOf(10, 2), WritePrecondition.IfMatch(old.etag)):
+          f.store.put(putRequest("k", others))
+        (_, read) <- getBytes(f, "k")
+      yield
+        outcome.failed.get shouldBe a [S3Error.PreconditionFailed]
+        writes shouldBe 2
+        confirms shouldBe 2
+        read shouldBe others
+
+  atest("a conditional PUT whose bucket is deleted before its early check: If-Match fails NoSuchKey, " +
+    "If-None-Match: * NoSuchBucket, and nothing is written"):
+    audited: _ =>
+      val bytes = bytesOf(4097)
+
+      /** A PUT under `condition` whose bucket is deleted once it read the record: its error, its body, and what it
+        * added to the queue
+        */
+      def deletedUnder(f: Fixture, condition: WritePrecondition)
+          : Future[(Throwable, RecordingStream, List[(Long, CleanupEntry)])] =
+        val body = new RecordingStream(bytes)
+        val queuedByDelete = new AtomicReference(List.empty[(Long, CleanupEntry)])
+        val store = new ObjectStore(f.gateway, f.buckets):
+          override private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
+                                                    precondition: Option[WritePrecondition]) =
+            for
+              _ <- f.buckets.delete(Bucket, f.gateway)
+              queue <- f.queued
+              _ = queuedByDelete.set(queue)
+              _ <- super.checkEarly(name, record, key, precondition)
+            yield ()
+        for
+          err <- store.put(putRequest("k", bytes, body = Some(body), precondition = Some(condition))).failed
+          queue <- f.queued
+        yield
+          (err, body, queue.filterNot(queuedByDelete.get.contains))
+
+      for
+        f <- setup()
+        (matching, matchingBody, matchingAdded) <- deletedUnder(f, WritePrecondition.IfMatch("*"))
+        _ <- f.buckets.create(Bucket, Owner)
+        (none, _, noneAdded) <- deletedUnder(f, WritePrecondition.IfNoneMatch)
+        gone <- f.buckets.get(Bucket)
+      yield
+        matching shouldBe S3Error.NoSuchKey("k")
+        matchingBody.cancelled shouldBe true
+        matchingBody.reads.get shouldBe 0
+        matchingAdded shouldBe empty
+        none shouldBe S3Error.NoSuchBucket(Bucket)
+        noneAdded shouldBe empty
+        gone shouldBe None
+
+  atest("a conditional PUT into a bucket marked deleting: a false condition is its answer, a true one fails " +
+    "OperationAborted, and nothing is written"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(10, 1)))
+        before <- f.stored("k")
+        record <- f.record
+        (_, revision) <- f.buckets.readState(record)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          Buckets.prepareSetState(record, BucketDeletionTask.deleting(UUID.randomUUID()), revision)
+          Future.unit
+        failing <- f.store.put(putRequest("k", bytesOf(10, 2), precondition = Some(WritePrecondition.IfNoneMatch)))
+          .failed
+        absent <- f.store.put(putRequest("none", bytesOf(10, 2), precondition = Some(WritePrecondition.IfMatch("*"))))
+          .failed
+        holding <- f.store.put(putRequest("k", bytesOf(10, 2), precondition = Some(WritePrecondition.IfMatch("*"))))
+          .failed
+        after <- f.stored("k")
+        queue <- f.queued
+      yield
+        failing shouldBe a [S3Error.PreconditionFailed]
+        absent shouldBe S3Error.NoSuchKey("none")
+        holding shouldBe a [S3Error.OperationAborted]
+        after shouldBe before
+        queue shouldBe empty
+
   atest("a winning If-None-Match: * confirms nothing at its commit"):
     audited: _ =>
       val bytes = bytesOf(4097)

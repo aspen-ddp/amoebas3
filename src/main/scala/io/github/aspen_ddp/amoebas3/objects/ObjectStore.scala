@@ -270,7 +270,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * `record` describes; no read without one. What it finds may change before the write commits: `stageEntry` decides.
     * The tree of a bucket deleted since `record` was read reads empty, so `IfMatch` then fails with NoSuchKey. A PUT
     * answers that, where one without a condition answers NoSuchBucket; a Complete reads the upload again, finds it gone
-    * and starts over, which answers NoSuchBucket. Nothing is written either way
+    * and starts over, which answers NoSuchBucket. Nothing is written either way.
+    *
+    * A bucket marked deleting keeps its record and trees until its deletion finishes, and may go back to live if it
+    * holds an object, so the condition is judged as in a live one: false, its error is the answer; true, the write
+    * goes on and, if the mark is still there, fails OperationAborted at its commit (`BucketRegistry.prepareGuardLive`)
     */
   private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
                                    precondition: Option[WritePrecondition]): Future[Unit] =

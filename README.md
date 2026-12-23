@@ -13,7 +13,9 @@ Work in progress. Implemented so far:
 - Buckets, objects of any size (PUT, GET with ranges, HEAD, DELETE, DeleteObjects, ListObjects V1 and V2) and
   multipart uploads, validated with ceph's s3-tests and client smoke tests on real Aspen hosts (below)
 - Conditional writes and deletes: `If-None-Match: *` and `If-Match` on PUT and CompleteMultipartUpload; `If-Match`,
-  `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects
+  `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects.
+  On three real host processes, the s3-tests of the library's Phase 2 list and the boto3 smoke test passed only with
+  fsync disabled and 1g host heaps; no run with fsync on completed on the machine used
 
 The `amoebas3` program creates services, manages access keys and serves a gateway: see Running below.
 
