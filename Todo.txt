@@ -1,0 +1,129 @@
+TODO
+====
+* Note: Remove items from this file when they are completed.
+
+Phase 2 of ../aspen/docs/potential_integrations/s3.md, as project-sized items in the order to do them. Each gets its
+own design (docs/superpowers/specs), plan and build. "L" is work in ../async-s3-server, "A" is work here.
+
+Rules for every item
+--------------------
+- Whole copies share data through a refcount kept in the object's root object, as AmoebaFS keeps `links` in its inode:
+  a copy adds one, a delete or overwrite takes one away, and taking the last one queues the free. The Aspen refcounts
+  of root objects and segments stay at 1, so cleanup frees them as it does today
+- No partial sharing: no segment ever belongs to two objects
+- Copying bytes is allowed for a good reason, which the item's design proposal must call out and justify
+- There is no existing data: change persisted formats in place, with no migration or fallback
+- All of this is built before any real deployment, so the order follows dependencies. Run applications locally where
+  that helps testing
+- Done means: L's in-memory backend and A both implement it, the testkit's conformance suite covers it, the s3-tests it
+  should pass are on a Phase 2 pass list (started by item 1) and pass on scripts/cluster.sh's three hosts, and the
+  CLAUDE.md files are up to date
+
+
+1. Conditional writes
+   L: `If-Match` and `If-None-Match: *` already reach the backend as a WritePrecondition; implement them in the
+      in-memory backend. Add the conditions of DeleteObject (`If-Match`, `x-amz-if-match-last-modified-time`,
+      `x-amz-if-match-size`) and DeleteObjects (`ETag`, `LastModifiedTime`, `Size` per object)
+   A: preconditions on small PUT, large PUT and Complete, now refused with NotImplemented; conditional deletes
+   To settle in the design:
+   - Unknown outcomes. A small PUT that cannot tell whether it committed answers 500, and the client's retry of a
+     conditional PUT that did win then gets 412. Decide how far the gateway can avoid telling a winner it lost
+   - A new key's absence comes from an unsettled read: a condition must be judged on settled state
+   - When a large PUT checks: early, to refuse before the body is read, and again in the commit
+   Test: concurrent `If-None-Match: *` writers through several gateways have exactly one winner
+
+2. Shared root objects and CopyObject
+   A, first: the root object gets the refcount, and what every copy shares moves into it from the index entry (part
+      table pointer, segment size, uniform flag). Delete, overwrite and Complete take a reference away, and queue
+      FreeObject (which now also frees the part table) only for the last
+   L: routing and headers of CopyObject: `x-amz-copy-source`, `x-amz-copy-source-if-*`, the metadata directive, the
+      XML result
+   A, then: copyObject. In one transaction, the source's reference is added and the new entry written
+   Bytes are copied, not shared, for objects without a root object (decided):
+   - inline (up to 4 KiB): the bytes are part of the index entry
+   - one segment (up to 8 MiB): a root object would cost every such PUT an allocation and every GET a read
+   To settle in the design:
+   - A copy racing the delete of the last reference: it must never revive an object queued to be freed
+   - A copy onto itself (new metadata only) must leave the count right; a copy over another copy of the same data too
+   - Collisions on the root object when one source is copied, or its copies deleted, many times at once
+   - Sharing between buckets with different data allocators
+   - Recognising a committed copy after an unknown outcome, so that no reference is counted twice
+   Test: s3fs rename, chmod and touch (scripts/smoke/s3fs.sh in L avoids them today)
+
+3. UploadPartCopy
+   L: UploadPartCopy with `x-amz-copy-source-range` and the source conditions; its XML result
+   A: read the source, whole or a range, and stage it as an uploaded part (Staging)
+   Bytes are copied: a part is only a piece of the new object, so sharing it would be partial sharing
+   To settle in the design: keeping the source readable for a copy that outlasts the free's grace period; keeping the
+   client's connection alive during a long copy
+   Test: a multipart copy by the AWS CLI
+
+4. Repack of multipart objects (A6b, left out of Phase 1)
+   A: a durable task, enrolled by a Complete whose parts do not line up with segments, rewrites the object into full
+      segments (A1's design, "Repack")
+   Bytes are copied: moving them is the purpose
+   To settle in the design:
+   - Copies share the root object, so repack should replace the tree inside it, once for all copies. A1 has it write a
+     new root object and change the index entry instead, which predates sharing
+   - Readers of the old tree, which stays until its grace period ends
+   - Deletes and copies while the task runs
+
+5. Users and bucket permissions
+   L: the authenticated identity becomes a user, not an access key id; an authorization check for every operation;
+      ACL calls answered with a canned "private" (GET) and accepted only when they ask for that (PUT)
+   A: users in the service, each with one or more access keys; `owner` of buckets, objects and uploads is a user;
+      per-bucket read and write grants; amoebas3 commands to manage users and grants
+   To settle in the design:
+   - What a grant can say (read, write, both; whether an owner can grant, or only the administrator)
+   - A copy needs read permission on its source and write permission on its target
+   - How quickly a gateway notices a revoked grant or a disabled key
+
+6. Presigned URLs and virtual-hosted addressing
+   L: SigV4 in the query string (expiry, signed headers, unsigned payload); the bucket taken from the Host header under
+      configured base domains, with path-style still working
+   A: a base-domain option for `serve`
+   Test: presigned GET and PUT from boto3; a local Docker registry storing its layers in amoebas3
+
+7. Bucket settings and CORS
+   L: Get, Put and DeleteBucketCors; preflight OPTIONS requests, answered without authentication; CORS headers on
+      ordinary responses, errors included
+   A: one place for a bucket's settings, which lifecycle (10) also uses
+   To settle in the design: where settings live, so that changing them does not collide with PUTs and reading them does
+   not add a settled read to every request
+
+8. Object tagging and GetObjectAttributes
+   L: `x-amz-tagging` on PUT, CreateMultipartUpload and CopyObject (with the tagging directive); Get, Put and
+      DeleteObjectTagging; the tag count on GET and HEAD; GetObjectAttributes, with its parts listing
+   A: tags in the index entry, so each copy has its own; changing them leaves data, ETag and last-modified alone
+   The other half of this bullet of the outline, the full set of checksum algorithms, is already in L
+
+9. Take-over of dead gateways (from Backlog.txt, which has the background)
+   A: live gateways notice, by its liveness stamp, that a gateway is gone, and adopt its cleanup queue, in-flight tree
+      and durable tasks
+   To settle in the design:
+   - A gateway that is slow, not dead: every step must be safe while both run
+   - Which gateway takes over, and what happens if it dies too
+   - A gateway that comes back after being taken over
+   Test: kill a gateway with uploads, deletes and a bucket deletion in progress; another one finishes the cleanup
+
+10. Lifecycle rules (needs 7, 8 and 9)
+   L: Get, Put and DeleteBucketLifecycleConfiguration; the expiration header on GET, HEAD and PUT. Transitions between
+      storage classes are refused
+   A: a periodic durable task applying expiration (by age or date, filtered by prefix, tags and size) and
+      AbortIncompleteMultipartUpload
+   To settle in the design:
+   - One run per bucket at a time across gateways, resumed where it stopped
+   - Deleting only the object that was judged: a PUT or a change of tags in between must win
+   - Pacing, so that a large expiry does not starve requests or flood the cleanup queue
+   - A way for tests to make days pass quickly
+
+11. Application validation
+   Local smoke scripts, run through scripts/smoke.sh, for DuckDB, PyArrow, Spark `s3a`, an Iceberg or Delta writer,
+   Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
+   README.md and the outline's Phase 2 section up to date
+
+
+Not in Phase 2
+--------------
+Versioning, Object Lock, bucket policies, quotas, encryption and event notifications are Phase 3. Browser uploads by
+POST form are in neither phase of the outline; presigned PUT (6) with CORS (7) covers uploads from a browser.
