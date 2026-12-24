@@ -110,6 +110,19 @@ Rules for every item
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
+12. Faster batch deletes (not in the outline; may move earlier once measured)
+   DeleteObjects deletes up to 16 objects at once (`ObjectStore.DeleteConcurrency`), one transaction each. Neighbouring
+   keys share an index node, so the transactions collide, and wait or retry. Seen on three local hosts with fsync on, in
+   s3-tests' cleanup (batches of 128 keys): about 1,000 deletes took 9 to 10 minutes, roughly 0.6 s each, no faster
+   than uploading the objects one at a time
+   First: re-test the timing on a machine with an NVMe drive. The figures above come from an underpowered development
+   machine with a slow laptop hard drive, which is not representative of a real-world system. Change nothing on their
+   strength alone
+   A, if it is still slow there: for example, remove several index entries that share a node in one transaction
+   To settle in the design:
+   - Each object keeps its own result and its own condition: one that fails must not fail the others
+   - Recognising what was committed after an unknown outcome
+
 
 Not in Phase 2
 --------------
