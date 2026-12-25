@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNotStarted}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
+import io.github.aspen_ddp.amoebas3.uploads.UploadRecords
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -26,10 +28,17 @@ import scala.util.{Success, Try}
   * the request that marked it. Settings such as the read deadline come from the gateway, found through
   * `Gateway.lookup`.
   *
-  * Two steps, each committed with the task's step key under its `KeyRevision` (the pin):
+  * Three steps, each committed with the task's step key under its `KeyRevision` (the pin):
   *  1. inspect: a settled read of the record. Absent or of another creation id, the deletion already finished.
   *     Otherwise a settled scan of the index tree for an entry that is not a tombstone. The mark came first, so every
   *     content write either committed before it, and the scan sees it, or fails on the state key (the bucket guard)
+  *  1. settle uploads: no entry found -> for every completed upload whose tombstone is left, its part records deleted
+  *     and what its object did not take freed (`CleanupHandlers.freeParts`), as the upload's `FreeUploadRemainder`
+  *     does, which may not have run and may run meanwhile. An object's tree names its parts' own segments, and a copy
+  *     in another bucket shares the tree, so FreeBucket, which frees every part record's segments, must find none of
+  *     a completed upload. The mark came first, so no Complete can commit any more. This step's own transaction writes
+  *     only the step key. A failure, as when a remainder deletes the same records, runs the step again; a record that
+  *     does not parse fails it each time, and the bucket stays, being deleted: what its parts hold is not known
   *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
   *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
   *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due `freeBucketDelay`
@@ -49,14 +58,16 @@ object BucketDeletionTask extends DurableTaskFactory:
   val FreeBucketDelay: FiniteDuration = 60.seconds
 
   /** How long after the record's removal `gateway`'s FreeBucket entry falls due: `FreeBucketDelay`, or the data grace
-    * period if longer. FreeBucket frees every part record's segments, including those a completed upload's object took;
-    * that object was deleted before the bucket could be, and its own free falls due a grace period after its delete.
-    * Waiting as long means FreeBucket never frees a segment earlier than the object's own free would, so a GET that
-    * read the object's entry before its delete can still read it
+    * period if longer. The segments completed uploads' objects took do not depend on it: the deletion settled those
+    * uploads, so FreeBucket meets no part record of them, and each object's own free, a grace period after its delete,
+    * frees its data. The grace period is for an object entry left in the index (there should be none), whose data
+    * FreeBucket then frees no earlier than a DELETE would
     */
   def freeBucketDelay(gateway: Gateway): FiniteDuration = FreeBucketDelay.max(gateway.config.dataGracePeriod)
 
-  /** How many index keys one page of the emptiness scan reads, each page through a freshly built settled tree */
+  /** How many keys one page of the emptiness scan, or of the walk over the upload records, reads, each page through a
+    * freshly built settled tree
+    */
   val ScanPage = 1000
 
   // The task's state keys
@@ -119,6 +130,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
   import BucketDeletionTask.*
 
   private val buckets = new BucketRegistry(gateway.service)
+  private val handlers = new CleanupHandlers(gateway, buckets)
 
   // No result: the outcome was Empty or Gone
   override val completed: Future[Option[AnyRef]] =
@@ -176,6 +188,33 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
         else page(last)
     page(None)
 
+  private def settleUploads(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
+    val done = new String(state(OutcomeKey), UTF_8) match
+      case Empty =>
+        ownRecord(state).flatMap:
+          case None => Future.unit
+          case Some((record, _)) => settleCompleted(name(state), record, None)
+      case _ => Future.unit
+    done.map(_ => state)
+
+  /** Settles the completed uploads whose records come after `after`, a page of `ScanPage` upload records at a time, in
+    * transactions of their own (`CleanupHandlers.freeParts`). Each upload waits for the gateway's
+    * `beforeSettlingUpload` (a test seam)
+    */
+  private def settleCompleted(name: String, record: BucketRecord, after: Option[Key]): Future[Unit] =
+    def settledTree() = buckets.uploadsTree(name, record, deadlinePerRead = true)
+    UploadRecords.completedUploads(settledTree(), after, ScanPage).flatMap: (completed, last) =>
+      val settled = completed.foldLeft(Future.unit):
+        case (done, (id, taken)) =>
+          for
+            _ <- done
+            _ <- gateway.beforeSettlingUpload(name)
+            _ <- handlers.freeParts(buckets.uploadsTree(name, record, settled = false), id, taken, Finish.Nested,
+              walk = settledTree())
+          yield ()
+      settled.flatMap: _ =>
+        last.fold(Future.unit)(key => settleCompleted(name, record, Some(key)))
+
   private def finish(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     given Transaction = tx
     val done = new String(state(OutcomeKey), UTF_8) match
@@ -220,4 +259,4 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
       case Some(NotEmpty) => Some(S3Error.BucketNotEmpty(name(state)))
       case _ => None
 
-  val steps: Array[(Transaction, State, ObjectRevision) => Future[State]] = Array(inspect, finish)
+  val steps: Array[(Transaction, State, ObjectRevision) => Future[State]] = Array(inspect, settleUploads, finish)

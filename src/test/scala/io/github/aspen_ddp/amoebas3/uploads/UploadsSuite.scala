@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, RootObjects}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -167,7 +167,7 @@ class UploadsSuite extends AmoebaS3Suite:
         deleting shouldBe a [S3Error.OperationAborted]
         entries shouldBe empty
 
-  atest("abort tombstones the record (completed = false), queues its purge and a remainder with nothing taken"):
+  atest("abort tombstones the record (completed = false) and queues a remainder with nothing taken, but no purge"):
     audited: _ =>
       val endId = UUID.randomUUID()
       for
@@ -186,18 +186,10 @@ class UploadsSuite extends AmoebaS3Suite:
         ended.completed shouldBe false
         byte2uuid(ended.endId.toByteArray) shouldBe endId
         ended.endedMillis should (be >= before and be <= after)
+        ended.taken.isEmpty shouldBe true
+        // The purge is queued by the remainder's last transaction
         val added = queue.filterNot(queuedBefore.contains)
-        added.size shouldBe 2
-        val purges = added.collect { case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => (due, p) }
-        purges.size shouldBe 1
-        val (purgeDue, purge) = purges.head
-        val delay = IndexEntries.TombstonePurgeDelay.toMillis
-        purgeDue should (be >= before + delay and be <= after + delay)
-        purge.uploads shouldBe true
-        purge.bucket shouldBe Bucket
-        purge.creationId shouldBe record.creationId
-        Key(purge.key.toByteArray) shouldBe UploadKeys.uploadKey("k", id)
-        byte2uuid(purge.deleteId.toByteArray) shouldBe endId
+        added.size shouldBe 1
         val remainders = added.collect:
           case (due, CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(r), _)) => (due, r)
         remainders.size shouldBe 1
@@ -207,6 +199,8 @@ class UploadsSuite extends AmoebaS3Suite:
         remainder.creationId shouldBe record.creationId
         byte2uuid(remainder.uploadId.toByteArray) shouldBe id
         UploadRecords.takenParts(remainder.taken) shouldBe empty
+        Key(remainder.uploadKey.toByteArray) shouldBe UploadKeys.uploadKey("k", id)
+        byte2uuid(remainder.endId.toByteArray) shouldBe endId
 
   atest("abort of an unknown id, of an id under another key, of a malformed id, and a second abort fail " +
     "NoSuchUpload"):
@@ -257,7 +251,7 @@ class UploadsSuite extends AmoebaS3Suite:
         afterCreate.size shouldBe 2
         afterCreate.keySet should contain (key)
         stored.flatMap(_.value.ended).map(e => byte2uuid(e.endId.toByteArray)) shouldBe Some(endId)
-        queue.filterNot(queuedBefore.contains).size shouldBe 2
+        queue.filterNot(queuedBefore.contains).size shouldBe 1
 
   atest("listParts of a fresh upload is empty and not truncated; of an aborted one NoSuchUpload"):
     audited: _ =>

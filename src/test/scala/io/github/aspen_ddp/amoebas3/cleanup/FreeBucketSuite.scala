@@ -196,7 +196,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         all = (partData.flatten ++ objectData).distinct
         _ = f.now = System.currentTimeMillis() + BucketDeletionTask.FreeBucketDelay.toMillis
         _ <- f.drainer().drainOnce()
-        early <- allProvenDeleted(all)
+        early <- allProvenDeleted(objectData)
         remainders <- queued(f.gateway).map(_.collect:
           case (_, CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(r), _)) => r)
         _ = f.now = System.currentTimeMillis() + Later
@@ -204,7 +204,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         freed <- allProvenDeleted(all)
         queue <- queued(f.gateway)
       yield
-        // The object took the parts' segments
+        // The object took the parts' segments. The parts' own trees went with their records, before the bucket did
         objectData.size should be > 8
         early should contain only false
         // Dropped: the bucket is gone

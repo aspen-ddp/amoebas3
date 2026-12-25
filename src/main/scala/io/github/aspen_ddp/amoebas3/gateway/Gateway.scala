@@ -267,6 +267,11 @@ final class Gateway private[gateway] (val service: Service,
     */
   @volatile private[amoebas3] var beforeScanPage: String => Future[Unit] = _ => Future.unit
 
+  /** A test seam: called with a bucket's name before this gateway's deletion of it settles each completed upload, which
+    * waits for the future it returns, and fails its step if that fails
+    */
+  @volatile private[amoebas3] var beforeSettlingUpload: String => Future[Unit] = _ => Future.unit
+
   /** A test seam: called with a bucket's name once this gateway's deletion of it has run its last step, which
     * completes when the future it returns does
     */
@@ -405,10 +410,13 @@ final class Gateway private[gateway] (val service: Service,
     * updates the queue object once. The inserts' `DoesNotExist` is no pin: the caller's transaction must hold one
     */
   def prepareQueueAll(entries: List[(CleanupEntry, Long)])(using Transaction): Future[Unit] =
-    val inserts = entries.map: (entry, dueMillis) =>
+    cleanupQueue(settled = false).prepareUpdates(queueInserts(entries), Nil)
+
+  /** The inserts of `prepareQueueAll`, for a caller whose own `prepareUpdates` of the queue has more to change */
+  private[amoebas3] def queueInserts(entries: List[(CleanupEntry, Long)]): List[TKVLInsert] =
+    entries.map: (entry, dueMillis) =>
       val key = ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array()
       TKVLInsert(Key(key), Value(entry.toByteArray), requireDoesNotExist = true)
-    cleanupQueue(settled = false).prepareUpdates(inserts, Nil)
 
   /** A tree whose root `KVObjectRootManager` keeps under `key` of the state object. A settled one reads through
     * `settledReaderBy(readDeadline.fromNow)`, or with `deadlinePerRead` a `PerReadSettledReader`, each read waiting

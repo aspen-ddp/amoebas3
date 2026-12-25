@@ -201,6 +201,37 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         freed should contain only false
         read shouldBe f.bytes.toSeq
 
+  atest("another handler dropping the same entry's reference between the two reads frees nothing: the count is read " +
+    "before the entry is looked for"):
+    audited: _ =>
+      val reads = new AtomicInteger(0)
+      for
+        f <- setup()
+        _ <- setCount(client, f.root, 2)
+        _ <- f.queue()
+        q <- f.entries.map(_.head)
+        // Handles the entry, lowering 2 to 1, right after the first of the two reads, whichever it is. Looked for
+        // first, the entry would be there, and the count then be read as 1: the reference of the live object
+        raced = new CleanupHandlers(f.gateway, f.buckets):
+          private def afterFirst[T](read: Future[T]): Future[T] =
+            read.flatMap: found =>
+              if reads.incrementAndGet() > 1 then Future.successful(found)
+              else CleanupHandlers(f.gateway, f.buckets).handle(f.free, Finish.Remove(q)).map(_ => found)
+          override private[cleanup] def readRoot(rootObject: KeyValueObjectPointer) =
+            afterFirst(super.readRoot(rootObject))
+          override private[cleanup] def stillQueued(finish: Finish) = afterFirst(super.stillQueued(finish))
+        _ <- raced.handle(f.free, Finish.Remove(q)).failed
+        count <- f.count
+        queue <- queued(f.gateway)
+        freed <- f.freed
+        read <- f.read
+      yield
+        reads.get should be >= 1
+        count shouldBe 1
+        queue shouldBe empty
+        freed should contain only false
+        read shouldBe f.bytes.toSeq
+
   atest("a root object whose count or layout is missing or damaged frees nothing and keeps its entry"):
     audited: _ =>
       val unparsable = Array[Byte](-1)

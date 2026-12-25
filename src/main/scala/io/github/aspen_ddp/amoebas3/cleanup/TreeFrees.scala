@@ -1,13 +1,14 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.objects.RootObjects
-import io.github.aspen_ddp.amoebas3.tree.RecordedRootManager
+import io.github.aspen_ddp.amoebas3.tree.{PerReadSettledReader, RecordedRootManager}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, StopRetrying}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, WrongTreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, Value}
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Success}
 
 /** The free of whole trees, through Aspen's `deleteTree`: every node of every tier, each entry handed to a callback
@@ -51,12 +52,15 @@ private[amoebas3] object TreeFrees:
 
   /** Frees the KV tree whose encoded root is `root`, recorded where the tree's live root no longer is (a deleted
     * bucket's index or uploads tree), handing each entry to `onEntry` first. Its root is read from `root` alone
-    * (`RecordedRootManager`), so once its nodes are deleted it reads as empty and this does nothing
+    * (`RecordedRootManager`), so once its nodes are deleted it reads as empty and this does nothing. Its nodes are
+    * read settled, each read waiting up to `readTimeout`: a stale node could hand over an entry already removed, whose
+    * data may since belong to something else
     */
-  def freeRecordedTree(client: AspenClient, root: Array[Byte],
+  def freeRecordedTree(client: AspenClient, root: Array[Byte], readTimeout: FiniteDuration,
                        onEntry: (Key, ValueState) => Future[Unit]): Future[Unit] =
     given ExecutionContext = client.clientContext
-    val tree = new TieredKeyValueList(client, new RecordedRootManager(client, Root(client, root)))
+    val tree = new TieredKeyValueList(client, new RecordedRootManager(client, Root(client, root),
+      new PerReadSettledReader(client, readTimeout)))
     tree.deleteTree(Some(stopping(onEntry)))
 
   /** `onEntry` with any failure of it (a throw included) a `StopRetrying`, which ends Aspen's list deletion */

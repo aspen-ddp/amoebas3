@@ -5,6 +5,8 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecor
 import io.github.aspen_ddp.amoebas3.objects.PartTables
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectMetadata, PartInfo, UploadInfo}
+import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.time.Instant
@@ -13,8 +15,11 @@ import java.util.UUID
 class UploadRecordsSuite extends AnyFunSuite:
   private val record = BucketRecord(creationId = ByteString.copyFrom(new Array[Byte](16)))
 
+  private val uploadKey = UploadKeys.uploadKey("k", UploadKeys.newUploadId())
+  private val endId = UUID.randomUUID()
+
   private def remainderOf(taken: Set[Int]) =
-    UploadRecords.remainder("b", record, UUID.randomUUID(), taken).entry match
+    UploadRecords.remainder("b", record, UUID.randomUUID(), taken, uploadKey, endId).entry match
       case CleanupEntry.Entry.FreeUploadRemainder(r) => r
       case other => fail(s"not a remainder: $other")
 
@@ -23,6 +28,7 @@ class UploadRecordsSuite extends AnyFunSuite:
     assert(r.taken.size == 1250)
     assert(UploadRecords.takenParts(r.taken) == Set(1, 10000))
     assert(r.bucket == "b" && r.creationId == record.creationId)
+    assert(Key(r.uploadKey.toByteArray) == uploadKey && byte2uuid(r.endId.toByteArray) == endId)
     assert(remainderOf(Set.empty).taken.isEmpty)
     assert(UploadRecords.takenParts(remainderOf(Set(2, 8, 9)).taken) == Set(2, 8, 9))
 
@@ -54,8 +60,11 @@ class UploadRecordsSuite extends AnyFunSuite:
   test("an ended record, a part record and bad bytes"):
     val end = UUID.randomUUID()
     UploadRecords.parse(UploadRecords.ended(end, 5L, completed = true).toByteArray).value match
-      case UploadRecord.Value.Ended(e) => assert(e.endedMillis == 5L && e.completed)
+      case UploadRecord.Value.Ended(e) => assert(e.endedMillis == 5L && e.completed && e.taken.isEmpty)
       case other => fail(s"not ended: $other")
+    val taking = UploadRecords.parse(UploadRecords.ended(end, 5L, completed = true, Set(1, 9, 10000)).toByteArray)
+    assert(taking.getEnded.taken.size == 1250)
+    assert(UploadRecords.takenParts(taking.getEnded.taken) == Set(1, 9, 10000))
     assertThrows[IllegalStateException](UploadRecords.parse(Array.emptyByteArray))
     assertThrows[IllegalStateException](UploadRecords.parse(Array[Byte](0xFF.toByte, 0xFF.toByte, 0xFF.toByte)))
     assertThrows[IllegalStateException](UploadRecords.parsePart(Array[Byte](0xFF.toByte, 0xFF.toByte, 0xFF.toByte)))

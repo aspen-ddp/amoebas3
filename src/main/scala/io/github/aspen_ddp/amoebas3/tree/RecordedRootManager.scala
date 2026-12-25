@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.tree
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NoCache, NodeEncoding, Root, RootId, RootManager,
   RootManagerTypeId, RootState, TierCache}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyOrdering, ObjectPointer, ObjectRevision, Value}
@@ -12,7 +12,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * which kept its root, is gone. Only for the tree's destruction (`TieredKeyValueList.deleteTree`, through
   * `cleanup.TreeFrees`).
   *
-  * The root is never read from anywhere, and nothing is cached. A root node proven deleted
+  * The root is never read from anywhere, and nothing is cached. The root node is read with `reader`, and so is every
+  * node `deleteTree` reads, each with the reader of the node it was reached from. A root node proven deleted
   * (`InvalidObject.provesDeletion`) reads as an empty tree (`RootManager.readRootState`: the "host" always still names
   * it), so a deletion run again after one that finished does nothing. Writes stage nothing: `prepareRootUpdate` stages
   * nothing, so the last transaction of `deleteTree`, its root update, is empty and its commit succeeds at once (an
@@ -24,7 +25,7 @@ import scala.concurrent.{ExecutionContext, Future}
   * finalization action (which encodes its root manager) can never be added for it, as nothing writes the tree through
   * it.
   */
-final class RecordedRootManager(client: AspenClient, root: Root) extends RootManager:
+final class RecordedRootManager(client: AspenClient, root: Root, reader: ObjectReader) extends RootManager:
 
   import RecordedRootManager.*
 
@@ -37,7 +38,7 @@ final class RecordedRootManager(client: AspenClient, root: Root) extends RootMan
   private def readState(): Future[RootState] =
     RootManager.readRootState(
       readHost = () => Future.successful((root, RecordedRevision)),
-      readNode = (r, rootObject) => NodeEncoding(r.kind).read(client, rootObject, Key.AbsoluteMinimum, r.ordering,
+      readNode = (r, rootObject) => NodeEncoding(r.kind).read(reader, rootObject, Key.AbsoluteMinimum, r.ordering,
         s"Root node of a recorded tree root ${rootObject.id}"))
 
   def getRoot(): Future[Root] = Future.successful(root)

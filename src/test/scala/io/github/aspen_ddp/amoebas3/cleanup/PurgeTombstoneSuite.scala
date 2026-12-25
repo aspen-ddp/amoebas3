@@ -202,7 +202,11 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
         _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
         before <- f.uploadsKeys
+        // The remainder, which queues the purge
+        _ = f.now = System.currentTimeMillis()
+        _ <- f.drainer().drainOnce()
         queuedPurges <- f.purges
+        kept <- f.uploadsKeys
         _ = f.now = System.currentTimeMillis() + Delay
         _ <- f.drainer().drainOnce()
         after <- f.uploadsKeys
@@ -210,6 +214,7 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         before.size shouldBe 1
         queuedPurges.map(_.uploads) shouldBe List(true)
+        kept shouldBe before
         after shouldBe empty
         queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
 
@@ -223,6 +228,9 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
           ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5(bytes), None))))
         _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", info.uploadId,
           Vector(CompletedPart(1, part.etag))))
+        // The remainder, which queues the purge
+        _ = f.now = System.currentTimeMillis()
+        _ <- f.drainer().drainOnce()
         keysBefore <- f.uploadsKeys
         _ = f.now = System.currentTimeMillis() + Delay
         _ <- f.drainer().drainOnce()

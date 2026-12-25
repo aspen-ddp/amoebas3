@@ -205,9 +205,6 @@ class CompleteSuite extends AmoebaS3Suite:
   private def remainders(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.FreeUploadRemainder)] =
     queue.collect { case (due, CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(r), _)) => due -> r }
 
-  private def purges(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.PurgeTombstone)] =
-    queue.collect { case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) => due -> p }
-
   private def frees(queue: List[(Long, CleanupEntry)]): List[(Long, CleanupEntry.FreeTree)] =
     queue.collect { case (due, CleanupEntry(CleanupEntry.Entry.FreeTree(t), _)) => due -> t }
 
@@ -314,19 +311,18 @@ class CompleteSuite extends AmoebaS3Suite:
         val ended = upload.flatMap(_.value.ended).getOrElse(fail(s"not ended: $upload"))
         ended.completed shouldBe true
         byte2uuid(ended.endId.toByteArray) shouldBe endId
-        queue.size shouldBe 2
+        UploadRecords.takenParts(ended.taken) shouldBe Set(1)
+        // The purge of the upload's tombstone is queued by the remainder's last transaction
+        queue.size shouldBe 1
         val (remainderDue, remainder) = remainders(queue).head
         remainderDue should (be >= before and be <= after)
         remainder.bucket shouldBe Bucket
         remainder.creationId shouldBe record.creationId
         byte2uuid(remainder.uploadId.toByteArray) shouldBe UploadKeys.parseId(info.uploadId).get
         UploadRecords.takenParts(remainder.taken) shouldBe Set(1)
-        val (purgeDue, purge) = purges(queue).head
-        val delay = IndexEntries.TombstonePurgeDelay.toMillis
-        purgeDue should (be >= before + delay and be <= after + delay)
-        purge.uploads shouldBe true
-        Key(purge.key.toByteArray) shouldBe UploadKeys.uploadKey("k", UploadKeys.parseId(info.uploadId).get)
-        byte2uuid(purge.deleteId.toByteArray) shouldBe endId
+        Key(remainder.uploadKey.toByteArray) shouldBe UploadKeys.uploadKey("k",
+          UploadKeys.parseId(info.uploadId).get)
+        byte2uuid(remainder.endId.toByteArray) shouldBe endId
         got.info shouldBe done
         body.toSeq shouldBe bytes.toSeq
 
@@ -395,7 +391,7 @@ class CompleteSuite extends AmoebaS3Suite:
         freed.map(_._2.segments.map(b => DataObjectPointer(b.toByteArray))) shouldBe
           List(IndexEntries.segment(replaced).toSeq)
         freed.head._1 should (be >= before + grace and be <= after + grace)
-        queue.size shouldBe 3
+        queue.size shouldBe 2
 
   atest("a part table larger than the index allocator's maxObjectSize comes from the data allocator, one of exactly " +
     "that size from the index allocator; either serves partNumber"):
@@ -464,7 +460,7 @@ class CompleteSuite extends AmoebaS3Suite:
         net.pendingUnknownCommits shouldBe 0
         stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe Some(done)
         upload.flatMap(_.value.ended).map(e => byte2uuid(e.endId.toByteArray)) shouldBe Some(endId)
-        queue.size shouldBe 2
+        queue.size shouldBe 1
 
   atest("a complete reported Unknown though it committed, its key overwritten by a PUT before the retry, answers the " +
     "object by its endId, where Multipart.retried alone answers NoSuchUpload"):
@@ -520,7 +516,7 @@ class CompleteSuite extends AmoebaS3Suite:
         done.etag shouldBe multipartEtag(bytesOf(100))
         stored.flatMap(_.value.entry).map(IndexEntries.info("k", _)) shouldBe Some(done)
         upload.flatMap(_.value.ended) should not be empty
-        queue.size shouldBe 2
+        queue.size shouldBe 1
 
   atest("complete after abort fails NoSuchUpload"):
     audited: _ =>

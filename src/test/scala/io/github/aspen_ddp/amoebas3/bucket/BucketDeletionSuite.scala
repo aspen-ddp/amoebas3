@@ -1,13 +1,20 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+  DeleteObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
   TransactionVote}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -16,16 +23,16 @@ import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 import com.github.benmanes.caffeine.cache.Ticker
 import com.google.protobuf.ByteString
 
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Random, Success}
 
-class BucketDeletionSuite extends AmoebaS3Suite:
+class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def objectKey(s: String): Key = Key(s.getBytes(UTF_8))
 
@@ -83,11 +90,6 @@ class BucketDeletionSuite extends AmoebaS3Suite:
         _ <- buckets.indexTree(name, record, settled = false)
           .prepareUpdates(keys.map(key => TKVLInsert(objectKey(key), value)), Nil)
       yield ()
-
-  private def queued(gateway: Gateway): Future[List[(Long, CleanupEntry)]] =
-    gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-      acc ++ contents.toList.map: (k, vs) =>
-        (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
 
   private def freeBucket(record: BucketRecord): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
@@ -544,3 +546,257 @@ class BucketDeletionSuite extends AmoebaS3Suite:
           record should not be None
         // Three full pages of tombstones, then the page that finds the entry or the end
         probe.pages.get shouldBe 4
+
+  // Completed uploads whose remainder has not run when their bucket is deleted
+
+  private val MiB = 1 << 20
+  /** Above the inline limit: a part of this size is one segment */
+  private val Small = 4096 + 1
+
+  /** A completed upload whose object was then deleted, its remainder not yet handled. `taken` are the segments the
+    * object took, `untaken` everything else its parts held: the unlisted parts' data, and the listed parts' trees
+    */
+  private case class Completed(id: UUID, taken: List[ObjectPointer], untaken: List[ObjectPointer])
+
+  /** An upload of `key` with parts of the sizes given, completed with the parts `listed`, and its object deleted. An
+    * object with a root object gets a count of 2 first, as a copy in another bucket would leave it: nothing may ever
+    * free its segments
+    */
+  private def completedAndDeleted(gateway: Gateway, buckets: BucketRegistry, key: String, sizes: Seq[Int],
+                                  listed: Set[Int]): Future[Completed] =
+    val store = new SmallTreeStore(gateway, buckets, MiB, 256)
+    val uploads = new Uploads(gateway, buckets, store)
+    def upload(id: String, number: Int, size: Int): Future[CompletedPart] =
+      val bytes = new Array[Byte](size)
+      new Random(number).nextBytes(bytes)
+      val md5 = MessageDigest.getInstance("MD5").digest(bytes)
+      uploads.uploadPart(UploadPartRequest("bucket-a", key, id, number, size, ByteStream(bytes),
+        Future.successful(BodyDigests(size, md5, None)))).map(p => CompletedPart(p.partNumber, p.etag))
+    /** A part's segments, and its other objects */
+    def objectsOf(part: PartRecord): Future[(List[ObjectPointer], List[ObjectPointer])] = part.data match
+      case PartRecord.Data.Segment(bytes) => Future.successful((List(DataObjectPointer(bytes.toByteArray)), Nil))
+      case PartRecord.Data.Tree(bytes) =>
+        val root = KeyValueObjectPointer(bytes.toByteArray)
+        segmentTree(client, root).map(t => (t.segments, root :: t.nodes))
+      case PartRecord.Data.Empty => Future.successful((Nil, Nil))
+    for
+      record <- buckets.get("bucket-a").map(_.get)
+      info <- uploads.create(CreateUploadRequest("bucket-a", key, "AKEY"))
+      id = UploadKeys.parseId(info.uploadId).get
+      parts <- sizes.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
+        case (done, (size, i)) => done.flatMap(acc => upload(info.uploadId, i + 1, size).map(acc :+ _))
+      _ <- waitForTransactionsToComplete()
+      objects <- Future.traverse(parts.toList): p =>
+        buckets.uploadsTree("bucket-a", record).get(UploadKeys.partKey(id, p.partNumber))
+          .flatMap(held => objectsOf(UploadRecords.parsePart(held.get.value.bytes))).map(p.partNumber -> _)
+      _ <- uploads.complete(CompleteUploadRequest("bucket-a", key, info.uploadId,
+        parts.filter(p => listed(p.partNumber))))
+      held <- buckets.indexTree("bucket-a", record).get(IndexEntries.indexKey(key))
+      root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry)
+      _ <- root.fold(Future.unit)(setCount(client, _, 2))
+      _ <- store.delete(DeleteObjectRequest("bucket-a", key))
+      _ <- waitForTransactionsToComplete()
+    yield
+      val (taken, untaken) = objects.partition((n, _) => listed(n))
+      Completed(id, taken.flatMap(_._2._1), taken.flatMap(_._2._2) ++ untaken.flatMap((_, o) => o._1 ++ o._2))
+
+  /** Staged and one-segment parts, of each a listed and an unlisted one */
+  private def mixedUpload(gateway: Gateway, buckets: BucketRegistry, key: String): Future[Completed] =
+    completedAndDeleted(gateway, buckets, key, Seq(5 * MiB + 1000, Small, 2 * MiB + 5, Small + 1), Set(1, 4)).map: c =>
+      // The first part's six segments and the fourth's; the trees of the first and third, and the segments of two
+      c.taken.size shouldBe 7
+      c.untaken.size should be >= 8
+      c
+
+  private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =
+    Future.traverse(pointers.toList)(provenDeleted(client, _))
+
+  private def partKeys(gateway: Gateway): Future[List[Key]] =
+    for
+      queue <- queued(gateway)
+      free = queue.flatMap(_._2.entry.freeBucket) match
+        case List(b) => b
+        case other => fail(s"not one FreeBucket: $other")
+      uploads <- walk(client, Root(client, free.uploadsRoot.toByteArray))
+    yield
+      uploads.entries.map(_._1).filter(UploadKeys.isPartKey)
+
+  /** The bucket is gone, its FreeBucket not run: no part record is left in its uploads tree, `uploads`' taken segments
+    * exist and the rest is freed. Then every cleanup runs, and the taken segments still exist
+    */
+  private def settledThenDrained(gateway: Gateway, buckets: BucketRegistry, uploads: Completed*): Future[Unit] =
+    val taken = uploads.flatMap(_.taken)
+    val later = System.currentTimeMillis() + 1.day.toMillis
+    for
+      gone <- buckets.get("bucket-a")
+      left <- partKeys(gateway)
+      takenFreed <- allProvenDeleted(taken)
+      untakenFreed <- allProvenDeleted(uploads.flatMap(_.untaken))
+      _ <- waitForTransactionsToComplete()
+      _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
+      queue <- queued(gateway)
+      takenAfter <- allProvenDeleted(taken)
+    yield
+      gone shouldBe None
+      left shouldBe empty
+      takenFreed should contain only false
+      untakenFreed should contain only true
+      queue shouldBe empty
+      takenAfter should contain only false
+
+  atest("a completed upload's part records are settled before the bucket goes: the segments its object took outlive " +
+    "FreeBucket"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- mixedUpload(gateway, buckets, "k")
+        _ <- buckets.delete("bucket-a", gateway)
+        _ <- settledThenDrained(gateway, buckets, upload)
+      yield
+        succeed
+
+  atest("a completed upload of one segment is settled: its object's segment is left to the object's own free"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
+        _ <- buckets.delete("bucket-a", gateway)
+        left <- partKeys(gateway)
+        taken <- allProvenDeleted(upload.taken)
+        untaken <- allProvenDeleted(upload.untaken)
+      yield
+        left shouldBe empty
+        taken shouldBe List(false)
+        untaken shouldBe List(true)
+
+  atest("the settling of completed uploads, failing part way, is run again and finishes"):
+    audited: _ =>
+      val calls = new AtomicInteger(0)
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        one <- mixedUpload(gateway, buckets, "k1")
+        two <- mixedUpload(gateway, buckets, "k2")
+        _ = gateway.beforeSettlingUpload = _ =>
+          if calls.incrementAndGet() == 2 then Future.failed(new Exception("test: interrupted")) else Future.unit
+        _ <- buckets.delete("bucket-a", gateway)
+        _ <- settledThenDrained(gateway, buckets, one, two)
+      yield
+        // Both uploads' records in each run: the settled one is met again, without parts
+        calls.get shouldBe 4
+
+  atest("the settling of completed uploads is resumed by a restarted gateway"):
+    audited: _ =>
+      val cfg = config()
+      val calls = new AtomicInteger(0)
+      val reached = Promise[Unit]()
+      val interrupt = Promise[Unit]()
+      for
+        (first, buckets) <- setup(cfg)
+        _ <- buckets.create("bucket-a", "AKEY")
+        one <- mixedUpload(first, buckets, "k1")
+        two <- mixedUpload(first, buckets, "k2")
+        _ = first.beforeSettlingUpload = _ =>
+          if calls.incrementAndGet() == 2 then
+            reached.success(())
+            interrupt.future
+          else
+            Future.unit
+        deleted = buckets.delete("bucket-a", first).transform(Success(_))
+        _ <- reached.future
+        _ = first.stop()
+        _ = interrupt.failure(new Exception("test: the process ended"))
+        _ <- deleted
+        between <- buckets.get("bucket-a")
+        second <- Gateway.start(client, cfg)
+        _ <- eventually("the resumed deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+        _ <- settledThenDrained(second, buckets, one, two)
+      yield
+        between should not be None
+
+  atest("a remainder that runs before the settling reaches its upload leaves it nothing to do"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- mixedUpload(gateway, buckets, "k")
+        handled = new AtomicInteger(0)
+        now = System.currentTimeMillis()
+        _ = gateway.beforeSettlingUpload = _ =>
+          CleanupDrainer.create(gateway, buckets, () => now).drainOnce().map(n => handled.addAndGet(n)).map(_ => ())
+        _ <- buckets.delete("bucket-a", gateway)
+        _ <- settledThenDrained(gateway, buckets, upload)
+      yield
+        handled.get shouldBe 1
+
+  atest("a remainder overtaken by the settling before its last transaction fails, and is dropped when run again"):
+    audited: _ =>
+      val staged = Promise[Unit]()
+      val release = Promise[Unit]()
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- mixedUpload(gateway, buckets, "k")
+        held = new CleanupHandlers(gateway, buckets):
+          override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] =
+            staged.trySuccess(())
+            release.future.flatMap(_ => super.prepareFinish(finish))
+        now = System.currentTimeMillis()
+        draining = CleanupDrainer.create(gateway, buckets, () => now, Some(held)).drainOnce()
+        _ <- staged.future
+        _ <- buckets.delete("bucket-a", gateway)
+        _ = release.success(())
+        removed <- draining
+        remainders <- queued(gateway).map(_.count(_._2.entry.isFreeUploadRemainder))
+        _ <- settledThenDrained(gateway, buckets, upload)
+      yield
+        removed shouldBe 0
+        remainders shouldBe 1
+
+  atest("the settling crosses pages of upload records"):
+    audited: _ =>
+      val endId = UUID.randomUUID()
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        aborted = Value(UploadRecords.ended(endId, 1L, completed = false).toByteArray)
+        keys = (0 to BucketDeletionTask.ScanPage).toList
+          .map(i => UploadKeys.uploadKey(f"a-$i%05d", UploadKeys.newUploadId()))
+        _ <- keys.grouped(250).foldLeft(Future.unit): (prev, batch) =>
+          prev.flatMap: _ =>
+            client.transact: tx =>
+              given Transaction = tx
+              tx.replaySafe("test: inserts of keys never deleted")
+              buckets.uploadsTree("bucket-a", record, settled = false)
+                .prepareUpdates(batch.map(TKVLInsert(_, aborted)), Nil)
+        upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
+        _ <- buckets.delete("bucket-a", gateway)
+        left <- partKeys(gateway)
+        taken <- allProvenDeleted(upload.taken)
+        untaken <- allProvenDeleted(upload.untaken)
+      yield
+        left shouldBe empty
+        taken shouldBe List(false)
+        untaken shouldBe List(true)
+
+  atest("an upload record that does not parse keeps the bucket: what its parts hold is not known"):
+    for
+      (gateway, buckets) <- setup(config().copy(deleteBucketWait = 1.second))
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a").map(_.get)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: an insert of a key never deleted")
+        buckets.uploadsTree("bucket-a", record, settled = false).prepareUpdates(
+          List(TKVLInsert(UploadKeys.uploadKey("k", UploadKeys.newUploadId()), Value(Array[Byte](-1, -1)))), Nil)
+      err <- buckets.delete("bucket-a", gateway).failed
+      still <- buckets.get("bucket-a")
+      queue <- queued(gateway)
+      _ = gateway.stop()
+    yield
+      err shouldBe a [S3Error.ServiceUnavailable]
+      still should not be None
+      queue shouldBe empty

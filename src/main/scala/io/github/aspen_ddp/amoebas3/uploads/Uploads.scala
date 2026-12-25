@@ -53,8 +53,10 @@ object Uploads:
   * Every read of a bucket record, an upload record or a part record is settled.
   *
   * An upload record is `Live` from CreateMultipartUpload until a Complete or an Abort replaces it by its `Ended`
-  * tombstone, which names the request that ended it so that the request's retry recognises its commit; the tombstone's
-  * purge goes into `gateway`'s cleanup queue, with the `FreeUploadRemainder` that deletes the upload's part records
+  * tombstone, which names the request that ended it so that the request's retry recognises its commit. With it
+  * goes, into `gateway`'s cleanup queue, the `FreeUploadRemainder` that deletes the upload's part records and then
+  * queues the tombstone's purge: the tombstone outlives the part records, as a deletion of the bucket learns from it
+  * which parts' segments the completed object took
   */
 class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val objects: ObjectStore):
   import Uploads.*
@@ -282,8 +284,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
 
   /** The commit of a completion, staged into `tx`, which its caller opened and in which it holds the bucket `live`
     * describes (`prepareGuardLive`, the incarnation `read` was read in):
-    *  - one `prepareUpdates` on the uploads tree: the `Ended` tombstone (`completed`, `endId`) at the upload record,
-    *    requiring its revision as read (the pin), guarding every listed part record at the revision read
+    *  - one `prepareUpdates` on the uploads tree: the `Ended` tombstone (`completed`, `endId`, the listed parts
+    *    as taken) at the upload record, requiring its revision as read (the pin), guarding every listed part record at
+    *    the revision read
     *  - for an assembled object, its part table (`allocatePartTable`), which the caller names in the root object. Any
     *    other object has one part, whose checksum its entry holds
     *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
@@ -291,9 +294,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *    DoesNotExist (the upload record's pin makes the transaction safe to replay). The request's precondition false
     *    there aborts the transaction with ConditionFailed
     *
-    * Answers the object's info, the part table and the cleanups for the caller's one `prepareQueueAll`: the upload
-    * tombstone's purge (due after `IndexEntries.TombstonePurgeDelay`), the `FreeUploadRemainder` taking the listed
-    * parts (due at once, `now`) and the replaced entry's data (due after the gateway's `dataGracePeriod`)
+    * Answers the object's info, the part table and the cleanups for the caller's one `prepareQueueAll`: the
+    * `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the tombstone's purge,
+    * and the replaced entry's data (due after the gateway's `dataGracePeriod`)
     */
   private[uploads] def commitComplete(r: CompleteUploadRequest, live: BucketRecord, read: CompleteRead, endId: UUID,
                                       writeId: UUID, layout: Layout, now: Long)
@@ -301,7 +304,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val name = r.bucket
     val c = read.completion
     val uploadKey = UploadKeys.uploadKey(r.key, read.id)
-    val ended = TKVLInsert(uploadKey, Value(UploadRecords.ended(endId, now, completed = true).toByteArray),
+    val taken = c.parts.map(_.partNumber).toSet
+    val ended = TKVLInsert(uploadKey, Value(UploadRecords.ended(endId, now, completed = true, taken).toByteArray),
       requiredRevision = Some(read.uploadRevision))
     val listed = c.parts.toList.map(p => UploadKeys.partKey(read.id, p.partNumber) -> read.parts(p.partNumber)._2)
     val data = layout match
@@ -319,8 +323,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     yield
       val replaced = objects.dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes)))
       val cleanups =
-        (UploadRecords.purge(name, live, uploadKey, endId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis)) ::
-          (UploadRecords.remainder(name, live, read.id, c.parts.map(_.partNumber).toSet) -> now) ::
+        (UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now) ::
           replaced.map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
       StagedRoot.Staged(IndexEntries.info(r.key, entry), cleanups, table)
 
@@ -350,8 +353,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * one, or names no live upload of `r.key`.
     *
     * One transaction replaces the `Live` record, at its revision as read (a pin), by the `Ended` tombstone
-    * (`completed = false`), and queues its purge (due after `IndexEntries.TombstonePurgeDelay`) and the upload's
-    * `FreeUploadRemainder` with nothing taken (due at once). No bucket guard: an abort adds nothing. After
+    * (`completed = false`), and queues the upload's `FreeUploadRemainder` with nothing taken (due at once), which later
+    * queues the tombstone's purge. No bucket guard: an abort adds nothing. After
     * TransactionOutcomeUnknown a settled read recognises the commit: the record `Ended` by `endId`
     */
   private[uploads] def abort(r: AbortUploadRequest, endId: UUID): Future[Unit] =
@@ -369,13 +372,11 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
             val now = System.currentTimeMillis()
             val insert = TKVLInsert(key, Value(UploadRecords.ended(endId, now, completed = false).toByteArray),
               requiredRevision = Some(revision))
-            val cleanups = List(
-              UploadRecords.purge(name, record, key, endId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis),
-              UploadRecords.remainder(name, record, id, Set.empty) -> now)
+            val remainder = UploadRecords.remainder(name, record, id, Set.empty, key, endId)
             buckets.answeringGone(name, record):
               for
                 _ <- uploadsWrite(name, record, List(insert))
-                _ <- gateway.prepareQueueAll(cleanups)
+                _ <- gateway.prepareQueue(remainder, now)
               yield ()
 
     def recognise(): Future[Option[Unit]] = (attempted, UploadKeys.parseId(r.uploadId)) match

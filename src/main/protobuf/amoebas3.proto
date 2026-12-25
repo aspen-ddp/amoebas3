@@ -210,7 +210,7 @@ message CleanupEntry {
   message FreeTree {
     bytes root_object = 1;
   }
-  // Deletes the part records of an ended upload and frees what they hold
+  // Deletes the part records of an ended upload and frees what they hold, then queues the purge of its tombstone
   message FreeUploadRemainder {
     string bucket = 1;
     bytes creation_id = 2;
@@ -218,6 +218,9 @@ message CleanupEntry {
     // A bitmap: bit n-1 (of byte (n-1)/8, least significant first) is set for a part n whose segments the completed
     // object took
     bytes taken = 4;
+    // What the purge of the upload's tombstone needs: the upload record's key, and its `Ended.end_id`
+    bytes upload_key = 5;
+    bytes end_id = 6;
   }
 
   oneof entry {
@@ -253,6 +256,9 @@ message UploadRecord {
     // The id of the Complete or Abort request that ended it (16 UUID bytes)
     bytes end_id = 2;
     bool completed = 3;
+    // The parts whose segments the completed object took, as `FreeUploadRemainder.taken`: a deletion of the bucket
+    // before that entry is handled needs them
+    bytes taken = 4;
   }
   oneof value {
     Live live = 1;

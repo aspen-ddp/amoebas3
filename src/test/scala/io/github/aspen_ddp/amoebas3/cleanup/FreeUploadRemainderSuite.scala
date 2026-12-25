@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.cleanup
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
@@ -12,12 +12,13 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, GetObjectRequest, PartInfo, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.Future
 import scala.util.Random
 
@@ -59,6 +60,16 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
 
     def remainders: Future[List[CleanupEntry.FreeUploadRemainder]] =
       queued(gateway).map(_.collect { case (_, CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(r), _)) => r })
+
+    /** The queue's purges of upload tombstones, with their due times */
+    def purges: Future[List[(Long, CleanupEntry.PurgeTombstone)]] =
+      queued(gateway).map(_.collect:
+        case (due, CleanupEntry(CleanupEntry.Entry.PurgeTombstone(p), _)) if p.uploads => (due, p))
+
+    def ended(id: String): Future[Option[UploadRecord.Ended]] =
+      record.flatMap: r =>
+        buckets.uploadsTree(Bucket, r).get(UploadKeys.uploadKey("k", UploadKeys.parseId(id).get)).map:
+          _.flatMap(vs => UploadRecords.parse(vs.value.bytes).value.ended)
 
   private def setup(segment: Int): Future[Fixture] =
     for
@@ -169,6 +180,61 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         freed.size shouldBe objects(0).segments.size + objects(0).nodes.size + 2
         freed should contain only true
         queue shouldBe empty
+
+  for (what, end) <- List(
+    "a completed" -> ((f: Fixture, id: String, parts: Vector[PartInfo]) =>
+      f.uploads.complete(CompleteUploadRequest(Bucket, "k", id,
+        parts.take(1).map(p => CompletedPart(p.partNumber, p.etag)))).map(_ => ())),
+    "an aborted" -> ((f: Fixture, id: String, _: Vector[PartInfo]) =>
+      f.uploads.abort(AbortUploadRequest(Bucket, "k", id))))
+  do
+    atest(s"$what upload: its tombstone is purged only after its part records are gone"):
+      audited: _ =>
+        // Fails the last transaction of the remainder once: its first batch is then gone, the rest left
+        val failed = new AtomicBoolean(false)
+        for
+          f <- setup(Small)
+          (id, parts, _) <- uploaded(f, Seq.fill(CleanupHandlers.PartsBatch + 6)(Small))
+          _ <- end(f, id, parts)
+          before <- f.purges
+          interrupted = new CleanupHandlers(f.gateway, f.buckets):
+            override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] = finish match
+              case _: Finish.Remove if failed.compareAndSet(false, true) =>
+                Future.failed(new Exception("test: interrupted"))
+              case _ => super.prepareFinish(finish)
+          // A purge, were there one, would be due
+          _ = f.now = System.currentTimeMillis() + Later
+          _ <- CleanupDrainer.create(f.gateway, f.buckets, () => f.now, Some(interrupted)).drainOnce()
+          recordsBetween <- partRecords(f, id, parts.size)
+          endedBetween <- f.ended(id)
+          between <- f.purges
+          start = System.currentTimeMillis()
+          // The remainder is due; the purge it queues is not
+          _ = f.now = start
+          _ <- f.drainer().drainOnce()
+          finish = System.currentTimeMillis()
+          records <- partRecords(f, id, parts.size)
+          ended <- f.ended(id)
+          purges <- f.purges
+          _ = f.now = System.currentTimeMillis() + Later
+          _ <- f.drainer().drainOnce()
+          purged <- f.ended(id)
+          queue <- queued(f.gateway)
+        yield
+          before shouldBe empty
+          failed.get shouldBe true
+          recordsBetween.flatten.size shouldBe 6
+          endedBetween should not be empty
+          between shouldBe empty
+          records.flatten shouldBe empty
+          purges.size shouldBe 1
+          val (due, purge) = purges.head
+          val delay = IndexEntries.TombstonePurgeDelay.toMillis
+          due should (be >= start + delay and be <= finish + delay)
+          Key(purge.key.toByteArray) shouldBe UploadKeys.uploadKey("k", UploadKeys.parseId(id).get)
+          purge.deleteId shouldBe ended.get.endId
+          purged shouldBe None
+          queue shouldBe empty
 
   atest("more parts than one batch"):
     audited: _ =>

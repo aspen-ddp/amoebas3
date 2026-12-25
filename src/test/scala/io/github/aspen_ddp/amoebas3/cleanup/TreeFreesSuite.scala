@@ -18,6 +18,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
 import scala.util.Random
 
 class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -28,6 +29,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
   private val Segment = 4096 + 1
   /** A few entries to a node of a tree of segments, so 40 segments make a tree of several tiers */
   private val NodeSize = 256
+  private val ReadTimeout = 10.seconds
 
   private var gateway: Option[Gateway] = None
 
@@ -179,10 +181,10 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
         Future.unit
       for
         (recorded, tree) <- recordedIndexTree(indexKeys)
-        _ <- TreeFrees.freeRecordedTree(client, recorded, onEntry)
+        _ <- TreeFrees.freeRecordedTree(client, recorded, ReadTimeout, onEntry)
         firstCount = seen.get
         nodes <- allProvenDeleted(tree.nodes)
-        _ <- TreeFrees.freeRecordedTree(client, recorded, onEntry)
+        _ <- TreeFrees.freeRecordedTree(client, recorded, ReadTimeout, onEntry)
       yield
         tree.tier should be >= 1
         tree.entries.size shouldBe indexKeys.size
@@ -200,9 +202,9 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
         failing = (_: Key, _: ValueState) =>
           if calls.incrementAndGet() == failAt then Future.failed(new Exception("test: interrupted"))
           else Future.unit
-        err <- TreeFrees.freeRecordedTree(client, recorded, failing).failed
+        err <- TreeFrees.freeRecordedTree(client, recorded, ReadTimeout, failing).failed
         failedAt = calls.get
-        _ <- TreeFrees.freeRecordedTree(client, recorded, (_, _) => Future.unit)
+        _ <- TreeFrees.freeRecordedTree(client, recorded, ReadTimeout, (_, _) => Future.unit)
         nodes <- allProvenDeleted(tree.nodes)
       yield
         err.getMessage shouldBe "test: interrupted"

@@ -29,9 +29,12 @@ object UploadRecords:
         case Some(ChecksumType.FullObject) => ChecksumKind.FULL_OBJECT
         case Some(ChecksumType.Composite) => ChecksumKind.COMPOSITE)))
 
-  /** The tombstone of an upload ended by the Complete or Abort request `endId` */
-  def ended(endId: UUID, millis: Long, completed: Boolean): UploadRecord =
-    UploadRecord(UploadRecord.Value.Ended(UploadRecord.Ended(millis, ByteString.copyFrom(uuid2byte(endId)), completed)))
+  /** The tombstone of an upload ended by the Complete or Abort request `endId`. `taken` are the parts (1 to 10000)
+    * whose segments the completed object took
+    */
+  def ended(endId: UUID, millis: Long, completed: Boolean, taken: Set[Int] = Set.empty): UploadRecord =
+    UploadRecord(UploadRecord.Value.Ended(UploadRecord.Ended(millis, ByteString.copyFrom(uuid2byte(endId)), completed,
+      takenBitmap(taken))))
 
   /** What S3 reports of the live upload `id` of `key` */
   def info(key: String, id: UUID, live: UploadRecord.Live): UploadInfo =
@@ -96,6 +99,39 @@ object UploadRecords:
       unreadable.foreach(err => throw err)
       found.toVector
 
+  /** The completed uploads among the upload records in `tree`, from the first after `after` (from the first of all
+    * without it), stopping once `limit` upload records were seen (or a few more: the rest of a node). Of each, its id
+    * and the parts whose segments its object took. With them, the last key seen, to go on after, unless every record
+    * was seen. Fails IllegalStateException for an upload record that does not parse
+    */
+  def completedUploads(tree: TieredKeyValueList, after: Option[Key], limit: Int)
+      : Future[(Vector[(UUID, Set[Int])], Option[Key])] =
+    given ExecutionContext = tree.client.clientContext
+    val found = ArrayBuffer.empty[(UUID, Set[Int])]
+    @volatile var seen = 0
+    @volatile var last = after
+    @volatile var past = false
+    // As in `walkParts`: the walk logs and skips a callback's failure
+    @volatile var unreadable: Option[Throwable] = None
+
+    def visit(key: Key, vs: ValueState): Future[Unit] =
+      if ByteArrayKeyOrdering.compare(key, UploadKeys.UploadsEnd) >= 0 then
+        past = true
+      else if !after.contains(key) then
+        seen += 1
+        last = Some(key)
+        Try(parse(vs.value.bytes).value.ended.filter(_.completed)
+          .map(e => (UploadKeys.uploadKeyParts(key)._2, takenParts(e.taken)))) match
+          case Success(completed) => found ++= completed
+          case Failure(err) => unreadable = Some(err)
+      Future.unit
+
+    tree.foreachFrom(after.getOrElse(Key(UploadKeys.keyPrefix(Array.emptyByteArray))), (_, key, vs) => visit(key, vs),
+      () => past || unreadable.isDefined || seen >= limit)
+    .map: _ =>
+      unreadable.foreach(err => throw err)
+      (found.toVector, if past || seen < limit then None else last)
+
   def partInfo(number: Int, p: PartRecord): PartInfo =
     PartInfo(
       partNumber = number,
@@ -105,22 +141,32 @@ object UploadRecords:
       checksum = p.checksum.map(IndexEntries.checksumFromProto))
 
   /** The cleanup that deletes the part records of the ended upload `id` of bucket `bucket` and frees what they hold,
-    * except the segments of the parts in `taken` (1 to 10000), which the completed object took
+    * except the segments of the parts in `taken` (1 to 10000), which the completed object took. It then queues the
+    * purge of the upload's tombstone, at `uploadKey` and written by the request `endId`
     */
-  def remainder(bucket: String, record: BucketRecord, id: UUID, taken: Set[Int]): CleanupEntry =
+  def remainder(bucket: String, record: BucketRecord, id: UUID, taken: Set[Int], uploadKey: Key,
+                endId: UUID): CleanupEntry =
+    CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(CleanupEntry.FreeUploadRemainder(
+      bucket = bucket,
+      creationId = record.creationId,
+      uploadId = ByteString.copyFrom(uuid2byte(id)),
+      taken = takenBitmap(taken),
+      uploadKey = ByteString.copyFrom(uploadKey.bytes),
+      endId = ByteString.copyFrom(uuid2byte(endId)))))
+
+  private def takenBitmap(taken: Set[Int]): ByteString =
     val bitmap = new Array[Byte]((taken.maxOption.getOrElse(0) + 7) / 8)
     taken.foreach: n =>
       bitmap((n - 1) / 8) = (bitmap((n - 1) / 8) | (1 << ((n - 1) % 8))).toByte
-    CleanupEntry(CleanupEntry.Entry.FreeUploadRemainder(CleanupEntry.FreeUploadRemainder(
-      bucket, record.creationId, ByteString.copyFrom(uuid2byte(id)), ByteString.copyFrom(bitmap))))
+    ByteString.copyFrom(bitmap)
 
-  /** The parts `remainder` recorded in `bitmap`. A bit set past part 10000 is `IllegalStateException`: a damaged or
-    * newer entry
+  /** The parts `remainder` or `ended` recorded in `bitmap`. A bit set past part 10000 is `IllegalStateException`: a
+    * damaged or newer value
     */
   def takenParts(bitmap: ByteString): Set[Int] =
     val parts = (0 until bitmap.size * 8).filter(i => (bitmap.byteAt(i / 8) & (1 << (i % 8))) != 0).map(_ + 1).toSet
     parts.find(_ > Uploads.MaxPartNumber).foreach: n =>
-      throw new IllegalStateException(s"A remainder's taken parts name part $n, past ${Uploads.MaxPartNumber}")
+      throw new IllegalStateException(s"An upload's taken parts name part $n, past ${Uploads.MaxPartNumber}")
     parts
 
   /** The cleanup that removes the tombstone at `key` (written by the request `endId`) from the uploads tree of

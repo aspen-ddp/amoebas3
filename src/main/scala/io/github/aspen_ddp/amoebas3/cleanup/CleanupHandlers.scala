@@ -26,8 +26,10 @@ final case class QueueEntry(key: Key, revision: ObjectRevision, due: Long, bytes
 
 /** How a handler's last transaction ends its entry */
 enum Finish:
-  /** The entry is the queue entry `q`: the last transaction deletes it under its revision (the pin) */
-  case Remove(q: QueueEntry)
+  /** The entry is the queue entry `q`: the last transaction deletes it under its revision (the pin), and queues
+    * `queue`, each entry with its due time
+    */
+  case Remove(q: QueueEntry, queue: List[(CleanupEntry, Long)] = Nil)
 
   /** The entry is handled inside another handler, which ends it: nothing to delete. A last transaction that stages
     * nothing else is not committed
@@ -84,10 +86,13 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         case CleanupEntry.Entry.FreeBucket(b) => freeBucket(b, finish)
         case CleanupEntry.Entry.Empty => throw new IllegalStateException("A cleanup entry has no case set")
 
-  /** Stages the end of the entry: for `Remove`, the queue entry deleted under its revision, in one `prepareUpdates` */
+  /** Stages the end of the entry: for `Remove`, the queue entry deleted under its revision and what follows it queued,
+    * in one `prepareUpdates`, as both change the queue's tree
+    */
   def prepareFinish(finish: Finish)(using Transaction): Future[Unit] = finish match
-    case Finish.Remove(q) =>
-      gateway.cleanupQueue(settled = false).prepareUpdates(Nil, Nil, deletesAtRevision = List(q.key -> q.revision))
+    case Finish.Remove(q, queue) =>
+      gateway.cleanupQueue(settled = false)
+        .prepareUpdates(gateway.queueInserts(queue), Nil, deletesAtRevision = List(q.key -> q.revision))
     case Finish.Nested => Future.unit
 
   /** Frees the tree of segments in `rootObject`, its nodes and, with `segments`, its segments: the seam of a test */
@@ -96,7 +101,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
 
   /** Frees the KV tree whose encoded root is `root`, each entry handed to `onEntry` first: the seam of a test */
   private[cleanup] def freeRecordedTree(root: Array[Byte], onEntry: (Key, ValueState) => Future[Unit]): Future[Unit] =
-    TreeFrees.freeRecordedTree(client, root, onEntry)
+    TreeFrees.freeRecordedTree(client, root, gateway.service.readDeadline, onEntry)
 
   /** `FreeData`: every segment freed, a batch to a transaction; the last batch's transaction ends the entry */
   private def freeData(segments: List[DataObjectPointer], finish: Finish): Future[Unit] =
@@ -117,20 +122,21 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     *  - damaged: fails (`RootObjects.read`)
     */
   private def freeObject(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
-    val reader = client.settledReaderBy(gateway.service.readDeadline.fromNow)
-    RootObjects.read(client, rootObject, reader).map(Some(_))
+    readRoot(rootObject).map(Some(_))
       .recover:
         case err: InvalidObject if err.provesDeletion => None
       .flatMap:
         case None => last(finish)(Future.successful(0))
         case Some(root) if root.count > 1 =>
           finish match
-            case Finish.Remove(_) => last(finish)(lowerCount(rootObject, root))
+            case _: Finish.Remove => last(finish)(lowerCount(rootObject, root))
             case Finish.Nested =>
               scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
                 s"the count ${root.count}: it is left as it is, and its data kept")
               Future.unit
         case Some(root) =>
+          // Only after the count was read. An entry found first, then handled elsewhere, could itself have lowered the
+          // count to the 1 read here, which would be the reference of a live object: its data would be freed
           stillQueued(finish).flatMap: queued =>
             if queued then
               for
@@ -139,6 +145,10 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
               yield ()
             else
               Future.unit
+
+  /** What `rootObject` holds, by a settled read: the seam of a test */
+  private[cleanup] def readRoot(rootObject: KeyValueObjectPointer): Future[RootInfo] =
+    RootObjects.read(client, rootObject, client.settledReaderBy(gateway.service.readDeadline.fromNow))
 
   /** Stages the count of `rootObject`, read as `root`, lowered by one under its revision; one write */
   private def lowerCount(rootObject: KeyValueObjectPointer, root: RootInfo)(using tx: Transaction): Future[Int] =
@@ -149,10 +159,10 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   /** Whether the entry `finish` ends is still in the queue, by a settled read (always, for `Nested`). Asked after a
     * count was read as 1: an entry still there has not dropped its reference, so that 1 is its own. One gone was
     * handled since this handler's caller read it (by another process of this gateway, or by a commit whose outcome was
-    * unknown), so the 1 may be the reference of a live object
+    * unknown), so the 1 may be the reference of a live object. A seam: tests handle the entry elsewhere here
     */
-  private def stillQueued(finish: Finish): Future[Boolean] = finish match
-    case Finish.Remove(q) => gateway.cleanupQueue().get(q.key).map(_.isDefined)
+  private[cleanup] def stillQueued(finish: Finish): Future[Boolean] = finish match
+    case Finish.Remove(q, _) => gateway.cleanupQueue().get(q.key).map(_.isDefined)
     case Finish.Nested => Future.successful(true)
 
   /** `FreeTree`: the tree freed without its segments, then one transaction frees the root object (if not already
@@ -212,14 +222,15 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
                 .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
 
   /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
-    * (`freePart`, with nothing taken: the entry falls due after the data grace period, so after the free of any object
-    * that took a part's segments, and a segment freed twice is skipped); then the index tree, each object entry's data
-    * (none should be left: the bucket was empty) handled as a DELETE would queue it, except that a root object of a
-    * count above 1 is left as it is (`freeObject`); then one transaction frees the state object and ends the entry. The
-    * trees' nodes go as they are walked. Each step reruns after an interruption: a tree whose nodes are deleted reads
-    * as empty, and an object proven deleted is skipped. A value that does not parse fails its callback and so the step
-    * (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff: the entry is never finished past it, so the
-    * data it names is not lost to a damaged value
+    * (`freePart`, with nothing taken: `BucketDeletionTask` left no part record of a completed upload, whose segments an
+    * object, or a copy of it in another bucket, may hold; no object took those of any other upload); then the index
+    * tree, each object entry's data (none should be left: the bucket was empty) handled as a DELETE would queue it,
+    * except that a root object of a count above 1 is left as it is (`freeObject`); then one transaction frees the state
+    * object and ends the entry. The trees' nodes go as they are walked, each read settled: a stale node could show an
+    * entry already removed, whose data others may hold. Each step reruns after an interruption: a tree whose nodes are
+    * deleted reads as empty, and an object proven deleted is skipped. A value that does not parse fails its callback
+    * and so the step (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff: the entry is never finished
+    * past it, so the data it names is not lost to a damaged value
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
     val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })
@@ -241,15 +252,25 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     yield ()
 
   /** `FreeUploadRemainder`: `taken` decoded (a bit past part 10000 is unparsable), then, in the live bucket of the
-    * entry's creation (`inBucket`: otherwise `FreeBucket` frees the parts), the upload's part records freed
-    * (`freeParts`). Its upload record is `Ended`, so no part of it can commit: the walk finds the final set
+    * entry's creation (`inBucket`: otherwise the parts went with the bucket, a completed upload's settled by its
+    * deletion and an aborted one's freed by `FreeBucket`), the upload's part records freed (`freeParts`). Its upload
+    * record is `Ended`, so no part of it can commit: the walk finds the final set. The last transaction, which leaves
+    * no part record, also queues the purge of that `Ended` record, due `IndexEntries.TombstonePurgeDelay` after this
+    * handling began: a record purged earlier would hide the parts taken from a deletion of the bucket
     */
   private def freeUploadRemainder(r: CleanupEntry.FreeUploadRemainder, finish: Finish): Future[Unit] =
     val creationId = decoded("creation id", r.creationId)(byte2uuid)
     val uploadId = decoded("upload id", r.uploadId)(byte2uuid)
     val taken = UploadRecords.takenParts(r.taken)
+    val endId = decoded("end id", r.endId)(byte2uuid)
+    val uploadKey = Key(r.uploadKey.toByteArray)
     inBucket(r.bucket, creationId, finish): record =>
-      freeParts(buckets.uploadsTree(r.bucket, record, settled = false), uploadId, taken, finish,
+      val ending = finish match
+        case Finish.Remove(q, queue) =>
+          val purge = UploadRecords.purge(r.bucket, record, uploadKey, endId)
+          Finish.Remove(q, (purge -> (System.currentTimeMillis() + IndexEntries.TombstonePurgeDelay.toMillis)) :: queue)
+        case Finish.Nested => finish
+      freeParts(buckets.uploadsTree(r.bucket, record, settled = false), uploadId, taken, ending,
         walk = buckets.uploadsTree(r.bucket, record, deadlinePerRead = true))
 
   /** Deletes the part records of the upload `uploadId` from `tree` and frees what they hold, `PartsBatch` records at a
