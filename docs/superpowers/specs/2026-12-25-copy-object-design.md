@@ -125,6 +125,9 @@ segment: one small read more than today. HEAD and listings read nothing more.
   entry under its own. Both or neither, so a reference is dropped exactly once
 - **Count 1**: the tree and segments are freed as today, then one transaction frees the root object and the part table
   and ends the queue entry. The count stays 1 meanwhile, so an interrupted free starts again and finishes
+  Before freeing anything, and after reading the count, the handler reads its own queue entry again (settled) and stops
+  if it is gone. Otherwise a handler still holding an entry that another process, or a commit of unknown outcome,
+  already handled would take the count that entry itself lowered to 1 for its own reference, and free data in use
 - **Count missing, unparsable or below 1**: `IllegalStateException`; the entry is kept, as for any damaged value
 
 A collision with a copy, or with another gateway's cleanup, fails the handler, and the drainer tries the entry again.
