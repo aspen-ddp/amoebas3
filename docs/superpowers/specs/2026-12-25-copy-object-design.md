@@ -77,8 +77,8 @@ If the counter proves slow, a gateway can queue its own copies of one source, wi
 - Source conditions combine as on GET: `If-Match` true overrides `If-Unmodified-Since`, `If-None-Match` present
   overrides `If-Modified-Since`
 - Refused with `NotImplemented`: what PUT refuses (`x-amz-tagging`, encryption, Object Lock, ...),
-  `x-amz-tagging-directive: REPLACE`, `x-amz-copy-source-server-side-encryption-*`, and
-  `x-amz-checksum-algorithm` unless it names the algorithm of the source's own full-object checksum: another would need
+  `x-amz-tagging-directive: REPLACE`, `x-amz-copy-source-server-side-encryption-*`, `x-amz-copy-source-range` (it
+  belongs to UploadPartCopy), and `x-amz-checksum-algorithm` unless it names the algorithm of the source's own full-object checksum: another would need
   the data read
 - The reply is a `CopyObjectResult`: `LastModified`, `ETag`, and the checksum with its type, if any. At most 8 MiB is
   ever copied, so no keep-alive is needed
@@ -151,8 +151,8 @@ So a bucket is never removed while it holds part records of a completed upload:
 
 - Complete also writes the `taken` bitmap (at most 1250 bytes) into the upload's `Ended` record
 - An `Ended` record stays until its part records are gone: its purge is queued by the last transaction of
-  `FreeUploadRemainder`, due `TombstonePurgeDelay` after its handling began, no longer by Complete or Abort. The remainder entry carries
-  what the purge needs
+  `FreeUploadRemainder`, due `TombstonePurgeDelay` after its handling began, no longer by Complete or Abort. The
+  remainder entry carries what the purge needs
 - `BucketDeletionTask` gains a step between finding the bucket empty and removing its record: for each completed
   `Ended` record in the uploads tree, it deletes the upload's part records and frees what the object did not take, with
   the remainder's own code (`CleanupHandlers.freeParts`). The bucket is marked deleting, so no Complete can commit and
@@ -161,8 +161,8 @@ So a bucket is never removed while it holds part records of a completed upload:
 The step needs nothing from the gateway that ran the Complete, so a dead one does not block the deletion. Both may work
 on one upload at once: records are deleted under their revisions, and either may run again. It normally finds nothing,
 as remainders are due at once. An upload or part record that does not parse stops the deletion: DeleteBucket answers
-503 and the bucket stays marked until the record is repaired, as skipping it could free data in use. `FreeBucket` then meets only parts of uploads never completed, whose segments nobody
-took.
+503 and the bucket stays marked until the record is repaired, as skipping it could free data in use. `FreeBucket` then
+meets only parts of uploads never completed, whose segments nobody took.
 
 ### Why freed data is never revived or shared too late
 
@@ -226,8 +226,9 @@ otherwise the attempt starts again. The segment still has one owner, so this is 
   - each unknown outcome, having committed and not; a `FreeObject` interrupted at each step and run again
   - two references dropped at once from a count of 2: the data is freed once
   - a deleted source bucket whose objects have copies elsewhere: the copies stay readable
-  - the same with a multipart source whose `FreeUploadRemainder` has not run when its bucket is deleted, with one-segment
-    and staged parts, listed and not: with the deletion interrupted and resumed, and with the remainder running during it
+  - the same with a multipart source whose `FreeUploadRemainder` has not run when its bucket is deleted, with
+    one-segment and staged parts, listed and not: with the deletion interrupted and resumed, and with the remainder
+    running during it
   - an `Ended` record is not purged before its part records are gone
   - `PinAudit` stays clean
 - **s3-tests** added to L's Phase 2 list: `test_object_copy_{zero_size,16m,same_bucket,verify_contenttype,to_itself,
