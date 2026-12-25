@@ -21,3 +21,9 @@ FreeObject entries of one root object that fall due together collide
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
   It asserts that its first sweep is slow enough to span several stamps (over 2000 ms, four stamp intervals), which a
   fast or idle machine can beat. The failure says nothing about the sweep itself.
+
+ServeSuite "a write of the first process survives a forced start of the second" timed out once (120 s)
+  Seen once in five full runs, never alone; the cause is not proven. Likely the test's timing: its first gateway stamps
+  every 300 ms and exits if no stamp commits for 600 ms. A stall that long before it settles leaves the test waiting
+  for a settling that never comes. Make the test fail at once when that gateway exits first, or give it a longer
+  interval.
