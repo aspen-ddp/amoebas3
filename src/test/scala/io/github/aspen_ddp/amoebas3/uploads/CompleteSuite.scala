@@ -1221,6 +1221,26 @@ class CompleteSuite extends AmoebaS3Suite:
         read.toSeq shouldBe bytes.head.toSeq
         past shouldBe a [S3Error.InvalidPart]
 
+  atest("partNumber 1 of a multipart object of one part of several segments serves its range and checksum, from the " +
+    "part table"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, parts, bytes) <- completedWithChecksums(f, "k", MiB5 + 1000)
+        root <- f.entry("k").flatMap(stored => rootInfoOf(rootObjectOf(stored)))
+        data <- get(f, "k", partNumber = Some(1))
+        read <- readAll(data)
+        past <- get(f, "k", partNumber = Some(2)).failed
+      yield
+        root.partTable should not be empty
+        done.partsCount shouldBe Some(1)
+        data.info shouldBe done
+        data.range shouldBe Some(ByteRange(0, bytes.head.length - 1))
+        parts.head.checksum should not be empty
+        data.partChecksum shouldBe parts.head.checksum
+        read.toSeq shouldBe bytes.head.toSeq
+        past shouldBe a [S3Error.InvalidPart]
+
   atest("partNumber 1 of an empty multipart object fails InvalidRange"):
     audited: _ =>
       for

@@ -249,3 +249,30 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         stateKept shouldBe false
         freed should contain only true
         queue shouldBe empty
+
+  atest("an object entry left in a deleted bucket: its data is freed at a count of 1, and kept with its count above"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "own", bytesOf(2 * MiB + 7, 1))
+        _ <- put(f, "shared", bytesOf(2 * MiB + 7, 2))
+        _ <- waitForTransactionsToComplete()
+        own <- objectOf(f, "own")
+        shared <- objectOf(f, "shared")
+        root = KeyValueObjectPointer(shared.head.toArray)
+        _ <- setCount(client, root, 2)
+        record <- f.record
+        // A bucket with objects is never deleted, so its FreeBucket is made here
+        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(
+          CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject)))
+        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
+        ownFreed <- allProvenDeleted(own)
+        sharedFreed <- allProvenDeleted(shared)
+        info <- RootObjects.read(client, root, client.settledReader)
+        stateFreed <- provenDeleted(client, Buckets.stateObject(record))
+      yield
+        own.size should be > 3
+        ownFreed should contain only true
+        sharedFreed should contain only false
+        info.count shouldBe 2
+        stateFreed shouldBe true

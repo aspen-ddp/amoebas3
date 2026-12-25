@@ -1,11 +1,12 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
-import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RootCount}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.RootObjects
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -24,6 +25,24 @@ trait CleanupFixtures:
     given ExecutionContext = client.clientContext
     client.readMetadata(p).map(_ => false).recover:
       case err: InvalidObject => err.provesDeletion
+
+  /** Writes `value` under `key` of `rootObject`, or deletes the key: under the key's revision, or its absence */
+  def setKey(client: AspenClient, rootObject: KeyValueObjectPointer, key: Key,
+             value: Option[Array[Byte]]): Future[Unit] =
+    given ExecutionContext = client.clientContext
+    client.settledReader.read(rootObject).map(_.contents.get(key)).flatMap: held =>
+      client.transact: tx =>
+        val requirement = held match
+          case Some(vs) => KeyValueUpdate.KeyRevision(key, vs.revision)
+          case None =>
+            tx.replaySafe("test: a key written if absent")
+            KeyValueUpdate.DoesNotExist(key)
+        tx.update(rootObject, None, None, List(requirement), List(value.fold(Delete(key))(Insert(key, _))))
+        Future.unit
+
+  /** Sets the count of the references to `rootObject` */
+  def setCount(client: AspenClient, rootObject: KeyValueObjectPointer, count: Long): Future[Unit] =
+    setKey(client, rootObject, RootObjects.CountKey, Some(RootCount(count).toByteArray))
 
   /** `gateway`'s cleanup queue: its entries with their due times, in queue order */
   def queued(gateway: Gateway)(using ExecutionContext): Future[List[(Long, CleanupEntry)]] =

@@ -12,7 +12,8 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
   CreateBucketRequest, CreateUploadRequest, DeleteBucketRequest, DeleteObjectRequest, GetObjectRequest,
   PutObjectRequest, UploadPartRequest}
-import io.github.aspen_ddp.aspen.client.tkvl.Root
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer}
 
 import java.security.MessageDigest
@@ -220,3 +221,38 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         deadFreed should contain only true
         liveFreed should contain only false
         reads.filterNot(_._2) shouldBe empty
+
+  atest("an object whose data another entry shares is deleted: the data is freed only once the other entry is too"):
+    audited: _ =>
+      val bytes = bytesOf(Segment + 5, 1)
+      def drainedLater(f: Fixture): Future[List[(Long, CleanupEntry)]] =
+        f.now = System.currentTimeMillis() + f.gateway.config.dataGracePeriod.toMillis + 60_000
+        drained(f)
+      for
+        f <- setup()
+        _ <- f.put(Kept, "source", bytes)
+        _ <- waitForTransactionsToComplete()
+        data <- f.objectsOf(Kept, "source")
+        // As a copy leaves them: a second entry naming the root object, and a count of 2
+        record <- f.buckets.get(Kept).map(_.get)
+        held <- f.buckets.indexTree(Kept, record).get(IndexEntries.indexKey("source")).map(_.get)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a second entry")
+          f.buckets.indexTree(Kept, record, settled = false).prepareUpdates(
+            List(TKVLInsert(IndexEntries.indexKey("copy"), held.value, requireDoesNotExist = true)), Nil)
+        _ <- setCount(client, KeyValueObjectPointer(data.head.toArray), 2)
+        _ <- f.delete(Kept, "source")
+        queue <- drainedLater(f)
+        kept <- Future.traverse(data)(provenDeleted(client, _))
+        read <- f.get("copy")
+        _ <- f.delete(Kept, "copy")
+        queueAfter <- drainedLater(f)
+        freed <- Future.traverse(data)(provenDeleted(client, _))
+      yield
+        data.size should be >= 4
+        queue shouldBe empty
+        kept should contain only false
+        read.toSeq shouldBe bytes.toSeq
+        queueAfter shouldBe empty
+        freed should contain only true

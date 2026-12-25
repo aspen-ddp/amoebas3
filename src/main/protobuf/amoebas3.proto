@@ -195,7 +195,8 @@ message CleanupEntry {
     repeated bytes segments = 1;
   }
 
-  // Frees a segmented object: every segment of its tree, the tree's nodes, then the root object and its part table
+  // One reference to a segmented object is gone: lowers its root object's count, or, if it was the last, frees every
+  // segment of its tree, the tree's nodes, then the root object and its part table
   message FreeObject {
     bytes root_object = 1;
   }

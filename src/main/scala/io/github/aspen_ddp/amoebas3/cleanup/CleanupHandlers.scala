@@ -1,17 +1,18 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, RootCount}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRevision}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
@@ -105,9 +106,15 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       _ <- last(finish)(Frees.prepareFree(client, batches.lastOption.getOrElse(Nil)))
     yield ()
 
-  /** `FreeObject`: a settled read of the root object, then its tree freed with its segments, then one transaction frees
-    * the root object and the part table it names, and ends the entry. A root object proven deleted ends the entry
-    * alone: its tree was freed before it, its part table with it. A damaged one fails (`RootObjects.read`)
+  /** `FreeObject`: one reference to the root object is gone. By a settled read of it:
+    *  - proven deleted: the entry is ended alone, as the tree was freed before the root object, the part table with it
+    *  - a count above 1: one transaction lowers it by one, under the count key's revision, and ends the entry, so the
+    *    reference is dropped exactly once. With `Nested` nothing makes it once (the caller may run again), so the
+    *    count is left, which may leak the data but never frees data in use, and logged as an error
+    *  - a count of 1: the tree is freed with its segments, then one transaction frees the root object and the part
+    *    table, and ends the entry. The count stays 1 meanwhile, so an interrupted free runs again. First the entry is
+    *    looked for (`stillQueued`)
+    *  - damaged: fails (`RootObjects.read`)
     */
   private def freeObject(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
     val reader = client.settledReaderBy(gateway.service.readDeadline.fromNow)
@@ -116,11 +123,37 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         case err: InvalidObject if err.provesDeletion => None
       .flatMap:
         case None => last(finish)(Future.successful(0))
+        case Some(root) if root.count > 1 =>
+          finish match
+            case Finish.Remove(_) => last(finish)(lowerCount(rootObject, root))
+            case Finish.Nested =>
+              scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
+                s"the count ${root.count}: it is left as it is, and its data kept")
+              Future.unit
         case Some(root) =>
-          for
-            _ <- freeTree(rootObject, segments = true)
-            _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
-          yield ()
+          stillQueued(finish).flatMap: queued =>
+            if queued then
+              for
+                _ <- freeTree(rootObject, segments = true)
+                _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
+              yield ()
+            else
+              Future.unit
+
+  /** Stages the count of `rootObject`, read as `root`, lowered by one under its revision; one write */
+  private def lowerCount(rootObject: KeyValueObjectPointer, root: RootInfo)(using tx: Transaction): Future[Int] =
+    tx.update(rootObject, None, None, List(KeyRevision(RootObjects.CountKey, root.countRevision)),
+      List(Insert(RootObjects.CountKey, RootCount(root.count - 1).toByteArray)))
+    Future.successful(1)
+
+  /** Whether the entry `finish` ends is still in the queue, by a settled read (always, for `Nested`). Asked after a
+    * count was read as 1: an entry still there has not dropped its reference, so that 1 is its own. One gone was
+    * handled since this handler's caller read it (by another process of this gateway, or by a commit whose outcome was
+    * unknown), so the 1 may be the reference of a live object
+    */
+  private def stillQueued(finish: Finish): Future[Boolean] = finish match
+    case Finish.Remove(q) => gateway.cleanupQueue().get(q.key).map(_.isDefined)
+    case Finish.Nested => Future.successful(true)
 
   /** `FreeTree`: the tree freed without its segments, then one transaction frees the root object (if not already
     * freed) and ends the entry. No part table: only a Complete's commit allocates one
@@ -181,11 +214,12 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
     * (`freePart`, with nothing taken: the entry falls due after the data grace period, so after the free of any object
     * that took a part's segments, and a segment freed twice is skipped); then the index tree, each object entry's data
-    * (none should be left: the bucket was empty) handled as a DELETE would queue it; then one transaction frees the
-    * state object and ends the entry. The trees' nodes go as they are walked. Each step reruns after an interruption:
-    * a tree whose nodes are deleted reads as empty, and an object proven deleted is skipped. A value that does not
-    * parse fails its callback and so the step (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff:
-    * the entry is never finished past it, so the data it names is not lost to a damaged value
+    * (none should be left: the bucket was empty) handled as a DELETE would queue it, except that a root object of a
+    * count above 1 is left as it is (`freeObject`); then one transaction frees the state object and ends the entry. The
+    * trees' nodes go as they are walked. Each step reruns after an interruption: a tree whose nodes are deleted reads
+    * as empty, and an object proven deleted is skipped. A value that does not parse fails its callback and so the step
+    * (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff: the entry is never finished past it, so the
+    * data it names is not lost to a damaged value
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
     val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })
