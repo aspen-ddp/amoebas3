@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{CopyObjectRequest, ObjectInfo}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision, Value}
@@ -97,6 +97,11 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           _ <- store.copyPrepared()
         yield
           IndexEntries.info(request.key, entry)
+      .recoverWith:
+        // The target's insert split the leaf that also holds the source's key, which requires the leaf exactly as the
+        // insert read it, and that read had the source's entry otherwise than the guard: one of the two was stale
+        case _: ConflictingRequirements =>
+          Future.failed(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
     yield
       info
 

@@ -5,17 +5,18 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.amoebas3.service.ServiceTree
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, RootField}
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionOutcomeUnknown}
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, Root, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
 import org.scalatest.Assertion
@@ -639,6 +640,86 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         raised shouldBe 10
         lowered shouldBe 2
+
+  // Splits of the index leaf that holds the source's key
+
+  /** The nodes of the index of `bucket` */
+  private def indexNodes(f: Fixture, bucket: String): Future[Int] =
+    for
+      _ <- waitForTransactionsToComplete()
+      record <- f.buckets.get(bucket).map(_.get)
+      walked <- walk(client, Root(client, record.indexRoot.toByteArray))
+    yield walked.nodes.size
+
+  /** A key of about S3's longest, so that few of them fill an index node */
+  private def longKey(prefix: String): String = prefix + "x" * (1000 - prefix.length)
+
+  atest("same-bucket copies that split the leaf holding the source's key are all made and counted"):
+    audited: _ =>
+      // On both sides of the source's key
+      val keys = (0 until 24).toList.map(i => longKey(f"${if i % 2 == 0 then "a" else "z"}-$i%02d-"))
+      for
+        f <- setup()
+        source <- f.make(Kind.Rooted, A, "src")
+        before <- indexNodes(f, A)
+        infos <- keys.foldLeft(Future.successful(Vector.empty[ObjectInfo])): (done, key) =>
+          for
+            acc <- done
+            info <- f.store.copy(request(A -> "src", A -> key))
+          yield acc :+ info
+        after <- indexNodes(f, A)
+        count <- f.count(A, "src")
+        roots <- Future.traverse(keys)(f.root(A, _))
+        root <- f.root(A, "src")
+        bytes = partsOf(Kind.Rooted).flatten.toArray
+        _ <- each(keys.zip(infos))((key, info) => f.holds(A, key, info, bytes))
+        _ <- f.holds(A, "src", source, bytes)
+      yield
+        before shouldBe 1
+        after should be > 2
+        count shouldBe Some(keys.size + 1)
+        roots.toSet shouldBe Set(root)
+
+  atest("a copy that splits the leaf holding the source's key as a stale read had it tries again"):
+    audited: _ =>
+      val writes = new AtomicInteger
+      for
+        f <- setup()
+        _ <- f.make(Kind.Rooted, A, "src")
+        // Entries that leave no room for one more with a long key
+        _ <- each(0 until 3)(i => f.put(A, s"filler-$i", bytesOf(4096, i)))
+        _ <- f.put(A, "filler-3", bytesOf(2600, 3))
+        before <- indexNodes(f, A)
+        record <- f.buckets.get(A).map(_.get)
+        host = f.gateway.service.tree(ServiceTree.Buckets, settled = false).rootManager
+        stale <- f.buckets.indexTree(A, record, settled = false).rootManager.getFreshRootNode()
+        // The source's entry gets another revision
+        source <- f.store.copy(request(A -> "src", A -> "src", metadata = Some(Replacement)))
+        _ <- waitForTransactionsToComplete()
+        store = new Store(f.gateway, f.buckets):
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
+            if writes.incrementAndGet() > 1 then
+              super.indexWrite(name, record, insert)
+            else
+              val behind = new EntryRootManager(client, host, Buckets.registryKey(name), RootField.BucketIndex,
+                  Buckets.creationId(record)):
+                override lazy val forWrites = this
+                override def getRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = Future.successful(stale)
+                override def getFreshRootNode(): Future[(Int, KeyOrdering, Option[ListNode])] = getRootNode()
+              new TieredKeyValueList(client, behind).prepareUpdatesReporting(List(insert), Nil).map(_(insert.key))
+        key = longKey("copy-")
+        info <- store.copy(request(A -> "src", A -> key))
+        after <- indexNodes(f, A)
+        count <- f.count(A, "src")
+        _ <- f.holds(A, key, info, partsOf(Kind.Rooted).flatten.toArray)
+      yield
+        info.metadata shouldBe source.metadata
+        before shouldBe 1
+        // The attempt split the leaf: only then is the source's key required exactly as the stale read had it
+        after shouldBe 3
+        store.prepares.get shouldBe 2
+        count shouldBe Some(2)
 
   // Unknown outcomes
 

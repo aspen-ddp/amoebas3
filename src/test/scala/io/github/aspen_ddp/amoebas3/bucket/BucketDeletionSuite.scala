@@ -16,7 +16,8 @@ import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
-  TransactionVote}
+  TransactionVote, TxMessage, TxPrepare}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
@@ -687,6 +688,56 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         // Both uploads' records in each run: the settled one is met again, without parts
         calls.get shouldBe 4
 
+  /** The value of a part record of the upload `id`, which must exist, written over by `change` of it */
+  private def rewritePart(buckets: BucketRegistry, id: UUID, number: Int)(change: Value => Value): Future[Unit] =
+    val key = UploadKeys.partKey(id, number)
+    for
+      record <- buckets.get("bucket-a").map(_.get)
+      held <- buckets.uploadsTree("bucket-a", record).get(key).map(_.get)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        buckets.uploadsTree("bucket-a", record, settled = false).prepareUpdates(
+          List(TKVLInsert(key, change(held.value), requiredRevision = Some(held.revision))), Nil)
+    yield ()
+
+  private def deletesPartOf(id: UUID)(txd: TransactionDescription): Boolean =
+    txd.requirements.exists:
+      case u: KeyValueUpdate => u.deletesKeys && u.requirements.exists(_.key == UploadKeys.partKey(id, 1))
+      case _ => false
+
+  atest("the settling of an upload, failing after its parts' trees are freed and before their records are deleted, " +
+    "is finished by the task's own retry"):
+    audited: _ =>
+      val reached = Promise[Unit]()
+      val prepares = ArrayBuffer.empty[TxMessage]
+      val runs = new AtomicInteger(0)
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- mixedUpload(gateway, buckets, "k")
+        _ = gateway.beforeSettlingUpload = _ => Future.successful(runs.incrementAndGet()).map(_ => ())
+        // The first transaction that deletes the part records waits at the network
+        _ = net.dropTxMessage =
+          case m: TxPrepare if deletesPartOf(upload.id)(m.txd) =>
+            prepares.synchronized(prepares += m)
+            reached.trySuccess(())
+            true
+          case _ => false
+        deleted = buckets.delete("bucket-a", gateway)
+        _ <- bounded("the deletion of the part records", 30.seconds)(reached.future)
+        // The trees are gone but for their root objects, which go with the records
+        freed <- allProvenDeleted(upload.untaken)
+        // Another revision of a record, so that the transaction aborts
+        _ <- rewritePart(buckets, upload.id, 1)(identity)
+        _ = net.dropTxMessage = _ => false
+        _ = prepares.synchronized(prepares.toList).foreach(net.deliverTransactionMessage)
+        _ <- deleted
+        _ <- settledThenDrained(gateway, buckets, upload)
+      yield
+        runs.get shouldBe 2
+        prepares.map(_.transactionId).distinct.size shouldBe 1
+        freed should contain allOf (true, false)
+
   atest("the settling of completed uploads is resumed by a restarted gateway"):
     audited: _ =>
       val cfg = config()
@@ -800,3 +851,21 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       err shouldBe a [S3Error.ServiceUnavailable]
       still should not be None
       queue shouldBe empty
+
+  atest("a damaged part record of a completed upload keeps the bucket, and nothing of the upload is freed"):
+    for
+      (gateway, buckets) <- setup(config().copy(deleteBucketWait = 1.second))
+      _ <- buckets.create("bucket-a", "AKEY")
+      upload <- mixedUpload(gateway, buckets, "k")
+      // The last part's: those before it parse
+      _ <- rewritePart(buckets, upload.id, 4)(_ => Value(Array[Byte](-1, -1)))
+      err <- buckets.delete("bucket-a", gateway).failed
+      still <- buckets.get("bucket-a")
+      queue <- queued(gateway)
+      freed <- allProvenDeleted(upload.taken ++ upload.untaken)
+      _ = gateway.stop()
+    yield
+      err shouldBe a [S3Error.ServiceUnavailable]
+      still should not be None
+      queue.filter(_._2.entry.isFreeBucket) shouldBe empty
+      freed should contain only false
