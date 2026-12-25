@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, RootCount}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects}
@@ -10,9 +10,8 @@ import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRevision}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
@@ -151,9 +150,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     RootObjects.read(client, rootObject, client.settledReaderBy(gateway.service.readDeadline.fromNow))
 
   /** Stages the count of `rootObject`, read as `root`, lowered by one under its revision; one write */
-  private def lowerCount(rootObject: KeyValueObjectPointer, root: RootInfo)(using tx: Transaction): Future[Int] =
-    tx.update(rootObject, None, None, List(KeyRevision(RootObjects.CountKey, root.countRevision)),
-      List(Insert(RootObjects.CountKey, RootCount(root.count - 1).toByteArray)))
+  private def lowerCount(rootObject: KeyValueObjectPointer, root: RootInfo)(using Transaction): Future[Int] =
+    RootObjects.prepareChangeCount(rootObject, root, -1)
     Future.successful(1)
 
   /** Whether the entry `finish` ends is still in the queue, by a settled read (always, for `Nested`). Asked after a

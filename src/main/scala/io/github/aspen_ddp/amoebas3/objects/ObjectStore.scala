@@ -31,11 +31,11 @@ object ObjectStore:
   /** How many keys of one DeleteObjects are deleted at once */
   val DeleteConcurrency = 16
 
-  /** What a PUT's retry after TransactionOutcomeUnknown finds at its key */
+  /** What a PUT's or a copy's retry after TransactionOutcomeUnknown finds at its key */
   enum PutRecognition:
-    /** The entry this PUT wrote: its attempt committed */
+    /** The entry this request wrote: its attempt committed */
     case Committed(info: ObjectInfo)
-    /** The state the attempt required: it did not commit, and the PUT tries again */
+    /** The state the attempt required: it did not commit, and the request tries again */
     case NotCommitted
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
     case Unknowable
@@ -53,6 +53,10 @@ object ObjectStore:
     * better
     */
   private[amoebas3] final case class ConditionFailed(error: S3Error) extends Exception(error.getMessage)
+
+  /** An object's index entry at `revision`, as a settled read found it through the bucket's `record` */
+  private[objects] final case class HeldEntry(record: BucketRecord, entry: IndexValue.ObjectEntry,
+                                              revision: ObjectRevision)
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
@@ -73,8 +77,9 @@ object ObjectStore:
 
 /** The objects of a service's buckets: up to `IndexEntries.InlineLimit` bytes in their index entry, up to one segment
   * in one data object (a segment) from the bucket's data allocator, beyond that in segments whose pointers go into a
-  * tree kept in a root object of the object's own (`Staging`). Every read of a record, a state object, an index entry,
-  * a root object or a tree of segments is settled; a segment, written once and never changed, is read ordinarily.
+  * tree kept in a root object (`Staging`), which the copies of the object share (`ObjectCopy`). Every read of a
+  * record, a state object, an index entry, a root object or a tree of segments is settled; a segment, written once and
+  * never changed, is read ordinarily.
   *
   * Writes go into `gateway`'s cleanup queue: the data of an object replaced, freed after the gateway's
   * `dataGracePeriod` so that a GET which read the old entry can still serve it
@@ -172,13 +177,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private def write(request: PutObjectRequest, bytes: Array[Byte], digests: BodyDigests,
                     writeId: UUID): Future[ObjectInfo] =
     val name = request.bucket
-    // The record and the key's revision the latest attempt required: what a retry recognises an uncommitted attempt by
-    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
-
-    // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
-    // earlier attempt read: an attempt that fails before then never reaches its commit
-    def attempt(): Future[ObjectInfo] =
-      attempted = None
+    retriedPut("object.put", name, request.key, writeId): staged =>
       client.transact: tx =>
         given Transaction = tx
         buckets.prepareGuardLive(name).flatMap: record =>
@@ -192,15 +191,40 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               _ =
                 if held.isEmpty then
                   tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-                attempted = Some((record, held.map(_.revision)))
-              _ <- dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes))) match
-                case Nil => Future.unit
-                case cleanups =>
-                  val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
-                  gateway.prepareQueueAll(cleanups.map(_ -> due))
+                staged(record, held.map(_.revision))
+              _ <- prepareFreeReplaced(held)
               _ <- putPrepared()
             yield
               IndexEntries.info(request.key, entry)
+
+  /** Queues the data of the entry `held`, which the transaction replaces, to be freed after the gateway's
+    * `dataGracePeriod`; nothing for an absent key, a tombstone or inline data
+    */
+  private[objects] def prepareFreeReplaced(held: Option[ValueState])(using Transaction): Future[Unit] =
+    dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes))) match
+      case Nil => Future.unit
+      case cleanups =>
+        val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
+        gateway.prepareQueueAll(cleanups.map(_ -> due))
+
+  /** Runs `attempt`, one transaction that writes the entry marked `writeId` at `key` of the bucket `name`, until it
+    * succeeds, under the client's retry strategy, its failures counted at `site`. The attempt calls the function it is
+    * given once its entry is staged, with the bucket's record and the key's revision its transaction requires (`None`:
+    * absent). After TransactionOutcomeUnknown the key is read before another attempt (`recognisedPut`): this write id
+    * is the commit, answered with its info; the state the attempt required means it did not commit; anything else
+    * fails InternalError
+    */
+  private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
+                                 (attempt: ((BucketRecord, Option[ObjectRevision]) => Unit) => Future[ObjectInfo])
+      : Future[ObjectInfo] =
+    // The record and the key's revision the latest attempt required: what a retry recognises an uncommitted attempt by
+    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
+
+    // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
+    // earlier attempt read: an attempt that fails before then never reaches its commit
+    def freshAttempt(): Future[ObjectInfo] =
+      attempted = None
+      attempt((record, required) => attempted = Some((record, required)))
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -208,7 +232,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     @volatile var mayHaveCommitted = false
 
     /** Aborts and Unknown outcomes try again; so does a write that found the key or the tree changed since its read,
-      * or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the PUT
+      * or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the request
       */
     def onFailure(err: Throwable): Future[Unit] = err match
       case _: TransactionOutcomeUnknown =>
@@ -218,16 +242,23 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
-    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.put")(onFailure)):
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting(site)(onFailure)):
       (mayHaveCommitted, attempted) match
         case (true, Some((record, required))) =>
-          recognisedPut(name, record, request.key, writeId, required).flatMap:
+          recognisedPut(name, record, key, writeId, required).flatMap:
             case PutRecognition.Committed(info) => Future.successful(info)
             case PutRecognition.NotCommitted =>
               mayHaveCommitted = false
-              attempt()
+              freshAttempt()
             case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
-        case _ => attempt()
+        case _ => freshAttempt()
+
+  /** Makes the object `request` names a copy of its source (`CopyObjectRequest`'s contract), as `ObjectCopy.run`
+    * says. Fails NotImplemented for a version of the source
+    */
+  def copy(request: CopyObjectRequest): Future[ObjectInfo] =
+    refuseVersion(request.source.versionId):
+      new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
 
   /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
     * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
@@ -307,6 +338,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** Called once a PUT's attempt is staged, before its transaction is sent. A seam: tests fail an attempt here */
   private[objects] def putPrepared(): Future[Unit] = Future.unit
+
+  /** Called once a copy's attempt read its source's entry and `selectSource` accepted it, before the source's data or
+    * root object is read. A seam: tests change the source here
+    */
+  private[objects] def copyRead(): Future[Unit] = Future.unit
+
+  /** Called once a copy's attempt is staged, before its transaction is sent. A seam: tests change the source or fail
+    * the attempt here
+    */
+  private[objects] def copyPrepared(): Future[Unit] = Future.unit
 
   /** Called in the prepare of each staged write's failure transaction (`StagedRoot.abandon`). A seam: tests fail
     * the transaction here
@@ -497,7 +538,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               ObjectData(info, range, body, partChecksum)
 
   /** The root object of a segmented object and what it says of the object (a settled read); `None` of any other */
-  private def rootOf(entry: IndexValue.ObjectEntry): Future[Option[(KeyValueObjectPointer, RootInfo)]] =
+  private[objects] def rootOf(entry: IndexValue.ObjectEntry): Future[Option[(KeyValueObjectPointer, RootInfo)]] =
     IndexEntries.rootObject(entry) match
       case None => Future.successful(None)
       case Some(rootObject) =>
@@ -578,12 +619,18 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** The entry at `key` (settled reads of the record and the key) */
   private def readEntry(bucket: String, key: String): Future[IndexValue.ObjectEntry] =
+    readHeld(bucket, key).map(_.entry)
+
+  /** The entry at `key` with its revision and the bucket's record (settled reads of the record and the key). Fails
+    * NoSuchBucket, and NoSuchKey for an absent or deleted key
+    */
+  private[objects] def readHeld(bucket: String, key: String): Future[HeldEntry] =
     buckets.get(bucket).flatMap:
       case None => Future.failed(S3Error.NoSuchBucket(bucket))
       case Some(record) =>
         buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key)).map:
-          _.map(vs => IndexEntries.parse(vs.value.bytes).value) match
-            case Some(IndexValue.Value.Entry(entry)) => entry
+          _.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+            case Some((IndexValue.Value.Entry(entry), revision)) => HeldEntry(record, entry, revision)
             case _ => throw S3Error.NoSuchKey(key)
 
   private def within(range: ByteRange, size: Long): ByteRange =
@@ -644,12 +691,17 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     if bytes.length <= IndexEntries.InlineLimit then
       Future.successful(IndexValue.ObjectEntry.Data.Inline(ByteString.copyFrom(bytes)))
     else
-      for
-        allocator <- dataAllocator(record)
-        finalSegment <- SameAllocator(allocator).allocatorFor(bytes.length)
-        segment <- finalSegment.allocateDataObject(DataBuffer(bytes))
-      yield
-        IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
+      newSegment(record, DataBuffer(bytes))
+
+  /** A new segment holding `bytes`, from the data allocator of the bucket `record` describes */
+  private[objects] def newSegment(record: BucketRecord, bytes: DataBuffer)(using Transaction)
+      : Future[IndexValue.ObjectEntry.Data] =
+    for
+      allocator <- dataAllocator(record)
+      finalSegment <- SameAllocator(allocator).allocatorFor(bytes.size)
+      segment <- finalSegment.allocateDataObject(bytes)
+    yield
+      IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
 
   private[amoebas3] def dataCleanupOf(value: Option[IndexValue]): List[CleanupEntry] = value.map(_.value) match
     case Some(IndexValue.Value.Entry(entry)) => IndexEntries.dataCleanup(entry)

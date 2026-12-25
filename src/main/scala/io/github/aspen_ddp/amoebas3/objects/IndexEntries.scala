@@ -63,6 +63,18 @@ object IndexEntries:
       partsCount = c.parts.size,
       partChecksum = partChecksum.map(checksumToProto))
 
+  /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
+    * count are the source's, its metadata `metadata` or, with `None`, the source's
+    */
+  def copyEntry(source: IndexValue.ObjectEntry, owner: String, metadata: Option[ObjectMetadata], writeId: UUID,
+                millis: Long, data: IndexValue.ObjectEntry.Data): IndexValue.ObjectEntry =
+    source.copy(
+      metadata = metadata.map(toProto).orElse(source.metadata),
+      lastModifiedMillis = millis,
+      owner = owner,
+      writeId = ByteString.copyFrom(uuid2byte(writeId)),
+      data = data)
+
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
 

@@ -2,10 +2,12 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.InvalidProtocolBufferException
 import io.github.aspen_ddp.amoebas3.codec.{RootCount, RootLayout, StagingState}
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, KVObjectRootManager, NodeAllocator, Root, TierCache,
   TreeKind}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectRevision,
+  Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 
 import java.nio.ByteBuffer
 import scala.concurrent.{ExecutionContext, Future}
@@ -73,6 +75,13 @@ object RootObjects:
       val partTable = kvos.contents.get(PartTableKey).map: vs =>
         parsed("part table pointer", vs.value.bytes)(DataObjectPointer(_))
       RootInfo(count, countState.revision, layout.segmentSize, layout.uniform, partTable)
+
+  /** Stages the count of `rootObject`, read as `root`, changed by `delta`: under the count key's revision as read (a
+    * pin), so any other change of the count since aborts the transaction
+    */
+  def prepareChangeCount(rootObject: KeyValueObjectPointer, root: RootInfo, delta: Int)(using tx: Transaction): Unit =
+    tx.update(rootObject, None, None, List(KeyRevision(CountKey, root.countRevision)),
+      List(Insert(CountKey, RootCount(root.count + delta).toByteArray)))
 
   /** A segment's place in the tree: its byte offset, 8 bytes big-endian, so keys sort as offsets do */
   def offsetKey(offset: Long): Key =

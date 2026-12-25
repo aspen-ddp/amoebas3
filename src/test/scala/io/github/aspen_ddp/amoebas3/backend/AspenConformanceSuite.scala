@@ -1,21 +1,27 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.storage.StorageBackend
-import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, ListingConformance, MultipartConformance,
-  ObjectConformance}
+import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, CopyConformance, ListingConformance,
+  MultipartConformance, ObjectConformance}
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-/** The library's bucket, object, listing and multipart conformance tests against AspenBackend, on a fresh Aspen
+/** The library's bucket, object, listing, multipart and copy conformance tests against AspenBackend, on a fresh Aspen
   * system, service and gateway per test, every transaction audited for its pin
   */
 class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with ObjectConformance
-  with ListingConformance with MultipartConformance:
+  with ListingConformance with MultipartConformance with CopyConformance with CleanupFixtures:
   private var gateway: Option[Gateway] = None
+  private var drainer: Option[CleanupDrainer] = None
+  /** The drainer's clock: past every due time, and moved on past the backoff of an entry skipped */
+  @volatile private var drainerTime = 0L
   private var current: Option[StorageBackend] = None
 
   protected def backend: StorageBackend =
@@ -31,6 +37,8 @@ class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with Ob
           _ <- newService()
           started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
           _ = gateway = Some(started)
+          _ = drainerTime = System.currentTimeMillis() + 1.day.toMillis
+          _ = drainer = Some(CleanupDrainer.create(started, new BucketRegistry(started.service), () => drainerTime))
           _ = current = Some(new AspenBackend(started))
           result <- body
         yield
@@ -39,6 +47,31 @@ class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with Ob
   override def subFixtureTeardown(): Unit =
     gateway.foreach(_.stop())
     gateway = None
+    drainer = None
     current = None
 
-  override protected def settle(): Future[Unit] = waitForTransactionsToComplete()
+  /** The copy tests write up to 16 MiB several times over, and settle in mid-test */
+  override protected def conformanceTimeout: FiniteDuration = 2.minutes
+
+  /** The body and the `settle()` after it, each of `conformanceTimeout` */
+  override def testTimeout: FiniteDuration = 5.minutes
+
+  /** Waits for the transactions running, and empties the gateway's cleanup queue, its entries due or not: whatever a
+    * test then reads is what no cleanup will ever free
+    */
+  override protected def settle(): Future[Unit] =
+    def drained(rounds: Int): Future[Unit] =
+      for
+        _ <- waitForTransactionsToComplete()
+        _ <- drainer.fold(Future.unit)(_.drainOnce().map(_ => ()))
+        queue <- gateway.fold(Future.successful(Nil))(queued(_))
+        _ <-
+          if queue.isEmpty then
+            waitForTransactionsToComplete()
+          else if rounds <= 1 then
+            Future.failed(new AssertionError(s"The cleanup queue does not drain: $queue"))
+          else
+            drainerTime += CleanupDrainer.MaxBackoff.toMillis
+            drained(rounds - 1)
+      yield ()
+    drained(rounds = 10)

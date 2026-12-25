@@ -1,0 +1,144 @@
+package io.github.aspen_ddp.amoebas3.objects
+
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.{CopyObjectRequest, ObjectInfo}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision, Value}
+
+import java.nio.ByteBuffer
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+
+private object ObjectCopy:
+  /** Where the content of a copy comes from */
+  enum Content:
+    /** The source's entry, whose data the copy's entry repeats: inline bytes, or an object copied onto itself */
+    case InEntry
+    /** The source's one segment, read whole */
+    case Segment(bytes: ByteBuffer)
+    /** The source's root object, which the copy shares, as read */
+    case Shared(rootObject: KeyValueObjectPointer, root: RootInfo)
+
+/** CopyObject over `store`'s objects. Only the bytes of an object without a root object are copied, at most one
+  * segment; an object with one is copied by one more reference to it, counted in the root object
+  */
+private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, buckets: BucketRegistry):
+  import ObjectCopy.Content
+  import ObjectStore.{ConditionFailed, HeldEntry}
+
+  private val client = gateway.service.client
+
+  private given ExecutionContext = client.clientContext
+
+  /** Makes `request`'s key a copy of its source, its entry marked with `writeId`. Each attempt starts from a settled
+    * read of the source's entry, which `selectSource` judges once and which is what the attempt copies, so a source
+    * missing or refused is answered as such, before anything is said of the target. Then the source's segment or root
+    * object is read, and one transaction holds the target's bucket live (`BucketRegistry.prepareGuardLive`), stages
+    * the target's entry with the request's precondition (`ObjectStore.stageEntry`) and queues the data it replaces to
+    * be freed. By the source's data:
+    *  - a root object: the new entry names it, and its count is raised by one under the count key's revision as read
+    *    (the pin). The source's entry is guarded at the revision read, shared, so the reference it holds is still
+    *    there at the commit, and the root object with it
+    *  - inline: the new entry holds the bytes
+    *  - a segment: its bytes go to a new segment of the target bucket's data allocator; NotImplemented if that cannot
+    *    hold them
+    * The last two own their bytes and do not guard the source: they copy it as it was when read. Their pin is the
+    * target key's revision, or, for an absent key, they are replay safe as a PUT is (`ObjectStore.put`).
+    *
+    * Onto itself, the new entry keeps the old one's data whatever it is: no count changes and nothing is queued to be
+    * freed. The entry replaced must be the one read, or the attempt starts again.
+    *
+    * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`). The count changes with the entry, so it is
+    * raised once if the copy committed, whatever this process learns of it. A tree found gone (HostEntryGone) is
+    * answered for the bucket whose tree it is (`BucketRegistry.answeringGone`)
+    */
+  def run(request: CopyObjectRequest, writeId: UUID): Future[ObjectInfo] =
+    store.retriedPut("object.copy", request.bucket, request.key, writeId)(attempt(request, writeId, _))
+      .recoverWith:
+        case ConditionFailed(err) => Future.failed(err)
+
+  private def attempt(request: CopyObjectRequest, writeId: UUID,
+                      staged: (BucketRecord, Option[ObjectRevision]) => Unit): Future[ObjectInfo] =
+    val from = request.source
+    val ontoItself = from.bucket == request.bucket && from.key == request.key
+    for
+      source <- store.readHeld(from.bucket, from.key)
+      _ <- request.selectSource(IndexEntries.info(from.key, source.entry)).fold(Future.failed, Future.successful)
+      _ <- store.copyRead()
+      content <- if ontoItself then Future.successful(Content.InEntry) else contentOf(request, source)
+      info <- client.transact: tx =>
+        given Transaction = tx
+        for
+          record <- buckets.prepareGuardLive(request.bucket)
+          data <- dataOf(content, source, record)
+          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, writeId,
+            System.currentTimeMillis(), data)
+          held <- buckets.answeringGone(request.bucket, record):
+            store.stageEntry(request.bucket, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
+              request.precondition)
+          _ =
+            if ontoItself && !held.exists(_.revision == source.revision) then
+              tx.abortAndThrow(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
+            staged(record, held.map(_.revision))
+          _ <- content match
+            case Content.Shared(rootObject, root) =>
+              RootObjects.prepareChangeCount(rootObject, root, 1)
+              guardSource(request, source)
+            case _ =>
+              if held.isEmpty then
+                tx.replaySafe("tombstones: a key is absent only after its replay window closed")
+              Future.unit
+          _ <- if ontoItself then Future.unit else store.prepareFreeReplaced(held)
+          _ <- store.copyPrepared()
+        yield
+          IndexEntries.info(request.key, entry)
+    yield
+      info
+
+  /** What the copy takes from `source`, another object than the target. Data found freed means that the source was
+    * replaced or deleted since its entry was read, and that the grace period passed: KeyNotAtRevision, so the attempt
+    * starts again. If the entry is still the one read, the object is damaged and the read's failure stands
+    */
+  private def contentOf(request: CopyObjectRequest, source: HeldEntry): Future[Content] =
+    val read = source.entry.data match
+      case IndexValue.ObjectEntry.Data.Inline(_) => Future.successful(Content.InEntry)
+      case IndexValue.ObjectEntry.Data.Segment(pointer) =>
+        val size = source.entry.size.toInt
+        store.readSegment(DataObjectPointer(pointer.toByteArray), 0, size, size).map(Content.Segment(_))
+      case IndexValue.ObjectEntry.Data.RootObject(_) =>
+        store.rootOf(source.entry).map: root =>
+          val (rootObject, info) = root.get
+          Content.Shared(rootObject, info)
+      case IndexValue.ObjectEntry.Data.Empty =>
+        Future.failed(new IllegalStateException("An index entry holds no data"))
+    read.recoverWith:
+      case err: InvalidObject =>
+        store.readHeld(request.source.bucket, request.source.key).flatMap: now =>
+          if now.revision == source.revision then Future.failed(err)
+          else Future.failed(KeyNotAtRevision(IndexEntries.indexKey(request.source.key), source.revision))
+
+  /** The data of the copy's entry, in the bucket `record` describes */
+  private def dataOf(content: Content, source: HeldEntry, record: BucketRecord)(using Transaction)
+      : Future[IndexValue.ObjectEntry.Data] =
+    content match
+      case Content.InEntry | Content.Shared(_, _) => Future.successful(source.entry.data)
+      case Content.Segment(bytes) =>
+        store.segmentSize(record).flatMap: size =>
+          if bytes.remaining() > size then
+            Future.failed(S3Error.NotImplemented("The target bucket's segments are too small for this object"))
+          else
+            store.newSegment(record, DataBuffer(bytes))
+
+  /** Holds the source's entry at the revision read until the commit. After the target's entry is staged: both may be
+    * in one node of one tree, whose update the guard then joins
+    */
+  private def guardSource(request: CopyObjectRequest, source: HeldEntry)(using Transaction): Future[Unit] =
+    val from = request.source
+    buckets.answeringGone(from.bucket, source.record):
+      buckets.indexTree(from.bucket, source.record, settled = false)
+        .prepareGuardKeys(List(IndexEntries.indexKey(from.key) -> source.revision), Nil)

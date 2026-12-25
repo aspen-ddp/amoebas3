@@ -10,10 +10,10 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
-  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, GET, HEAD, DELETE and
-  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
-  * AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. CopyObject keeps the library's default,
-  * NotImplemented. Futures run on the client's context
+  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, CopyObject, GET, HEAD,
+  * DELETE and DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart,
+  * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. Futures run on the
+  * client's context
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry) extends StorageBackend:
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
@@ -46,6 +46,8 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry)
     answer(buckets.list(request.owner))
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
+
+  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
 
   def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
 

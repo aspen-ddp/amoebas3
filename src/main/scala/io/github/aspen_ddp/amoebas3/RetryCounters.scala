@@ -14,11 +14,11 @@ import scala.jdk.CollectionConverters.*
   * observe: a counted handler returns what it did before. A benchmark reads them with `snapshot` and `delta` to see
   * which sites' transactions collide.
   *
-  * Sites: `object.put`, `object.delete`, `staging.start`, `staging.step`, `staged.commit`, `staged.fail`,
-  * `upload.create`, `upload.complete`, `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`,
+  * Sites: `object.put`, `object.copy`, `object.delete`, `staging.start`, `staging.step`, `staged.commit`,
+  * `staged.fail`, `upload.create`, `upload.complete`, `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`,
   * `bucket.create`, `bucket.delete`, `frees.free`, `gateway.register`, `service.create`, `keys.add`, `keys.update`,
-  * `keys.remove`; `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's
-  * 25 ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other)
+  * `keys.remove`; `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's 25
+  * ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other)
   */
 object RetryCounters:
   enum Kind:

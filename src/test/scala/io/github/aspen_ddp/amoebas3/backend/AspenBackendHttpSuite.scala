@@ -219,16 +219,28 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       waitedMillis should be >= 300L
       later.statusCode() shouldBe 200
 
-  atest("an operation of a later chunk answers 501 NotImplemented"):
-    for
-      (port, credentials, _) <- serve(new AspenBackend(_))
-      _ <- send(port, "PUT", "/http-bucket", credentials)
-      copy <- sendBytes(port, "PUT", "/http-bucket/copy", credentials,
-        extra = Seq("x-amz-copy-source" -> "/http-bucket/source"))
-    yield
-      val body = new String(copy.body(), UTF_8)
-      withClue(body)(copy.statusCode() shouldBe 501)
-      body should include("<Code>NotImplemented</Code>")
+  atest("CopyObject over SigV4: the copy, a source gone, and a part copy still NotImplemented"):
+    audited: _ =>
+      val source = Seq("x-amz-copy-source" -> "/http-bucket/source")
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/http-bucket", credentials)
+        _ <- send(port, "PUT", "/http-bucket/source", credentials, "content".getBytes(UTF_8))
+        copy <- sendBytes(port, "PUT", "/http-bucket/copy", credentials, extra = source)
+        _ <- send(port, "DELETE", "/http-bucket/source", credentials)
+        read <- sendBytes(port, "GET", "/http-bucket/copy", credentials)
+        gone <- sendBytes(port, "PUT", "/http-bucket/other", credentials, extra = source)
+        part <- sendBytes(port, "PUT", "/http-bucket/copy", credentials, extra = source,
+          query = "partNumber=1&uploadId=u")
+      yield
+        val body = new String(copy.body(), UTF_8)
+        withClue(body)(copy.statusCode() shouldBe 200)
+        body should include("<CopyObjectResult")
+        new String(read.body(), UTF_8) shouldBe "content"
+        gone.statusCode() shouldBe 404
+        new String(gone.body(), UTF_8) should include("<Code>NoSuchKey</Code>")
+        part.statusCode() shouldBe 501
+        new String(part.body(), UTF_8) should include("<Code>NotImplemented</Code>")
 
   atest("ListObjectsV2 and V1 with a delimiter over SigV4"):
     audited: _ =>
