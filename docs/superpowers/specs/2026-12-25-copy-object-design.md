@@ -151,7 +151,7 @@ So a bucket is never removed while it holds part records of a completed upload:
 
 - Complete also writes the `taken` bitmap (at most 1250 bytes) into the upload's `Ended` record
 - An `Ended` record stays until its part records are gone: its purge is queued by the last transaction of
-  `FreeUploadRemainder`, due `TombstonePurgeDelay` later, no longer by Complete or Abort. The remainder entry carries
+  `FreeUploadRemainder`, due `TombstonePurgeDelay` after its handling began, no longer by Complete or Abort. The remainder entry carries
   what the purge needs
 - `BucketDeletionTask` gains a step between finding the bucket empty and removing its record: for each completed
   `Ended` record in the uploads tree, it deletes the upload's part records and frees what the object did not take, with
@@ -160,7 +160,8 @@ So a bucket is never removed while it holds part records of a completed upload:
 
 The step needs nothing from the gateway that ran the Complete, so a dead one does not block the deletion. Both may work
 on one upload at once: records are deleted under their revisions, and either may run again. It normally finds nothing,
-as remainders are due at once. `FreeBucket` then meets only parts of uploads never completed, whose segments nobody
+as remainders are due at once. An upload or part record that does not parse stops the deletion: DeleteBucket answers
+503 and the bucket stays marked until the record is repaired, as skipping it could free data in use. `FreeBucket` then meets only parts of uploads never completed, whose segments nobody
 took.
 
 ### Why freed data is never revived or shared too late
