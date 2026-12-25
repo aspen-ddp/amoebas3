@@ -12,7 +12,7 @@ import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, Root, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
@@ -720,6 +720,24 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         after shouldBe 3
         store.prepares.get shouldBe 2
         count shouldBe Some(2)
+
+  for (what, kind, to) <- Seq(
+      ("a shared object to another bucket", Kind.Rooted, B -> "copy"),
+      ("a shared object onto itself", Kind.Rooted, A -> "src"),
+      ("a one-segment object within its bucket", Kind.OneSegment, A -> "copy"),
+      ("an inline object within its bucket", Kind.Inline, A -> "copy")) do
+    atest(s"conflicting requirements in a copy of $what fail it: no stale read explains them"):
+      audited: _ =>
+        for
+          f <- setup()
+          _ <- f.make(kind, A, "src")
+          record <- f.buckets.get(A).map(_.get)
+          // Only once: a copy that tried again would succeed
+          _ = f.store.onPrepared = once(Future.failed(ConflictingRequirements(Buckets.stateObject(record))))
+          err <- f.store.copy(request(A -> "src", to, metadata = Some(Replacement))).failed
+        yield
+          err shouldBe a [ConflictingRequirements]
+          f.store.prepares.get shouldBe 1
 
   // Unknown outcomes
 

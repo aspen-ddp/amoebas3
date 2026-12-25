@@ -10,3 +10,14 @@ Failure detection of down gateways, and take-over of their cleanup
   Needed: a way for the other gateways to notice that a gateway is down (e.g. a heartbeat in its state object that
   stops moving), and to take over its queue and tasks safely while a merely slow gateway may still be running them
   (the task types must then allow two processes to run one task, as SimpleTaskExecutor.takeOverTasksEvery requires).
+
+FreeObject entries of one root object that fall due together collide
+  Each lowers the root object's count under the count key's revision, so of those the drainer handles at once one
+  commits and the rest abort. An aborted one is skipped with a backoff, from 5 s doubling up to 5 min, and each skip
+  logs a warning with a stack trace. A batch delete of many copies of one object thus frees slowly and noisily. No
+  data is at risk: each entry is handled in the end.
+  Possible fixes: handle the entries of one root object in sequence, or log an expected abort without its trace.
+
+InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
+  It asserts that its first sweep is slow enough to span several stamps (over 2000 ms, four stamp intervals), which a
+  fast or idle machine can beat. The failure says nothing about the sweep itself.

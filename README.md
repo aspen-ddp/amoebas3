@@ -15,7 +15,9 @@ Work in progress. Implemented so far:
 - CopyObject of objects up to 5 GiB, within a bucket or between buckets. An object over 8 MiB, or of several parts, is
   copied without moving its data: the copies share it, and it is freed with the last of them. A multipart object's copy
   keeps its ETag. Validated on three real host processes with the s3-tests of the library's Phase 2 list and the s3fs
-  and boto3 smoke tests. UploadPartCopy is not implemented yet
+  and boto3 smoke tests. UploadPartCopy is not implemented yet and answers 501. Managed copies switch to it at their
+  multipart threshold, 8 MB by default in boto3's `copy()` and in `aws s3 cp`, `mv` and `sync` between buckets, so they
+  fail for larger objects. Call `copy_object` directly, or raise `multipart_threshold`
 - Conditional writes and deletes: `If-None-Match: *` and `If-Match` on PUT and CompleteMultipartUpload; `If-Match`,
   `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects.
   On three real host processes with 1g host heaps, the s3-tests of the library's Phase 2 list and the boto3 smoke test

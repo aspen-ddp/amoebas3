@@ -99,8 +99,10 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           IndexEntries.info(request.key, entry)
       .recoverWith:
         // The target's insert split the leaf that also holds the source's key, which requires the leaf exactly as the
-        // insert read it, and that read had the source's entry otherwise than the guard: one of the two was stale
-        case _: ConflictingRequirements =>
+        // insert read it, and that read had the source's entry otherwise than the guard: one of the two was stale. Only
+        // a shared copy guards its source, and only within a bucket are both entries in one tree: any other conflict
+        // is a defect, which trying again would repeat for ever
+        case _: ConflictingRequirements if content.isInstanceOf[Content.Shared] && from.bucket == request.bucket =>
           Future.failed(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
     yield
       info
