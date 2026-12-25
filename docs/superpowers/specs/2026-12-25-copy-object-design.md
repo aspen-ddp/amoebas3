@@ -78,8 +78,8 @@ If the counter proves slow, a gateway can queue its own copies of one source, wi
   overrides `If-Modified-Since`
 - Refused with `NotImplemented`: what PUT refuses (`x-amz-tagging`, encryption, Object Lock, ...),
   `x-amz-tagging-directive: REPLACE`, `x-amz-copy-source-server-side-encryption-*`, `x-amz-copy-source-range` (it
-  belongs to UploadPartCopy), and `x-amz-checksum-algorithm` unless it names the algorithm of the source's own full-object checksum: another would need
-  the data read
+  belongs to UploadPartCopy), and `x-amz-checksum-algorithm` unless it names the algorithm of the source's own
+  full-object checksum: another would need the data read
 - The reply is a `CopyObjectResult`: `LastModified`, `ETag`, and the checksum with its type, if any. At most 8 MiB is
   ever copied, so no keep-alive is needed
 
