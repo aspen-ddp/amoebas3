@@ -20,24 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-2. Shared root objects and CopyObject
-   A, first: the root object gets the refcount, and what every copy shares moves into it from the index entry (part
-      table pointer, segment size, uniform flag). FreeObject, queued as today, takes a reference away, and frees the
-      data (now with the part table) only for the last
-   L: routing and headers of CopyObject: `x-amz-copy-source`, `x-amz-copy-source-if-*`, the metadata directive, the
-      XML result
-   A, then: copyObject. In one transaction, the source's reference is added and the new entry written
-   Bytes are copied, not shared, for objects without a root object (decided):
-   - inline (up to 4 KiB): the bytes are part of the index entry
-   - one segment (up to 8 MiB): a root object would cost every such PUT an allocation and every GET a read
-   To settle in the design:
-   - A copy racing the delete of the last reference: it must never revive an object queued to be freed
-   - A copy onto itself (new metadata only) must leave the count right; a copy over another copy of the same data too
-   - Collisions on the root object when one source is copied, or its copies deleted, many times at once
-   - Sharing between buckets with different data allocators
-   - Recognising a committed copy after an unknown outcome, so that no reference is counted twice
-   Test: s3fs rename, chmod and touch (scripts/smoke/s3fs.sh in L avoids them today)
-
 3. UploadPartCopy
    L: UploadPartCopy with `x-amz-copy-source-range` and the source conditions; its XML result
    A: read the source, whole or a range, and stage it as an uploaded part (Staging)

@@ -12,6 +12,10 @@ Work in progress. Implemented so far:
   and its buckets
 - Buckets, objects of any size (PUT, GET with ranges, HEAD, DELETE, DeleteObjects, ListObjects V1 and V2) and
   multipart uploads, validated with ceph's s3-tests and client smoke tests on real Aspen hosts (below)
+- CopyObject of objects up to 5 GiB, within a bucket or between buckets. An object over 8 MiB, or of several parts, is
+  copied without moving its data: the copies share it, and it is freed with the last of them. A multipart object's copy
+  keeps its ETag. Validated on three real host processes with the s3-tests of the library's Phase 2 list and the s3fs
+  and boto3 smoke tests. UploadPartCopy is not implemented yet
 - Conditional writes and deletes: `If-None-Match: *` and `If-Match` on PUT and CompleteMultipartUpload; `If-Match`,
   `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects.
   On three real host processes with 1g host heaps, the s3-tests of the library's Phase 2 list and the boto3 smoke test

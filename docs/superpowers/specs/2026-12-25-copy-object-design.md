@@ -1,6 +1,6 @@
 # Shared root objects and CopyObject
 
-Date: 2026-12-25. Status: approved. Item 2 of Phase 2 (`Todo.txt`).
+Date: 2026-12-25. Status: implemented. It was item 2 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "Rooted" means an object whose data is a tree of segments in a
 root object (over 8 MiB, or a multipart object of several parts). "Rootless" means inline or one segment.
