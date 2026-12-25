@@ -1,10 +1,10 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
-import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectInfo, ObjectMetadata, UploadInfo}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -42,11 +42,15 @@ object IndexEntries:
       data = data)
 
   /** The entry of the object the completion `c` of `upload` makes: `md5` is the MD5 of the parts' MD5s (the digits of
-    * `c.etag` before its `-`), `data` its content (as `objectEntry`'s) and `partTable` the pointer of its part table
+    * `c.etag` before its `-`) and `data` its content (as `objectEntry`'s). Without a root object, which would name a
+    * part table, the object has one part, whose checksum the entry holds
     */
   def multipartEntry(key: String, c: Completion, upload: UploadInfo, writeId: UUID, millis: Long,
-                     data: IndexValue.ObjectEntry.Data, partTable: DataObjectPointer): IndexValue.ObjectEntry =
+                     data: IndexValue.ObjectEntry.Data): IndexValue.ObjectEntry =
     val md5 = HexFormat.of().parseHex(c.etag.takeWhile(_ != '-'))
+    val partChecksum =
+      if data.isRootObject then None
+      else c.parts.headOption.flatMap(_.checksum)
     IndexValue.ObjectEntry(
       size = c.size,
       md5 = ByteString.copyFrom(md5),
@@ -57,11 +61,10 @@ object IndexEntries:
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data,
       partsCount = c.parts.size,
-      partTable = ByteString.copyFrom(partTable.toArray))
+      partChecksum = partChecksum.map(checksumToProto))
 
-  /** The pointer of a multipart entry's part table */
-  def partTable(entry: IndexValue.ObjectEntry): Option[DataObjectPointer] =
-    if entry.partTable.isEmpty then None else Some(DataObjectPointer(entry.partTable.toByteArray))
+  /** The checksum of the one part of a multipart object without a root object, if the part has one */
+  def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
 
   /** What S3 reports of `entry`, stored under `key` */
   def info(key: String, entry: IndexValue.ObjectEntry): ObjectInfo =
@@ -100,24 +103,22 @@ object IndexEntries:
       case IndexValue.ObjectEntry.Data.Segment(bytes) => Some(DataObjectPointer(bytes.toByteArray))
       case _ => None
 
-  /** The tree of segments holding the content, if it is segmented */
-  def tree(entry: IndexValue.ObjectEntry): Option[TreeData] =
+  /** The root object keeping the tree of segments that holds the content, if it is segmented */
+  def rootObject(entry: IndexValue.ObjectEntry): Option[KeyValueObjectPointer] =
     entry.data match
-      case IndexValue.ObjectEntry.Data.Tree(t) => Some(t)
+      case IndexValue.ObjectEntry.Data.RootObject(bytes) => Some(KeyValueObjectPointer(bytes.toByteArray))
       case _ => None
 
-  /** The cleanups that free `entry`'s data once nothing refers to it: FreeData for a segment, FreeObject for a tree,
-    * none for inline content, and FreeData of the part table of a multipart object
+  /** The cleanups that free `entry`'s data once nothing refers to it: FreeData for a segment, FreeObject for a root
+    * object (whatever it names goes with it), none for inline content
     */
   def dataCleanup(entry: IndexValue.ObjectEntry): List[CleanupEntry] =
-    val data = entry.data match
+    entry.data match
       case IndexValue.ObjectEntry.Data.Segment(bytes) =>
         List(CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(bytes)))))
-      case IndexValue.ObjectEntry.Data.Tree(t) =>
-        List(CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(t.rootObject))))
+      case IndexValue.ObjectEntry.Data.RootObject(bytes) =>
+        List(CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(bytes))))
       case _ => Nil
-    if entry.partTable.isEmpty then data
-    else data :+ CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(Seq(entry.partTable))))
 
   private[amoebas3] def metadataToProto(m: ObjectMetadata): Metadata = toProto(m)
 

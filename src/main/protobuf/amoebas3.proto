@@ -79,14 +79,18 @@ message Metadata {
   repeated UserMeta user = 7;
 }
 
-// A segmented object: its segments are the values of a tree kept in a root object
-message TreeData {
-  // The encoded KeyValueObjectPointer of the root object
-  bytes root_object = 1;
+// What a root object holds under its count key
+message RootCount {
+  // How many references to the root object there are: 1 from its allocation on
+  int64 count = 1;
+}
+
+// What a root object holds under its layout key: how its tree cuts the content into segments
+message RootLayout {
   // The segment size. When `uniform`, every segment but the last holds exactly `segment_size` bytes, the last at
   // most that many, so a segment's offset is its index times `segment_size`
-  int32 segment_size = 2;
-  bool uniform = 3;
+  int32 segment_size = 1;
+  bool uniform = 2;
 }
 
 // What a root object holds under its staging key while its upload is in progress
@@ -151,14 +155,15 @@ message IndexValue {
       bytes inline = 8;
       // The encoded DataObjectPointer of the segment holding the whole content
       bytes segment = 9;
-      // The content in several segments, kept by a root object
-      TreeData tree = 10;
+      // The content in several segments, kept by a root object: its encoded KeyValueObjectPointer
+      bytes root_object = 10;
     }
     // Set for a multipart object (the number of its parts): the ETag is hex(md5) + "-" + parts_count, md5 being the
     // MD5 of the parts' MD5s
     int32 parts_count = 11;
-    // The encoded DataObjectPointer of the object's part table (a PartTable)
-    bytes part_table = 12;
+    // The checksum of the one part of a multipart object without a root object. One with a root object has a part
+    // table, which the root object names
+    optional Checksum part_checksum = 12;
     // 13 to 19 are left
   }
 
@@ -190,7 +195,7 @@ message CleanupEntry {
     repeated bytes segments = 1;
   }
 
-  // Frees a segmented object: every segment of its tree, the tree's nodes, then the root object
+  // Frees a segmented object: every segment of its tree, the tree's nodes, then the root object and its part table
   message FreeObject {
     bytes root_object = 1;
   }
@@ -272,7 +277,7 @@ message PartRecord {
   }
 }
 
-// The part table of a multipart object: one entry per part, in order
+// The part table of a multipart object with a root object, which names it: one entry per part, in order
 message PartTable {
   message Part {
     int64 size = 1;

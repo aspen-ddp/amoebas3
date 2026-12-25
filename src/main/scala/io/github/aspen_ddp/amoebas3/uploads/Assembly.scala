@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, StagingState, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.{RootObjects, StagedRoot, WriteRetries}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -23,8 +23,8 @@ import scala.util.{Failure, Success, Try}
   * one `segment` at 0, a staged part's from the keys of its tree). A part's pointers are read as the build reaches
   * them (a settled walk of its tree, each read with its own deadline), at most `uploads.assemblyBatch` at a time.
   *
-  *  1. **Start**: one transaction allocating the root object (Tree and Staging keys, the Staging state naming the
-  *     upload, from the bucket's index allocator), the tree's root holding the first batch of pointers, and the
+  *  1. **Start**: one transaction allocating the root object (`RootObjects.initial`, the Staging state naming
+  *     the upload, from the bucket's index allocator), the tree's root holding the first batch of pointers, and the
   *     in-flight entry of kind `Assembly` at `writeId` (DoesNotExist, replay safe)
   *  1. **Steps**: each further batch set into the tree under DoesNotExist, one transaction each. The tree has one
   *     writer, and its node writes require the node's revision (the pin)
@@ -57,29 +57,28 @@ private[uploads] final class Assembly(uploads: Uploads,
   /** The root object, once the start committed: what a failure cleans up */
   @volatile private var started: Option[KeyValueObjectPointer] = None
 
-  /** Builds the tree and commits it with `commit`'s writes, staged into the commit's transaction given the tree and
-    * the commit's time: they answer the object's info and the cleanups to queue in the transaction's one
-    * `prepareQueueAll`
+  /** Builds the tree and commits it with `commit`'s writes, staged into the commit's transaction given the root
+    * object and the commit's time: they answer the object's info, the cleanups to queue in the transaction's one
+    * `prepareQueueAll` and the part table for the root object to name
     */
-  def run(commit: (TreeData, Long) => Transaction ?=> Future[(ObjectInfo, List[(CleanupEntry, Long)])])
+  def run(commit: (KeyValueObjectPointer, Long) => Transaction ?=> Future[StagedRoot.Staged[ObjectInfo]])
       : Future[ObjectInfo] =
     gateway.trackingWrite(writeId)(build(commit))
 
   /** `run`'s build, a live write of the gateway (`Gateway.trackingWrite`) until it ends, its failure transaction
     * included
     */
-  private def build(commit: (TreeData, Long) => Transaction ?=> Future[(ObjectInfo, List[(CleanupEntry, Long)])])
+  private def build(commit: (KeyValueObjectPointer, Long) => Transaction ?=> Future[StagedRoot.Staged[ObjectInfo]])
       : Future[ObjectInfo] =
     val pointers = Pointers(uploads.assemblyBatch)
     val built =
       for
         segmentSize <- uploads.objects.segmentSize(record)
         first <- pointers.next()
-        rootObject <- start(first)
-        _ <- steps(rootObject, pointers)
         uniform = parts.dropRight(1).forall(_._2.size % segmentSize == 0)
-        tree = TreeData(ByteString.copyFrom(rootObject.toArray), segmentSize, uniform)
-        info <- roots.commit(rootObject)(now => commit(tree, now))
+        rootObject <- start(first, segmentSize, uniform)
+        _ <- steps(rootObject, pointers)
+        info <- roots.commit(rootObject)(now => commit(rootObject, now))
       yield
         info
     built.recoverWith:
@@ -98,10 +97,10 @@ private[uploads] final class Assembly(uploads: Uploads,
           CleanupEntry.FreeTree(ByteString.copyFrom(rootObject.toArray)))))
     cleaned.transformWith(_ => Future.failed(cause))
 
-  /** The start's transaction: the root object, the tree holding `first` and the in-flight entry. Answers the root
-    * object
+  /** The start's transaction: the root object, of the layout given, the tree holding `first` and the in-flight entry.
+    * Answers the root object
     */
-  private def start(first: Vector[(Long, Value)]): Future[KeyValueObjectPointer] =
+  private def start(first: Vector[(Long, Value)], segmentSize: Int, uniform: Boolean): Future[KeyValueObjectPointer] =
     val state = roots.state(StagingState(bucket = name, creationId = record.creationId, key = key,
       uploadId = UploadKeys.render(uploadId)))
     WriteRetries.retried(client, "assembly.start")(() => roots.startedRoot()): () =>
@@ -111,9 +110,7 @@ private[uploads] final class Assembly(uploads: Uploads,
           index <- client.getAllocator(ObjectAllocatorId(record.indexAllocator.toByteArray))
           root <- Root.create(client, ByteArrayKeyOrdering, roots.nodeAllocator(index),
             first.map((offset, pointer) => RootObjects.offsetKey(offset) -> pointer).toMap, TreeKind.DataObjects)
-          rootObject <- index.allocateKeyValueObject(Map(
-            RootObjects.TreeKey -> Value(root.encode()),
-            RootObjects.StagingKey -> Value(state.toByteArray)))
+          rootObject <- index.allocateKeyValueObject(RootObjects.initial(root, state, segmentSize, uniform))
           _ <- roots.prepareStart(InFlightEntries.assembly(rootObject))
         yield
           rootObject

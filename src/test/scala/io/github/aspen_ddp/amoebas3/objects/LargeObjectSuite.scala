@@ -2,7 +2,8 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue,
+  RootLayout}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
@@ -14,7 +15,8 @@ import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, SplitFinalizationAction, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer,
+  ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, FinalizationActionId, KeyValueUpdate,
   TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -100,13 +102,29 @@ class LargeObjectSuite extends AmoebaS3Suite:
             case Some(IndexValue.Value.Entry(e)) => e
             case other => fail(s"no object entry at $key: $other")
 
-    def treeOf(key: String): Future[TreeData] =
-      entry(key).map(e => IndexEntries.tree(e).getOrElse(fail(s"$key is not a tree: ${e.data}")))
+    /** The root object of `key`'s tree of segments */
+    def rootOf(key: String): Future[KeyValueObjectPointer] =
+      entry(key).map(e => IndexEntries.rootObject(e).getOrElse(fail(s"$key is not a tree: ${e.data}")))
+
+    def rootInfo(key: String): Future[RootInfo] =
+      rootOf(key).flatMap(RootObjects.read(client, _, client.settledReader))
+
+    /** Rewrites the layout of `key`'s root object as not of one segment size; answers the root object */
+    def markNonUniform(key: String): Future[KeyValueObjectPointer] =
+      for
+        rootObject <- rootOf(key)
+        held <- client.settledReader.read(rootObject).map(_.contents(RootObjects.LayoutKey))
+        layout = RootLayout.parseFrom(held.value.bytes).withUniform(false)
+        _ <- client.transact: tx =>
+          tx.update(rootObject, None, None, List(KeyValueUpdate.KeyRevision(RootObjects.LayoutKey, held.revision)),
+            List(Insert(RootObjects.LayoutKey, layout.toByteArray)))
+          Future.unit
+      yield
+        rootObject
 
     /** The segments of `key`'s tree in key order: (offset, bytes), from settled reads */
     def segments(key: String): Future[Vector[(Long, Array[Byte])]] =
-      treeOf(key).flatMap: t =>
-        val rootObject = KeyValueObjectPointer(t.rootObject.toByteArray)
+      rootOf(key).flatMap: rootObject =>
         RootObjects.tree(client, rootObject, Some(client.settledReader))
           .foldLeft(Vector.empty[(Key, DataObjectPointer)]): (acc, contents) =>
             acc ++ contents.map((k, v) => k -> DataObjectPointer(v.bytes))
@@ -119,8 +137,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
       segments(key).map(_.flatMap(_._2).toArray)
 
     def rootObjectContents(key: String): Future[Map[Key, Array[Byte]]] =
-      treeOf(key).flatMap: t =>
-        client.settledReader.read(KeyValueObjectPointer(t.rootObject.toByteArray)).map:
+      rootOf(key).flatMap: rootObject =>
+        client.settledReader.read(rootObject).map:
           _.contents.map((k, vs) => k -> vs.value.bytes)
 
     def inFlight(writeId: UUID): Future[Option[InFlightEntry]] =
@@ -181,7 +199,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
     queue.collect:
       case (due, CleanupEntry(CleanupEntry.Entry.PurgeInFlight(p), _)) => (due, p)
 
-  private def rootObjectOf(t: TreeData): KeyValueObjectPointer = KeyValueObjectPointer(t.rootObject.toByteArray)
+  /** The keys of a committed object's root object: no Staging key, and no part table unless multipart */
+  private val CommittedKeys = Set(RootObjects.TreeKey, RootObjects.CountKey, RootObjects.LayoutKey)
 
   atest("objects of segment+1, 2 and 3 segments, and 2 segments + 1 byte store their bytes in that many segments"):
     audited: _ =>
@@ -200,7 +219,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
               info <- f.store.put(putRequest(key, bytes), writeId)
               after = System.currentTimeMillis()
               segments <- f.segments(key)
-              tree <- f.treeOf(key)
+              root <- f.rootInfo(key)
               rootContents <- f.rootObjectContents(key)
               inFlight <- f.inFlight(writeId)
               queue <- f.queued
@@ -213,9 +232,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
                 segments.map(_._1) shouldBe (0 until count).map(_ * Segment.toLong)
                 segments.init.foreach(_._2.length shouldBe Segment)
                 segments.last._2.length shouldBe lastSize
-                tree.segmentSize shouldBe Segment
-                tree.uniform shouldBe true
-                rootContents.keySet shouldBe Set(RootObjects.TreeKey)
+                root shouldBe RootInfo(1, root.countRevision, Segment, true, None)
+                rootContents.keySet shouldBe CommittedKeys
                 inFlight.map(_.value.tombstone.map(_.committed)) shouldBe Some(Some(true))
                 val added = queue.filterNot(queuedBefore.contains)
                 added.size shouldBe 1
@@ -291,7 +309,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest("k", bytesOf(100, 1)))
         _ <- f.store.put(putRequest("k", bytesOf(2 * Segment + 10, 2)))
         afterLargeOverInline <- f.queued
-        first <- f.treeOf("k")
+        first <- f.rootOf("k")
         before1 = System.currentTimeMillis()
         _ <- f.store.put(putRequest("k", bytesOf(50, 3)))
         after1 = System.currentTimeMillis()
@@ -302,7 +320,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest("k", bytesOf(3 * Segment, 5)))
         after2 = System.currentTimeMillis()
         afterLargeOverSingle <- f.queued
-        second <- f.treeOf("k")
+        second <- f.rootOf("k")
         before3 = System.currentTimeMillis()
         _ <- f.store.put(putRequest("k", bytesOf(2 * Segment + 1, 6)))
         after3 = System.currentTimeMillis()
@@ -311,14 +329,14 @@ class LargeObjectSuite extends AmoebaS3Suite:
       yield
         freeObjects(afterLargeOverInline) shouldBe empty
         afterLargeOverInline.size shouldBe 1
-        freeObjects(afterInlineOverLarge).map(_._2) shouldBe List(rootObjectOf(first))
+        freeObjects(afterInlineOverLarge).map(_._2) shouldBe List(first)
         freeObjects(afterInlineOverLarge).head._1 should (be >= before1 + g and be <= after1 + g)
         val freedData = freeData(afterLargeOverSingle)
         freedData.map(_._2) shouldBe List(Seq(single))
         freedData.head._1 should (be >= before2 + g and be <= after2 + g)
         val freed = freeObjects(afterLargeOverLarge)
-        freed.map(_._2).toSet shouldBe Set(rootObjectOf(first), rootObjectOf(second))
-        freed.find(_._2 == rootObjectOf(second)).get._1 should (be >= before3 + g and be <= after3 + g)
+        freed.map(_._2).toSet shouldBe Set(first, second)
+        freed.find(_._2 == second).get._1 should (be >= before3 + g and be <= after3 + g)
         inFlightPurges(afterLargeOverLarge).size shouldBe 3
         stored shouldBe bytesOf(2 * Segment + 1, 6)
 
@@ -327,7 +345,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(2 * Segment + 1)))
-        tree <- f.treeOf("k")
+        root <- f.rootOf("k")
         queuedBefore <- f.queued
         before = System.currentTimeMillis()
         _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
@@ -336,7 +354,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       yield
         val added = queue.filterNot(queuedBefore.contains)
         added.size shouldBe 2
-        freeObjects(added).map(_._2) shouldBe List(rootObjectOf(tree))
+        freeObjects(added).map(_._2) shouldBe List(root)
         val g = f.gateway.config.dataGracePeriod.toMillis
         freeObjects(added).head._1 should (be >= before + g and be <= after + g)
         added.count(_._2.entry.isPurgeTombstone) shouldBe 1
@@ -353,7 +371,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         a <- first
         b <- second
         stored <- f.treeBytes("k")
-        surviving <- f.treeOf("k")
+        surviving <- f.rootOf("k")
         queue <- f.queued
       yield
         a.etag shouldBe hex(md5(one))
@@ -361,15 +379,15 @@ class LargeObjectSuite extends AmoebaS3Suite:
         Seq(one.toSeq, two.toSeq) should contain (stored.toSeq)
         val freed = freeObjects(queue)
         freed.size shouldBe 1
-        freed.head._2 should not be rootObjectOf(surviving)
+        freed.head._2 should not be surviving
 
   atest("stagingCommitted is true once the commit removed the Staging key"):
     audited: _ =>
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(2 * Segment)))
-        tree <- f.treeOf("k")
-        gone <- f.store.stagingCommitted(rootObjectOf(tree), new ObjectRevision(UUID.randomUUID()))
+        root <- f.rootOf("k")
+        gone <- f.store.stagingCommitted(root, new ObjectRevision(UUID.randomUUID()))
       yield
         gone shouldBe true
 
@@ -534,8 +552,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest("k", bytes))
         data <- get(f, "k")
         first <- data.body.read()
-        pointers <- f.treeOf("k").flatMap: t =>
-          RootObjects.tree(client, rootObjectOf(t), Some(client.settledReader)).get(RootObjects.offsetKey(2L * Segment))
+        pointers <- f.rootOf("k").flatMap: root =>
+          RootObjects.tree(client, root, Some(client.settledReader)).get(RootObjects.offsetKey(2L * Segment))
         _ <- client.read(DataObjectPointer(pointers.get.bytes)).flatMap: state =>
           client.transact: tx =>
             tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
@@ -606,11 +624,11 @@ class LargeObjectSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytes))
-        t <- f.treeOf("k")
+        root <- f.rootOf("k")
         _ <- client.transact: tx =>
           given Transaction = tx
           tx.replaySafe("test: removes a tree entry")
-          RootObjects.tree(client, rootObjectOf(t), None).delete(RootObjects.offsetKey(2L * Segment))
+          RootObjects.tree(client, root, None).delete(RootObjects.offsetKey(2L * Segment))
         data <- get(f, "k")
         failure <- readAll(data.body).failed
       yield
@@ -622,8 +640,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytes))
-        t <- f.treeOf("k")
-        pointer <- RootObjects.tree(client, rootObjectOf(t), Some(client.settledReader))
+        root <- f.rootOf("k")
+        pointer <- RootObjects.tree(client, root, Some(client.settledReader))
           .get(RootObjects.offsetKey(Segment.toLong)).map(v => DataObjectPointer(v.get.bytes))
         state <- client.read(pointer)
         _ <- client.transact: tx =>
@@ -706,7 +724,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest("other", bytesOf(2 * Segment)))
         reported <- nextReportedUnknown(isStart(writeId))
         info <- f.store.put(putRequest("k", bytes), writeId)
-        tree <- f.treeOf("k")
+        root <- f.rootOf("k")
         stored <- f.treeBytes("k")
         inFlight <- f.inFlight(writeId)
         inFlightCount <- f.gateway.inFlight().foldLeft(0)((n, contents) => n + contents.size)
@@ -715,7 +733,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         net.pendingUnknownCommits shouldBe 0
         info.etag shouldBe hex(md5(bytes))
         stored shouldBe bytes
-        reported().allocatingObjects should contain (rootObjectOf(tree).id)
+        reported().allocatingObjects should contain (root.id)
         inFlightTombstone(inFlight) shouldBe Some(true)
         inFlightCount shouldBe 2
         queue.size shouldBe 2
@@ -731,8 +749,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
         reported <- nextReportedUnknown(isFirstStep(writeId))
         info <- f.store.put(putRequest("k", bytes), writeId)
         segments <- f.segments("k")
-        tree <- f.treeOf("k")
-        pointer <- RootObjects.tree(client, rootObjectOf(tree), Some(client.settledReader))
+        root <- f.rootOf("k")
+        pointer <- RootObjects.tree(client, root, Some(client.settledReader))
           .get(RootObjects.offsetKey(Segment.toLong)).map(v => DataObjectPointer(v.get.bytes))
         inFlight <- f.inFlight(writeId)
       yield
@@ -1071,7 +1089,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       _ = gate.success(())
       outcomes <- Future.sequence(puts)
       stored <- f.treeBytes("k")
-      surviving <- f.treeOf("k")
+      surviving <- f.rootOf("k")
       queue <- f.queued
     yield
       val winners = outcomes.zip(objects).collect { case (Success(_), bytes) => bytes }
@@ -1081,7 +1099,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       val freed = freeObjects(queue).map(_._2)
       freed.toSet.size shouldBe 3
       freed.size shouldBe 3
-      freed should not contain rootObjectOf(surviving)
+      freed should not contain surviving
 
   atest("4 large If-None-Match: * PUTs of one key: one succeeds"):
     audited: _ =>
@@ -1203,7 +1221,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         IndexEntries.writeId(entry) shouldBe writeId
         stored.map(_._1) shouldBe (0 until 3).map(_ * Segment.toLong)
         stored.flatMap(_._2).toArray shouldBe bytes
-        rootContents.keySet shouldBe Set(RootObjects.TreeKey)
+        rootContents.keySet shouldBe CommittedKeys
         inFlightTombstone(inFlight) shouldBe Some(true)
         inFlightCount shouldBe 1
         val added = queue.filterNot(queuedBefore.contains)
@@ -1218,21 +1236,13 @@ class LargeObjectSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytes))
-        record <- f.record
-        held <- f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
-        entry = IndexEntries.parse(held.get.value.bytes).getEntry
-        tree = IndexEntries.tree(entry).get
-        _ <- client.transact: tx =>
-          given Transaction = tx
-          val value = Value(IndexValue().withEntry(entry.withTree(tree.withUniform(false))).toByteArray)
-          f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(List(
-            TKVLInsert(IndexEntries.indexKey("k"), value, requiredRevision = Some(held.get.revision))), Nil)
+        root <- f.markNonUniform("k")
         whole <- get(f, "k").flatMap(d => readAll(d.body))
         ranged <- get(f, "k", Some(range)).flatMap(d => readAll(d.body))
         _ <- client.transact: tx =>
           given Transaction = tx
           tx.replaySafe("test: removes a tree entry")
-          RootObjects.tree(client, rootObjectOf(tree), None).delete(RootObjects.offsetKey(2L * Segment))
+          RootObjects.tree(client, root, None).delete(RootObjects.offsetKey(2L * Segment))
         failure <- get(f, "k").flatMap(d => readAll(d.body)).failed
       yield
         whole shouldBe bytes
@@ -1248,16 +1258,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
         f <- setup(nodeSize = 256, segment = segment)
         _ <- f.store.put(putRequest("k", bytes))
         _ <- finishTransactions()
-        record <- f.record
-        held <- f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
-        entry = IndexEntries.parse(held.get.value.bytes).getEntry
-        tree = IndexEntries.tree(entry).get
-        _ <- client.transact: tx =>
-          given Transaction = tx
-          val value = Value(IndexValue().withEntry(entry.withTree(tree.withUniform(false))).toByteArray)
-          f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(List(
-            TKVLInsert(IndexEntries.indexKey("k"), value, requiredRevision = Some(held.get.revision))), Nil)
-        nodes <- RootObjects.tree(client, rootObjectOf(tree), Some(client.settledReader)).foldLeft(0)((n, _) => n + 1)
+        root <- f.markNonUniform("k")
+        nodes <- RootObjects.tree(client, root, Some(client.settledReader)).foldLeft(0)((n, _) => n + 1)
         whole <- get(f, "k").flatMap(d => readAll(d.body))
         ranged <- get(f, "k", Some(range)).flatMap(d => readAll(d.body))
       yield

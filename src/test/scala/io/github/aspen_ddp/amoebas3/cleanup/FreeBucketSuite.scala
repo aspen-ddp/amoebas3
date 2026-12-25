@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -104,14 +104,15 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
     * part table
     */
   private def entryObjects(entry: IndexValue.ObjectEntry): Future[List[ObjectPointer]] =
-    val table = Option.when(!entry.partTable.isEmpty)(DataObjectPointer(entry.partTable.toByteArray)).toList
-    val data = entry.data match
+    entry.data match
       case IndexValue.ObjectEntry.Data.Segment(bytes) => Future.successful(List(DataObjectPointer(bytes.toByteArray)))
-      case IndexValue.ObjectEntry.Data.Tree(t) =>
-        val root = KeyValueObjectPointer(t.rootObject.toByteArray)
-        segmentTree(client, root).map(w => root :: w.segments ++ w.nodes)
+      case IndexValue.ObjectEntry.Data.RootObject(bytes) =>
+        val root = KeyValueObjectPointer(bytes.toByteArray)
+        for
+          tree <- segmentTree(client, root)
+          info <- RootObjects.read(client, root, client.settledReader)
+        yield root :: tree.segments ++ tree.nodes ++ info.partTable
       case _ => Future.successful(Nil)
-    data.map(_ ++ table)
 
   /** The objects of the index entry of `key` */
   private def objectOf(f: Fixture, key: String): Future[List[ObjectPointer]] =

@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, RootInfo, RootObjects}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -249,9 +249,15 @@ class CompleteSuite extends AmoebaS3Suite:
     f.gateway.inFlight().foldLeft(List.empty[InFlightEntry]): (acc, contents) =>
       acc ++ contents.values.map(vs => InFlightEntries.parse(vs.value.bytes))
 
-  private def partTableOf(entry: IndexValue.ObjectEntry): Future[Vector[(Long, Option[Checksum])]] =
-    client.read(IndexEntries.partTable(entry).getOrElse(fail("no part table")))
-      .map(s => PartTables.decode(s.data.getByteArray))
+  /** The root object `stored` names, which must be the entry of a segmented object */
+  private def rootObjectOf(stored: Option[IndexValue]): KeyValueObjectPointer =
+    stored.flatMap(_.value.entry).flatMap(IndexEntries.rootObject).getOrElse(fail(s"not a tree: $stored"))
+
+  private def rootInfoOf(rootObject: KeyValueObjectPointer): Future[RootInfo] =
+    RootObjects.read(client, rootObject, client.settledReader)
+
+  private def partTableOf(root: RootInfo): Future[Vector[(Long, Option[Checksum])]] =
+    client.read(root.partTable.getOrElse(fail("no part table"))).map(s => PartTables.decode(s.data.getByteArray))
 
   atest("an upload of one empty part completes to an empty object with etag -1"):
     audited: _ =>
@@ -262,7 +268,6 @@ class CompleteSuite extends AmoebaS3Suite:
         done <- f.uploads.complete(completeRequest("k", info.uploadId, part))
         stored <- f.entry("k")
         entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
-        table <- partTableOf(entry)
         got <- f.objects.get(GetObjectRequest(Bucket, "k"))
         body <- ByteStream.readAll(got.body, 1)
       yield
@@ -271,12 +276,11 @@ class CompleteSuite extends AmoebaS3Suite:
         done.etag should endWith ("-1")
         done.partsCount shouldBe Some(1)
         entry.data.inline.map(_.size) shouldBe Some(0)
-        table shouldBe Vector(0L -> None)
         got.info shouldBe done
         body shouldBe empty
 
-  atest("an upload of one single-segment part completes to an entry naming that part's segment, partsCount 1, a " +
-    "part table, and a remainder taking part 1"):
+  atest("an upload of one single-segment part completes to an entry naming that part's segment, partsCount 1, " +
+    "and a remainder taking part 1"):
     audited: _ =>
       val bytes = bytesOf(10000)
       val endId = UUID.randomUUID()
@@ -292,7 +296,6 @@ class CompleteSuite extends AmoebaS3Suite:
         after = System.currentTimeMillis()
         stored <- f.entry("k")
         entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
-        table <- partTableOf(entry)
         upload <- f.uploadRecord("k", info.uploadId)
         queue <- f.queued
         got <- f.objects.get(GetObjectRequest(Bucket, "k"))
@@ -307,7 +310,7 @@ class CompleteSuite extends AmoebaS3Suite:
         IndexEntries.segment(entry) shouldBe partRecord.data.segment.map(b => DataObjectPointer(b.toByteArray))
         entry.partsCount shouldBe 1
         IndexEntries.info("k", entry) shouldBe done
-        table shouldBe Vector(bytes.length.toLong -> part.checksum)
+        IndexEntries.partChecksum(entry) shouldBe part.checksum
         val ended = upload.flatMap(_.value.ended).getOrElse(fail(s"not ended: $upload"))
         ended.completed shouldBe true
         byte2uuid(ended.endId.toByteArray) shouldBe endId
@@ -398,10 +401,10 @@ class CompleteSuite extends AmoebaS3Suite:
     "that size from the index allocator; either serves partNumber"):
     audited: _ =>
       // Completes an upload of `key` with the index allocator capped at the table's size less `under`; answers the
-      // uses of the data allocator by the completion, the stored table and part 1 as GET serves it
+      // uses of the data allocator by the completion, the stored table and part 2 as GET serves it
       def completed(f: Fixture, key: String, under: Int): Future[(Int, Vector[(Long, Option[Checksum])], Array[Byte])] =
         for
-          (id, parts, _, _) <- uploaded(f, key, 100)
+          (id, parts, _, _) <- uploaded(f, key, MiB5, 100)
           pool <- client.getStoragePool(radicle.poolId)
           cap = PartTables.encode(parts).length - under
           capped = new Uploads(f.gateway, f.buckets, f.objects):
@@ -412,8 +415,8 @@ class CompleteSuite extends AmoebaS3Suite:
           _ <- capped.complete(completeRequest(key, id, parts*))
           uses = f.dataAllocations.get - before
           stored <- f.entry(key)
-          table <- partTableOf(stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored")))
-          part <- get(f, key, partNumber = Some(1)).flatMap(readAll)
+          table <- rootInfoOf(rootObjectOf(stored)).flatMap(partTableOf)
+          part <- get(f, key, partNumber = Some(2)).flatMap(readAll)
         yield
           (uses, table, part)
       for
@@ -423,9 +426,9 @@ class CompleteSuite extends AmoebaS3Suite:
       yield
         overUses shouldBe 1
         atUses shouldBe 0
-        all(List(overTable, atTable)) shouldBe Vector(100L -> None)
-        overPart.toSeq shouldBe bytesOf(100, 1).toSeq
-        atPart.toSeq shouldBe bytesOf(100, 1).toSeq
+        all(List(overTable, atTable)) shouldBe Vector(MiB5.toLong -> None, 100L -> None)
+        overPart.toSeq shouldBe bytesOf(100, 2).toSeq
+        atPart.toSeq shouldBe bytesOf(100, 2).toSeq
 
   atest("a completion retried after it committed answers the object (Multipart.retried); with other parts " +
     "NoSuchUpload"):
@@ -931,24 +934,23 @@ class CompleteSuite extends AmoebaS3Suite:
         done <- f.uploads.complete(completeRequest("k", id, parts*))
         allocations = f.dataAllocations.get
         stored <- f.entry("k")
-        entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
-        tree = IndexEntries.tree(entry).getOrElse(fail(s"not a tree: ${entry.data}"))
-        rootObject = KeyValueObjectPointer(tree.rootObject.toByteArray)
+        rootObject = rootObjectOf(stored)
         entries <- treeEntries(rootObject)
         expected <- assembledFrom(records)
         rootContents <- client.settledReader.read(rootObject).map(_.contents)
-        table <- partTableOf(entry)
+        root <- rootInfoOf(rootObject)
+        table <- partTableOf(root)
         queue <- f.queued
         inFlight <- inFlightEntries(f)
         got <- f.objects.get(GetObjectRequest(Bucket, "k"))
         body <- ByteStream.readAll(got.body, 11 << 20)
       yield
-        tree.uniform shouldBe true
-        tree.segmentSize shouldBe Segment
+        root shouldBe RootInfo(1, root.countRevision, Segment, true, root.partTable)
         entries.map(_._1) shouldBe ((0 until 10).map(_.toLong * Segment) :+ 10L * Segment)
         entries shouldBe expected
         allocations shouldBe 0
-        rootContents.keySet shouldBe Set(RootObjects.TreeKey)
+        rootContents.keySet shouldBe
+          Set(RootObjects.TreeKey, RootObjects.CountKey, RootObjects.LayoutKey, RootObjects.PartTableKey)
         table.map(_._1) shouldBe Vector(MiB5.toLong, MiB5.toLong, 1000L)
         done.etag shouldBe multipartEtag(bytes*)
         done.size shouldBe 2L * MiB5 + 1000
@@ -967,13 +969,14 @@ class CompleteSuite extends AmoebaS3Suite:
         (id, parts, bytes, records) <- uploaded(f, "k", MiB5 + 1000, MiB5 + 1000, 1000)
         done <- f.uploads.complete(completeRequest("k", id, parts*))
         stored <- f.entry("k")
-        entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
-        tree = IndexEntries.tree(entry).getOrElse(fail(s"not a tree: ${entry.data}"))
-        entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+        rootObject = rootObjectOf(stored)
+        root <- rootInfoOf(rootObject)
+        entries <- treeEntries(rootObject)
         expected <- assembledFrom(records)
       yield
-        tree.uniform shouldBe false
-        tree.segmentSize shouldBe Segment
+        root.uniform shouldBe false
+        root.segmentSize shouldBe Segment
+        root.partTable should not be empty
         val second = MiB5 + 1000L
         entries.map(_._1) shouldBe
           ((0 to 5).map(_.toLong * Segment) ++ (0 to 5).map(second + _.toLong * Segment) :+ 2 * second)
@@ -1064,8 +1067,7 @@ class CompleteSuite extends AmoebaS3Suite:
           reported <- nextReportedUnknown(matching(id))
           done <- f.uploads.complete(completeRequest(key, id, parts*))
           stored <- f.entry(key)
-          tree = stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).getOrElse(fail(s"not a tree: $stored"))
-          entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+          entries <- treeEntries(rootObjectOf(stored))
           expected <- assembledFrom(records)
         yield
           (reported(), done, stored, entries, expected)
@@ -1094,8 +1096,7 @@ class CompleteSuite extends AmoebaS3Suite:
         (id, parts, bytes, records) <- uploaded(f, "k", MiB5, MiB5, 1000)
         done <- f.uploads.complete(completeRequest("k", id, parts*))
         stored <- f.entry("k")
-        tree = stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).getOrElse(fail(s"not a tree: $stored"))
-        entries <- treeEntries(KeyValueObjectPointer(tree.rootObject.toByteArray))
+        entries <- treeEntries(rootObjectOf(stored))
         expected <- assembledFrom(records)
         got <- f.objects.get(GetObjectRequest(Bucket, "k"))
         body <- ByteStream.readAll(got.body, 11 << 20)
@@ -1196,6 +1197,39 @@ class CompleteSuite extends AmoebaS3Suite:
               read.toSeq shouldBe bytes(i).toSeq
         past shouldBe a [S3Error.InvalidPart]
 
+  atest("a multipart object of one segment allocates no part table; its entry serves partNumber 1 and its checksum"):
+    audited: audit =>
+      for
+        f <- setup()
+        // Creates the first nodes of the trees the next completion writes
+        _ <- completedWithChecksums(f, "first", 10000)
+        before = audit.built.size
+        (done, parts, bytes) <- completedWithChecksums(f, "k", 10000)
+        commits = audit.built.drop(before).map(_.description).filter: txd =>
+          keyRequirements(txd).exists:
+            case KeyValueUpdate.DoesNotExist(k) => k == IndexEntries.indexKey("k")
+            case _ => false
+        data <- get(f, "k", partNumber = Some(1))
+        read <- readAll(data)
+        past <- get(f, "k", partNumber = Some(2)).failed
+      yield
+        commits.map(_.allocatingObjects) shouldBe List(Set.empty)
+        parts.head.checksum should not be empty
+        data.info shouldBe done
+        data.range shouldBe Some(ByteRange(0, bytes.head.length - 1))
+        data.partChecksum shouldBe parts.head.checksum
+        read.toSeq shouldBe bytes.head.toSeq
+        past shouldBe a [S3Error.InvalidPart]
+
+  atest("partNumber 1 of an empty multipart object fails InvalidRange"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- completedWithChecksums(f, "k", 0)
+        err <- get(f, "k", partNumber = Some(1)).failed
+      yield
+        err shouldBe a [S3Error.InvalidRange]
+
   atest("HEAD and a listing report the -N etag and partsCount"):
     audited: _ =>
       for
@@ -1215,12 +1249,12 @@ class CompleteSuite extends AmoebaS3Suite:
         f <- setup()
         (id, parts, bytes, _) <- uploaded(f, "k", MiB5, MiB5, 1000)
         done <- f.uploads.complete(completeRequest("k", id, parts*))
-        stored <- f.entry("k")
+        root <- f.entry("k").flatMap(stored => rootInfoOf(rootObjectOf(stored)))
         served <- Future.sequence((1 to 3).map(n => get(f, "k", partNumber = Some(n)).flatMap(d =>
           readAll(d).map(d -> _))))
         past <- get(f, "k", partNumber = Some(4)).failed
       yield
-        stored.flatMap(_.value.entry).flatMap(IndexEntries.tree).map(_.uniform) shouldBe Some(true)
+        root.uniform shouldBe true
         val offsets = bytes.scanLeft(0L)(_ + _.length)
         served.zipWithIndex.foreach:
           case ((data, read), i) =>

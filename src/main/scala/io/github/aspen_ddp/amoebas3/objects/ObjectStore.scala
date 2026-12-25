@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -143,9 +143,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       .recoverWith:
         case ConditionFailed(err) => Future.failed(err)
 
-  /** A large PUT's commit (`Staging`): the index entry (`tree` data) written as `write` writes it, but for the replay
-    * safety of an absent key, which the Staging key's delete makes unneeded (it pins the transaction); the replaced
-    * entry's data queued after the gateway's `dataGracePeriod`. A precondition false at the commit fails it
+  /** A large PUT's commit (`Staging`): the index entry (naming the root object) written as `write` writes it, but for
+    * the replay safety of an absent key, which the Staging key's delete makes unneeded (it pins the transaction); the
+    * replaced entry's data queued after the gateway's `dataGracePeriod`. A precondition false at the commit fails it
     * ConditionFailed (`stageEntry`), and Staging runs its failure transaction
     */
   private final class IndexTarget(record: BucketRecord, request: PutObjectRequest, writeId: UUID)
@@ -155,18 +155,18 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
     def check(digests: BodyDigests): Either[S3Error, Unit] = Right(())
 
-    def prepareCommit(live: BucketRecord, tree: TreeData, digests: BodyDigests, now: Long)
-                     (using Transaction): Future[(ObjectInfo, List[(CleanupEntry, Long)])] =
+    def prepareCommit(live: BucketRecord, rootObject: KeyValueObjectPointer, digests: BodyDigests, now: Long)
+                     (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
       val name = request.bucket
       val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
-        writeId, now, IndexValue.ObjectEntry.Data.Tree(tree))
+        writeId, now, IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
       for
         held <- stageEntry(name, live, request.key, Value(IndexValue().withEntry(entry).toByteArray),
           request.precondition)
       yield
         val replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
         val freed = dataCleanupOf(replaced).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
-        IndexEntries.info(request.key, entry) -> freed
+        StagedRoot.Staged(IndexEntries.info(request.key, entry), freed)
 
   /** The transaction of `put` and its retry */
   private def write(request: PutObjectRequest, bytes: Array[Byte], digests: BodyDigests,
@@ -476,8 +476,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           Future.sequence(Vector.fill(math.min(DeleteConcurrency, ids.size))(worker())).map: _ =>
             ids.zip(results)
 
-  /** The object, or the part or range `request` selects. Fails NoSuchBucket, NoSuchKey for an absent or deleted key,
-    * NotImplemented for a version, and as `select` and the library's rules for parts and ranges say
+  /** The object, or the part or range `request` selects. A segmented object's root object is read once (settled),
+    * before its first segment, for the layout and the part table. Fails NoSuchBucket, NoSuchKey for an absent or
+    * deleted key, NotImplemented for a version, and as `select` and the library's rules for parts and ranges say
     */
   def get(request: GetObjectRequest): Future[ObjectData] =
     refuseVersion(request.versionId):
@@ -486,25 +487,42 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         request.select(info) match
           case Left(err) => Future.failed(err)
           case Right(selected) =>
-            val part = request.partNumber match
-              case None => Future.successful((selected.map(within(_, info.size)), None))
-              case Some(n) => partOf(entry, n)
-            part.flatMap: (range, partChecksum) =>
-              served(entry, range).map(body => ObjectData(info, range, body, partChecksum))
+            for
+              root <- rootOf(entry)
+              (range, partChecksum) <- request.partNumber match
+                case None => Future.successful((selected.map(within(_, info.size)), None))
+                case Some(n) => partOf(entry, root.map(_._2), n)
+              body <- served(entry, root, range)
+            yield
+              ObjectData(info, range, body, partChecksum)
 
-  /** The range of `entry`'s part `n`, and its checksum: from the part table of a multipart object; an object not
-    * uploaded in parts is its own part 1, served whole. InvalidPart past the parts, InvalidRange for an empty part
+  /** The root object of a segmented object and what it says of the object (a settled read); `None` of any other */
+  private def rootOf(entry: IndexValue.ObjectEntry): Future[Option[(KeyValueObjectPointer, RootInfo)]] =
+    IndexEntries.rootObject(entry) match
+      case None => Future.successful(None)
+      case Some(rootObject) =>
+        RootObjects.read(client, rootObject, client.settledReaderBy(readDeadline.fromNow))
+          .map(root => Some(rootObject -> root))
+
+  /** The range of `entry`'s part `n`, and its checksum: from the part table of a multipart object with a root object,
+    * `root` (IllegalStateException if it names none). An object uploaded in one part without a root object is that
+    * part, its checksum in the entry; an object not uploaded in parts is its own part 1, served whole. InvalidPart
+    * past the parts, InvalidRange for an empty part
     */
-  private def partOf(entry: IndexValue.ObjectEntry, n: Int): Future[(Option[ByteRange], Option[Checksum])] =
-    IndexEntries.partTable(entry) match
+  private def partOf(entry: IndexValue.ObjectEntry, root: Option[RootInfo],
+                     n: Int): Future[(Option[ByteRange], Option[Checksum])] =
+    root.filter(_ => entry.partsCount > 0) match
       case None =>
         if n != 1 then
           Future.failed(S3Error.InvalidPart())
         else if entry.size == 0 then
           Future.failed(S3Error.InvalidRange("partNumber=1", 0))
         else
-          Future.successful((None, None))
-      case Some(pointer) =>
+          val range = Option.when(entry.partsCount > 0)(ByteRange(0, entry.size - 1))
+          Future.successful((range, IndexEntries.partChecksum(entry)))
+      case Some(multipart) =>
+        val pointer = multipart.partTable.getOrElse:
+          throw new IllegalStateException("The root object of a multipart object names no part table")
         // Written once at Complete: an ordinary read
         client.read(pointer).map: state =>
           val parts = PartTables.decode(state.data.getByteArray)
@@ -573,28 +591,28 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       throw S3Error.InvalidRange(s"bytes=${range.first}-${range.last}", size)
     range
 
-  /** The bytes of `range` (`None`: all of them), read-only. A tree of segments is served segment by segment, one
-    * ahead, from a settled tree opened for each segment
+  /** The bytes of `range` (`None`: all of them), read-only. The tree of segments of `root`, the entry's root object, is
+    * served segment by segment, one ahead, from a settled tree opened for each segment
     */
-  private def served(entry: IndexValue.ObjectEntry, range: Option[ByteRange]): Future[ByteStream] =
+  private def served(entry: IndexValue.ObjectEntry, root: Option[(KeyValueObjectPointer, RootInfo)],
+                     range: Option[ByteRange]): Future[ByteStream] =
     val first = range.fold(0L)(_.first)
     val length = range.fold(entry.size)(_.length)
-    entry.data match
-      case IndexValue.ObjectEntry.Data.Inline(bytes) =>
+    (entry.data, root) match
+      case (IndexValue.ObjectEntry.Data.Inline(bytes), _) =>
         val start = first.toInt
         Future.successful(BufferStream(bytes.substring(start, start + length.toInt).asReadOnlyByteBuffer()))
-      case IndexValue.ObjectEntry.Data.Segment(pointer) =>
+      case (IndexValue.ObjectEntry.Data.Segment(pointer), _) =>
         readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
           .map(BufferStream(_))
-      case IndexValue.ObjectEntry.Data.Tree(t) =>
-        val rootObject = KeyValueObjectPointer(t.rootObject.toByteArray)
+      case (_, Some((rootObject, info))) =>
         // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes
         def openTree() = RootObjects.tree(client, rootObject, Some(client.settledReaderBy(readDeadline.fromNow)))
         val layout =
-          if t.uniform then SegmentStream.Uniform(openTree, t.segmentSize, entry.size)
+          if info.uniform then SegmentStream.Uniform(openTree, info.segmentSize, entry.size)
           else SegmentStream.NonUniform(openTree, entry.size)
         Future.successful(SegmentStream(this, layout, first, first + length - 1))
-      case IndexValue.ObjectEntry.Data.Empty =>
+      case _ =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
 
   /** `length` bytes from `offset` of the segment `pointer`, which holds `segmentBytes`: read whole and cut when the

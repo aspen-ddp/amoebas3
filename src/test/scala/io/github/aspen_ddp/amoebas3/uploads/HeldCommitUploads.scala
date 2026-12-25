@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
+import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.ObjectStore
+import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, StagedRoot}
 import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, ObjectInfo}
 import io.github.aspen_ddp.aspen.client.Transaction
 
@@ -21,5 +21,5 @@ class HeldCommitUploads(gateway: Gateway, buckets: BucketRegistry, objects: Obje
   override private[uploads] def commitComplete(r: CompleteUploadRequest, live: BucketRecord,
                                                read: Uploads.CompleteRead, endId: UUID, writeId: UUID,
                                                layout: Uploads.Layout, now: Long)
-                                              (using Transaction): Future[(ObjectInfo, List[(CleanupEntry, Long)])] =
+                                              (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
     beforeCommit().flatMap(_ => super.commitComplete(r, live, read, endId, writeId, layout, now))

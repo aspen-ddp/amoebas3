@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, StagingState, TreeData}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -29,13 +29,13 @@ private[amoebas3] trait StagingTarget[T]:
   def check(digests: BodyDigests): Either[S3Error, Unit]
 
   /** Stages the target's writes into the commit's transaction, once Staging held `live` (the incarnation the upload
-    * started in) and set the last segment into the tree `tree` describes: the object's index entry or the part's
+    * started in) and set the last segment into the tree of `rootObject`: the object's index entry or the part's
     * record, with whatever requirements pin them. Answers what the request answers and the cleanups to queue, which
     * Staging queues in the transaction's one `prepareQueueAll` with the in-flight tombstone's purge. Neither the
     * bucket guard nor a queue is the target's. `now` is the commit's time
     */
-  def prepareCommit(live: BucketRecord, tree: TreeData, digests: BodyDigests, now: Long)
-                   (using Transaction): Future[(T, List[(CleanupEntry, Long)])]
+  def prepareCommit(live: BucketRecord, rootObject: KeyValueObjectPointer, digests: BodyDigests, now: Long)
+                   (using Transaction): Future[StagedRoot.Staged[T]]
 
 object Staging:
   /** Reads a body in segments of exact sizes, carrying the bytes of a buffer past a segment's end into the next. One
@@ -80,7 +80,7 @@ object Staging:
   * root object of the object's own (`RootObjects`). Segments `0 .. n-2` are full, from the bucket's data allocator;
   * the last holds the rest, from `FinalSegmentAllocator`.
   *
-  *  1. **Start**: segment 0, the tree's root holding it, the root object (Tree and Staging keys, from the bucket's
+  *  1. **Start**: segment 0, the tree's root holding it, the root object (`RootObjects.initial`, from the bucket's
   *     index allocator) and the in-flight entry naming the root object at the write id, under DoesNotExist and
   *     replay safe (the in-flight tree removes keys only through tombstones)
   *  1. **Steps**: segments 1 to `n - 2`, each allocated and set into the tree under DoesNotExist. The tree has one
@@ -215,9 +215,8 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
           segment <- data.allocateDataObject(DataBuffer(bytes))
           root <- Root.create(client, ByteArrayKeyOrdering, roots.nodeAllocator(index),
             Map(RootObjects.offsetKey(0) -> Value(segment.toArray)), TreeKind.DataObjects)
-          rootObject <- index.allocateKeyValueObject(Map(
-            RootObjects.TreeKey -> Value(root.encode()),
-            RootObjects.StagingKey -> Value(state.toByteArray)))
+          rootObject <- index.allocateKeyValueObject(
+            RootObjects.initial(root, state, segmentSize, uniform = true))
           _ <- roots.prepareStart(InFlightEntries.objectUpload(rootObject))
         yield
           rootObject
@@ -245,7 +244,6 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
     * writes
     */
   private def commit(rootObject: KeyValueObjectPointer, bytes: Array[Byte], digests: BodyDigests): Future[T] =
-    val tree = TreeData(ByteString.copyFrom(rootObject.toArray), segmentSize, uniform = true)
     roots.commit(rootObject): now =>
       buckets.prepareGuardLive(name).flatMap: live =>
         // The bucket the upload started in is gone if the name now holds another incarnation: its allocators and
@@ -260,7 +258,7 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
               pointer <- finalSegment.allocateDataObject(DataBuffer(bytes))
               _ <- RootObjects.tree(client, rootObject, None)
                 .set(RootObjects.offsetKey(lastOffset), Value(pointer.toArray), requireDoesNotExist = true)
-              committed <- target.prepareCommit(live, tree, digests, now)
+              committed <- target.prepareCommit(live, rootObject, digests, now)
             yield
               committed
     .map: result =>

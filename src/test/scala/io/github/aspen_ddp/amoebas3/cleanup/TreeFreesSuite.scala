@@ -45,8 +45,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
       record.flatMap: r =>
         buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).map: ovs =>
           IndexEntries.parse(ovs.get.value.bytes).value match
-            case IndexValue.Value.Entry(e) =>
-              KeyValueObjectPointer(IndexEntries.tree(e).getOrElse(fail(s"$key is no tree")).rootObject.toByteArray)
+            case IndexValue.Value.Entry(e) => IndexEntries.rootObject(e).getOrElse(fail(s"$key is no tree"))
             case other => fail(s"no object entry at $key: $other")
 
   private def setup(): Future[Fixture] =

@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -135,14 +135,15 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
     * part table
     */
   private def entryObjects(entry: IndexValue.ObjectEntry): Future[List[ObjectPointer]] =
-    val table = Option.when(!entry.partTable.isEmpty)(DataObjectPointer(entry.partTable.toByteArray)).toList
-    val data = entry.data match
+    entry.data match
       case IndexValue.ObjectEntry.Data.Segment(bytes) => Future.successful(List(DataObjectPointer(bytes.toByteArray)))
-      case IndexValue.ObjectEntry.Data.Tree(t) =>
-        val root = KeyValueObjectPointer(t.rootObject.toByteArray)
-        segmentTree(client, root).map(w => root :: w.segments ++ w.nodes)
+      case IndexValue.ObjectEntry.Data.RootObject(bytes) =>
+        val root = KeyValueObjectPointer(bytes.toByteArray)
+        for
+          tree <- segmentTree(client, root)
+          info <- RootObjects.read(client, root, client.settledReader)
+        yield root :: tree.segments ++ tree.nodes ++ info.partTable
       case _ => Future.successful(Nil)
-    data.map(_ ++ table)
 
   /** Runs passes at `f.now` until the queue is empty, at most `rounds` */
   private def drained(f: Fixture, rounds: Int = 5): Future[List[(Long, CleanupEntry)]] =

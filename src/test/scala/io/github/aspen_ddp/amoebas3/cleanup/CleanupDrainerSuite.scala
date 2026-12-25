@@ -4,8 +4,8 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, SmallTreeStore}
-import io.github.aspen_ddp.amoebas3.uploads.RacingUploads
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.uploads.{RacingUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -13,7 +13,7 @@ import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart
   DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, RefcountUpdate}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
@@ -62,8 +62,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
 
     /** The root object of `key`'s tree of segments */
     def rootObject(key: String): Future[KeyValueObjectPointer] =
-      entry(key).map: e =>
-        KeyValueObjectPointer(IndexEntries.tree(e).getOrElse(fail(s"$key is no tree")).rootObject.toByteArray)
+      entry(key).map(e => IndexEntries.rootObject(e).getOrElse(fail(s"$key is no tree")))
 
   private def setup(configure: GatewayConfig => GatewayConfig = identity): Future[Fixture] =
     for
@@ -188,6 +187,35 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         nodes should contain only true
         root shouldBe true
         queue.map(_._2.entry).filter(_.isFreeObject) shouldBe empty
+
+  atest("FreeObject frees a multipart object's part table in its root object's transaction; run again, it finds " +
+    "both freed"):
+    audited: audit =>
+      val bytes = bytesOf(30 * Segment)
+      for
+        f <- setup()
+        uploads = new Uploads(f.gateway, f.buckets, f.store)
+        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+        part <- uploads.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, 1, bytes.length,
+          ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5(bytes), None))))
+        _ <- uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+          Vector(CompletedPart(1, part.etag))))
+        _ <- waitForTransactionsToComplete()
+        rootObject <- f.rootObject("k")
+        tree <- segmentTree(client, rootObject)
+        root <- RootObjects.read(client, rootObject, client.settledReader)
+        table = root.partTable.getOrElse(fail("no part table"))
+        handlers = new CleanupHandlers(f.gateway, f.buckets)
+        free = CleanupEntry(CleanupEntry.Entry.FreeObject(
+          CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray))))
+        _ <- handlers.handle(free, Finish.Nested)
+        freed <- allProvenDeleted(tree.segments ++ tree.nodes :+ rootObject :+ table)
+        _ <- handlers.handle(free, Finish.Nested)
+      yield
+        freed should contain only true
+        val freedTogether = audit.built.map(_.description.requirements.collect:
+          case u: RefcountUpdate if u.newRefcount.count == 0 => u.objectPointer.id)
+        freedTogether.filter(_.contains(table.id)).map(_.toSet) shouldBe List(Set(rootObject.id, table.id))
 
   atest("FreeTree frees an assembly's tree without the parts' segments"):
     audited: _ =>

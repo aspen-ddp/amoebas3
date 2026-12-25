@@ -4,11 +4,11 @@ import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRevision}
@@ -74,9 +74,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         case CleanupEntry.Entry.FreeData(d) =>
           freeData(d.segments.map(s => decoded("segment", s)(DataObjectPointer(_))).toList, finish)
         case CleanupEntry.Entry.FreeObject(o) =>
-          freeRooted(decoded("root object", o.rootObject)(KeyValueObjectPointer(_)), segments = true, finish)
+          freeObject(decoded("root object", o.rootObject)(KeyValueObjectPointer(_)), finish)
         case CleanupEntry.Entry.FreeTree(t) =>
-          freeRooted(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), segments = false, finish)
+          freeAssembly(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), finish)
         case CleanupEntry.Entry.PurgeInFlight(p) => purgeInFlight(p, finish)
         case CleanupEntry.Entry.PurgeTombstone(p) => purgeTombstone(p, finish)
         case CleanupEntry.Entry.FreeUploadRemainder(r) => freeUploadRemainder(r, finish)
@@ -105,12 +105,29 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       _ <- last(finish)(Frees.prepareFree(client, batches.lastOption.getOrElse(Nil)))
     yield ()
 
-  /** `FreeObject` (with `segments`) or `FreeTree`: the tree freed, then one transaction frees the root object (if
-    * not already freed) and ends the entry
+  /** `FreeObject`: a settled read of the root object, then its tree freed with its segments, then one transaction frees
+    * the root object and the part table it names, and ends the entry. A root object proven deleted ends the entry
+    * alone: its tree was freed before it, its part table with it. A damaged one fails (`RootObjects.read`)
     */
-  private def freeRooted(rootObject: KeyValueObjectPointer, segments: Boolean, finish: Finish): Future[Unit] =
+  private def freeObject(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
+    val reader = client.settledReaderBy(gateway.service.readDeadline.fromNow)
+    RootObjects.read(client, rootObject, reader).map(Some(_))
+      .recover:
+        case err: InvalidObject if err.provesDeletion => None
+      .flatMap:
+        case None => last(finish)(Future.successful(0))
+        case Some(root) =>
+          for
+            _ <- freeTree(rootObject, segments = true)
+            _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
+          yield ()
+
+  /** `FreeTree`: the tree freed without its segments, then one transaction frees the root object (if not already
+    * freed) and ends the entry. No part table: only a Complete's commit allocates one
+    */
+  private def freeAssembly(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
     for
-      _ <- freeTree(rootObject, segments)
+      _ <- freeTree(rootObject, segments = false)
       _ <- last(finish)(Frees.prepareFree(client, List(rootObject)))
     yield ()
 
