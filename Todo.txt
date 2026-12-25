@@ -8,8 +8,8 @@ own design (docs/superpowers/specs), plan and build. "L" is work in ../async-s3-
 Rules for every item
 --------------------
 - Whole copies share data through a refcount kept in the object's root object, as AmoebaFS keeps `links` in its inode:
-  a copy adds one, a delete or overwrite takes one away, and taking the last one queues the free. The Aspen refcounts
-  of root objects and segments stay at 1, so cleanup frees them as it does today
+  a copy adds one. A delete or overwrite queues FreeObject, and cleanup then takes one away, or frees the data if it
+  was the last. The Aspen refcounts of root objects and segments stay at 1, so cleanup frees them as it does today
 - No partial sharing: no segment ever belongs to two objects
 - Copying bytes is allowed for a good reason, which the item's design proposal must call out and justify
 - There is no existing data: change persisted formats in place, with no migration or fallback
@@ -22,8 +22,8 @@ Rules for every item
 
 2. Shared root objects and CopyObject
    A, first: the root object gets the refcount, and what every copy shares moves into it from the index entry (part
-      table pointer, segment size, uniform flag). Delete, overwrite and Complete take a reference away, and queue
-      FreeObject (which now also frees the part table) only for the last
+      table pointer, segment size, uniform flag). FreeObject, queued as today, takes a reference away, and frees the
+      data (now with the part table) only for the last
    L: routing and headers of CopyObject: `x-amz-copy-source`, `x-amz-copy-source-if-*`, the metadata directive, the
       XML result
    A, then: copyObject. In one transaction, the source's reference is added and the new entry written
