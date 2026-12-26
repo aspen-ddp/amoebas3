@@ -1,6 +1,6 @@
 # Bucket settings and CORS
 
-Date: 2026-12-26. Status: draft, for approval. It is item 7 of Phase 2 (`Todo.txt`).
+Date: 2026-12-26. Status: approved. It is item 7 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "My call" marks what the user did not decide.
 
