@@ -195,7 +195,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
           case (_, CleanupEntry(CleanupEntry.Entry.FreeBucket(b), _)) => b)
         index <- walk(client, Root(client, frees.head.indexRoot.toByteArray))
         uploads <- walk(client, Root(client, frees.head.uploadsRoot.toByteArray))
-        _ = f.saw(index.nodes ++ uploads.nodes :+ Buckets.stateObject(dropped))
+        _ = f.saw(index.nodes ++ uploads.nodes :+ Buckets.stateObject(dropped) :+ Buckets.settingsObject(dropped))
         queuedBefore <- queued(f.gateway)
         _ <- waitForTransactionsToComplete()
         _ = f.now = System.currentTimeMillis() + f.gateway.config.dataGracePeriod.toMillis + 60_000
@@ -217,8 +217,8 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         // The completed upload's object took its parts' segments
         allocated.count(live.contains) should be >= 2
         // Segments 1 + 2 + 1 + 2 + 2 + 1 + 2 + 1, the three trees' root objects and at least a node each, the deleted
-        // bucket's two trees (a node each) and state object
-        dead.size should be >= 21
+        // bucket's two trees (a node each), state object and settings object
+        dead.size should be >= 22
         queue shouldBe empty
         deadFreed should contain only true
         liveFreed should contain only false

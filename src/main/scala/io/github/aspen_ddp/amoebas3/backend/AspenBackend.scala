@@ -21,7 +21,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
-  * record it starts with, before anything else of the bucket is read or its body is
+  * record it starts with, before anything else of the bucket is read or its body is. The other exception is the lookup
+  * of a bucket's CORS rules for a preflight or a request with an `Origin` header, which the library makes with a check
+  * that refuses nothing, as a browser has no account
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore,
                                       settings: BucketSettings)

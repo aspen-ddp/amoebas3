@@ -68,7 +68,8 @@ Four more tests fail now and then
   - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work
   - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
     (delete-objects: 100 of 100 operations failed at once)
-  - RunnerSuite "warm-up operations are not counted": once, on a loaded machine (32 operations of the 40 wanted)
+  - RunnerSuite "warm-up operations are not counted": twice, on a loaded machine (32 operations of the 40 wanted, and
+    37 on 2026-12-26)
   - BenchSuite "a pattern with a shortest window measures that, and says so": 1 of several full runs (one window
     measured as 0.0 s)
   The causes are not proven.
@@ -93,5 +94,13 @@ Many failing rewrites make the repack loop read its waiting list over and over
 
 A damaged bucket setting can fill a gateway's log
   Damage of a bucket's setting is logged as an error at every request with an Origin header, which needs no key, so
-  anyone can fill the log of a gateway serving a damaged bucket.
+  anyone can fill the log of a gateway serving a damaged bucket. The library also prints a line for every failed lookup
+  of the rules, a read timeout's ServiceUnavailable included (async-s3-server's Backlog.txt).
   Possible fix: log it once per bucket incarnation, or at a limited rate.
+
+BucketSettings.checkRoom restates how Aspen's stores size a KV entry
+  A change in Aspen's encoding would leave it wrong. KeyValueObjectState.guessSizeOnStoreAfterUpdate and sizeOnStore
+  would do it: pass the replaced key as a delete too, or the old value is counted twice.
+
+BucketSettingsSuite "content writes and changes of settings do not collide" does not show that they overlapped
+  The puts and the changes are only started together. Start the changes from a PUT's seam.

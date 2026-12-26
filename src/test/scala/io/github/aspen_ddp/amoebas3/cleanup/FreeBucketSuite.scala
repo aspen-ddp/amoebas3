@@ -289,19 +289,21 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- setCount(client, root, 2)
         record <- f.record
         // A bucket with objects is never deleted, so its FreeBucket is made here
-        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(
-          CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject)))
+        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
+          record.indexRoot, record.uploadsRoot, record.stateObject, record.settingsObject)))
         _ <- new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
         ownFreed <- allProvenDeleted(own)
         sharedFreed <- allProvenDeleted(shared)
         info <- RootObjects.read(client, root, client.settledReader)
         stateFreed <- provenDeleted(client, Buckets.stateObject(record))
+        settingsFreed <- provenDeleted(client, Buckets.settingsObject(record))
       yield
         own.size should be > 3
         ownFreed should contain only true
         sharedFreed should contain only false
         info.count shouldBe 2
         stateFreed shouldBe true
+        settingsFreed shouldBe true
 
   atest("damaged part records and index entries are passed over: the rest of the deleted bucket is freed"):
     audited: _ =>
@@ -328,7 +330,8 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
             .flatMap(part => partObjects(UploadRecords.parsePart(part.get.value.bytes)))
         current <- f.record
         // A damaged index entry counts as an object, so this bucket's FreeBucket is made here
-        free = CleanupEntry.FreeBucket(current.indexRoot, current.uploadsRoot, current.stateObject)
+        free = CleanupEntry.FreeBucket(current.indexRoot, current.uploadsRoot, current.stateObject,
+          current.settingsObject)
         (index, uploads) <- trees(free)
         _ <- new CleanupHandlers(f.gateway, f.buckets)
           .handle(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)), Finish.Nested)

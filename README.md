@@ -174,12 +174,16 @@ not give, preflights, the headers, and what browsers cache. Here:
 - The rules are a setting of the bucket. Each bucket has a small settings object of its own in the metadata pool,
   allocated when the bucket is created and freed after it is deleted
 - A change applies to every request that begins after it, on every gateway: nothing is cached
-- A request with an `Origin` header to a bucket, a preflight too, costs two more settled reads: the bucket's record,
-  then its settings object. One without costs none. A preflight needs no key, so anyone can cause these reads
+- A request with an `Origin` header to a bucket, a preflight too, costs up to two more settled reads: the bucket's
+  record, then its settings object. A request without one costs none, and a preflight refused before storage is read
+  (for a method that is missing or not one of the five, say) reads nothing. A preflight needs no key, so anyone can
+  cause these reads
+- A bucket that is missing and one without rules are answered alike, but one settled read answers for a missing bucket
+  and two for one that exists, so timing can tell them apart without a key
 - A metadata pool whose objects are too small for the rules refuses them with `InvalidRequest`
 - If the settings object is damaged or lost, the bucket's writes and its deletion go on, and ordinary requests get no
-  CORS headers. Rules that do not parse fail GetBucketCors and preflights until PutBucketCors or DeleteBucketCors
-  writes over them; a lost object fails every CORS call of the bucket
+  CORS headers. Rules that do not parse likewise cost ordinary responses their CORS headers, and fail GetBucketCors and
+  preflights until PutBucketCors or DeleteBucketCors writes over them; a lost object fails every CORS call of the bucket
 
 ### Repack
 
