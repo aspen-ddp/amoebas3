@@ -13,7 +13,6 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
-import scala.util.Try
 
 /** Where a settled read found a bucket's state. The state object always holds the state key, unless it was damaged or
   * lost: the bucket then has no state (`Buckets.isDamaged`), which must not keep it from being deleted
@@ -26,7 +25,9 @@ private[amoebas3] enum StateAt:
   case NoKey(objectRevision: ObjectRevision)
 
   /** The state object is proven deleted. For good, as object ids are never reused: no content write, each of which
-    * guards the state, can commit any more
+    * guards the state, can commit any more. Or the record's pointer of it does not decode: then no content write can
+    * begin. (One that read the record before it was damaged may still commit: accepted, as it takes damage arriving
+    * during that write and a deletion right after)
     */
   case NoObject
 
@@ -39,7 +40,12 @@ object Buckets:
   def registryKey(name: String): Key = Key(name.getBytes(UTF_8))
 
   /** The id that tells this bucket from another of the same name, created before or after it */
-  def creationId(record: BucketRecord): UUID = byte2uuid(record.creationId.toByteArray)
+  def creationId(record: BucketRecord): UUID =
+    // `byte2uuid` ignores further bytes, but the bucket's trees do not: they would read as empty, and a deletion would
+    // free parts' segments that objects, or copies of them in other buckets, hold
+    if record.creationId.size != 16 then
+      throw new IllegalStateException(s"A bucket's record holds a creation id of ${record.creationId.size} bytes")
+    byte2uuid(record.creationId.toByteArray)
 
   def stateObject(record: BucketRecord): KeyValueObjectPointer = KeyValueObjectPointer(record.stateObject.toByteArray)
 
@@ -47,17 +53,13 @@ object Buckets:
   def info(name: String, record: BucketRecord): BucketInfo =
     BucketInfo(name, record.owner, Instant.ofEpochMilli(record.createdMillis))
 
-  /** Whether the registry's value `value` does not describe a bucket: it does not parse, names no owner, or lacks a
-    * creation id, a tree root or a state object that can be read. (A value of no bytes parses, as a record with
-    * nothing in it.) No request can delete such a bucket, only `BucketRegistry.removeDamaged`
+  /** Whether the registry's value `value` no longer leads to the bucket's objects: it does not parse, or lacks a
+    * creation id or an index root that can be decoded. (A value of no bytes parses, as a record with nothing in it.)
+    * Only then may `BucketRegistry.removeDamaged` remove the bucket. With any other field damaged the objects can still
+    * be read, and the bucket emptied and deleted
     */
   def isDamagedRecord(value: Value, client: AspenClient): Boolean =
-    Try:
-      val record = BucketRecord.parseFrom(value.bytes)
-      stateObject(record)
-      record.owner.nonEmpty
-    .toOption.forall(!_) ||
-      List(RootField.BucketIndex, RootField.BucketUploads).exists(_.read(value, client).isEmpty)
+    RootField.BucketIndex.read(value, client).isEmpty
 
   /** The state in the bytes `bytes`, logged and without a case if they do not parse */
   def parseState(record: BucketRecord, bytes: Array[Byte]): BucketState =

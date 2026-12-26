@@ -47,8 +47,8 @@ lists the commands, `./amoebas3 <command> --help` their options.
 
 `key-add`, `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys; `service-list`
 lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything in it, whose
-registry record is damaged, which no S3 request can delete; it refuses any other bucket. A gateway is named on its first
-`serve`, which registers the name; later starts load it.
+registry record is so damaged that its objects cannot be reached; it refuses any other bucket. A gateway is named on its
+first `serve`, which registers the name; later starts load it.
 
 A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
 5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded

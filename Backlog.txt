@@ -43,3 +43,18 @@ A bucket with a lost tree node, or a state object that cannot be read, cannot be
 scripts/cluster.sh failed once at service-create
   On 2026-12-25 the lookup of the pool validation-data, created about two seconds before by another process, found no
   such name; the next run passed. Not investigated. Perhaps a read served by a host that had not yet applied the commit.
+
+Bucket records damaged in ways that still decode
+  - A state object pointer naming a wrong pool: DeleteBucket never finishes, and bucket-delete-damaged refuses, as it
+    cannot be told from a pool that is only unavailable
+  - A root with another tree kind or key ordering than every bucket root has: could be counted as damaged
+  - An unreadable index root: a PUT is retried until the client gives up (whyGone finds the bucket live)
+
+DeleteBucket retries on a bucket without a state object
+  There is no mark to join, so each enrolls another deletion task with its own scan. Harmless, and over once one removes
+  the bucket. Two such deletions at once are not tested. Possible fix: join one of the same creation id running here.
+
+A damaged length in an object pointer can exhaust the heap (Aspen)
+  ObjectPointer.fromByteBuffer allocates an array of the encoded length before checking what remains in the buffer. A
+  damaged length near 2^31 is an OutOfMemoryError, which no Try here catches. Fix in Aspen: reject a length above
+  bb.remaining.

@@ -205,7 +205,8 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     Command("gateway-list", "Lists the gateways of a service, with their stamps and queues", serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),
     Command("bucket-delete-damaged",
-      "Permanently removes a bucket whose registry record is damaged, losing everything in it", bucketArgs,
+      "Permanently removes a bucket whose registry record is so damaged that its objects cannot be reached",
+      bucketArgs,
       c => admin(c)(Admin.deleteDamagedBucket(_, c.service, c.bucket))),
     Command("bench", "Runs the collision benchmarks against a service", benchArgs, runBench),
   )

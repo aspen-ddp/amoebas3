@@ -227,12 +227,22 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * object and ends the entry. The trees' nodes go as they are walked, each read settled: a stale node could show an
     * entry already removed, whose data others may hold. Each step reruns after an interruption: a tree whose nodes are
     * deleted reads as empty, and an object proven deleted is skipped. A part record or index entry that does not parse
-    * is logged and passed over: the data it names is not known, so it is leaked, and the rest of the bucket freed
+    * is logged and passed over: the data it names is not known, so it is leaked, and the rest of the bucket freed;
+    * and so is a root or state object pointer that does not decode
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
-    val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })
-    val indexRoot = decoded("index root", b.indexRoot)(bytes => { Root(client, bytes); bytes })
-    val stateObject = decoded("state object", b.stateObject)(KeyValueObjectPointer(_))
+    def decodedOrLeaked[T](what: String, bytes: ByteString)(decode: Array[Byte] => T): Option[T] =
+      Try(decoded(what, bytes)(decode)) match
+        case Success(value) => Some(value)
+        case Failure(err) =>
+          scribe.error(s"The $what of a deleted bucket is damaged: what it led to is leaked", err)
+          None
+    def root(bytes: Array[Byte]): Array[Byte] =
+      Root(client, bytes)
+      bytes
+    val uploadsRoot = decodedOrLeaked("uploads root", b.uploadsRoot)(root)
+    val indexRoot = decodedOrLeaked("index root", b.indexRoot)(root)
+    val stateObject = decodedOrLeaked("state object", b.stateObject)(KeyValueObjectPointer(_))
     def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =
       if UploadKeys.isPartKey(key) then
         val part = Try(UploadRecords.parsePart(vs.value.bytes))
@@ -249,9 +259,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           scribe.error("An index entry in a deleted bucket is damaged: any data it names is leaked", err)
           Future.unit
     for
-      _ <- freeRecordedTree(uploadsRoot, freeUploadsEntry)
-      _ <- freeRecordedTree(indexRoot, freeIndexEntry)
-      _ <- last(finish)(Frees.prepareFree(client, List(stateObject)))
+      _ <- uploadsRoot.fold(Future.unit)(freeRecordedTree(_, freeUploadsEntry))
+      _ <- indexRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
+      _ <- last(finish)(Frees.prepareFree(client, stateObject.toList))
     yield ()
 
   /** `FreeUploadRemainder`: `taken` decoded (a bit past part 10000 is unparsable), then, in the live bucket of the

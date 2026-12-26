@@ -31,9 +31,9 @@ private[amoebas3] final case class StaleWritePath() extends Exception("A write p
 /** The registry holds nothing under this name */
 case class NoBucketRecord(name: String) extends Exception(s"No bucket $name")
 
-/** The bucket's record is intact, so an S3 client can empty and delete the bucket */
+/** The bucket's record still leads to its objects, so an S3 client can empty and delete the bucket */
 case class BucketNotDamaged(name: String)
-  extends Exception(s"The record of bucket $name is not damaged: empty and delete the bucket over S3")
+  extends Exception(s"The objects of bucket $name can still be reached: empty and delete the bucket over S3")
 
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
   * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
@@ -222,7 +222,7 @@ class BucketRegistry(service: Service):
   /** Removes the bucket `name`, whose record is damaged (`Buckets.isDamagedRecord`), from the registry, whatever it
     * holds: nothing says any more where its trees are, so its objects are lost and their space leaks. For an
     * administrator only, as the record no longer says whose the bucket is. Fails NoBucketRecord if there is no such
-    * name, BucketNotDamaged if the record is intact.
+    * name, BucketNotDamaged if the record still leads to its objects.
     *
     * Pinned by the record's revision, so a record replaced since it was judged is not removed. A deletion task of the
     * bucket still enrolled finds no record of its bucket, and ends
@@ -316,13 +316,16 @@ class BucketRegistry(service: Service):
     * in its place. A state object that cannot be read, but is not proven deleted, fails
     */
   private[bucket] def readStateAt(record: BucketRecord): Future[(BucketState, StateAt)] =
-    client.settledReaderBy(service.readDeadline.fromNow).read(stateObject(record)).map: kvos =>
-      kvos.contents.get(StateKey) match
-        case Some(vs) => (Buckets.parseState(record, vs.value.bytes), StateAt.Held(vs.revision))
-        case None => (BucketState(), StateAt.NoKey(kvos.revision))
-    .recover:
-      case err: InvalidObject if err.provesDeletion => (BucketState(), StateAt.NoObject)
-    .map: (state, at) =>
+    val found = Try(stateObject(record)) match
+      case Failure(_) => Future.successful((BucketState(), StateAt.NoObject))
+      case Success(pointer) =>
+        client.settledReaderBy(service.readDeadline.fromNow).read(pointer).map: kvos =>
+          kvos.contents.get(StateKey) match
+            case Some(vs) => (Buckets.parseState(record, vs.value.bytes), StateAt.Held(vs.revision))
+            case None => (BucketState(), StateAt.NoKey(kvos.revision))
+        .recover:
+          case err: InvalidObject if err.provesDeletion => (BucketState(), StateAt.NoObject)
+    found.map: (state, at) =>
       at match
         case StateAt.Held(_) => ()
         case lost => scribe.error(s"The state of the bucket created as ${creationId(record)} is lost: $lost")

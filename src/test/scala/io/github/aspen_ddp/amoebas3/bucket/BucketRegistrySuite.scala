@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.RootField
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
 import com.google.protobuf.ByteString
@@ -20,7 +21,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.util.{Failure, Random, Success}
 
-class BucketRegistrySuite extends AmoebaS3Suite:
+class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
 
   private def registry(): Future[(Service, BucketRegistry)] =
     newService().map(service => (service, new BucketRegistry(service)))
@@ -267,11 +268,11 @@ class BucketRegistrySuite extends AmoebaS3Suite:
   private val recordDamage: List[(String, BucketRecord => Array[Byte])] = List(
     "does not parse" -> (_ => Array[Byte](-1)),
     "is empty" -> (_ => Array.emptyByteArray),
-    "names no owner" -> (_.withOwner("").toByteArray),
     "has a malformed creation id" -> (_.withCreationId(ByteString.copyFrom(Array[Byte](1))).toByteArray),
     "has a malformed index root" -> (_.withIndexRoot(ByteString.copyFrom(Array[Byte](1))).toByteArray),
-    "has no uploads root" -> (_.withUploadsRoot(ByteString.EMPTY).toByteArray),
-    "has a malformed state object" -> (_.withStateObject(ByteString.copyFrom(Array[Byte](1))).toByteArray))
+    "has a creation id with a byte too many" ->
+      (r => r.withCreationId(r.creationId.concat(ByteString.copyFrom(Array[Byte](1)))).toByteArray),
+    "has no index root" -> (_.withIndexRoot(ByteString.EMPTY).toByteArray))
 
   for (what, damage) <- recordDamage do
     atest(s"removeDamaged removes a bucket whose record $what, and its name can be created again"):
@@ -289,6 +290,70 @@ class BucketRegistrySuite extends AmoebaS3Suite:
         gone shouldBe None
         again.name shouldBe "bucket-a"
         listed shouldBe Vector(other)
+
+  atest("a bucket whose creation id has a byte too many is not deleted as empty, and nothing of it is queued"):
+    for
+      (service, buckets) <- registry()
+      gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a").map(_.get)
+      damaged = record.withCreationId(record.creationId.concat(ByteString.copyFrom(Array[Byte](1))))
+      _ <- writeRecord(service, "bucket-a", damaged.toByteArray)
+      outcome <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      still <- buckets.get("bucket-a")
+      queue <- queued(gateway)
+    yield
+      gateway.stop()
+      outcome.isFailure shouldBe true
+      still shouldBe Some(damaged)
+      queue shouldBe empty
+
+  private val usableDamage: List[(String, BucketRecord => BucketRecord)] = List(
+    "names no owner" -> (_.withOwner("")),
+    "has no uploads root" -> (_.withUploadsRoot(ByteString.EMPTY)),
+    "has a malformed uploads root" -> (_.withUploadsRoot(ByteString.copyFrom(Array[Byte](1)))),
+    "has no state object" -> (_.withStateObject(ByteString.EMPTY)),
+    "has a malformed state object" -> (_.withStateObject(ByteString.copyFrom(Array[Byte](1)))))
+
+  for (what, damage) <- usableDamage do
+    atest(s"a bucket whose record $what is refused by removeDamaged: it can be read, emptied, deleted and freed"):
+      val live = Value(IndexValue().withEntry(IndexValue.ObjectEntry(size = 1,
+        data = IndexValue.ObjectEntry.Data.Inline(ByteString.copyFrom(Array[Byte](7))))).toByteArray)
+      def write(tree: TieredKeyValueList, value: Value): Future[Unit] =
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+          tree.prepareUpdates(List(TKVLInsert(objectKey("object"), value)), Nil)
+        .map(_ => ())
+      for
+        (service, buckets) <- registry()
+        gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        _ <- write(buckets.indexTree("bucket-a", record, settled = false), live)
+        written <- buckets.get("bucket-a").map(_.get)
+        _ <- writeRecord(service, "bucket-a", damage(written).toByteArray)
+        refused <- buckets.removeDamaged("bucket-a").failed
+        damaged <- buckets.get("bucket-a").map(_.get)
+        held <- buckets.indexTree("bucket-a", damaged).get(objectKey("object"))
+        notEmpty <- buckets.delete("bucket-a", gateway).failed
+        _ <- write(buckets.indexTree("bucket-a", damaged, settled = false), tombstone)
+        indexNode = Root(client, written.indexRoot.toByteArray).orootObject.get
+        _ <- buckets.delete("bucket-a", gateway)
+        gone <- buckets.get("bucket-a")
+        _ <- waitForTransactionsToComplete()
+        later = System.currentTimeMillis() + 1.day.toMillis
+        _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
+        queue <- queued(gateway)
+        freed <- provenDeleted(client, indexNode)
+      yield
+        gateway.stop()
+        refused shouldBe BucketNotDamaged("bucket-a")
+        held.map(_.value.bytes.toList) shouldBe Some(live.bytes.toList)
+        notEmpty shouldBe S3Error.BucketNotEmpty("bucket-a")
+        gone shouldBe None
+        queue shouldBe empty
+        freed shouldBe true
 
   atest("removeDamaged refuses a bucket whose record is intact, and a name without one"):
     for

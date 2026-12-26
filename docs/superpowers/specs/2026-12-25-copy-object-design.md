@@ -175,12 +175,15 @@ BucketNotEmpty leaves it live; until then content writes fail. A deletion whose 
 that stops (OperationAborted) unless the bucket still carries its mark or a damaged state, so it never removes a bucket
 in use again. A damaged upload record is left out of listings.
 
-A lost state (the state key, or the whole state object, proven deleted) counts as a damaged one. Without a state object
-there is nowhere to put the mark, and none is needed: every content write guards the state, so none can commit any more.
-Such a bucket stays read-only, but it can be emptied and deleted.
+A lost state (the state key, or the whole state object, proven deleted or with an unreadable pointer) counts as a
+damaged one. Without a state object there is nowhere to put the mark, and none is needed: every content write guards the
+state, so none can commit any more. Such a bucket stays read-only, but it can be emptied and deleted.
 
-A damaged bucket record says neither whose the bucket is nor where its trees are. Listings leave it out, and only an
-administrator can remove it (`bucket-delete-damaged`), losing what the bucket held and leaking its space.
+A bucket record that does not parse says neither whose the bucket is nor where its trees are. Listings leave it out, and
+only an administrator can remove it (`bucket-delete-damaged`), losing what the bucket held and leaking its space. The
+command also removes a bucket whose record parses without a usable creation id or index root, as its objects cannot be
+reached; it refuses any other. A bucket whose index root alone is unreadable reads as empty, so DeleteBucket removes it
+too, whatever it held.
 
 A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
 usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it

@@ -82,8 +82,8 @@ object Admin:
         val age = g.stampAgeMillis.fold("never")(millis => s"${millis / 1000}s")
         s"${g.name.getOrElse("-")} ${g.id} $age ${g.queueLength}")
 
-  /** Removes the bucket `bucket`, whose registry record is damaged, with everything in it. Fails for a bucket whose
-    * record is intact
+  /** Removes the bucket `bucket`, whose registry record is so damaged that its objects cannot be reached, with
+    * everything in it. Fails for any other bucket
     */
   def deleteDamagedBucket(client: AspenClient, service: String, bucket: String): Future[String] =
     given ExecutionContext = client.clientContext
