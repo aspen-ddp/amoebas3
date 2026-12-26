@@ -6,7 +6,8 @@ Failure detection of down gateways, and take-over of their cleanup
   it is running (A1 design note). A gateway that goes down for good leaves both behind: tombstones it queued are
   never purged and data it queued is never freed, and its durable tasks never finish. Its in-flight tree (A4) is
   left too: the staged data of uploads and assemblies it was running when it went down is never freed. A7 drains
-  only a gateway's own queue and in-flight tree, from that gateway.
+  only a gateway's own queue and in-flight tree, from that gateway. The objects in its waiting list (repack) are
+  never rewritten: they stay readable, and only the space a rewrite would save is lost.
   Needed: a way for the other gateways to notice that a gateway is down (e.g. a heartbeat in its state object that
   stops moving), and to take over its queue and tasks safely while a merely slow gateway may still be running them
   (the task types must then allow two processes to run one task, as SimpleTaskExecutor.takeOverTasksEvery requires).
@@ -58,3 +59,21 @@ A damaged length in an object pointer can exhaust the heap (Aspen)
   ObjectPointer.fromByteBuffer allocates an array of the encoded length before checking what remains in the buffer. A
   damaged length near 2^31 is an OutOfMemoryError, which no Try here catches. Fix in Aspen: reject a length above
   bb.remaining.
+
+Three more tests fail now and then
+  - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work
+  - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
+    (delete-objects: 100 of 100 operations failed at once)
+  - RunnerSuite "warm-up operations are not counted": once, on a loaded machine (32 operations of the 40 wanted)
+  The causes are not proven.
+
+Freeing a tree may leak what lies right of an unfinished split (Aspen)
+  In DataObjectNodeEncoding.scala, deleteHead deletes the head of a tree being freed without checking again that it has
+  no link to a node on its right. If a split was not yet applied when the head was first read, the nodes and segments
+  right of it could leak. Found by reading, not reproduced. No live data is at risk. Freeing the tree a rewrite
+  replaced, a deleted object's trees and those of abandoned uploads all go through it.
+  The fix belongs in Aspen: check the link in the transaction that deletes the head, and go on if there is one.
+
+gateway-list fails whole if one gateway's state object is damaged
+  Gateway.describe reads every gateway of the service, and one that fails fails them all, so the sound ones are not
+  shown either. Better: a line for each gateway, with its error in place of its numbers.

@@ -20,6 +20,8 @@ Work in progress. Implemented so far:
   managed copies use over their multipart threshold (8 MB by default in boto3's `copy()` and in `aws s3 cp`, `mv` and
   `sync` between buckets). Its bytes are copied, not shared; a copy over 10 s is kept alive as S3 does. A source
   overwritten or deleted during a copy that then goes on for more than 15 minutes fails it, and the client retries
+- Repack: a multipart object whose parts leave partly filled segments is rewritten into full ones in the background
+  (see Repack below). Validated on three real host processes with `scripts/repack.sh`
 - Conditional writes and deletes: `If-None-Match: *` and `If-Match` on PUT and CompleteMultipartUpload; `If-Match`,
   `x-amz-if-match-last-modified-time` and `x-amz-if-match-size` on DELETE, and their like per object in DeleteObjects.
   On three real host processes with 1g host heaps, the s3-tests of the library's Phase 2 list and the boto3 smoke test
@@ -44,7 +46,8 @@ lists the commands, `./amoebas3 <command> --help` their options.
 ./amoebas3 service-create my-service <pool>          # metadata (and data) in a storage pool or allocation group
 ./amoebas3 key-create my-service                     # prints a generated access key id and secret
 ./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
-./amoebas3 gateway-list my-service                   # name, id, age of the stamp, cleanup queue length
+./amoebas3 gateway-list my-service                   # name, id, age of the stamp, cleanup queue length,
+                                                     # objects waiting to be rewritten (repack)
 ```
 
 `key-add`, `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys; `service-list`
@@ -56,7 +59,7 @@ A gateway's background work runs in one process at a time. Each process writes a
 5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded
 interval: if it changes, the gateway runs elsewhere and `serve` exits. It then takes the stamp and waits a settle
 period (three times the longer of the intervals) before starting the gateway's background work (task resumption,
-cleanup, the in-flight sweep), so a restarted gateway never treats the writes of the process it replaces as
+cleanup, the in-flight sweep, repack), so a restarted gateway never treats the writes of the process it replaces as
 abandoned. It answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps
 committed for two intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the
 crashed process's stamp stays still through the watch.
@@ -65,6 +68,27 @@ crashed process's stamp stays still through the watch.
 its stamp replaced, exits within one of its intervals. The new process's background work still waits for the settle
 period, and the in-flight sweep retires entries only under its own stamp, so the overlap does no harm: at worst a
 large write running while both processes are up fails with a 503, losing no data, and its client tries again.
+
+### Repack
+
+A multipart object is made of its parts' own segments, so parts that are not a multiple of the segment size (8 MiB as a
+rule) leave partly filled ones, and each takes a whole slot on an FSIF pool: 5 MiB parts (rclone's default) and 10 MiB
+parts (s3fs's) waste 37.5% of an object's slots. The gateway that completes such an upload rewrites the object into full
+segments in the background, once for all its copies, `--data-grace-period` (15 minutes by default) after the upload.
+Clients see no change: ETag, checksums, part numbers and last-modified stay, and downloads in progress go on. An object
+deleted before then is not rewritten. Two options of `serve`:
+
+- `--repack-min-savings <percent>` (default 10): the least share of an object's slots that a rewrite must save. It is
+  judged when the upload completes, so a change affects later uploads only. Set it to 100, which turns repack off, if
+  the data pool has no fixed slots: there a partly filled segment takes only its own size, and a rewrite gains almost
+  nothing
+- `--repack-parallelism <n>` (default 2): how many objects the gateway rewrites at once. Each takes about 24 MiB of its
+  memory
+
+While an object is rewritten, and for a further `--data-grace-period`, its old and new data exist together: leave room
+in the data pool for a second copy of what was uploaded recently. The last column of `gateway-list` is how many objects
+wait to be rewritten, those being rewritten included. A gateway rewrites only what it has put in its own list: those of
+a gateway that is gone for good keep their data as uploaded.
 
 ## Deploying: amoebas3's jar on the Aspen hosts
 
@@ -93,6 +117,7 @@ scripts/cluster.sh status
 scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
 scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
+scripts/repack.sh                             # an object rewritten into full segments while it is read (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 

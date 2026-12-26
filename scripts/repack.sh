@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+#
+# Checks on three real Aspen hosts that a multipart object which wastes slots is rewritten into full segments (repack)
+# without its clients noticing: brings up scripts/cluster.sh with a grace period of 20 s, uploads 200 MiB in 5 MiB parts
+# (40 segments, where 25 are enough), copies the object, and reads both without a pause, comparing their SHA-256, until
+# the rewrite is over and the tree it replaced is freed. Then deletes both. Takes the cluster down on exit however it
+# ends.
+#
+# Exits 0 only if the gateway's output says that 40 segments became 25 and then that the replaced tree was freed,
+# gateway-list counted the waiting rewrite and none at the end, every read matched, both objects were read in each phase
+# (before the rewrite, during it, after its switch, once the old tree was freed), and both are gone (404) once deleted.
+# Prints how long after its due time the rewrite was over. Exits 77 when boto3 is not available (through uv, as
+# async-s3-server's boto3 smoke test runs it).
+#
+#   scripts/repack.sh
+#
+# Environment: ASYNC_S3_DIR (default ../async-s3-server), and those of scripts/cluster.sh but AMOEBAS3_SERVE_ARGS, which
+# this script sets.
+set -euo pipefail
+
+repo_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+async_s3_dir=$(cd "${ASYNC_S3_DIR:-$repo_root/../async-s3-server}" && pwd)
+source "$async_s3_dir/scripts/lib/keys.sh"
+
+python=(uv run --no-project --quiet --with boto3 python -I)
+if ! command -v uv > /dev/null || ! "${python[@]}" -c 'import boto3'; then
+  echo "SKIP repack: needs uv and boto3" >&2
+  exit 77
+fi
+
+cluster_dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
+[[ $cluster_dir == /* ]] || cluster_dir="$PWD/$cluster_dir"
+grace=20
+
+trap '"$repo_root/scripts/cluster.sh" down' EXIT
+up=$(AMOEBAS3_SERVE_ARGS="--data-grace-period ${grace}s" \
+  "$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY")
+endpoint=$(sed -n 's/^S3_ENDPOINT=//p' <<< "$up")
+
+status=0
+AWS_ACCESS_KEY_ID="$SMOKE_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SMOKE_SECRET_KEY" \
+  AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+  "${python[@]}" - "$endpoint" "$cluster_dir" "$repo_root/amoebas3" "$grace" <<'PYTHON' || status=$?
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+import boto3
+from botocore.exceptions import ClientError
+
+endpoint, cluster_dir, amoebas3, grace = sys.argv[1:4] + [int(sys.argv[4])]
+MIB = 1024 * 1024
+PART = 5 * MIB
+PARTS = 40
+BUCKET = "repack"
+KEYS = ["object", "copy"]
+# How long the rewrite may take from its due time, and the freeing of the old tree from its own
+PATIENCE = 300
+
+s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1")
+
+
+def say(message):
+    print(f"[repack {datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+def check(condition, message):
+    if not condition:
+        sys.exit(f"FAIL repack: {message}")
+
+
+def logged(pattern):
+    """The time and the match of the first line of the gateway's output with `pattern`; None if there is none."""
+    with open(os.path.join(cluster_dir, "gateway.out"), errors="replace") as out:
+        for line in out:
+            found = re.search(pattern, line)
+            if found:
+                stamp = re.search(r"\d{4}\.\d\d\.\d\d \d\d:\d\d:\d\d:\d{3}", line)
+                check(stamp, f"no time in the log line {line!r}")
+                return datetime.strptime(stamp.group() + "000", "%Y.%m.%d %H:%M:%S:%f").timestamp(), found
+    return None
+
+
+def waiting_rewrites():
+    """The last column of gateway-list, which has one line: this cluster has one gateway."""
+    config = os.path.join(cluster_dir, "aspen-client-config.yaml")
+    listed = subprocess.run([amoebas3, "gateway-list", "--config", config, "validation"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, check=True).stdout
+    line = next((line for line in listed.splitlines() if line.startswith("validation ")), None)
+    check(line, f"gateway-list does not show the gateway: {listed!r}")
+    say(f"gateway-list: {line}")
+    return int(line.split()[-1])
+
+
+content = os.urandom(PARTS * PART)
+expected = hashlib.sha256(content).hexdigest()
+s3.create_bucket(Bucket=BUCKET)
+upload = s3.create_multipart_upload(Bucket=BUCKET, Key="object")["UploadId"]
+parts = [
+    {"PartNumber": n + 1, "ETag": s3.upload_part(Bucket=BUCKET, Key="object", UploadId=upload, PartNumber=n + 1,
+                                                 Body=content[n * PART:(n + 1) * PART])["ETag"]}
+    for n in range(PARTS)
+]
+# The entry falls due a grace period after a moment within this call
+sent = time.time()
+s3.complete_multipart_upload(Bucket=BUCKET, Key="object", UploadId=upload, MultipartUpload={"Parts": parts})
+answered = time.time()
+s3.copy_object(Bucket=BUCKET, Key="copy", CopySource={"Bucket": BUCKET, "Key": "object"})
+say(f"uploaded {len(content) // MIB} MiB in {PARTS} parts, and copied the object")
+
+reads = []  # (key, start, end) of every read that matched
+failures = []
+enough = threading.Event()
+
+
+def read_on(key):
+    """Reads the object whole, again and again. The last read starts after `enough` is set."""
+    last = False
+    while not last and not failures:
+        last = enough.is_set()
+        start = time.time()
+        try:
+            digest = hashlib.sha256()
+            for chunk in s3.get_object(Bucket=BUCKET, Key=key)["Body"].iter_chunks(MIB):
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
+                failures.append(f"{key}, read from {datetime.fromtimestamp(start)} on, has other content")
+            else:
+                reads.append((key, start, time.time()))
+        except Exception as e:
+            failures.append(f"the read of {key} begun at {datetime.fromtimestamp(start)} failed: {e!r}")
+
+
+def wait_logged(pattern, deadline):
+    while True:
+        found = logged(pattern)
+        if found:
+            say(f"gateway: {found[1].group()}")
+            return found
+        check(not failures, "; ".join(failures))
+        check(time.time() < deadline, f"the gateway did not log {pattern!r} in time")
+        time.sleep(0.2)
+
+
+readers = [threading.Thread(target=read_on, args=(key,), daemon=True) for key in KEYS]
+for reader in readers:
+    reader.start()
+check(waiting_rewrites() == 1, "gateway-list does not count the waiting rewrite")
+
+rewritten, line = wait_logged(r"Rewrote root object (\S+): (\d+) segments into (\d+)", answered + grace + PATIENCE)
+check(line.group(2, 3) == ("40", "25"), f"not 40 segments into 25: {line.group()}")
+freed, _ = wait_logged(rf"Freed the tree replaced in root object {re.escape(line.group(1))}",
+                       rewritten + grace + PATIENCE)
+check(rewritten < freed, "the replaced tree was freed before the rewrite was over")
+enough.set()
+for reader in readers:
+    reader.join()
+check(not failures, "; ".join(failures))
+check(waiting_rewrites() == 0, "gateway-list still counts a waiting rewrite")
+
+phases = {
+    "before the rewrite": lambda start, end: end < sent + grace,
+    "during the rewrite": lambda start, end: start < rewritten and end > answered + grace,
+    "after the switch": lambda start, end: start > rewritten and end < freed,
+    "once the old tree was freed": lambda start, end: start > freed,
+}
+for phase, within in phases.items():
+    counts = {key: sum(1 for k, start, end in reads if k == key and within(start, end)) for key in KEYS}
+    say(f"matching reads {phase}: " + ", ".join(f"{n} of {key}" for key, n in counts.items()))
+    check(all(counts.values()), f"an object was not read {phase}")
+
+for key in KEYS:
+    s3.delete_object(Bucket=BUCKET, Key=key)
+for key in KEYS:
+    try:
+        s3.get_object(Bucket=BUCKET, Key=key)
+    except ClientError as e:
+        status = e.response["ResponseMetadata"]["HTTPStatusCode"]
+        check(status == 404, f"a read of the deleted {key} answered {status}")
+    else:
+        check(False, f"the deleted {key} can still be read")
+say("both objects deleted: reads answer 404")
+
+# The due time is known to within the Complete's own duration
+say(f"the rewrite was over {rewritten - answered - grace:.1f} to {rewritten - sent - grace:.1f} s after its due time")
+print("PASS repack")
+PYTHON
+exit $status

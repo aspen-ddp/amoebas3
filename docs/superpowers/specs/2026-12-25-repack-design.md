@@ -1,6 +1,6 @@
 # Repack of multipart objects
 
-Date: 2026-12-25. Status: approved. Item 4 of Phase 2 (`Todo.txt`), A6b in A1's terms. All work is in
+Date: 2026-12-25. Status: implemented. Item 4 of Phase 2 (`Todo.txt`), A6b in A1's terms. All work is in
 this repository; async-s3-server does not change.
 
 "Rooted" means an object whose data is a tree of segments in a root object. A tree is "uniform" when every segment but
@@ -213,6 +213,12 @@ On the in-memory network, checking the bytes, the count and which Aspen objects 
 On `scripts/cluster.sh`'s hosts: s3-tests' pass lists and the rclone and s3fs smoke tests still pass; and, with a short
 grace period, an object uploaded in 5 MiB parts reads back the same before, during and after its rewrite, and takes
 fewer slots. How long the rewrite took is recorded here.
+
+Measured by `scripts/repack.sh` on 2026-12-26, with three hosts and the gateway on one machine (Intel Core i9-12900K, 24
+threads, 62 GiB of memory, Samsung 990 PRO NVMe SSD, ext4): an object of 200 MiB in 5 MiB parts went from 40
+segments to 25, and its rewrite was over 7.2 to 7.5 s after falling due, the wait for the loop's next look included,
+while two clients read the object and a copy of it without a pause. The slots are counted by the segments of each tree,
+as the gateway logs them.
 
 ## Order of work
 

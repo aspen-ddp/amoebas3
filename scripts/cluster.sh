@@ -14,12 +14,13 @@
 # A failure anywhere in "up" kills what it started and exits non-zero. Progress goes to stderr.
 #
 # Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen), AMOEBAS3_HOST_HEAP (each
-# host's -Xmx, default 2g), AMOEBAS3_HOST_CACHE_MB (each host's object cache, default a quarter of its heap). Under
-# the cluster directory: host-X/ (each host's directory, logs in host-X/logs/host.log), host-X.out and gateway.out
-# (process output), host-X.hprof or gateway.hprof (a heap dump, on OutOfMemoryError),
-# build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml (the client config
-# for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml). "up" first copies the last
-# run's logs and heap dumps, not its storage, to <cluster directory>.prev.
+# host's -Xmx, default 2g), AMOEBAS3_HOST_CACHE_MB (each host's object cache, default a quarter of its heap),
+# AMOEBAS3_SERVE_ARGS (more options for the gateway's "serve", split at spaces, default none: for example
+# "--data-grace-period 20s"). Under the cluster directory: host-X/ (each host's directory, logs in
+# host-X/logs/host.log), host-X.out and gateway.out (process output), host-X.hprof or gateway.hprof (a heap dump, on
+# OutOfMemoryError), build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml
+# (the client config for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml). "up" first
+# copies the last run's logs and heap dumps, not its storage, to <cluster directory>.prev.
 #
 # The hosts run Aspen from the classpath its ./aspen launcher caches (from $ASPEN_DIR's compiled classes); amoebas3's
 # jars reach them through --load-jars. Ports: the hosts use 7750-7752, 7760-7762 and 7770-7772.
@@ -41,6 +42,7 @@ host_cache_mb=${AMOEBAS3_HOST_CACHE_MB:-$(( heap_mb / 4 ))}
 client="$dir/aspen-client-config.yaml"
 hosts=(host-a host-b host-c)
 declare -A port=([host-a]=7750 [host-b]=7760 [host-c]=7770)
+read -ra serve_args <<< "${AMOEBAS3_SERVE_ARGS:-}"
 jar_version=a8
 service=validation
 gateway=validation
@@ -180,8 +182,8 @@ start_gateway() {
   local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
   "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g \
     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/gateway.hprof" -cp "$cp" \
-    io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 "$service" "$gateway" \
-    > "$dir/gateway.out" 2>&1 &
+    io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 "${serve_args[@]}" \
+    "$service" "$gateway" > "$dir/gateway.out" 2>&1 &
   echo $! > "$(pidfile gateway)"
   disown
   log "started gateway $gateway (pid $!)"

@@ -361,6 +361,8 @@ One transaction, after the digests verified:
 
 ### Repack
 
+Superseded by `2026-12-25-repack-design.md`: copies share a root object, so the tree is replaced inside it.
+
 A `SteppedDurableTask` in the gateway's executor, enrolled by the Complete that produced a non-uniform object:
 
 - Steps copy the object's bytes into full segments (the last through `FinalSegmentAllocator`), building a new
