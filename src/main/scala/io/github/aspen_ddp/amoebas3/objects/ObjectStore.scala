@@ -362,7 +362,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   /** The preferred node size of the trees of segments, lowered to what the index allocator allows. A seam: tests
     * reach several tiers with few segments
     */
-  private[objects] def segmentTreeNodeSize: Int = Service.TreeNodeSize
+  private[amoebas3] def segmentTreeNodeSize: Int = Service.TreeNodeSize
 
   /** Whether the commit of the upload whose root object is `rootObject` committed, from a settled read of its Staging
     * key: `true` if the key is gone (only the commit removes it), `false` if it is still at `required`, the revision

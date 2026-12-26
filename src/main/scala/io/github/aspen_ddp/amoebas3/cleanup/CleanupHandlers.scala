@@ -19,8 +19,8 @@ import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
-/** An entry of a gateway's cleanup queue as read: its key (whose first 8 bytes are its due time, `due`), the key's
-  * revision, under which only it may be deleted, and its value
+/** An entry of a gateway's cleanup queue, or of its waiting list, as read: its key (whose first 8 bytes are its due
+  * time, `due`), the key's revision, under which only it may be deleted, and its value
   */
 final case class QueueEntry(key: Key, revision: ObjectRevision, due: Long, bytes: Array[Byte])
 
@@ -78,6 +78,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           freeData(d.segments.map(s => decoded("segment", s)(DataObjectPointer(_))).toList, finish)
         case CleanupEntry.Entry.FreeObject(o) =>
           freeObject(decoded("root object", o.rootObject)(KeyValueObjectPointer(_)), finish)
+        case CleanupEntry.Entry.FreeReplacedTree(t) =>
+          freeReplacedTree(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), finish)
         case CleanupEntry.Entry.FreeTree(t) =>
           freeAssembly(decoded("root object", t.rootObject)(KeyValueObjectPointer(_)), finish)
         case CleanupEntry.Entry.PurgeInFlight(p) => purgeInFlight(p, finish)
@@ -129,34 +131,59 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     *  - damaged: fails (`RootObjects.read`)
     */
   private def freeObject(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
-    readRoot(rootObject).map(Some(_))
-      .recover:
-        case err: InvalidObject if err.provesDeletion => None
-      .flatMap:
-        case None => last(finish)(Future.successful(0))
-        case Some(root) if root.count > 1 =>
-          (finish, root.rewrite) match
-            case (Finish.Remove(q, queue), Some(rewrite)) if root.count == 2 =>
-              cancelRewrite(rootObject, root, rewrite, q, queue)
-            case (_: Finish.Remove, _) => last(finish)(lowerCount(rootObject, root))
-            case (Finish.Nested, _) =>
-              scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
-                s"the count ${root.count}: it is left as it is, and its data kept")
-              Future.unit
-        case Some(root) =>
-          // Only after the count was read. An entry found first, then handled elsewhere, could itself have lowered the
-          // count to the 1 read here, which would be the reference of a live object: its data would be freed
-          stillQueued(finish).flatMap: queued =>
-            if queued then
-              for
-                _ <- freeTree(rootObject, segments = true)
-                _ <-
-                  if root.hasSecond then freeTree(rootObject, segments = true, TreeSlot.Second)
-                  else Future.unit
-                _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
-              yield ()
-            else
-              Future.unit
+    readIfLeft(rootObject).flatMap(dropReference(rootObject, _, finish))
+
+  /** `freeObject` once the root object was read as `read` (`readIfLeft`) */
+  private def dropReference(rootObject: KeyValueObjectPointer, read: Option[RootInfo], finish: Finish): Future[Unit] =
+    read match
+      case None => last(finish)(Future.successful(0))
+      case Some(root) if root.count > 1 =>
+        (finish, root.rewrite) match
+          case (Finish.Remove(q, queue), Some(rewrite)) if root.count == 2 =>
+            cancelRewrite(rootObject, root, rewrite, q, queue)
+          case (_: Finish.Remove, _) => last(finish)(lowerCount(rootObject, root))
+          case (Finish.Nested, _) =>
+            scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
+              s"the count ${root.count}: it is left as it is, and its data kept")
+            Future.unit
+      case Some(root) =>
+        // Only after the count was read. An entry found first, then handled elsewhere, could itself have lowered the
+        // count to the 1 read here, which would be the reference of a live object: its data would be freed
+        stillQueued(finish).flatMap: queued =>
+          if queued then
+            for
+              _ <- freeTree(rootObject, segments = true)
+              _ <-
+                if root.hasSecond then freeTree(rootObject, segments = true, TreeSlot.Second)
+                else Future.unit
+              _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
+            yield ()
+          else
+            Future.unit
+
+  /** `FreeReplacedTree`: a rewrite of the data switched to the second slot, and the entry holds a reference of its own.
+    * By a settled read of the root object:
+    *  - a count above 1: the tree in the first slot is freed with its segments, then one transaction lowers the count
+    *    by one, under the count key's revision as first read, and ends the entry. The slot's key stays, as an emptied
+    *    tree. The old tree is no longer live, so freeing it again, after an interruption, frees nothing in use
+    *  - otherwise (a count of 1, or the root object proven deleted) as `freeObject`: the entry holds the last reference
+    *
+    * Only queued, never handled inside another handler (`Nested`), as no index entry leads to one
+    */
+  private def freeReplacedTree(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
+    readIfLeft(rootObject).flatMap:
+      case Some(root) if root.count > 1 =>
+        for
+          _ <- freeTree(rootObject, segments = true)
+          _ <- last(finish)(lowerCount(rootObject, root))
+        yield
+          scribe.info(s"Freed the tree replaced in root object ${rootObject.id}")
+      case read => dropReference(rootObject, read, finish)
+
+  /** What `rootObject` holds (`readRoot`); None if it is proven deleted */
+  private def readIfLeft(rootObject: KeyValueObjectPointer): Future[Option[RootInfo]] =
+    readRoot(rootObject).map(Some(_)).recover:
+      case err: InvalidObject if err.provesDeletion => None
 
   /** What `rootObject` holds, by a settled read: the seam of a test */
   private[cleanup] def readRoot(rootObject: KeyValueObjectPointer): Future[RootInfo] =

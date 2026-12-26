@@ -110,7 +110,8 @@ object BenchGateways:
   def freesData(entry: CleanupEntry): Boolean =
     import CleanupEntry.Entry
     entry.entry match
-      case _: Entry.FreeData | _: Entry.FreeObject | _: Entry.FreeTree | _: Entry.FreeUploadRemainder => true
+      case _: Entry.FreeData | _: Entry.FreeObject | _: Entry.FreeTree | _: Entry.FreeUploadRemainder |
+          _: Entry.FreeReplacedTree => true
       case _ => false
 
   /** The entries of `gateway`'s queue that free data, by a settled walk */

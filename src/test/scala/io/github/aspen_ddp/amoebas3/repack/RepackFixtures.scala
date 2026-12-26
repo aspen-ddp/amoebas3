@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.repack
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers}
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, QueueEntry}
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RepackEntry}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects, SmallTreeStore, TreeSlot}
@@ -10,8 +10,14 @@ import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.PinAudit
+import io.github.aspen_ddp.aspen.client.TransactionOutcomeUnknown
 import io.github.aspen_ddp.aspen.client.tkvl.Root
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpdate, TransactionDescription,
+  TransactionId}
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -129,6 +135,26 @@ trait RepackFixtures extends AmoebaS3Suite with CleanupFixtures:
   /** Of each of `pointers`, whether it is proven deleted */
   protected def freed(pointers: List[ObjectPointer]): Future[List[Boolean]] =
     Future.traverse(pointers)(provenDeleted(client, _))
+
+  /** An Unknown outcome for a transaction never sent */
+  protected def unknown(): TransactionOutcomeUnknown =
+    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
+      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
+
+  /** What the key-value updates of `txd` require of keys */
+  protected def keyRequirements(txd: TransactionDescription): List[KeyValueUpdate.KeyRequirement] =
+    txd.requirements.collect { case u: KeyValueUpdate => u.requirements }.flatten
+
+  /** The gateway's cleanup queue, in order, as a handler is given it */
+  protected def gatewayEntries(f: RepackFixture): Future[List[QueueEntry]] =
+    f.gateway.cleanupQueue().foldLeft(List.empty[QueueEntry]): (acc, contents) =>
+      acc ++ contents.toList.map((k, vs) => QueueEntry(k, vs.revision, Gateway.dueOf(k), vs.value.bytes))
+
+  /** How many transactions freed the object `p` */
+  protected def freesOf(audit: PinAudit, p: ObjectPointer): Int =
+    audit.built.count(_.description.requirements.exists:
+      case u: RefcountUpdate => u.objectPointer.id == p.id && u.newRefcount.count == 0
+      case _ => false)
 
   private def digestsOf(bytes: Array[Byte]): BodyDigests =
     BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)

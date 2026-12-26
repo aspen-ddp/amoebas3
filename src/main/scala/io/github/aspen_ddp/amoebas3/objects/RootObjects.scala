@@ -122,6 +122,16 @@ object RootObjects:
       List(KeyRevision(CountKey, root.countRevision), KeyRevision(RewriteKey, rewrite.revision)),
       List(Insert(CountKey, RootCount(root.count - 1).toByteArray), Delete(RewriteKey)))
 
+  /** Stages the end of the rewrite `rewrite` of `rootObject`, read as `root`, once the tree in the second slot is
+    * whole: the layout naming it, uniform, and the rewrite key deleted, each under its revision as read (pins). The
+    * count is left alone, as the reference the rewrite held passes to what frees the tree in the first slot
+    */
+  def prepareSwitch(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite)(using tx: Transaction): Unit =
+    tx.update(rootObject, None, None,
+      List(KeyRevision(LayoutKey, root.layoutRevision), KeyRevision(RewriteKey, rewrite.revision)),
+      List(Insert(LayoutKey, RootLayout(root.segmentSize, uniform = true, second = true).toByteArray),
+        Delete(RewriteKey)))
+
   /** A segment's place in the tree: its byte offset, 8 bytes big-endian, so keys sort as offsets do */
   def offsetKey(offset: Long): Key =
     Key(ByteBuffer.allocate(8).putLong(offset).array())

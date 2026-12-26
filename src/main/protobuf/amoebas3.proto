@@ -246,6 +246,11 @@ message CleanupEntry {
     bytes upload_key = 5;
     bytes end_id = 6;
   }
+  // Frees the tree of segments a rewrite of an object's data replaced, the one in its root object's first slot, then
+  // drops the reference the rewrite held
+  message FreeReplacedTree {
+    bytes root_object = 1;
+  }
 
   oneof entry {
     FreeBucket free_bucket = 1;
@@ -255,6 +260,7 @@ message CleanupEntry {
     PurgeInFlight purge_in_flight = 5;
     FreeTree free_tree = 6;
     FreeUploadRemainder free_upload_remainder = 7;
+    FreeReplacedTree free_replaced_tree = 8;
   }
 }
 

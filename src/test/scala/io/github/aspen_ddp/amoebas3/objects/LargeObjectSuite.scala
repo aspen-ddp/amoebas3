@@ -61,7 +61,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       extends ObjectStore(gateway, buckets):
     val committed = new AtomicLong(0)
     override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(segment)
-    override private[objects] def segmentTreeNodeSize: Int = nodeSize
+    override private[amoebas3] def segmentTreeNodeSize: Int = nodeSize
     override private[objects] def staged(offset: Long): Unit =
       committed.accumulateAndGet(offset + segment, math.max)
 

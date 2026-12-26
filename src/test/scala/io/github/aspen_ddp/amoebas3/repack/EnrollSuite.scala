@@ -9,19 +9,14 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{PutObjectRequest, WritePrecondition}
-import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
-import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{Delete, KeyValueObjectPointer, ObjectPointer}
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, RefcountUpdate, TransactionDescription,
-  TransactionId}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
-import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
@@ -32,30 +27,12 @@ class EnrollSuite extends RepackFixtures:
   /** Four parts of 5 MiB: 8 slots of 4 MiB, 5 needed */
   private lazy val Wasting = Seq.fill(4)(5 * MiB)
 
-  /** An Unknown outcome for a transaction never sent */
-  private def unknown(): TransactionOutcomeUnknown =
-    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
-      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
-
-  private def keyRequirements(txd: TransactionDescription): List[KeyValueUpdate.KeyRequirement] =
-    txd.requirements.collect { case u: KeyValueUpdate => u.requirements }.flatten
-
   private def freeObject(root: KeyValueObjectPointer): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(ByteString.copyFrom(root.toArray))))
 
   /** The queue entry of `f`'s gateway that frees `root` */
   private def queueEntryOf(f: RepackFixture, root: KeyValueObjectPointer): Future[QueueEntry] =
     gatewayEntries(f).map(_.filter(q => CleanupEntry.parseFrom(q.bytes) == freeObject(root)).head)
-
-  private def gatewayEntries(f: RepackFixture): Future[List[QueueEntry]] =
-    f.gateway.cleanupQueue().foldLeft(List.empty[QueueEntry]): (acc, contents) =>
-      acc ++ contents.toList.map((k, vs) => QueueEntry(k, vs.revision, Gateway.dueOf(k), vs.value.bytes))
-
-  /** How many transactions freed the object `p` */
-  private def freesOf(audit: PinAudit, p: ObjectPointer): Int =
-    audit.built.count(_.description.requirements.exists:
-      case u: RefcountUpdate => u.objectPointer.id == p.id && u.newRefcount.count == 0
-      case _ => false)
 
   /** Fails unless the object at `key` holds one reference and a rewrite one, and its rewrite names the one entry
     * waiting

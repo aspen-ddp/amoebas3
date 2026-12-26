@@ -12,4 +12,4 @@ import scala.concurrent.Future
 class SmallTreeStore(gateway: Gateway, buckets: BucketRegistry, segment: Int, nodeSize: Int)
     extends ObjectStore(gateway, buckets):
   override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(segment)
-  override private[objects] def segmentTreeNodeSize: Int = nodeSize
+  override private[amoebas3] def segmentTreeNodeSize: Int = nodeSize
