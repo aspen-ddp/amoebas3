@@ -28,7 +28,7 @@ import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 import scala.jdk.FutureConverters.*
 import scala.util.{Random, Try}
@@ -155,6 +155,37 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
     sockets.add(http)
     http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).asScala
 
+  /** A presigned `GET path` for the host `host`, as an SDK makes one: the path and query to request */
+  private def presign(host: String, path: String, credentials: Credentials): String =
+    val amzDate = AmzDate.format(Instant.now())
+    val date = amzDate.take(8)
+    val scope = SigV4.scope(date, Region, "s3")
+    val parameters = Seq("X-Amz-Algorithm" -> SigV4.Algorithm,
+      "X-Amz-Credential" -> s"${credentials.accessKeyId}/$scope", "X-Amz-Date" -> amzDate, "X-Amz-Expires" -> "60",
+      "X-Amz-SignedHeaders" -> "host")
+    val query = SigV4.canonicalQuery(parameters.map((n, v) =>
+      s"$n=${SigV4.uriEncode(v.getBytes(UTF_8), encodeSlash = true)}").mkString("&")).get
+    val canonical = SigV4.canonicalRequest("GET", SigV4.canonicalUri(path).get, query, Headers("host" -> host),
+      Seq("host"), SigV4.UnsignedPayload)
+    val signature = SigV4.signature(SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3"),
+      SigV4.stringToSign(amzDate, scope, canonical))
+    s"$path?$query&X-Amz-Signature=$signature"
+
+  /** `GET target` with the given `Host`, which the JDK's client does not let a test set: the status and the body. The
+    * socket is read off the test's execution context, which the server answers on
+    */
+  private def getAs(port: Int, host: String, target: String): Future[(Int, String)] =
+    def get(): (Int, String) =
+      val socket = new Socket(Host, port)
+      try
+        socket.setSoTimeout(10000)
+        socket.getOutputStream.write(
+          s"GET $target HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".getBytes(UTF_8))
+        val response = new String(socket.getInputStream.readAllBytes(), UTF_8)
+        (response.split(" ", 3)(1).toInt, response.substring(response.indexOf("\r\n\r\n") + 4))
+      finally socket.close()
+    Future(blocking(get()))(using ExecutionContext.global)
+
   /** A body serving two segments, then waiting for `gate`; `reading` completes once it waits */
   private class PausingStream(bytes: Array[Byte]) extends ByteStream:
     val reading = Promise[Unit]()
@@ -196,6 +227,24 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       got.statusCode shouldBe 200
       got.body shouldBe "hello"
       early shouldBe false
+
+  atest("a presigned URL by the bucket's hostname"):
+    for
+      service <- newService()
+      credentials <- new AccessKeys(service).create(Owner)
+      serving <- serve(options(1.second).copy(baseDomains = Seq("s3.test")))
+      port = serving.server.port
+      made <- send(port, "PUT", s"/$Bucket", credentials)
+      put <- send(port, "PUT", s"/$Bucket/k", credentials, "hello".getBytes(UTF_8))
+      host = s"$Bucket.s3.test:$port"
+      url = presign(host, "/k", credentials)
+      got <- getAs(port, host, url)
+      tampered <- getAs(port, host, url.init + (if url.last == '0' then "1" else "0"))
+    yield
+      made.statusCode shouldBe 200
+      put.statusCode shouldBe 200
+      got shouldBe ((200, "hello"))
+      tampered._1 shouldBe 403
 
   atest("the drainer and tasks start only after the settle period"):
     for

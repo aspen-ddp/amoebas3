@@ -32,8 +32,18 @@ class MainSuite extends AnyFunSuite with Matchers:
   test("serve defaults"):
     val o = parse("serve", "svc", "gw").get.serveOptions
     (o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe (("0.0.0.0", 9000, "us-east-1", None, false))
+    o.baseDomains shouldBe Nil
     val id = UUID.randomUUID()
     o.gateway(GatewayConfig("svc", id)) shouldBe GatewayConfig("svc", id)
+
+  test("--base-domain may be given more than once, is lowercased, and must be a domain name"):
+    val c = parse("serve", "--base-domain", "S3.example.com", "--base-domain", "localhost", "svc", "gw").get
+    val o = c.serveOptions
+    o.baseDomains shouldBe Seq("s3.example.com", "localhost")
+    val err = new ByteArrayOutputStream()
+    Console.withErr(err):
+      parse("serve", "--base-domain", "http://x", "svc", "gw") shouldBe None
+    err.toString should include("--base-domain: 'http://x' is not a domain name")
 
   test("serve refuses --port 70000, a negative or infinite duration, and a missing gateway name"):
     parse("serve", "--port", "70000", "svc", "gw") shouldBe None

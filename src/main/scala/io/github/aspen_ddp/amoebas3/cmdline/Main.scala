@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.cmdline
 import io.github.aspen_ddp.amoebas3.StaticTypeRegistry
 import io.github.aspen_ddp.amoebas3.bench.{BenchSettings, Patterns, Sizes}
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.s3.BaseDomains
 import io.github.aspen_ddp.asyncs3.storage.Permission
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
@@ -90,6 +91,11 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       opt[String]("public-endpoint").valueName("<url>").
         text("Endpoint clients reach the gateway by, when it differs from host and port. Default: none").
         action((x, c) => c.copy(publicEndpoint = Some(x))),
+      opt[String]("base-domain").valueName("<domain>").unbounded().
+        text("Domain under which a bucket may be the first part of the hostname (bucket.<domain>). May be given " +
+          "more than once. Default: none, path-style only").
+        validate(x => BaseDomains.validate(x).fold(error => failure(s"--base-domain: $error"), _ => success)).
+        action((x, c) => c.copy(baseDomains = c.baseDomains ++ BaseDomains.validate(x).toOption)),
       opt[Unit]("force").
         text("Take the gateway's liveness stamp at once, without watching it first: a takeover of a running " +
           "gateway, whose old process exits within one of its stamp intervals. Background work still waits for " +

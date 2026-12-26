@@ -20,7 +20,8 @@ import scala.util.control.NonFatal
 
 /** What `serve` runs: the gateway `gatewayName` of the service `serviceName`, its S3 listener on `host:port`.
   * `gateway` applies the command line's settings (durations, counts, the stamp interval) to the gateway's
-  * configuration. With `force`, the gateway's stamp is taken at once, over a process that may still run it
+  * configuration. `baseDomains`, as `BaseDomains.validate` returns them, are those under which a hostname may name
+  * the bucket. With `force`, the gateway's stamp is taken at once, over a process that may still run it
   */
 final case class ServeOptions(serviceName: String,
                               gatewayName: String,
@@ -28,6 +29,7 @@ final case class ServeOptions(serviceName: String,
                               port: Int = 9000,
                               region: String = "us-east-1",
                               publicEndpoint: Option[String] = None,
+                              baseDomains: Seq[String] = Nil,
                               force: Boolean = false,
                               gateway: GatewayConfig => GatewayConfig = identity)
 
@@ -87,7 +89,7 @@ object Serve:
         val buckets = new BucketRegistry(gateway.service)
         val credentials = new AspenCredentialProvider(new AccessKeys(gateway.service),
           gateway.config.credentialCacheTtl)
-        val handler = new S3Handler(S3Config(options.region, options.publicEndpoint), credentials,
+        val handler = new S3Handler(S3Config(options.region, options.publicEndpoint, options.baseDomains), credentials,
           new AspenBackend(gateway, buckets))
         (buckets, NettyServer.start(handler, NettyServerConfig(options.host, options.port)))
       bound.failed.foreach(_ => gateway.stop())

@@ -32,6 +32,7 @@ case class AmoebaS3Args(mode: String = "",
                         port: Int = 9000,
                         region: String = "us-east-1",
                         publicEndpoint: Option[String] = None,
+                        baseDomains: Seq[String] = Nil,
                         force: Boolean = false,
                         benchPattern: String = "",
                         bench: BenchOptions = BenchOptions(),
@@ -41,4 +42,4 @@ case class AmoebaS3Args(mode: String = "",
 
   /** What `serve` runs, from these options */
   def serveOptions: ServeOptions =
-    ServeOptions(service, gatewayName, host, port, region, publicEndpoint, force, gateway)
+    ServeOptions(service, gatewayName, host, port, region, publicEndpoint, baseDomains, force, gateway)

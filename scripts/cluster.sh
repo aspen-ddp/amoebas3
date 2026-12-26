@@ -7,7 +7,8 @@
 #                                                 wipe the cluster directory, build, start the hosts, create the pools
 #                                                 (metadata, and FSIF object data), the service "validation"
 #                                                 and, for each --key, an account named after the key id with
-#                                                 that key, start gateway "validation";
+#                                                 that key, start gateway "validation", which also takes a
+#                                                 bucket from the hostname under "localhost" (bucket.localhost);
 #                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout.
 #                                                 An ID must be a valid account name: 1 to 64 letters, digits, ".",
 #                                                 "_" and "-", and not of the form of an account id (64 hex digits)
@@ -185,7 +186,8 @@ start_gateway() {
   local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
   "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g \
     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/gateway.hprof" -cp "$cp" \
-    io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 "${serve_args[@]}" \
+    io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 \
+    --base-domain localhost "${serve_args[@]}" \
     "$service" "$gateway" > "$dir/gateway.out" 2>&1 &
   echo $! > "$(pidfile gateway)"
   disown
