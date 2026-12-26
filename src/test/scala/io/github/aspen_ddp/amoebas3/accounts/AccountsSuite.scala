@@ -233,6 +233,60 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
         lost shouldBe AccountExists("amy")
         listed shouldBe List(amy, yan)
 
+  atest("a rename that committed, reported Unknown, does not undo the rename that followed it"):
+    audited: _ =>
+      for
+        (service, accounts) <- bare()
+        zoe <- accounts.create("zoe")
+        _ <- waitForTransactionsToComplete()
+        retried = new SeamAccounts(service, atRead = { case 2 => accounts.rename(zoe.id, "xan") })
+        _ = net.reportCommitAsUnknown(_ => true)
+        err <- retried.rename(zoe.id, "yan").failed
+        listed <- accounts.list()
+        count <- entries(service)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        (retried.reads.get, retried.prepares.get) shouldBe (2, 1)
+        err shouldBe RenameOutcomeUnknown(zoe.id)
+        err.getMessage should include("account-list")
+        listed shouldBe List(zoe.copy(name = "xan"))
+        count shouldBe 2
+
+  // The first attempt ends Unknown unsent. What it would have written is written once the second has read the record as
+  // the first required it: the first's commit, come late
+  atest("a rename whose first attempt commits late, under the second, does not undo the rename that followed it"):
+    audited: _ =>
+      for
+        (service, accounts) <- bare()
+        zoe <- accounts.create("zoe")
+        retried = new SeamAccounts(service, atPrepare = {
+          case 1 => Future.failed(unknown())
+          case 2 => accounts.rename(zoe.id, "yan").flatMap(_ => accounts.rename(zoe.id, "xan"))
+        })
+        err <- retried.rename(zoe.id, "yan").failed
+        listed <- accounts.list()
+        count <- entries(service)
+      yield
+        retried.prepares.get shouldBe 2
+        err shouldBe RenameOutcomeUnknown(zoe.id)
+        listed shouldBe List(zoe.copy(name = "xan"))
+        count shouldBe 2
+
+  atest("a rename whose first attempt commits late, under the second, is done"):
+    audited: _ =>
+      for
+        (service, accounts) <- bare()
+        zoe <- accounts.create("zoe")
+        retried = new SeamAccounts(service, atPrepare = {
+          case 1 => Future.failed(unknown())
+          case 2 => accounts.rename(zoe.id, "yan")
+        })
+        _ <- retried.rename(zoe.id, "yan")
+        listed <- accounts.list()
+      yield
+        retried.prepares.get shouldBe 2
+        listed shouldBe List(zoe.copy(name = "yan"))
+
   // The guards
 
   atest("a key is added only for an account that exists and is not being removed"):

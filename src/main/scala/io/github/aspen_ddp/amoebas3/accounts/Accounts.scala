@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.codec.AccountRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.FirstNodeRace
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
@@ -37,6 +37,13 @@ case class AccountBeingRemoved(name: String)
 /** The account cannot be removed while it owns `buckets` */
 case class AccountOwnsBuckets(name: String, buckets: Vector[String])
   extends Exception(s"Account $name owns buckets: ${buckets.mkString(", ")}")
+
+/** The rename ended TransactionOutcomeUnknown, and the account's record was changed since: it may have been made, and
+  * the account then renamed by another
+  */
+case class RenameOutcomeUnknown(id: AccountId)
+  extends Exception(s"It is not known whether account $id was renamed as asked: the outcome of the change is unknown, " +
+    "and the account was changed meanwhile. Check its name with account-list")
 
 object Accounts:
   // The two kinds of entries of the accounts tree, by the first byte of their keys
@@ -151,20 +158,36 @@ class Accounts(service: Service):
       .map(_ => found.asScala.toList.sortBy(_.name))
 
   /** Gives the account `id` the name `newName`, freeing the one it has. Fails BadAccountName, NoSuchAccount,
-    * AccountExists or AccountBeingRemoved.
+    * AccountExists, AccountBeingRemoved or RenameOutcomeUnknown.
     *
     * Pinned by the record's revision as read. An account that has the name already is left alone, which is also how a
-    * retry recognises its own commit
+    * retry recognises its own commit.
+    *
+    * Once an attempt ended TransactionOutcomeUnknown, a later one that finds another name tries again only while the
+    * record is at the revision that attempt required: it has not committed then, and only one of the two can. Anything
+    * else is RenameOutcomeUnknown, as writing again could undo a rename made after this one
     */
   def rename(id: AccountId, newName: String): Future[Unit] =
-    val retry = StopRetrying.collisionRetry()
+    // The revision of the record that the latest attempt requires
+    @volatile var required: Option[ObjectRevision] = None
+    // What an attempt that ended TransactionOutcomeUnknown required. Never cleared: the attempt may commit as long as
+    // the record is at this revision, and later attempts, which are made only then, require the same
+    @volatile var uncertain: Option[ObjectRevision] = None
+
+    def onFailure(err: Throwable): Future[Unit] =
+      if err.isInstanceOf[TransactionOutcomeUnknown] then
+        uncertain = required
+      StopRetrying.unlessCollision(err)
+
     validate(newName).flatMap: _ =>
-      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("accounts.rename")(retried(retry.onFailure))):
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("accounts.rename")(retried(onFailure))):
         read(id).flatMap:
           case None => Future.failed(NoSuchAccount(id.toString))
           case Some((record, _)) if record.name == newName => Future.unit
+          case Some((_, revision)) if uncertain.exists(_ != revision) => Future.failed(RenameOutcomeUnknown(id))
           case Some((record, _)) if record.removing => Future.failed(AccountBeingRemoved(record.name))
           case Some((record, revision)) =>
+            required = Some(revision)
             for
               old <- nameEntry(id, record)
               _ <- transact:
