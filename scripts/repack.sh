@@ -3,12 +3,15 @@
 # Checks on three real Aspen hosts that a multipart object which wastes slots is rewritten into full segments (repack)
 # without its clients noticing: brings up scripts/cluster.sh with a grace period of 20 s, uploads 200 MiB in 5 MiB parts
 # (40 segments, where 25 are enough), copies the object, and reads both without a pause, comparing their SHA-256, until
-# the rewrite is over and the tree it replaced is freed. Then deletes both. Takes the cluster down on exit however it
+# the rewrite is over and the tree it replaced is freed. One more GET of the whole object begins before the rewrite and
+# reads slowly until the old tree is freed, then reads the rest. Then deletes both. Takes the cluster down on exit however it
 # ends.
 #
 # Exits 0 only if the gateway's output says that 40 segments became 25 and then that the replaced tree was freed,
 # gateway-list counted the waiting rewrite and none at the end, every read matched, both objects were read in each phase
-# (before the rewrite, during it, after its switch, once the old tree was freed), and both are gone (404) once deleted.
+# (before the rewrite, during it, after its switch, once the old tree was freed), the slow GET matched too, made without
+# a retry and with more bytes unread when the old tree was freed than buffers can hold, and both are gone (404) once
+# deleted.
 # Prints how long after its due time the rewrite was over. Exits 77 when boto3 is not available (through uv, as
 # async-s3-server's boto3 smoke test runs it).
 #
@@ -42,15 +45,20 @@ AWS_ACCESS_KEY_ID="$SMOKE_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SMOKE_SECRET_KEY" 
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
   "${python[@]}" - "$endpoint" "$cluster_dir" "$repo_root/amoebas3" "$grace" <<'PYTHON' || status=$?
 import hashlib
+import http.client
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import boto3
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -62,6 +70,12 @@ BUCKET = "repack"
 KEYS = ["object", "copy"]
 # How long the rewrite may take from its due time, and the freeing of the old tree from its own
 PATIENCE = 300
+# The slow GET: a chunk a second, through a small receive buffer, so the server sees progress well within its write
+# timeout (60 s) and sends little ahead of what was read
+SLOW_CHUNK = 256 * 1024
+SLOW_BUFFER = 256 * 1024
+# What may be on its way to the client at most, generously: socket buffers of a few MiB, and segments read ahead
+IN_FLIGHT = 64 * MIB
 
 s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1")
 # Of the reads: without retries, which would hide a failed one
@@ -142,6 +156,53 @@ def read_on(key):
             failures.append(f"the read of {key} begun at {datetime.fromtimestamp(start)} failed: {e!r}")
 
 
+class SmallBuffer(http.client.HTTPConnection):
+    """A connection with a small receive buffer, which must be set before it connects."""
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SLOW_BUFFER)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect((self.host, self.port))
+
+
+old_tree_freed = threading.Event()
+slow = {}  # "first": when its first bytes were read; "unread": how many bytes were unread once the old tree was freed
+
+
+def read_slowly():
+    """One GET of "object", never retried: slow until `old_tree_freed` is set, then as fast as it goes."""
+    try:
+        request = AWSRequest("GET", f"{endpoint}/{BUCKET}/object")
+        S3SigV4Auth(boto3.Session().get_credentials(), "s3", "us-east-1").add_auth(request)
+        url = urlsplit(request.url)
+        connection = SmallBuffer(url.hostname, url.port, timeout=60)
+        connection.request("GET", url.path, headers=dict(request.headers))
+        response = connection.getresponse()
+        if response.status != 200:
+            failures.append(f"the slow GET answered {response.status}: {response.read(1000)!r}")
+            return
+        digest = hashlib.sha256()
+        got = 0
+        while True:
+            if "unread" not in slow and old_tree_freed.is_set():
+                slow["unread"] = len(content) - got
+            chunk = response.read(MIB if "unread" in slow else SLOW_CHUNK)
+            if not chunk:
+                break
+            slow.setdefault("first", time.time())
+            digest.update(chunk)
+            got += len(chunk)
+            if "unread" not in slow:
+                old_tree_freed.wait(1)
+        if "unread" not in slow:
+            failures.append(f"the slow GET ended after {got} bytes, before the old tree was freed")
+        elif got != len(content) or digest.hexdigest() != expected:
+            failures.append(f"the slow GET read {got} of {len(content)} bytes, or other content")
+    except Exception as e:
+        failures.append(f"the slow GET failed: {e!r}")
+
+
 def wait_logged(pattern, deadline):
     while True:
         found = logged(pattern)
@@ -154,7 +215,8 @@ def wait_logged(pattern, deadline):
 
 
 readers = [threading.Thread(target=read_on, args=(key,), daemon=True) for key in KEYS]
-for reader in readers:
+slow_reader = threading.Thread(target=read_slowly, daemon=True)
+for reader in readers + [slow_reader]:
     reader.start()
 check(waiting_rewrites() == 1, "gateway-list does not count the waiting rewrite")
 
@@ -163,10 +225,15 @@ check(line.group(2, 3) == ("40", "25"), f"not 40 segments into 25: {line.group()
 freed, _ = wait_logged(rf"Freed the tree replaced in root object {re.escape(line.group(1))}",
                        rewritten + grace + PATIENCE)
 check(rewritten < freed, "the replaced tree was freed before the rewrite was over")
+old_tree_freed.set()
 enough.set()
-for reader in readers:
+for reader in readers + [slow_reader]:
     reader.join()
 check(not failures, "; ".join(failures))
+check(slow["first"] < rewritten, "the slow GET began only after the switch")
+check(slow["unread"] > IN_FLIGHT, f"the slow GET had only {slow['unread']} bytes unread when the old tree was freed")
+say(f"the slow GET, begun {rewritten - slow['first']:.0f} s before the switch, had {slow['unread'] / MIB:.1f} of "
+    f"{len(content) // MIB} MiB unread when the old tree was freed, and matched")
 check(waiting_rewrites() == 0, "gateway-list still counts a waiting rewrite")
 
 phases = {

@@ -103,8 +103,9 @@ The rewrite holds one reference of its own in the root object's count, so nothin
 - The root object of a qualifying object is allocated with the count 2: one for the index entry, one for the rewrite.
   Until Complete commits this has no effect: an abandoned assembly is freed by `FreeTree`, which ignores the count
 - Complete's commit adds the waiting list entry, due two of the gateway's `dataGracePeriod`s later (30 minutes by
-  default). From then on the entry holds the reference. An object deleted or overwritten within one grace period of its
-  upload, and not copied, is thus never rewritten: its `FreeObject` falls due first, and cancels the rewrite (below).
+  default). From then on the entry holds the reference. The `FreeObject` of an object deleted or overwritten within one
+  grace period of its upload, and not copied, falls due first, so the rewrite is normally cancelled (below) before it
+  begins. A drainer running late can let one begin, which costs only work and space.
   *Amended 2026-12-26: this was one grace period, but a `FreeObject` falls due a grace period after the delete, so
   always after such a rewrite*
 - The switch removes the rewrite key and hands the reference to the `FreeReplacedTree` entry it queues, which drops it
@@ -219,8 +220,10 @@ fewer slots. How long the rewrite took is recorded here.
 
 Measured by `scripts/repack.sh` on 2026-12-26, with three hosts and the gateway on one machine (Intel Core i9-12900K, 24
 threads, 62 GiB of memory, Samsung 990 PRO NVMe SSD, ext4): an object of 200 MiB in 5 MiB parts went from 40 segments
-to 25, and its rewrite was over 6.0 to 6.2 s after falling due, the wait for the loop's next look included, while two
-clients read the object and a copy of it without a pause. The rewrite counts the segments of both trees by walking them
+to 25, and its rewrite was over 6.0 to 6.2 s after falling due (6.4 to 6.6 s in a second run), the wait for the loop's
+next look included, while two clients read the object and a copy of it without a pause. In the second run one more GET of
+the whole object, begun 46 s before the switch and read at 256 KiB a second, had 182 of its 200 MiB unread when the old
+tree was freed, and then read the rest, without a retry: its bytes matched. The rewrite counts the segments of both trees by walking them
 before the switch, and the gateway logs the counts; the slots taken in the stores were not measured.
 
 ## Order of work

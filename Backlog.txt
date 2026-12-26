@@ -7,7 +7,8 @@ Failure detection of down gateways, and take-over of their cleanup
   never purged and data it queued is never freed, and its durable tasks never finish. Its in-flight tree (A4) is
   left too: the staged data of uploads and assemblies it was running when it went down is never freed. A7 drains
   only a gateway's own queue and in-flight tree, from that gateway. The objects in its waiting list (repack) are
-  never rewritten: they stay readable, and only the space a rewrite would save is lost.
+  never rewritten: they stay readable, and the space a rewrite would save is lost. A rewrite it was running also
+  leaves its partial second tree, up to the object's size, until the object is deleted or the list adopted.
   Needed: a way for the other gateways to notice that a gateway is down (e.g. a heartbeat in its state object that
   stops moving), and to take over its queue and tasks safely while a merely slow gateway may still be running them
   (the task types must then allow two processes to run one task, as SimpleTaskExecutor.takeOverTasksEvery requires).
@@ -77,3 +78,9 @@ Freeing a tree may leak what lies right of an unfinished split (Aspen)
 gateway-list fails whole if one gateway's state object is damaged
   Gateway.describe reads every gateway of the service, and one that fails fails them all, so the sound ones are not
   shown either. Better: a line for each gateway, with its error in place of its numbers.
+
+Many failing rewrites make the repack loop read its waiting list over and over
+  Repacker.readDue walks past every entry that is backed off or running, and a look follows the end of every rewrite,
+  so many rewrites that fail (a full data pool) cost quadratically many settled reads in each backoff cycle.
+  Possible fix: do not look at a rewrite's end when the last look found nothing to start, or start from the lowest key
+  not backed off. The cleanup drainer has the same shape.
