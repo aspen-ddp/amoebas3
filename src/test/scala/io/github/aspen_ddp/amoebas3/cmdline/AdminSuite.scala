@@ -17,9 +17,10 @@ import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
 import com.google.protobuf.ByteString
 
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
-
 import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.concurrent.duration.DurationInt
 
 /** The administrative commands on the in-memory system */
@@ -116,6 +117,39 @@ class AdminSuite extends AmoebaS3Suite with AccountFixtures:
       keys shouldBe "BKEY stranger enabled"
       accounts shouldBe ""
       left shouldBe ""
+
+  /** What `Main.report` answers and prints for `command`, awaited on a thread of its own: it blocks */
+  private def reported(command: String, limits: Main.Limits)(ran: => Future[String]): Future[(Int, String)] =
+    val printed = new ByteArrayOutputStream()
+    Future(blocking(Console.withOut(printed)(Main.report(command, ran, limits))))(using ExecutionContext.global)
+      .map(code => (code, printed.toString.trim))
+
+  private val Short = Main.Limits(read = 50.millis, change = 100.millis)
+
+  atest("account-remove is waited for however long it takes"):
+    audited: _ =>
+      for
+        service <- newService()
+        slow = new SlowRemoval(service, 100.millis)
+        (code, printed) <- reported("account-remove", Short)(slow.run(Owner).map(_ => "Removed"))
+        listed <- Admin.listAccounts(client, ServiceName)
+      yield
+        (code, printed) shouldBe (0, "Removed")
+        listed shouldBe s"stranger $Stranger"
+
+  atest("another change is waited for longer than a read; past that, it says what to check"):
+    for
+      waited <- reported("key-enable", Short.copy(change = 1.minute))(client.after(200.millis).map(_ => "enabled"))
+      change <- reported("key-enable", Short)(Future.never)
+      read <- reported("key-list", Short)(Future.never)
+      failed <- reported("key-enable", Short)(Future.failed(NoSuchAccessKey("AKEY")))
+    yield
+      waited shouldBe (0, "enabled")
+      change._1 shouldBe 1
+      change._2 should (startWith("Error: ") and include("may have been made") and include("key-list"))
+      read._1 shouldBe 1
+      read._2 should (startWith("Error: ") and not include "may have been made")
+      failed shouldBe (1, "Error: No access key AKEY")
 
   atest("removeAccount refuses an account that owns buckets, naming them, and leaves it live"):
     for

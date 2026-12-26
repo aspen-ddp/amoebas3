@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebas3.service
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Key, Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 
 import java.util.UUID
@@ -41,6 +42,21 @@ class ServiceSuite extends AmoebaS3Suite:
       err <- recoverToExceptionIf[NoSuchService](Service.load(client, "elsewhere"))
     yield
       err.name shouldBe "elsewhere"
+
+  atest("load of a service made before one of its trees was added fails with a message that says so"):
+    audited: _ =>
+      for
+        created <- newService()
+        root <- client.read(created.root)
+        key = ServiceTree.Accounts.key
+        _ <- client.transact: tx =>
+          tx.update(created.root, None, None, List(KeyValueUpdate.KeyRevision(key, root.contents(key).revision)),
+            List(Delete(key)))
+          Future.unit
+        err <- Service.load(client, "s3-test").failed
+      yield
+        err shouldBe ServiceOutdated("s3-test")
+        err.getMessage should (include("s3-test") and include("service-create"))
 
   atest("create is pinned"):
     audited: audit =>

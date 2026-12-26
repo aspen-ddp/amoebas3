@@ -10,7 +10,8 @@ import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging}
 import scopt.OptionDef
 
-import scala.concurrent.duration.{Duration, FiniteDuration, SECONDS}
+import java.util.concurrent.TimeoutException
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration, SECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
@@ -306,9 +307,54 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     configureLogging()
     val (client, network, _) = createAspenClient(c.session, c.client.networkCacheDir, StaticTypeRegistry.factories)
     network.startIoThread(client)
-    awaitAndReport(command(client)):
-      case Success(text) => if text.nonEmpty then println(text)
-      case Failure(err) => println(s"Error: ${err.getMessage}")
+    report(c.mode, command(client))
+
+  /** The administrative commands that change something, each with the one that shows whether it did */
+  private[cmdline] val Changes: Map[String, String] = Map(
+    "service-create" -> "service-list",
+    "account-create" -> "account-list",
+    "account-rename" -> "account-list",
+    "account-remove" -> "account-list",
+    "key-create" -> "key-list",
+    "key-add" -> "key-list",
+    "key-disable" -> "key-list",
+    "key-enable" -> "key-list",
+    "key-remove" -> "key-list",
+    "grant" -> "grant-list",
+    "revoke" -> "grant-list",
+    "bucket-delete-damaged" -> "grant-list")
+
+  /** The changes whose work grows with the service, waited for without limit: account-remove reads every bucket's
+    * record and every key, and deletes the account's keys one by one
+    */
+  private[cmdline] val Unlimited: Set[String] = Set("account-remove")
+
+  /** How long an administrative command is waited for: one that only reads, and one that makes a change. A change may
+    * take a transaction of unknown outcome, known only past Aspen's transaction horizon (20 s), and more after it
+    */
+  private[cmdline] case class Limits(read: Duration = 30.seconds, change: Duration = 2.minutes)
+
+  /** Waits for `ran`, the work of the administrative command `command`, and prints the text it yields, or its failure.
+    * Returns the exit code
+    */
+  private[cmdline] def report(command: String, ran: Future[String], limits: Limits = Limits()): Int =
+    val limit =
+      if Unlimited(command) then
+        Duration.Inf
+      else if Changes.contains(command) then
+        limits.change
+      else
+        limits.read
+    try
+      awaitAndReport(ran, limit):
+        case Success(text) => if text.nonEmpty then println(text)
+        case Failure(err) => println(s"Error: ${err.getMessage}")
+    catch
+      case _: TimeoutException =>
+        val unsure = Changes.get(command).fold(""): list =>
+          s" The change may have been made, or may still be: check with $list"
+        println(s"Error: the storage system did not answer within $limit.$unsure")
+        1
 
   /** Serves until the process is killed. The wait for `Serve.start` is bounded by 6 read deadlines (at least 30 s):
     * it resolves a name, starts the gateway and binds, each read bounded by the deadline. Everything after the

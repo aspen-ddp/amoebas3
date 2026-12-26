@@ -99,8 +99,8 @@ object Service:
     client.getRegisteredId(RegistryNamespace, name).map(_ == id).recover:
       case _: NoSuchElementException => false
 
-  /** Loads the service registered under `name`, failing NoSuchService if there is none. `readDeadline` bounds each
-    * settled read of its metadata
+  /** Loads the service registered under `name`, failing NoSuchService if there is none, and ServiceOutdated if
+    * it lacks one of the trees `create` makes. `readDeadline` bounds each settled read of its metadata
     */
   def load(client: AspenClient, name: String, readDeadline: FiniteDuration = DefaultReadDeadline): Future[Service] =
     given ExecutionContext = client.clientContext
@@ -110,6 +110,8 @@ object Service:
       root <- client.getRegisteredKeyValueObject(id)
       kvos <- client.settledReaderBy(readDeadline.fromNow).read(root)
     yield
+      if !ServiceTree.values.forall(t => kvos.contents.contains(t.key)) then
+        throw ServiceOutdated(name)
       def bytes(key: Key): Array[Byte] = kvos.contents(key).value.bytes
       new Service(client, byte2uuid(bytes(IdKey)), new String(bytes(NameKey), UTF_8), root,
         ObjectAllocatorId(bytes(IndexAllocatorKey)), ObjectAllocatorId(bytes(DataAllocatorKey)), readDeadline)

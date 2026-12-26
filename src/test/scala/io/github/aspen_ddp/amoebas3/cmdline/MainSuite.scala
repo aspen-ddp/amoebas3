@@ -164,6 +164,13 @@ class MainSuite extends AnyFunSuite with Matchers:
       "account-list", "account-rename", "account-remove", "key-create", "key-add", "key-disable", "key-enable",
       "key-remove", "key-list", "grant", "revoke", "grant-list", "gateway-list", "bucket-delete-damaged", "bench")
 
+  test("every administrative command that is not a listing is a change, whose listing exists; one waits without limit"):
+    val names = Main.Commands.map(_.name)
+    Main.Changes.keySet shouldBe names.filterNot(n => n.endsWith("-list") || n == "serve" || n == "bench").toSet
+    names should contain allElementsOf Main.Changes.values.toSet
+    Main.Unlimited shouldBe Set("account-remove")
+    Main.Limits() shouldBe Main.Limits(read = 30.seconds, change = 2.minutes)
+
   test("every command has a description in --help"):
     val help = Main.helpRequest(Seq("--help")).get
     Main.Commands.foreach: command =>

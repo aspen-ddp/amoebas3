@@ -13,6 +13,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, Tra
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
+import scala.concurrent.duration.FiniteDuration
 
 /** What the suites of accounts share */
 trait AccountFixtures:
@@ -55,6 +56,10 @@ trait AccountFixtures:
     override def prepareGuardLive(id: AccountId)(using Transaction): Future[Unit] =
       super.prepareGuardLive(id).flatMap: _ =>
         if guards.incrementAndGet() == 1 then between().map(_ => ()) else Future.unit
+
+  /** A removal that waits `delay` after each of its steps */
+  protected class SlowRemoval(service: Service, delay: FiniteDuration) extends AccountRemoval(service):
+    override private[accounts] def step(n: Int): Future[Unit] = client.after(delay)
 
   /** Marks the account as a removal does, and leaves it so */
   protected def mark(service: Service, id: AccountId): Future[Unit] =
