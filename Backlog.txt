@@ -70,13 +70,6 @@ Four more tests fail now and then
     measured as 0.0 s)
   The causes are not proven.
 
-Freeing a tree may leak what lies right of an unfinished split (Aspen)
-  In DataObjectNodeEncoding.scala, deleteHead deletes the head of a tree being freed without checking again that it has
-  no link to a node on its right. If a split was not yet applied when the head was first read, the nodes and segments
-  right of it could leak. Found by reading, not reproduced. No live data is at risk. Freeing the tree a rewrite
-  replaced, a deleted object's trees and those of abandoned uploads all go through it.
-  The fix belongs in Aspen: check the link in the transaction that deletes the head, and go on if there is one.
-
 A command may not say that its change may have been made
   If the settled read after an attempt of unknown outcome fails (a timeout), the grant, account and key commands show
   the read's error alone.
