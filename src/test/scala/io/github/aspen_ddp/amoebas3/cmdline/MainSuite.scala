@@ -66,6 +66,30 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("key-add", "svc", "acct", "AKID") shouldBe None
     parse("key-add", "svc", "", "AKID", "s3cret") shouldBe None
 
+  test("account-create takes service and name"):
+    val c = parse("account-create", "svc", "alice").get
+    (c.mode, c.service, c.account) shouldBe (("account-create", "svc", "alice"))
+    parse("account-create", "svc") shouldBe None
+    parse("account-create", "svc", "") shouldBe None
+
+  test("account-list takes the service"):
+    val c = parse("account-list", "svc").get
+    (c.mode, c.service) shouldBe (("account-list", "svc"))
+    parse("account-list") shouldBe None
+
+  test("account-rename takes service, account and new name"):
+    val c = parse("account-rename", "svc", "alice", "bob").get
+    (c.mode, c.service, c.account, c.newName) shouldBe (("account-rename", "svc", "alice", "bob"))
+    parse("account-rename", "svc", "alice") shouldBe None
+    parse("account-rename", "svc", "alice", "") shouldBe None
+    parse("account-rename", "svc", "", "bob") shouldBe None
+
+  test("account-remove takes service and account"):
+    val c = parse("account-remove", "svc", "alice").get
+    (c.mode, c.service, c.account) shouldBe (("account-remove", "svc", "alice"))
+    parse("account-remove", "svc") shouldBe None
+    parse("account-remove", "svc", "") shouldBe None
+
   test("key-create takes service and account"):
     val c = parse("key-create", "svc", "acct").get
     (c.mode, c.service, c.account) shouldBe (("key-create", "svc", "acct"))
@@ -112,10 +136,10 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("bench", "queue", "--service", "s", "--repeat", "0") shouldBe None
     parse("bench", "queue") shouldBe None
 
-  test("the commands are these twelve, in this order"):
-    Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "key-create", "key-add",
-      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list", "bucket-delete-damaged",
-      "bench")
+  test("the commands are these sixteen, in this order"):
+    Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "account-create",
+      "account-list", "account-rename", "account-remove", "key-create", "key-add", "key-disable", "key-enable",
+      "key-remove", "key-list", "gateway-list", "bucket-delete-damaged", "bench")
 
   test("every command has a description in --help"):
     val help = Main.helpRequest(Seq("--help")).get

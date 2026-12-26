@@ -44,16 +44,19 @@ lists the commands, `./amoebas3 <command> --help` their options.
 
 ```
 ./amoebas3 service-create my-service <pool>          # metadata (and data) in a storage pool or allocation group
-./amoebas3 key-create my-service                     # prints a generated access key id and secret
+./amoebas3 account-create my-service alice           # an account: it owns buckets, and access keys belong to it
+./amoebas3 key-create my-service alice               # prints a generated access key id and secret
 ./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
 ./amoebas3 gateway-list my-service                   # name, id, age of the stamp, cleanup queue length,
                                                      # objects waiting to be rewritten (repack)
 ```
 
-`key-add`, `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys; `service-list`
-lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything in it, whose
-registry record is so damaged that its objects cannot be reached; it refuses any other bucket. A gateway is named on its
-first `serve`, which registers the name; later starts load it.
+`account-list`, `account-rename` and `account-remove` manage a service's accounts. A command takes an account by name or
+by id. `account-remove` removes the account's keys with it, and refuses an account that owns buckets. `key-add` (a key
+of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys;
+`service-list` lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything
+in it, whose registry record is so damaged that its objects cannot be reached; it refuses any other bucket. A gateway is
+named on its first `serve`, which registers the name; later starts load it.
 
 A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
 5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded

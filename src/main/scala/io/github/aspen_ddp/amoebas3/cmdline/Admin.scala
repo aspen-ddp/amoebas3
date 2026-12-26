@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
-import io.github.aspen_ddp.amoebas3.accounts.Accounts
+import io.github.aspen_ddp.amoebas3.accounts.{AccountRemoval, Accounts}
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
@@ -11,8 +11,8 @@ import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
-  * what the user got wrong (an unknown service, account, key or allocator, an existing name) fails the future with an
-  * exception whose message is printable. Only `createKey` ever shows a secret
+  * what the user got wrong (an unknown service, account, key or allocator, an existing name, an account that owns
+  * buckets) fails the future with an exception whose message is printable. Only `createKey` ever shows a secret
   */
 object Admin:
 
@@ -40,6 +40,40 @@ object Admin:
     given ExecutionContext = client.clientContext
     client.listRegisteredIds(Service.RegistryNamespace).map: services =>
       lines(services.map((name, id) => s"$name $id"))
+
+  /** Creates the account `name` and answers a line naming it and its id */
+  def createAccount(client: AspenClient, service: String, name: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    accounts(client, service).flatMap(_.create(name)).map(a => s"Created account ${a.name} (${a.id})")
+
+  /** The service's accounts, one line each (name, id, and `removing` if its removal has begun), in name order */
+  def listAccounts(client: AspenClient, service: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    accounts(client, service).flatMap(_.list()).map: found =>
+      lines(found.map(a => s"${a.name} ${a.id}${if a.removing then " removing" else ""}"))
+
+  /** Gives the account of the name or id `account` the name `newName` */
+  def renameAccount(client: AspenClient, service: String, account: String, newName: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      accounts <- accounts(client, service)
+      found <- accounts.find(account)
+      _ <- accounts.rename(found.id, newName)
+    yield
+      s"Renamed account ${found.name} to $newName"
+
+  /** Removes the account of the name or id `account`, with its keys. Fails for one that owns buckets, naming them. An
+    * interrupted removal is finished, or undone, by calling this again
+    */
+  def removeAccount(client: AspenClient, service: String, account: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      accounts = new Accounts(loaded)
+      found <- accounts.find(account)
+      _ <- new AccountRemoval(loaded, accounts).run(found.id)
+    yield
+      s"Removed account ${found.name}"
 
   /** Adds a key of the account of the name or id `account`, with generated credentials; answers its id and secret, the
     * only place a command shows a secret
@@ -74,11 +108,21 @@ object Admin:
     given ExecutionContext = client.clientContext
     keys(client, service).flatMap(_.remove(id)).map(_ => s"Removed access key $id")
 
-  /** The service's keys, one line each (id, enabled or disabled), in id order. Never a secret */
+  /** The service's keys, one line each (id, account, enabled or disabled), in id order. The account is shown by name,
+    * or by id if no account of that id is found. Never a secret
+    */
   def listKeys(client: AspenClient, service: String): Future[String] =
     given ExecutionContext = client.clientContext
-    keys(client, service).flatMap(_.list()).map: found =>
-      lines(found.map(k => s"${k.id} ${if k.enabled then "enabled" else "disabled"}"))
+    for
+      loaded <- Service.load(client, service)
+      found <- new AccessKeys(loaded).list()
+      // After the keys: an account is there before its keys are
+      accounts <- new Accounts(loaded).list()
+    yield
+      val names = accounts.map(a => a.id -> a.name).toMap
+      lines(found.map: k =>
+        val account = names.getOrElse(k.account, k.account.toString)
+        s"${k.id} $account ${if k.enabled then "enabled" else "disabled"}")
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
     * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process
@@ -104,6 +148,10 @@ object Admin:
       _ <- new BucketRegistry(loaded).removeDamaged(bucket)
     yield
       s"Removed bucket $bucket. What it held is lost, and its space is not reclaimed"
+
+  private def accounts(client: AspenClient, service: String): Future[Accounts] =
+    given ExecutionContext = client.clientContext
+    Service.load(client, service).map(new Accounts(_))
 
   private def keys(client: AspenClient, service: String): Future[AccessKeys] =
     given ExecutionContext = client.clientContext

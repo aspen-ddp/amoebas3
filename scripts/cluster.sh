@@ -6,7 +6,8 @@
 #   scripts/cluster.sh up [--segment-count N] [--key ID:SECRET ...]
 #                                                 wipe the cluster directory, build, start the hosts, create the pools
 #                                                 (metadata, and FSIF object data), the service "validation"
-#                                                 and its keys, start gateway "validation";
+#                                                 and, for each --key, an account named after the key id with
+#                                                 that key, start gateway "validation";
 #                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout
 #   scripts/cluster.sh status                     which processes run, and the endpoint
 #   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
@@ -304,11 +305,12 @@ cmd_up() {
     || die "service-create failed"
   local k
   for k in "${keys[@]}"; do
+    run_amoebas3 account-create --config "$client" "$service" "${k%%:*}" || die "account-create ${k%%:*} failed"
     run_logged "amoebas3 key-add $service ${k%%:*} <secret>" \
-      "$repo_root/amoebas3" key-add --config "$client" "$service" "${k%%:*}" "${k#*:}" \
+      "$repo_root/amoebas3" key-add --config "$client" "$service" "${k%%:*}" "${k%%:*}" "${k#*:}" \
       || die "key-add ${k%%:*} failed"
   done
-  (( ${#keys[@]} == 0 )) || log "added keys: $(for k in "${keys[@]}"; do printf '%s ' "${k%%:*}"; done)"
+  (( ${#keys[@]} == 0 )) || log "added accounts and keys: $(for k in "${keys[@]}"; do printf '%s ' "${k%%:*}"; done)"
 
   start_gateway
   up_done=1

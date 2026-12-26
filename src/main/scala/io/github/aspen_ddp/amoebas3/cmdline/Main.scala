@@ -38,6 +38,21 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       action((x, c) => c.copy(account = x)).
       validate(nonEmpty("Account"))
 
+  private def accountCreateArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    serviceArgs(p) ::: List(
+      p.arg[String]("<name>").text("Name of the new account. Letters, digits, '.', '_' and '-', up to 64").
+        action((x, c) => c.copy(account = x)).
+        validate(nonEmpty("Account name")))
+
+  private def oneAccountArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    serviceArgs(p) ::: List(accountArg(p))
+
+  private def accountRenameArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    oneAccountArgs(p) ::: List(
+      p.arg[String]("<new-name>").text("The account's new name").
+        action((x, c) => c.copy(newName = x)).
+        validate(nonEmpty("New name")))
+
   private def keyIdArg(p: ArgParser): OptionDef[?, AmoebaS3Args] =
     p.arg[String]("<key-id>").text("Access key id").
       action((x, c) => c.copy(keyId = x)).
@@ -191,11 +206,8 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         action((x, c) => c.copy(bucket = x)).
         validate(nonEmpty("Bucket name")))
 
-  private def keyCreateArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
-    serviceArgs(p) ::: List(accountArg(p))
-
   private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
-    keyCreateArgs(p) ::: List(
+    oneAccountArgs(p) ::: List(
       keyIdArg(p),
       p.arg[String]("<secret>").text("Secret access key").
         action((x, c) => c.copy(secret = x)).
@@ -209,8 +221,17 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     Command("service-create", "Creates a service", serviceCreateArgs,
       c => admin(c)(Admin.createService(_, c.service, c.allocator, c.dataAllocator))),
     Command("service-list", "Lists the services", clientArgs, c => admin(c)(Admin.listServices)),
+    Command("account-create", "Creates an account, and prints its name and id", accountCreateArgs,
+      c => admin(c)(Admin.createAccount(_, c.service, c.account))),
+    Command("account-list", "Lists the accounts of a service, marking those whose removal was interrupted",
+      serviceArgs,
+      c => admin(c)(Admin.listAccounts(_, c.service))),
+    Command("account-rename", "Gives an account another name", accountRenameArgs,
+      c => admin(c)(Admin.renameAccount(_, c.service, c.account, c.newName))),
+    Command("account-remove", "Removes an account and its keys, unless it owns buckets", oneAccountArgs,
+      c => admin(c)(Admin.removeAccount(_, c.service, c.account))),
     Command("key-create", "Creates an access key of an account, with a generated id and secret, and prints them",
-      keyCreateArgs,
+      oneAccountArgs,
       c => admin(c)(Admin.createKey(_, c.service, c.account))),
     Command("key-add", "Adds an access key of a given id and secret to an account", keyAddArgs,
       c => admin(c)(Admin.addKey(_, c.service, c.account, c.keyId, c.secret))),
@@ -220,7 +241,7 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.setKeyEnabled(_, c.service, c.keyId, true))),
     Command("key-remove", "Removes an access key", keyArgs,
       c => admin(c)(Admin.removeKey(_, c.service, c.keyId))),
-    Command("key-list", "Lists the access keys of a service", serviceArgs,
+    Command("key-list", "Lists the access keys of a service, with their accounts", serviceArgs,
       c => admin(c)(Admin.listKeys(_, c.service))),
     Command("gateway-list", "Lists the gateways of a service, with their stamps, queues and waiting rewrites",
       serviceArgs,
