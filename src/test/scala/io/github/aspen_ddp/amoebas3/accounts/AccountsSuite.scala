@@ -2,13 +2,16 @@ package io.github.aspen_ddp.amoebas3.accounts
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
-import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
 import scala.util.{Failure, Success}
@@ -311,3 +314,38 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
       err <- new BucketRegistry(service, raced).create("bucket-a", Owner).failed
     yield
       err shouldBe a [S3Error.ServiceUnavailable]
+
+  atest("a bucket's creation that starts again, its name freed, remembers an attempt that may have committed"):
+    for
+      service <- newService()
+      others = new BucketRegistry(service)
+      // The first attempt fails Unknown, another account taking the name meanwhile
+      raced = new RacedAccounts(service,
+        () => others.create("bucket-a", Stranger).flatMap(_ => Future.failed(unknown())))
+      gets = new AtomicInteger
+      buckets = new BucketRegistry(service, raced):
+        // The second read is made once the second attempt found the name taken: it is freed first, and the account
+        // marked
+        override def get(name: String): Future[Option[BucketRecord]] =
+          if gets.incrementAndGet() == 2 then
+            for
+              _ <- freeName(service, name)
+              _ <- mark(service, Owner)
+              record <- super.get(name)
+            yield record
+          else
+            super.get(name)
+      err <- buckets.create("bucket-a", Owner).failed
+    yield
+      gets.get shouldBe 2
+      raced.guards.get shouldBe 2
+      err shouldBe a [S3Error.ServiceUnavailable]
+
+  /** Removes the record of the bucket `name` */
+  private def freeName(service: Service, name: String): Future[Unit] =
+    val key = Buckets.registryKey(name)
+    service.tree(ServiceTree.Buckets).get(key).flatMap: found =>
+      client.transact: tx =>
+        given Transaction = tx
+        service.tree(ServiceTree.Buckets, settled = false)
+          .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> found.get.revision))

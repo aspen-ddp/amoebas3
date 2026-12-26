@@ -73,7 +73,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * holding this call's creation id as its own commit. An account refused then is ServiceUnavailable, not
     * AccessDenied: what the attempt did is not known.
     */
-  def create(name: String, owner: AccountId): Future[BucketInfo] =
+  def create(name: String, owner: AccountId): Future[BucketInfo] = create(name, owner, unknownBefore = false)
+
+  /** `create`. `unknownBefore`: an attempt of the same request, under another creation id, may have committed */
+  private def create(name: String, owner: AccountId, unknownBefore: Boolean): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
     val retry = StopRetrying.collisionRetry()
@@ -83,7 +86,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
       for
         _ <- accounts.prepareGuardLive(owner).recover:
           case _: NoSuchAccount | _: AccountBeingRemoved =>
-            throw (if retry.mayHaveCommitted then S3Error.ServiceUnavailable() else S3Error.AccessDenied())
+            if unknownBefore || retry.mayHaveCommitted then
+              throw S3Error.ServiceUnavailable()
+            else
+              throw S3Error.AccessDenied()
         allocator <- service.indexAllocator
         nodes = Service.treeNodeAllocator(client, allocator)
         indexRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
@@ -122,7 +128,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
           // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
           // another request to create the name and a DeleteBucket to finish in between
-          case None => create(name, owner)
+          case None => create(name, owner, unknownBefore || retry.mayHaveCommitted)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
     * there is no bucket of the name, BucketNotEmpty if it holds an object, and OperationAborted while another request
@@ -224,7 +230,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
     */
   def list(owner: AccountId): Future[Vector[BucketInfo]] =
     val owned = ArrayBuffer.empty[BucketInfo]
-    service.tree(ServiceTree.Buckets).foreach: (_, key, vs) =>
+    service.tree(ServiceTree.Buckets, deadlinePerRead = true).foreach: (_, key, vs) =>
       Try(BucketRecord.parseFrom(vs.value.bytes)) match
         case Success(record) =>
           val name = new String(key.bytes, UTF_8)

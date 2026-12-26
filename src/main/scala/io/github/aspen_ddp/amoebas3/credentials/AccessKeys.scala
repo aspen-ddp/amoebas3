@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success, Try}
 
 /** An access key with this id exists already */
 case class AccessKeyExists(id: String) extends Exception(s"Access key $id already exists")
@@ -113,19 +114,20 @@ class AccessKeys(service: Service, accounts: Accounts):
                 Value(record.copy(disabled = !enabled).toByteArray), PutRequirement.AtRevision(revision))
 
   /** Removes a key, failing NoSuchAccessKey if there is none, except in a retry after TransactionOutcomeUnknown, where
-    * an absent key is this call's own commit. Pinned by the record's revision as read
+    * an absent key is this call's own commit. A record that does not parse is removed too. Pinned by the record's
+    * revision as read
     */
   def remove(id: String): Future[Unit] =
     val retry = StopRetrying.collisionRetry()
     service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.remove")(retry.onFailure)):
-      readForWrite(id).flatMap:
+      service.tree(ServiceTree.AccessKeys).get(keyOf(id)).flatMap:
         case None =>
           if retry.mayHaveCommitted then Future.unit else Future.failed(NoSuchAccessKey(id))
-        case Some((_, revision)) =>
+        case Some(vs) =>
           service.client.transact: tx =>
             given Transaction = tx
             service.tree(ServiceTree.AccessKeys, settled = false)
-              .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> revision))
+              .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> vs.revision))
 
   /** Removes every key of `account`, for its removal. `guard` is staged in each transaction, and ends the removal with
     * its failure, unless `Accounts.retried` tries that again. A key that is gone, or is another account's by now, is
@@ -149,13 +151,17 @@ class AccessKeys(service: Service, accounts: Accounts):
       keys.filter(_.account == account).foldLeft(Future.unit): (prior, key) =>
         prior.flatMap(_ => removeOne(key.id))
 
-  /** Every key, in id order, from a settled walk of the tree */
+  /** Every key, in id order, from a settled walk of the tree. A record that does not parse is logged and left out */
   def list(): Future[List[KeySummary]] =
     val found = new ConcurrentLinkedQueue[KeySummary]()
     service.tree(ServiceTree.AccessKeys, deadlinePerRead = true).foreach: (_, key, vs) =>
       val id = new String(key.bytes, UTF_8)
-      val record = AccessKeyRecord.parseFrom(vs.value.bytes)
-      found.add(KeySummary(id, AccessKeys.account(id, record), enabled = !record.disabled))
+      Try(AccessKeyRecord.parseFrom(vs.value.bytes)) match
+        case Success(record) =>
+          found.add(KeySummary(id, AccessKeys.account(id, record), enabled = !record.disabled))
+        case Failure(err) =>
+          scribe.error(s"The record of access key $id is damaged, and left out of listings " +
+            s"(key-remove removes it): $err")
       Future.unit
     .map(_ => found.toArray(Array.empty[KeySummary]).toList)
 

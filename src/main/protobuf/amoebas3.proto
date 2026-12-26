@@ -23,6 +23,8 @@ message AccountRecord {
   int64 created_millis = 2;
   // The account's removal has begun: no key or bucket is made for it any more
   bool removing = 3;
+  // Its removal found that it owns no bucket. None can be made for it since, so the removal is not taken back any more
+  bool no_buckets = 4;
 }
 
 // A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway

@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.credentials
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
-import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.accounts.{AccountIds, AccountRemoval}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.auth.Credentials
@@ -102,6 +102,28 @@ class AccessKeysSuite extends AmoebaS3Suite:
     yield
       found shouldBe None
       lines.asScala.filter(_.contains("ZEROS")) should have size 1
+
+  atest("a key record that does not parse is left out of listings, keeps no account, and can be removed"):
+    audited: _ =>
+      for
+        service <- newService()
+        keys = new AccessKeys(service)
+        _ <- keys.add(Owner, "AKEY", "a")
+        _ <- keys.add(Stranger, "CKEY", "c")
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+          service.tree(ServiceTree.AccessKeys, settled = false)
+            .prepareUpdates(List(TKVLInsert(Key("BROKEN".getBytes(UTF_8)), Value(Array[Byte](-1)))), Nil)
+        listed <- keys.list()
+        _ <- new AccountRemoval(service).run(Owner)
+        left <- keys.list()
+        _ <- keys.remove("BROKEN")
+        again <- keys.remove("BROKEN").failed
+      yield
+        listed.map(_.id) shouldBe List("AKEY", "CKEY")
+        left.map(_.id) shouldBe List("CKEY")
+        again shouldBe NoSuchAccessKey("BROKEN")
 
   atest("add of an existing id fails AccessKeyExists"):
     for

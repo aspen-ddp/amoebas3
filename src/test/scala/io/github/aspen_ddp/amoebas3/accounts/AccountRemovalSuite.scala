@@ -15,8 +15,10 @@ import io.github.aspen_ddp.aspen.common.objects.Value
 import com.google.protobuf.ByteString
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{Future, Promise}
+import scala.jdk.CollectionConverters.*
 import scala.util.Success
 
 class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
@@ -127,7 +129,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
         after shouldBe before
         left shouldBe List("AKEY", "BKEY", "CKEY")
 
-  for at <- 1 to 3 do
+  for at <- 1 to 4 do
     atest(s"a removal interrupted after step $at blocks new keys and buckets, and ends when it is run again"):
       audited: _ =>
         for
@@ -143,7 +145,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
           count <- entries(f.service)
         yield
           marked.map(_.removing) shouldBe Some(true)
-          left shouldBe (if at == 3 then List("BKEY") else List("AKEY", "BKEY", "CKEY"))
+          left shouldBe (if at == 4 then List("BKEY") else List("AKEY", "BKEY", "CKEY"))
           key shouldBe AccountBeingRemoved("owner")
           bucket shouldBe S3Error.AccessDenied()
           gone shouldBe None
@@ -200,7 +202,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
         left shouldBe List("BKEY")
         count shouldBe 2
 
-  for at <- 1 to 3 do
+  for at <- 1 to 4 do
     atest(s"a removal held after step $at while another one finishes succeeds, leaving a new account of the name"):
       audited: _ =>
         for
@@ -217,36 +219,76 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
           listed.map(_.id) shouldBe List(again.id, Stranger)
           left.map(k => k.id -> k.account) shouldBe List("AKEY" -> again.id, "BKEY" -> Stranger)
 
-  for at <- 2 to 3 do
-    atest(s"a removal that found no bucket, held after step $at, removes nothing once another one unmarked the " +
-      "account and a bucket was created"):
+  atest("a removal that found no bucket, held after its scan, removes nothing once another one unmarked the account " +
+    "and a bucket was created"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.buckets.create("bucket-a", Owner)
+        // Found bucket-a, and will unmark the account
+        unmarking = new Held(f, at = 2)
+        _ <- unmarking.ready
+        _ <- deleteBucket(f, "bucket-a")
+        // Adopts the mark, and finds no bucket
+        stale = new Held(f, at = 2)
+        _ <- stale.ready
+        unmarked <- unmarking.finish().failed
+        live <- f.account(Owner)
+        _ <- f.buckets.create("bucket-b", Owner)
+        err <- stale.finish().failed
+        after <- f.account(Owner)
+        byName <- f.accounts.find("owner")
+        left <- f.keyIds
+        _ <- f.buckets.create("bucket-c", Owner)
+      yield
+        unmarked shouldBe AccountOwnsBuckets("owner", Vector("bucket-a"))
+        live.map(_.removing) shouldBe Some(false)
+        err shouldBe AccountOwnsBuckets("owner", Vector("bucket-b"))
+        after shouldBe live
+        byName.id shouldBe Owner
+        left shouldBe List("AKEY", "BKEY", "CKEY")
+
+  for at <- 3 to 4 do
+    atest(s"a removal that found a bucket, deleted since, does not unmark an account that another one, held after " +
+      s"step $at, found without buckets: the account goes"):
       audited: _ =>
         for
           f <- setup()
           _ <- f.buckets.create("bucket-a", Owner)
-          // Found bucket-a, and will unmark the account
           unmarking = new Held(f, at = 2)
           _ <- unmarking.ready
           _ <- deleteBucket(f, "bucket-a")
-          // Adopts the mark, and finds no bucket
-          stale = new Held(f, at)
-          _ <- stale.ready
-          keysBefore <- f.keyIds
-          unmarked <- unmarking.finish().failed
-          live <- f.account(Owner)
-          _ <- f.buckets.create("bucket-b", Owner)
-          err <- stale.finish().failed
-          after <- f.account(Owner)
-          byName <- f.accounts.find("owner")
-          keysAfter <- f.keyIds
-          _ <- f.buckets.create("bucket-c", Owner)
+          removing = new Held(f, at)
+          _ <- removing.ready
+          _ <- unmarking.finish()
+          gone <- f.account(Owner)
+          bucket <- f.buckets.create("bucket-b", Owner).failed
+          _ <- removing.finish()
+          left <- f.keyIds
+          count <- entries(f.service)
         yield
-          unmarked shouldBe AccountOwnsBuckets("owner", Vector("bucket-a"))
-          live.map(_.removing) shouldBe Some(false)
-          err shouldBe AccountOwnsBuckets("owner", Vector("bucket-b"))
-          after shouldBe live
-          byName.id shouldBe Owner
-          keysAfter shouldBe keysBefore
+          gone shouldBe None
+          bucket shouldBe S3Error.AccessDenied()
+          left shouldBe List("BKEY")
+          count shouldBe 2
+
+  atest("a removal that adopts the mark of one that found no bucket does not scan again"):
+    audited: _ =>
+      val steps = new ConcurrentLinkedQueue[Int]()
+      for
+        f <- setup()
+        _ <- interruptedAt(f, 3)
+        flagged <- f.accounts.read(Owner)
+        again = new AccountRemoval(f.service):
+          override private[accounts] def step(n: Int): Future[Unit] =
+            steps.add(n)
+            Future.unit
+        _ <- again.run(Owner)
+        gone <- f.account(Owner)
+      yield
+        flagged.map((record, _) => (record.removing, record.noBuckets)) shouldBe Some((true, true))
+        steps.asScala.toList shouldBe List(1, 4)
+        gone shouldBe None
 
   atest("a removal that found no bucket removes nothing under the mark of a later removal"):
     audited: _ =>
@@ -274,8 +316,8 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
     audited: _ =>
       for
         f <- setup()
-        // The mark, two keys and the entries
-        _ = net.reportCommitAsUnknown(_ => true, count = 4)
+        // The mark, its rewrite once no bucket was found, two keys and the entries
+        _ = net.reportCommitAsUnknown(_ => true, count = 5)
         _ <- f.removal.run(Owner)
         gone <- f.account(Owner)
         left <- f.keyIds
@@ -298,7 +340,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
         err shouldBe AccountOwnsBuckets("owner", Vector("bucket-a"))
         after.map(_.removing) shouldBe Some(false)
 
-  atest("a removal's mark, unmark and deletion that fail Unknown without committing are made again"):
+  atest("a removal's writes of the account that fail Unknown without committing are made again"):
     audited: _ =>
       for
         f <- setup()
@@ -311,8 +353,8 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
         _ <- new AccountRemoval(f.service, removing).run(Owner)
         gone <- f.account(Owner)
       yield
-        // The mark and the unmark, then the mark and the deletion, twice each
-        (refused.prepares.get, removing.prepares.get) shouldBe (4, 4)
+        // The mark and the unmark, then the mark, its rewrite and the deletion, twice each
+        (refused.prepares.get, removing.prepares.get) shouldBe (4, 6)
         err shouldBe AccountOwnsBuckets("owner", Vector("bucket-a"))
         after.map(_.removing) shouldBe Some(false)
         gone shouldBe None
