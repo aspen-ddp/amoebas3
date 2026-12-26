@@ -35,6 +35,9 @@ Work in progress. Implemented so far:
   boto3 smoke test (presigned PUT and GET, path-style and virtual-hosted), a Docker registry (`docker-registry` 2.8)
   keeping its layers in amoebas3 and redirecting downloads to presigned URLs (`scripts/smoke.sh registry`), and the
   s3-tests of the library's Phase 1 and Phase 2 lists, all of which passed in that run, with fsync on
+- CORS rules on a bucket (see below), so that a web page of another origin can upload and download through presigned
+  URLs. Validated on three real host processes with the boto3 smoke test, the s3-tests of the library's Phase 1 and
+  Phase 2 lists (`test_set_cors` among them) and, by hand, a page in headless Chrome
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -152,6 +155,31 @@ Buckets can always be addressed by path (`s3.example.com/bucket/key`). To take t
 
 async-s3-server's README has the details: what a presigned URL covers, how headers moved into its query count (checksum
 parameters are ignored), and how hostnames are matched.
+
+### CORS
+
+A browser lets a page of another origin use a bucket only if the bucket's CORS rules allow it. The bucket's owner sets
+them, with any S3 client. For a page at `https://app.example.com` to upload and download through presigned URLs:
+
+```
+aws s3api put-bucket-cors --endpoint-url http://localhost:9000 --bucket photos --cors-configuration '{"CORSRules": [{
+  "AllowedOrigins": ["https://app.example.com"], "AllowedMethods": ["GET", "PUT", "POST", "DELETE"],
+  "AllowedHeaders": ["*"], "ExposeHeaders": ["ETag"]}]}'
+```
+
+`get-bucket-cors` and `delete-bucket-cors` read and remove them.
+[async-s3-server's README](../async-s3-server/README.md#cors) has the details: the limits, what a rule gives and does
+not give, preflights, the headers, and what browsers cache. Here:
+
+- The rules are a setting of the bucket. Each bucket has a small settings object of its own in the metadata pool,
+  allocated when the bucket is created and freed after it is deleted
+- A change applies to every request that begins after it, on every gateway: nothing is cached
+- A request with an `Origin` header to a bucket, a preflight too, costs two more settled reads: the bucket's record,
+  then its settings object. One without costs none. A preflight needs no key, so anyone can cause these reads
+- A metadata pool whose objects are too small for the rules refuses them with `InvalidRequest`
+- If the settings object is damaged or lost, the bucket's writes and its deletion go on, and ordinary requests get no
+  CORS headers. Rules that do not parse fail GetBucketCors and preflights until PutBucketCors or DeleteBucketCors
+  writes over them; a lost object fails every CORS call of the bucket
 
 ### Repack
 

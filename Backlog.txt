@@ -22,7 +22,10 @@ FreeObject entries of one root object that fall due together collide
 
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
   It asserts that its first sweep is slow enough to span several stamps (over 2000 ms, four stamp intervals), which a
-  fast or idle machine can beat. The failure says nothing about the sweep itself.
+  fast or idle machine can beat. A failure of that assertion says nothing about the sweep itself.
+  It has a second way of failing, `exits.get shouldBe 0` with 1, seen twice on 2026-12-26 (once in a full run, once
+  alone just after), then not in three runs alone. There the gateway gave up its stamp during the sweep. The cause is
+  not proven.
 
 ServeSuite "a write of the first process survives a forced start of the second" timed out once (120 s)
   Seen once in five full runs, never alone; the cause is not proven. Likely the test's timing: its first gateway stamps
@@ -87,3 +90,8 @@ Many failing rewrites make the repack loop read its waiting list over and over
   so many rewrites that fail (a full data pool) cost quadratically many settled reads in each backoff cycle.
   Possible fix: do not look at a rewrite's end when the last look found nothing to start, or start from the lowest key
   not backed off. The cleanup drainer has the same shape.
+
+A damaged bucket setting can fill a gateway's log
+  Damage of a bucket's setting is logged as an error at every request with an Origin header, which needs no key, so
+  anyone can fill the log of a gateway serving a damaged bucket.
+  Possible fix: log it once per bucket incarnation, or at a limited rate.
