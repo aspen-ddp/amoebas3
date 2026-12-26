@@ -286,11 +286,13 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
         listed <- buckets.list(Owner)
         ofNobody <- buckets.list(AccountIds.Unknown)
         taken <- Future.traverse(names)((_, name) => buckets.create(name, Owner).failed)
+        // No account has the id, so it is refused before the name is looked at
         byNobody <- Future.traverse(names)((_, name) => buckets.create(name, AccountIds.Unknown).failed)
       yield
         listed shouldBe Vector(sound)
         ofNobody shouldBe empty
-        (taken ++ byNobody) shouldBe (names ++ names).map((_, name) => S3Error.BucketAlreadyExists(name))
+        taken shouldBe names.map((_, name) => S3Error.BucketAlreadyExists(name))
+        byNobody shouldBe names.map(_ => S3Error.AccessDenied())
 
   private val recordDamage: List[(String, BucketRecord => Array[Byte])] = List(
     "does not parse" -> (_ => Array[Byte](-1)),

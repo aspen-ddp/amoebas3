@@ -43,7 +43,7 @@ object UploadRecords:
       key = key,
       uploadId = UploadKeys.render(id),
       initiated = Instant.ofEpochMilli(live.initiatedMillis),
-      owner = AccountIds.decode(live.owner, s"the owner of upload $id of $key"),
+      owner = AccountIds.decode(live.owner, s"the owner of upload ${UploadKeys.render(id)} of $key"),
       metadata = live.metadata.fold(ObjectMetadata())(IndexEntries.metadataFromProto),
       checksumAlgorithm =
         if live.checksumAlgorithm.isEmpty then None

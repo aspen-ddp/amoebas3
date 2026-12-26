@@ -1,9 +1,11 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.accounts.Accounts
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.StorageBackend
 import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, CopyConformance, ListingConformance,
   MultipartConformance, ObjectConformance, PartCopyConformance}
@@ -44,6 +46,11 @@ class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with Ob
           result <- body
         yield
           result
+
+  /** An account of the service, under a name of its own */
+  override protected def newAccount(): Future[AccountId] =
+    val started = gateway.getOrElse(throw IllegalStateException("an account asked for outside a test"))
+    new Accounts(started.service).create(s"account-${UUID.randomUUID()}").map(_.id)
 
   override def subFixtureTeardown(): Unit =
     gateway.foreach(_.stop())

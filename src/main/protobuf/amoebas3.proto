@@ -16,6 +16,15 @@ message AccessKeyRecord {
   bytes account_id = 4;
 }
 
+// An account of a service, under byte 1 and its id (32 bytes) in the service's accounts tree. The same tree holds the
+// id (32 bytes) under byte 2 and the account's name in UTF-8
+message AccountRecord {
+  string name = 1;
+  int64 created_millis = 2;
+  // The account's removal has begun: no key or bucket is made for it any more
+  bool removing = 3;
+}
+
 // A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway
 message GatewayStamp {
   // The process that wrote it (16 UUID bytes), chosen at each start

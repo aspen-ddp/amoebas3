@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.cmdline
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
 import io.github.aspen_ddp.amoebas3.bench.{BenchSettings, Patterns, Point, Report, Runner, Sizes, Variant, Verdict}
+import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.aspen.client.AspenClient
 
 import java.io.PrintStream
@@ -22,13 +23,19 @@ object Bench:
     * (`Patterns.maxConcurrency`) skips the larger ones, saying so; one with a longer shortest window
     * (`BenchSettings.shortestWindows`) measures that, saying so. A point that fails (its setup, say) is recorded as
     * invalid, its reason the failure, and the run goes on. The verdict is data: the result is 0 whenever the runs
-    * were made, and 1 on a failure to start or record them
+    * were made, and 1 on a failure to record them. The requests are those of the account `Patterns.AccountName`,
+    * created first if the service has none; without a service or an account to run as, the call fails
     */
   def run(client: AspenClient, service: String, patterns: List[String], settings: BenchSettings, out: PrintStream,
           sizes: Sizes = Sizes(), gatewayCounts: Option[List[Int]] = None): Future[Int] =
     given ExecutionContext = client.clientContext
-    runWith(patterns, settings, out, gatewayCounts): (name, gateways) =>
-      Patterns(name, client, service, gateways, sizes)
+    for
+      loaded <- Service.load(client, service)
+      owner <- Patterns.account(loaded)
+      code <- runWith(patterns, settings, out, gatewayCounts): (name, gateways) =>
+        Patterns(name, client, service, owner, gateways, sizes)
+    yield
+      code
 
   /** `run`, the variants of a pattern and gateway count from `variants` */
   private[amoebas3] def runWith(patterns: List[String], settings: BenchSettings, out: PrintStream,

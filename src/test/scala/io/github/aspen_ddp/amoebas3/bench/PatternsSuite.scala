@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.amoebas3.bench
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountFixtures, Accounts}
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.gateway.{GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, ListObjectsRequest, ListUploadsRequest}
@@ -11,7 +13,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration.{Duration, DurationInt, DurationLong}
 
 /** Each pattern for a moment at concurrency 2 on the in-memory system, sizes small */
-class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
+class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtures:
   private val ServiceName = "s3-test"
 
   /** Above the inline limit where the table's size is (queue, parts, large objects), so the pattern's data path runs */
@@ -26,7 +28,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def patterns(name: String, partLimit: Int = 10000, sizes: Sizes = small,
                        tuning: GatewayConfig => GatewayConfig = quick): (Variant, Variant) =
-    Patterns(name, client, ServiceName, 1, sizes, partLimit, tuning, drainBound = 20.seconds)
+    Patterns(name, client, ServiceName, Owner, 1, sizes, partLimit, tuning, drainBound = 20.seconds)
 
   /** The keys of `bucket`, read through `v`'s gateways */
   private def keysOf(v: BenchVariant): Future[Vector[String]] =
@@ -42,6 +44,19 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
   test("only delete-objects, whose keys run out, takes no warm-up"):
     Patterns.names.map(n => n -> Patterns.warmup(n, 5.seconds)) shouldBe
       Patterns.names.map(n => n -> (if n == "delete-objects" then Duration.Zero else 5.seconds))
+
+  atest("the bench's account is created once, and found from then on; one being removed is refused"):
+    for
+      service <- newService(ServiceName)
+      accounts = new Accounts(service)
+      together <- Future.traverse(List.fill(4)(()))(_ => Patterns.account(service))
+      later <- Patterns.account(service)
+      account <- accounts.find("amoebas3-bench")
+      _ <- mark(service, account.id)
+      removing <- Patterns.account(service).failed
+    yield
+      (later :: together).distinct shouldBe List(account.id)
+      removing shouldBe AccountBeingRemoved("amoebas3-bench")
 
   atest("every pattern runs: hot and control points are valid"):
     def run(name: String): Future[List[Point]] =

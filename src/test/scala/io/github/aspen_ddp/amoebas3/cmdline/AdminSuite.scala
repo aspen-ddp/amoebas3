@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.accounts.NoSuchAccount
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
@@ -40,7 +41,7 @@ class AdminSuite extends AmoebaS3Suite:
   atest("createKey's output holds an id and secret that authenticate"):
     for
       _ <- newService()
-      out <- Admin.createKey(client, ServiceName)
+      out <- Admin.createKey(client, ServiceName, "owner")
       id = "Access key id: (\\S+)".r.findFirstMatchIn(out).get.group(1)
       secret = "Secret access key: (\\S+)".r.findFirstMatchIn(out).get.group(1)
       service <- Service.load(client, ServiceName)
@@ -49,12 +50,30 @@ class AdminSuite extends AmoebaS3Suite:
       record.map(_.secret) shouldBe Some(secret)
       record.map(_.disabled) shouldBe Some(false)
 
+  atest("createKey and addKey take the key's account by name or by id, and refuse one that does not exist"):
+    for
+      service <- newService()
+      byName <- Admin.createKey(client, ServiceName, "stranger")
+      byId <- Admin.createKey(client, ServiceName, Stranger.toString)
+      _ <- Admin.addKey(client, ServiceName, "owner", "AKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, Owner.toString, "BKEY", "s")
+      createFor <- Admin.createKey(client, ServiceName, "nobody").failed
+      addFor <- Admin.addKey(client, ServiceName, "nobody", "CKEY", "s").failed
+      listed <- new AccessKeys(service).list()
+    yield
+      def id(out: String): String = "Access key id: (\\S+)".r.findFirstMatchIn(out).get.group(1)
+      listed.map(k => k.id -> k.account).toMap shouldBe
+        Map(id(byName) -> Stranger, id(byId) -> Stranger, "AKEY" -> Owner, "BKEY" -> Owner)
+      createFor shouldBe NoSuchAccount("nobody")
+      addFor shouldBe NoSuchAccount("nobody")
+      createFor.getMessage should include("nobody")
+
   atest("listKeys shows ids and enabled state and never a secret"):
     for
       _ <- newService()
-      _ <- Admin.addKey(client, ServiceName, "BKEY", "s3cret-of-b-unique")
-      _ <- Admin.addKey(client, ServiceName, "AKEY", "s3cret-of-a-unique")
-      created <- Admin.createKey(client, ServiceName)
+      _ <- Admin.addKey(client, ServiceName, "owner", "BKEY", "s3cret-of-b-unique")
+      _ <- Admin.addKey(client, ServiceName, "owner", "AKEY", "s3cret-of-a-unique")
+      created <- Admin.createKey(client, ServiceName, "owner")
       listed <- Admin.listKeys(client, ServiceName)
       secret = "Secret access key: (\\S+)".r.findFirstMatchIn(created).get.group(1)
     yield
@@ -70,7 +89,7 @@ class AdminSuite extends AmoebaS3Suite:
   atest("disable then listKeys shows it disabled"):
     for
       _ <- newService()
-      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, "owner", "AKEY", "s")
       _ <- Admin.setKeyEnabled(client, ServiceName, "AKEY", false)
       disabled <- Admin.listKeys(client, ServiceName)
       _ <- Admin.setKeyEnabled(client, ServiceName, "AKEY", true)
@@ -82,8 +101,8 @@ class AdminSuite extends AmoebaS3Suite:
   atest("removeKey then listKeys omits it"):
     for
       _ <- newService()
-      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
-      _ <- Admin.addKey(client, ServiceName, "BKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, "owner", "AKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, "owner", "BKEY", "s")
       _ <- Admin.removeKey(client, ServiceName, "AKEY")
       listed <- Admin.listKeys(client, ServiceName)
     yield
@@ -92,12 +111,12 @@ class AdminSuite extends AmoebaS3Suite:
   atest("errors are failed futures with printable messages"):
     for
       _ <- newService()
-      _ <- Admin.addKey(client, ServiceName, "AKEY", "s")
+      _ <- Admin.addKey(client, ServiceName, "owner", "AKEY", "s")
       noService <- Admin.listKeys(client, "missing").failed
       noServiceGateways <- Admin.listGateways(client, "missing").failed
       noKey <- Admin.removeKey(client, ServiceName, "NOPE").failed
       noKeyEnable <- Admin.setKeyEnabled(client, ServiceName, "NOPE", true).failed
-      exists <- Admin.addKey(client, ServiceName, "AKEY", "t").failed
+      exists <- Admin.addKey(client, ServiceName, "owner", "AKEY", "t").failed
     yield
       noService shouldBe a[NoSuchService]
       noService.getMessage should include("missing")

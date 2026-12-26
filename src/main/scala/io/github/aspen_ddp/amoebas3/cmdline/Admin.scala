@@ -1,17 +1,17 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
+import io.github.aspen_ddp.amoebas3.accounts.Accounts
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
-import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
-  * what the user got wrong (an unknown service, key or allocator, an existing name) fails the future with an
+  * what the user got wrong (an unknown service, account, key or allocator, an existing name) fails the future with an
   * exception whose message is printable. Only `createKey` ever shows a secret
   */
 object Admin:
@@ -41,18 +41,27 @@ object Admin:
     client.listRegisteredIds(Service.RegistryNamespace).map: services =>
       lines(services.map((name, id) => s"$name $id"))
 
-  /** Adds a key with generated credentials; answers its id and secret, the only place a command shows a secret */
-  def createKey(client: AspenClient, service: String): Future[String] =
+  /** Adds a key of the account of the name or id `account`, with generated credentials; answers its id and secret, the
+    * only place a command shows a secret
+    */
+  def createKey(client: AspenClient, service: String, account: String): Future[String] =
     given ExecutionContext = client.clientContext
-    // The key's account is a stand-in, which goes when accounts exist
-    keys(client, service).flatMap(_.createFor(AccountId.hashOf)).map: credentials =>
+    for
+      loaded <- Service.load(client, service)
+      found <- new Accounts(loaded).find(account)
+      credentials <- new AccessKeys(loaded).create(found.id)
+    yield
       s"Access key id: ${credentials.accessKeyId}\nSecret access key: ${credentials.secretAccessKey}"
 
-  /** Adds the key `id` with the given secret */
-  def addKey(client: AspenClient, service: String, id: String, secret: String): Future[String] =
+  /** Adds the key `id` with the given secret to the account of the name or id `account` */
+  def addKey(client: AspenClient, service: String, account: String, id: String, secret: String): Future[String] =
     given ExecutionContext = client.clientContext
-    // The key's account is a stand-in, which goes when accounts exist
-    keys(client, service).flatMap(_.add(AccountId.hashOf(id), id, secret)).map(_ => s"Added access key $id")
+    for
+      loaded <- Service.load(client, service)
+      found <- new Accounts(loaded).find(account)
+      _ <- new AccessKeys(loaded).add(found.id, id, secret)
+    yield
+      s"Added access key $id"
 
   /** Enables or disables the key `id` */
   def setKeyEnabled(client: AspenClient, service: String, id: String, enabled: Boolean): Future[String] =

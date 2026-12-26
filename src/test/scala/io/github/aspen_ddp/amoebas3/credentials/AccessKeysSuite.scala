@@ -6,6 +6,7 @@ import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.auth.Credentials
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
@@ -14,9 +15,11 @@ import com.github.benmanes.caffeine.cache.Ticker
 import com.google.protobuf.ByteString
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 class AccessKeysSuite extends AmoebaS3Suite:
 
@@ -82,6 +85,23 @@ class AccessKeysSuite extends AmoebaS3Suite:
         sound shouldBe Some(Credentials("AKEY", "s3cret", Owner))
         listed shouldBe KeySummary("AKEY", Owner, enabled = true) ::
           damaged.toList.map((id, _) => KeySummary(id, AccountIds.Unknown, enabled = true))
+
+  atest("a lookup refusing a key of the unknown account logs it, naming the key"):
+    val lines = new ConcurrentLinkedQueue[String]()
+    val errors = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
+    for
+      service <- newService()
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+        service.tree(ServiceTree.AccessKeys, settled = false).prepareUpdates(List(TKVLInsert(
+          Key("ZEROS".getBytes(UTF_8)),
+          Value(AccessKeyRecord("s3cret", accountId = AccountIds.encode(AccountIds.Unknown)).toByteArray))), Nil)
+      found <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.credentials.AspenCredentialProvider", errors):
+        new AspenCredentialProvider(new AccessKeys(service), Ttl).lookup("ZEROS")
+    yield
+      found shouldBe None
+      lines.asScala.filter(_.contains("ZEROS")) should have size 1
 
   atest("add of an existing id fails AccessKeyExists"):
     for

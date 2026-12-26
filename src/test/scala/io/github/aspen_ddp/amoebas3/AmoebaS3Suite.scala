@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3
 
+import io.github.aspen_ddp.amoebas3.accounts.Accounts
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
@@ -47,12 +48,17 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
         run.onComplete(finished)(using ExecutionContext.parasitic)
         new FutureOutcome(outcome.future))
 
-  /** A new service named `name`, whose index and data objects both come from the radicle's pool */
+  /** A new service named `name`, whose index and data objects both come from the radicle's pool, with the accounts
+    * `owner` (`Owner`) and `stranger` (`Stranger`)
+    */
   def newService(name: String = "s3-test"): Future[Service] =
     for
       pool <- client.getStoragePool(radicle.poolId)
       allocator = new PoolObjectAllocator(client, pool)
       service <- Service.create(client, name, allocator, allocator)
+      accounts = new Accounts(service)
+      _ <- accounts.create("owner", AmoebaS3Suite.Owner)
+      _ <- accounts.create("stranger", AmoebaS3Suite.Stranger)
     yield
       service
 
@@ -77,7 +83,7 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
         case failed: Failure[A] => failed
 
 object AmoebaS3Suite:
-  /** The account that owns what a suite makes, and another one */
+  /** The account that owns what a suite makes, and another one: `newService` creates both */
   val Owner: AccountId = AccountId.hashOf("owner")
   val Stranger: AccountId = AccountId.hashOf("stranger")
 

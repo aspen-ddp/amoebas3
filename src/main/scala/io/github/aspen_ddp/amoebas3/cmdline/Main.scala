@@ -33,6 +33,11 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       action((x, c) => c.copy(service = x)).
       validate(nonEmpty("Service name"))
 
+  private def accountArg(p: ArgParser): OptionDef[?, AmoebaS3Args] =
+    p.arg[String]("<account>").text("Name or id of the account").
+      action((x, c) => c.copy(account = x)).
+      validate(nonEmpty("Account"))
+
   private def keyIdArg(p: ArgParser): OptionDef[?, AmoebaS3Args] =
     p.arg[String]("<key-id>").text("Access key id").
       action((x, c) => c.copy(keyId = x)).
@@ -186,8 +191,12 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         action((x, c) => c.copy(bucket = x)).
         validate(nonEmpty("Bucket name")))
 
+  private def keyCreateArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    serviceArgs(p) ::: List(accountArg(p))
+
   private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
-    keyArgs(p) ::: List(
+    keyCreateArgs(p) ::: List(
+      keyIdArg(p),
       p.arg[String]("<secret>").text("Secret access key").
         action((x, c) => c.copy(secret = x)).
         validate(nonEmpty("Secret")))
@@ -200,10 +209,11 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     Command("service-create", "Creates a service", serviceCreateArgs,
       c => admin(c)(Admin.createService(_, c.service, c.allocator, c.dataAllocator))),
     Command("service-list", "Lists the services", clientArgs, c => admin(c)(Admin.listServices)),
-    Command("key-create", "Creates an access key with a generated id and secret, and prints them", serviceArgs,
-      c => admin(c)(Admin.createKey(_, c.service))),
-    Command("key-add", "Adds an access key of a given id and secret", keyAddArgs,
-      c => admin(c)(Admin.addKey(_, c.service, c.keyId, c.secret))),
+    Command("key-create", "Creates an access key of an account, with a generated id and secret, and prints them",
+      keyCreateArgs,
+      c => admin(c)(Admin.createKey(_, c.service, c.account))),
+    Command("key-add", "Adds an access key of a given id and secret to an account", keyAddArgs,
+      c => admin(c)(Admin.addKey(_, c.service, c.account, c.keyId, c.secret))),
     Command("key-disable", "Disables an access key", keyArgs,
       c => admin(c)(Admin.setKeyEnabled(_, c.service, c.keyId, false))),
     Command("key-enable", "Enables an access key", keyArgs,

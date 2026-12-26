@@ -25,7 +25,8 @@ class ServiceSuite extends AmoebaS3Suite:
       loaded.indexAllocatorId shouldBe created.indexAllocatorId
       loaded.dataAllocatorId shouldBe created.dataAllocatorId
       loaded.indexAllocatorId.uuid shouldBe pool.poolId.uuid
-      counts shouldBe List(0, 0, 0)
+      // The accounts `newService` makes, two entries each
+      counts shouldBe List(0, 0, 0, 4)
 
   atest("a second create of the name fails ServiceNameTaken"):
     for

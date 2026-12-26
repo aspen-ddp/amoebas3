@@ -1,10 +1,9 @@
 package io.github.aspen_ddp.amoebas3.credentials
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.accounts.{AccountIds, Accounts}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.FirstNodeRace
 import io.github.aspen_ddp.asyncs3.auth.{AccountId, Credentials}
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.PutRequirement
@@ -45,25 +44,24 @@ object AccessKeys:
   *
   * Each operation builds its tree when it runs: a settled tree's read deadline starts when it is built
   */
-class AccessKeys(service: Service):
+class AccessKeys(service: Service, accounts: Accounts):
   import AccessKeys.*
+
+  def this(service: Service) = this(service, new Accounts(service))
 
   private given ExecutionContext = service.client.clientContext
 
   private def keyOf(id: String): Key = Key(id.getBytes(UTF_8))
 
-  /** Adds a new key of `account`, with a generated id and secret */
-  def create(account: AccountId): Future[Credentials] = createFor(_ => account)
+  /** Adds a new key of `account`, with a generated id and secret. Fails as `add` does */
+  def create(account: AccountId): Future[Credentials] =
+    val credentials = Credentials(randomString(IdAlphabet, IdLength), randomString(SecretAlphabet, SecretLength),
+      account)
+    add(account, credentials.accessKeyId, credentials.secretAccessKey).map(_ => credentials)
 
-  /** `create` for the account `accountOf` the key's id. It goes when accounts exist: until then a key's account is made
-    * from its id
-    */
-  private[amoebas3] def createFor(accountOf: String => AccountId): Future[Credentials] =
-    val id = randomString(IdAlphabet, IdLength)
-    val credentials = Credentials(id, randomString(SecretAlphabet, SecretLength), accountOf(id))
-    add(credentials.account, id, credentials.secretAccessKey).map(_ => credentials)
-
-  /** Adds an active key of `account`, failing AccessKeyExists if the id is taken.
+  /** Adds an active key of `account`, failing AccessKeyExists if the id is taken, NoSuchAccount if there is no such
+    * account and AccountBeingRemoved while it is being removed. The account is guarded as live
+    * (`Accounts.prepareGuardLive`), so that a removal finds every key of it.
     *
     * Pinned by the revision of the node the insert goes into (`prepareSetPinned`), which keeps a replay from bringing
     * back a key removed since. A retry after TransactionOutcomeUnknown accepts a record holding this call's account
@@ -75,13 +73,16 @@ class AccessKeys(service: Service):
 
     def attempt(): Future[Unit] = service.client.transact: tx =>
       given Transaction = tx
-      service.tree(ServiceTree.AccessKeys, settled = false)
-        .prepareSetPinned(keyOf(id), Value(record.toByteArray), PutRequirement.MustNotExist)
-        .recover:
-          case _: KeyAlreadyExists => throw AccessKeyExists(id)
+      for
+        _ <- accounts.prepareGuardLive(account)
+        _ <- service.tree(ServiceTree.AccessKeys, settled = false)
+          .prepareSetPinned(keyOf(id), Value(record.toByteArray), PutRequirement.MustNotExist)
+          .recover:
+            case _: KeyAlreadyExists => throw AccessKeyExists(id)
+      yield ()
 
     val retry = StopRetrying.collisionRetry()
-    val onFailure = RetryCounters.counting("keys.add")(FirstNodeRace.retried(retry.onFailure))
+    val onFailure = RetryCounters.counting("keys.add")(Accounts.retried(retry.onFailure))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
         recognisedAdd(account, id, secret).flatMap:
@@ -125,6 +126,28 @@ class AccessKeys(service: Service):
             given Transaction = tx
             service.tree(ServiceTree.AccessKeys, settled = false)
               .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> revision))
+
+  /** Removes every key of `account`, for its removal. `guard` is staged in each transaction, and ends the removal with
+    * its failure, unless `Accounts.retried` tries that again. A key that is gone, or is another account's by now, is
+    * left alone, which is also how a retry recognises its own commit. Pinned by each record's revision as read
+    */
+  private[amoebas3] def removeAll(account: AccountId, guard: Transaction ?=> Future[Unit]): Future[Unit] =
+    def removeOne(id: String): Future[Unit] =
+      val onFailure = RetryCounters.counting("keys.remove")(Accounts.retried(StopRetrying.unlessCollision))
+      service.client.retryStrategy.retryUntilSuccessful(onFailure):
+        readForWrite(id).flatMap:
+          case Some((record, revision)) if record.accountId == AccountIds.encode(account) =>
+            service.client.transact: tx =>
+              given Transaction = tx
+              for
+                _ <- guard
+                _ <- service.tree(ServiceTree.AccessKeys, settled = false)
+                  .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> revision))
+              yield ()
+          case _ => Future.unit
+    list().flatMap: keys =>
+      keys.filter(_.account == account).foldLeft(Future.unit): (prior, key) =>
+        prior.flatMap(_ => removeOne(key.id))
 
   /** Every key, in id order, from a settled walk of the tree */
   def list(): Future[List[KeySummary]] =

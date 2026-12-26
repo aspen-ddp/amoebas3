@@ -1,12 +1,11 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountIds, Accounts, NoSuchAccount}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, FirstNodeRace, HostEntryGone, PerReadSettledReader,
-  RootField}
+import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
@@ -46,8 +45,10 @@ case class BucketNotDamaged(name: String)
   *
   * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
   */
-class BucketRegistry(service: Service):
+class BucketRegistry(service: Service, accounts: Accounts):
   import Buckets.*
+
+  def this(service: Service) = this(service, new Accounts(service))
 
   private val client = service.client
 
@@ -63,19 +64,26 @@ class BucketRegistry(service: Service):
 
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its record, with two
     * empty trees whose nodes will come from the service's index allocator, under the name. Fails
-    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has,
-    * or the owner on record is malformed.
+    * AccessDenied if there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a
+    * bucket of the name, BucketAlreadyExists if another owner has, or the owner on record is malformed.
     *
+    * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
     * (`prepareSetPinned`): bucket creates are rare. A retry after TransactionOutcomeUnknown accepts the record
-    * holding this call's creation id as its own commit.
+    * holding this call's creation id as its own commit. An account refused then is ServiceUnavailable, not
+    * AccessDenied: what the attempt did is not known.
     */
   def create(name: String, owner: AccountId): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
+    val retry = StopRetrying.collisionRetry()
+
     def attempt(): Future[BucketInfo] = client.transact: tx =>
       given Transaction = tx
       for
+        _ <- accounts.prepareGuardLive(owner).recover:
+          case _: NoSuchAccount | _: AccountBeingRemoved =>
+            throw (if retry.mayHaveCommitted then S3Error.ServiceUnavailable() else S3Error.AccessDenied())
         allocator <- service.indexAllocator
         nodes = Service.treeNodeAllocator(client, allocator)
         indexRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
@@ -98,8 +106,7 @@ class BucketRegistry(service: Service):
       yield
         info(name, record)
 
-    val retry = StopRetrying.collisionRetry()
-    val onFailure = RetryCounters.counting("bucket.create")(FirstNodeRace.retried(retry.onFailure))
+    val onFailure = RetryCounters.counting("bucket.create")(Accounts.retried(retry.onFailure))
     client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
         recognisedCreate(name, creationId).flatMap:

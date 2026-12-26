@@ -60,16 +60,22 @@ class MainSuite extends AnyFunSuite with Matchers:
       parse("serve", "--repack-min-savings", "101", "svc", "gw") shouldBe None
     err.toString should include("--repack-min-savings must be between 0 and 100")
 
-  test("key-add takes service, id and secret"):
-    val c = parse("key-add", "svc", "AKID", "s3cret").get
-    (c.mode, c.service, c.keyId, c.secret) shouldBe (("key-add", "svc", "AKID", "s3cret"))
-    parse("key-add", "svc", "AKID") shouldBe None
+  test("key-add takes service, account, id and secret"):
+    val c = parse("key-add", "svc", "acct", "AKID", "s3cret").get
+    (c.mode, c.service, c.account, c.keyId, c.secret) shouldBe (("key-add", "svc", "acct", "AKID", "s3cret"))
+    parse("key-add", "svc", "acct", "AKID") shouldBe None
+    parse("key-add", "svc", "", "AKID", "s3cret") shouldBe None
+
+  test("key-create takes service and account"):
+    val c = parse("key-create", "svc", "acct").get
+    (c.mode, c.service, c.account) shouldBe (("key-create", "svc", "acct"))
+    parse("key-create", "svc") shouldBe None
 
   test("the other commands parse their arguments"):
     val c = parse("service-create", "--data-allocator", "d", "svc", "pool").get
     (c.service, c.allocator, c.dataAllocator) shouldBe (("svc", "pool", Some("d")))
     parse("service-list").get.mode shouldBe "service-list"
-    for name <- List("key-create", "key-list", "gateway-list") do
+    for name <- List("key-list", "gateway-list") do
       parse(name, "svc").get.service shouldBe "svc"
     for name <- List("key-disable", "key-enable", "key-remove") do
       parse(name, "svc", "AKID").get.keyId shouldBe "AKID"

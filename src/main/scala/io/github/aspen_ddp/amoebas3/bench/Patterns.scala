@@ -1,9 +1,12 @@
 package io.github.aspen_ddp.amoebas3.bench
 
+import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, Accounts, NoSuchAccount}
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action}
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.AspenClient
 
@@ -51,20 +54,25 @@ private[bench] trait Workload:
   def op(writer: Int): Future[Long]
   def finish(): Future[Unit] = Future.unit
 
-/** A point's surroundings: its gateways and its bucket */
-private[bench] final case class PointContext(gateways: BenchGateways, bucket: String, concurrency: Int):
+/** A point's surroundings: its gateways, and its bucket, which `owner` owns */
+private[bench] final case class PointContext(gateways: BenchGateways, bucket: String, owner: AccountId,
+                                             concurrency: Int):
   def backend(writer: Int) = gateways.backend(writer)
 
-/** One side of a pattern. Each point (`setup`) starts its own gateways (`gatewayCount`, a drainer or none), creates
-  * a fresh bucket `bench-<pattern>-<8 hex>` and builds its workload by `workload`; `teardown` finishes the workload,
-  * waits (at most `drainBound`) until the gateways' queues hold no entry that frees data, so a point leaks none (a
-  * variant without a drainer starts one for this, its measurement over), and stops the gateways. Once a gateway's
-  * liveness exited, operations fail with the reason
+  /** The check of a request by `owner` for `action` on `key` */
+  def authorize(action: S3Action, key: String): Authorize = Authorization.authorize(owner, action, bucket, Some(key))
+
+/** One side of a pattern. Each point (`setup`) starts its own gateways (`gatewayCount`, a drainer or none), creates a
+  * fresh bucket `bench-<pattern>-<8 hex>`, owned by `owner`, and builds its workload by `workload`; `teardown` finishes
+  * the workload, waits (at most `drainBound`) until the gateways' queues hold no entry that frees data, so a point
+  * leaks none (a variant without a drainer starts one for this, its measurement over), and stops the gateways. Once a
+  * gateway's liveness exited, operations fail with the reason
   */
 private[bench] final class BenchVariant(val name: String,
                                         pattern: String,
                                         client: AspenClient,
                                         serviceName: String,
+                                        owner: AccountId,
                                         gatewayCount: Int,
                                         drainer: Boolean,
                                         tuning: GatewayConfig => GatewayConfig,
@@ -84,11 +92,11 @@ private[bench] final class BenchVariant(val name: String,
   def setup(concurrency: Int): Future[Unit] =
     val gateways = new BenchGateways(client, serviceName, gatewayCount, drainer, tuning)
     val bucket = s"bench-$pattern-${UUID.randomUUID().toString.take(8)}"
-    val context = PointContext(gateways, bucket, concurrency)
+    val context = PointContext(gateways, bucket, owner, concurrency)
     val built =
       for
         _ <- gateways.start()
-        _ <- gateways.backend(0).createBucket(CreateBucketRequest(bucket, Patterns.Owner))
+        _ <- gateways.backend(0).createBucket(CreateBucketRequest(bucket, owner))
         w <- workload(context)
       yield w
     running = Some(Running(context, built))
@@ -128,9 +136,24 @@ private[bench] final class BenchVariant(val name: String,
 object Patterns:
   val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "large-puts")
 
-  /** The owner of the bench's buckets and objects */
-  // A stand-in, which goes when accounts exist
-  val Owner: AccountId = AccountId.hashOf("amoebas3-bench")
+  /** The name of the account that owns the bench's buckets and objects */
+  val AccountName = "amoebas3-bench"
+
+  /** The id of the account `AccountName` of `service`, created if there is none. Fails AccountBeingRemoved while it is
+    * being removed
+    */
+  def account(service: Service): Future[AccountId] =
+    given ExecutionContext = service.client.clientContext
+    val accounts = new Accounts(service)
+    accounts.find(AccountName).recoverWith:
+      case _: NoSuchAccount =>
+        accounts.create(AccountName).recoverWith:
+          // By another run, since
+          case _: AccountExists => accounts.find(AccountName)
+    .map: found =>
+      if found.removing then
+        throw AccountBeingRemoved(found.name)
+      found.id
 
   /** The writers of delete-objects' prefill */
   val PrefillWriters = 64
@@ -161,17 +184,17 @@ object Patterns:
   def controlConcurrency(name: String, c: Int): Int =
     if name == "delete-objects" then 16 * c else c
 
-  /** (hot, control) of the pattern `name`. `gateways` applies to rising-keys and one-upload; `partLimit` is the
-    * part number at which one-upload starts a new upload (the largest S3 allows, unless a test lowers it). `tuning`
-    * adjusts the gateways' configuration and `drainBound` bounds a teardown's wait for data frees (tests shorten
-    * both)
+  /** (hot, control) of the pattern `name`, run as the account `owner`. `gateways` applies to rising-keys and
+    * one-upload; `partLimit` is the part number at which one-upload starts a new upload (the largest S3 allows, unless
+    * a test lowers it). `tuning` adjusts the gateways' configuration and `drainBound` bounds a teardown's wait for data
+    * frees (tests shorten both)
     */
-  def apply(name: String, client: AspenClient, serviceName: String, gateways: Int, sizes: Sizes = Sizes(),
-            partLimit: Int = 10000, tuning: GatewayConfig => GatewayConfig = identity,
+  def apply(name: String, client: AspenClient, serviceName: String, owner: AccountId, gateways: Int,
+            sizes: Sizes = Sizes(), partLimit: Int = 10000, tuning: GatewayConfig => GatewayConfig = identity,
             drainBound: FiniteDuration = DrainBound): (Variant, Variant) =
     given ExecutionContext = client.clientContext
     def variant(side: String, count: Int, drainer: Boolean)(w: PointContext => Future[Workload]): Variant =
-      new BenchVariant(side, name, client, serviceName, count, drainer, tuning, drainBound, w)
+      new BenchVariant(side, name, client, serviceName, owner, count, drainer, tuning, drainBound, w)
     def both(count: (Int, Int), drainer: (Boolean, Boolean))(hot: PointContext => Future[Workload],
                                                               control: PointContext => Future[Workload]) =
       (variant("hot", count._1, drainer._1)(hot), variant("control", count._2, drainer._2)(control))
@@ -233,8 +256,8 @@ object Patterns:
   private def put(ctx: PointContext, writer: Int, key: String, payload: Payload)
                  (using ExecutionContext): Future[Long] =
     ctx.backend(writer)
-      .putObject(PutObjectRequest(Authorize.Always, ctx.bucket, key, payload.length, payload.body(), payload.digests,
-        Owner))
+      .putObject(PutObjectRequest(ctx.authorize(S3Action.PutObject, key), ctx.bucket, key, payload.length,
+        payload.body(), payload.digests, ctx.owner))
       .map(_ => 1L)
 
   /** `PrefillWriters` writers PUT `n` objects of `payload` at random keys; the keys, in the order written */
@@ -256,7 +279,7 @@ object Patterns:
   private def deleteAll(ctx: PointContext, keys: Seq[String])(using ExecutionContext): Future[Unit] =
     keys.grouped(1000).foldLeft(Future.unit): (prior, batch) =>
       prior.flatMap: _ =>
-        ctx.backend(0).deleteObjects(DeleteObjectsRequest(_ => Authorize.Always, ctx.bucket,
+        ctx.backend(0).deleteObjects(DeleteObjectsRequest(ctx.authorize(S3Action.DeleteObject, _), ctx.bucket,
           batch.map(ObjectIdentifier(_)).toVector))
           .flatMap: results =>
             results.collectFirst { case (id, Left(err)) => (id, err) } match
@@ -273,7 +296,7 @@ object Patterns:
     if batch.isEmpty then
       Future.successful(0L)
     else
-      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(_ => Authorize.Always, ctx.bucket,
+      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(ctx.authorize(S3Action.DeleteObject, _), ctx.bucket,
         batch.map(ObjectIdentifier(_))))
         .flatMap: results =>
           results.collectFirst { case (id, Left(err)) => (id, err) } match
@@ -284,8 +307,10 @@ object Patterns:
                        (using ExecutionContext): Future[Long] =
     Option(keys.poll()) match
       case None => Future.successful(0L)
-      case Some(key) => ctx.backend(writer).deleteObject(DeleteObjectRequest(Authorize.Always, ctx.bucket, key))
-        .map(_ => 1L)
+      case Some(key) =>
+        ctx.backend(writer)
+          .deleteObject(DeleteObjectRequest(ctx.authorize(S3Action.DeleteObject, key), ctx.bucket, key))
+          .map(_ => 1L)
 
   /** UploadPart of `payload` into the upload `of(writer)` gives; `finish` aborts every upload of `all` */
   private def uploadWorkload(ctx: PointContext, payload: Payload, all: List[RollingUpload],
@@ -293,8 +318,9 @@ object Patterns:
     new Workload:
       def op(writer: Int): Future[Long] =
         of(writer).nextPart().flatMap: (uploadId, part) =>
-          ctx.backend(writer).uploadPart(UploadPartRequest(Authorize.Always, ctx.bucket, of(writer).key, uploadId, part,
-            payload.length, payload.body(), payload.digests)).map(_ => 1L)
+          val key = of(writer).key
+          ctx.backend(writer).uploadPart(UploadPartRequest(ctx.authorize(S3Action.PutObject, key), ctx.bucket, key,
+            uploadId, part, payload.length, payload.body(), payload.digests)).map(_ => 1L)
       override def finish(): Future[Unit] =
         Future.traverse(all)(_.abortAll()).map(_ => ())
 
@@ -308,7 +334,8 @@ object Patterns:
     @volatile private var current: Future[Upload] = Future.never
 
     private def create(): Future[Upload] =
-      ctx.backend(0).createMultipartUpload(CreateUploadRequest(Authorize.Always, ctx.bucket, key, Owner))
+      ctx.backend(0)
+        .createMultipartUpload(CreateUploadRequest(ctx.authorize(S3Action.PutObject, key), ctx.bucket, key, ctx.owner))
         .map(u => Upload(u.uploadId))
 
     /** Replaces `seen` with a new upload, unless another caller already did */
@@ -339,7 +366,7 @@ object Patterns:
     def abortAll(): Future[Unit] =
       Future.traverse(created.asScala.toList): f =>
         f.transformWith:
-          case Success(u) => ctx.backend(0).abortMultipartUpload(AbortUploadRequest(Authorize.Always, ctx.bucket, key,
-            u.id))
+          case Success(u) => ctx.backend(0).abortMultipartUpload(AbortUploadRequest(
+            ctx.authorize(S3Action.AbortMultipartUpload, key), ctx.bucket, key, u.id))
           case Failure(_) => Future.unit
       .map(_ => ())

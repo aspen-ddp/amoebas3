@@ -75,6 +75,8 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
       _ = gateway = Some(started)
       buckets = new BucketRegistry(withReadDeadline(created, deadline))
       _ <- buckets.create(Bucket, Owner)
+      // Its finalization, held undecided with a write, would keep the write from its first prepare
+      _ <- waitForTransactionsToComplete()
     yield
       (new ObjectStore(started, buckets):
         override def segmentSize(record: BucketRecord): Future[Int] = Future.successful(SmallSegment)

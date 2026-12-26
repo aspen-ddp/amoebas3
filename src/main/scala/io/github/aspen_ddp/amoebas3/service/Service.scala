@@ -24,6 +24,8 @@ enum ServiceTree(val key: Key):
   case AccessKeys extends ServiceTree(Key(11))
   /** Gateway UUID (16 bytes) -> the gateway's state object */
   case Gateways extends ServiceTree(Key(12))
+  /** Byte 1 and an account id -> AccountRecord; byte 2 and an account's name (UTF-8) -> its id */
+  case Accounts extends ServiceTree(Key(13))
 
 object Service:
   /** The namespace of Aspen's name registry that service names are registered in */
@@ -42,7 +44,7 @@ object Service:
   private val DataAllocatorKey = Key(4)
 
   /** Creates a service named `name` in one transaction: its root object, from `indexAllocator`, holding its id, name,
-    * allocator ids and three empty trees, and the registration of its name and root. Fails ServiceNameTaken if a
+    * allocator ids and four empty trees, and the registration of its name and root. Fails ServiceNameTaken if a
     * service already has the name.
     *
     * Pinned by the name's registration, which requires the revision of the registry node it inserts into. A retry

@@ -10,13 +10,14 @@ object S3Errors:
     * deletion task whose gateway is not started in this process (it stays enrolled), is ServiceUnavailable, which
     * clients retry; a write into a bucket tree whose bucket went away meanwhile is OperationAborted (the write paths
     * answer it after re-reading the bucket's record, `BucketRegistry.whyGone`: this is the fallback). The errors of
-    * service, access-key and gateway administration never come from a request: one that does is an InternalError, as
-    * is anything else
+    * service, account, access-key and gateway administration never come from a request: one that does is an
+    * InternalError, as is anything else
     */
   def toS3Error(err: Throwable): S3Error = err match
     case e: S3Error => e
     case _: ReadTimeout => S3Error.ServiceUnavailable()
     case _: GatewayNotStarted => S3Error.ServiceUnavailable()
     case _: HostEntryGone => S3Error.OperationAborted()
-    // ServiceNameTaken, NoSuchService, AccessKeyExists, NoSuchAccessKey and GatewayStateMismatch among them
+    // ServiceNameTaken, NoSuchService, NoSuchAccount, AccessKeyExists, NoSuchAccessKey and GatewayStateMismatch
+    // among them
     case _ => S3Error.InternalError()
