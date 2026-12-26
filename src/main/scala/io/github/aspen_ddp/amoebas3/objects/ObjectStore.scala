@@ -656,14 +656,33 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         readSegment(DataObjectPointer(pointer.toByteArray), first.toInt, length.toInt, entry.size.toInt)
           .map(BufferStream(_))
       case (_, Some((rootObject, info))) =>
-        // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes
-        def openTree() = RootObjects.tree(client, rootObject, Some(client.settledReaderBy(readDeadline.fromNow)))
-        val layout =
-          if info.uniform then SegmentStream.Uniform(openTree, info.segmentSize, entry.size)
-          else SegmentStream.NonUniform(openTree, entry.size)
-        Future.successful(SegmentStream(this, layout, first, first + length - 1))
+        Future.successful(segmentStream(rootObject, info, entry.size, first, first + length - 1))
       case _ =>
         Future.failed(new IllegalStateException("An index entry holds no data"))
+
+  /** The bytes `first` to `last` (inclusive) of the segmented object of `size` bytes whose root object, `rootObject`,
+    * was read as `root`: from the tree that was live then, to its end. If a read of it fails and the root object now
+    * names the other slot (a rewrite of the data switched to it, and the old tree is being freed), the stream goes on
+    * in that tree; otherwise, or if the root object cannot be read, the failure stands
+    */
+  private[amoebas3] def segmentStream(rootObject: KeyValueObjectPointer, root: RootInfo, size: Long, first: Long,
+                                      last: Long): ByteStream =
+    def layoutOf(info: RootInfo): SegmentStream.Layout =
+      // A tree, and so a read deadline, for each segment: a download lasts as long as its client takes
+      def openTree() =
+        RootObjects.tree(client, rootObject, Some(client.settledReaderBy(readDeadline.fromNow)), info.live)
+      if info.uniform then SegmentStream.Uniform(openTree, info.segmentSize, size)
+      else SegmentStream.NonUniform(openTree, size)
+
+    // The slot the stream reads: changed only by `moved`, which the stream never asks twice at once
+    @volatile var inUse = root.live
+    def moved(): Future[Option[SegmentStream.Layout]] =
+      RootObjects.read(client, rootObject, client.settledReaderBy(readDeadline.fromNow)).map: now =>
+        Option.when(now.live != inUse):
+          inUse = now.live
+          layoutOf(now)
+
+    SegmentStream(this, layoutOf(root), first, last, () => moved())
 
   /** `length` bytes from `offset` of the segment `pointer`, which holds `segmentBytes`: read whole and cut when the
     * range is the whole segment; else a range read, or, where the object's IDA does not support range reads, a whole

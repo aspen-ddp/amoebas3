@@ -14,7 +14,6 @@ import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, KeyValueO
 
 import com.google.protobuf.ByteString
 
-import java.nio.ByteBuffer
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -36,44 +35,6 @@ private[amoebas3] trait StagingTarget[T]:
     */
   def prepareCommit(live: BucketRecord, rootObject: KeyValueObjectPointer, digests: BodyDigests, now: Long)
                    (using Transaction): Future[StagedRoot.Staged[T]]
-
-object Staging:
-  /** Reads a body in segments of exact sizes, carrying the bytes of a buffer past a segment's end into the next. One
-    * read at a time: a segment's read starts only once the previous one completed
-    */
-  private final class SegmentReader(body: ByteStream)(using ExecutionContext):
-    private var leftover: Option[ByteBuffer] = None
-
-    /** The next `size` bytes; IncompleteBody if the body ends first */
-    def read(size: Int): Future[Array[Byte]] =
-      val out = new Array[Byte](size)
-      def fill(at: Int): Future[Array[Byte]] =
-        if at == size then
-          Future.successful(out)
-        else
-          leftover match
-            case Some(buffer) =>
-              val n = math.min(buffer.remaining(), size - at)
-              buffer.get(out, at, n)
-              if !buffer.hasRemaining then
-                leftover = None
-              fill(at + n)
-            case None =>
-              body.read().flatMap:
-                case None => Future.failed(S3Error.IncompleteBody())
-                case Some(buffer) =>
-                  leftover = Some(buffer)
-                  fill(at)
-      fill(0)
-
-    /** Succeeds if the body holds no more bytes, else IncompleteBody */
-    def end(): Future[Unit] =
-      if leftover.isDefined then
-        Future.failed(S3Error.IncompleteBody())
-      else
-        body.read().map:
-          case None => ()
-          case Some(_) => throw S3Error.IncompleteBody()
 
 /** The upload of an object or a part larger than one segment (`length > segmentSize`), staged across transactions into
   * `n = ceil(length / segmentSize)` segments, one per transaction, whose pointers go into a DataObjectTKVL kept in a
@@ -122,8 +83,6 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
                                          writeId: UUID,
                                          segmentSize: Int,
                                          target: StagingTarget[T]):
-  import Staging.*
-
   private val client = gateway.service.client
 
   private given ExecutionContext = client.clientContext

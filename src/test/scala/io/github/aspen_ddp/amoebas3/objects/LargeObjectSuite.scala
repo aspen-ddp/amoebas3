@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.cleanup.TreeFrees
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue,
   RootLayout}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
@@ -12,11 +13,11 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectAllocator, RangeReadNotSupported, ReadTimeout,
   Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.{Root, SplitFinalizationAction, TKVLInsert}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, SplitFinalizationAction, TKVLInsert, TreeKind}
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon, Replication}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer,
-  ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Insert, Key,
+  KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, FinalizationActionId, KeyValueUpdate,
   TransactionDescription, TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -121,6 +122,59 @@ class LargeObjectSuite extends AmoebaS3Suite:
           Future.unit
       yield
         rootObject
+
+    /** Writes the bytes of `key`'s object, whose first slot is live, again as segments of `sizes`, puts their tree in
+      * the second slot and switches the layout to it
+      */
+    def rewriteAs(key: String, sizes: Seq[Int]): Future[Unit] = writeTree(key, sizes, TreeSlot.Second)
+
+    /** Lays the first slot of `key`'s object, which is live, out as segments of `sizes`; the old ones leak */
+    def layOutAs(key: String, sizes: Seq[Int]): Future[Unit] = writeTree(key, sizes, TreeSlot.First)
+
+    private def writeTree(key: String, sizes: Seq[Int], slot: TreeSlot): Future[Unit] =
+      val offsets = sizes.scanLeft(0)(_ + _)
+      val uniform = sizes.init.forall(_ == sizes.head) && sizes.last <= sizes.head
+      for
+        rootObject <- rootOf(key)
+        held <- client.settledReader.read(rootObject).map(_.contents)
+        bytes <- treeBytes(key)
+        _ = offsets.last shouldBe bytes.length
+        allocator <- record.flatMap(store.dataAllocator)
+        entries <- Future.traverse(offsets.zip(sizes)): (offset, size) =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("test: a segment nothing names yet")
+            allocator.allocateDataObject(DataBuffer(bytes.slice(offset, offset + size)))
+              .map(p => RootObjects.offsetKey(offset) -> Value(p.toArray))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          Root.create(client, ByteArrayKeyOrdering, RootObjects.nodeAllocator(client, allocator, 16 * 1024),
+            entries.toMap, TreeKind.DataObjects).map: root =>
+              val slotAsRead: KeyValueUpdate.KeyRequirement = held.get(slot.key) match
+                case Some(vs) => KeyValueUpdate.KeyRevision(slot.key, vs.revision)
+                case None => KeyValueUpdate.DoesNotExist(slot.key)
+              val layoutAsRead =
+                KeyValueUpdate.KeyRevision(RootObjects.LayoutKey, held(RootObjects.LayoutKey).revision)
+              tx.update(rootObject, None, None, List(slotAsRead, layoutAsRead),
+                List(Insert(slot.key, root.encode()), Insert(RootObjects.LayoutKey,
+                  RootLayout(sizes.head, uniform, second = slot == TreeSlot.Second).toByteArray)))
+      yield ()
+
+    /** Frees the tree in the first slot of `key`'s root object with its segments; the slot's key stays */
+    def freeFirst(key: String): Future[Unit] =
+      rootOf(key).flatMap(TreeFrees.freeSegmentTree(client, _, segments = true))
+
+    /** Frees the segment at `offset` of the tree in `slot` of `key`'s root object; its entry stays */
+    def loseSegment(key: String, offset: Long, slot: TreeSlot = TreeSlot.First): Future[Unit] =
+      for
+        rootObject <- rootOf(key)
+        value <- RootObjects.tree(client, rootObject, Some(client.settledReader), slot)
+          .get(RootObjects.offsetKey(offset))
+        state <- client.read(DataObjectPointer(value.get.bytes))
+        _ <- client.transact: tx =>
+          tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
+          Future.unit
+      yield ()
 
     /** The segments of `key`'s tree in key order: (offset, bytes), from settled reads */
     def segments(key: String): Future[Vector[(Long, Array[Byte])]] =
@@ -652,6 +706,198 @@ class LargeObjectSuite extends AmoebaS3Suite:
         failure <- readAll(data.body).failed
       yield
         failure shouldBe a [IllegalStateException]
+
+  // Downloads of an object whose data is rewritten
+
+  /** `size` cut into segments of `segment` bytes, the last one shorter if need be */
+  private def uniformSizes(size: Int, segment: Int): Seq[Int] =
+    Seq.fill(size / segment)(segment) ++ Option(size % segment).filter(_ > 0)
+
+  private val RewrittenSize = 5 * Segment + 3
+  private val UnevenSizes = Seq(3000, Segment, 1, 7000, 4096, Segment, 5000, RewrittenSize - 2 * Segment - 19097)
+
+  /** What an object's data is laid out as before and after its rewrite */
+  private val Rewrites = List(
+    "non-uniform to uniform" -> (UnevenSizes, uniformSizes(RewrittenSize, Segment)),
+    "uniform to uniform of smaller segments" ->
+      (uniformSizes(RewrittenSize, Segment), uniformSizes(RewrittenSize, 5000)),
+    "uniform to uniform of larger segments" ->
+      (uniformSizes(RewrittenSize, 5000), uniformSizes(RewrittenSize, Segment)))
+
+  /** Puts `bytes` at `key`, its tree laid out as `sizes` */
+  private def putAs(f: Fixture, key: String, bytes: Array[Byte], sizes: Seq[Int]): Future[Unit] =
+    f.store.put(putRequest(key, bytes)).flatMap(_ => f.layOutAs(key, sizes))
+
+  /** The bytes of the next `n` buffers of `body` */
+  private def readBuffers(body: ByteStream, n: Int): Future[Array[Byte]] =
+    (0 until n).foldLeft(Future.successful(Array.emptyByteArray)): (read, _) =>
+      for
+        before <- read
+        buffer <- body.read()
+      yield
+        val chunk = new Array[Byte](buffer.get.remaining())
+        buffer.get.get(chunk)
+        before ++ chunk
+
+  /** Reads `range` of an object laid out as `before`, which is rewritten as `after` and its first tree freed once
+    * `handedOut` buffers were read
+    */
+  private def readAcrossRewrite(f: Fixture, key: String, bytes: Array[Byte], before: Seq[Int], after: Seq[Int],
+                                handedOut: Int, range: Option[ByteRange] = None): Future[Array[Byte]] =
+    for
+      _ <- putAs(f, key, bytes, before)
+      data <- get(f, key, range)
+      head <- readBuffers(data.body, handedOut)
+      _ <- f.rewriteAs(key, after)
+      _ <- f.freeFirst(key)
+      rest <- readAll(data.body)
+    yield
+      head ++ rest
+
+  atest("a download begun before a switch reads the old tree to its end"):
+    audited: _ =>
+      val bytes = bytesOf(RewrittenSize)
+      def bufferSizes(body: ByteStream): Future[Vector[Int]] =
+        body.read().flatMap:
+          case None => Future.successful(Vector.empty)
+          case Some(buffer) => bufferSizes(body).map(buffer.remaining() +: _)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytes))
+        old <- get(f, "k")
+        first <- old.body.read()
+        _ <- f.rewriteAs("k", uniformSizes(RewrittenSize, 5000))
+        rest <- bufferSizes(old.body)
+        begunAfter <- get(f, "k")
+        sizesAfter <- bufferSizes(begunAfter.body)
+        bytesAfter <- get(f, "k").flatMap(d => readAll(d.body))
+      yield
+        first.get.remaining() +: rest shouldBe uniformSizes(RewrittenSize, Segment)
+        sizesAfter shouldBe uniformSizes(RewrittenSize, 5000)
+        bytesAfter shouldBe bytes
+
+  for
+    (what, (before, after)) <- Rewrites
+    handedOut <- 0 to 2
+  do
+    atest(s"a download whose old tree is freed under it goes on in the new tree, every byte once: $what, after " +
+      s"$handedOut buffers"):
+      audited: _ =>
+        val bytes = bytesOf(RewrittenSize)
+        for
+          f <- setup()
+          read <- readAcrossRewrite(f, "k", bytes, before, after, handedOut)
+        yield
+          read shouldBe bytes
+
+  atest("a range starting and ending inside segments goes on in the new tree with exactly its bytes"):
+    audited: _ =>
+      val bytes = bytesOf(RewrittenSize)
+      val ranges = List(ByteRange(100, 4L * Segment + 77), ByteRange(3500, 3600), ByteRange(Segment + 5L, 30001))
+      val cases =
+        for
+          (what, (before, after)) <- Rewrites
+          range <- ranges
+          handedOut <- 0 to (if range.length > Segment then 2 else 0)
+        yield (what, before, after, range, handedOut)
+      for
+        f <- setup()
+        _ <- cases.zipWithIndex.foldLeft(Future.unit): (done, c) =>
+          val ((what, before, after, range, handedOut), i) = c
+          for
+            _ <- done
+            read <- readAcrossRewrite(f, s"k$i", bytes, before, after, handedOut, Some(range))
+          yield
+            withClue(s"$what, $range, after $handedOut buffers: "):
+              read shouldBe bytes.slice(range.first.toInt, range.last.toInt + 1)
+      yield succeed
+
+  atest("a segment lost from an object that was not rewritten fails the download"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(RewrittenSize)))
+        data <- get(f, "k")
+        _ <- f.loseSegment("k", 2L * Segment)
+        _ <- readBuffers(data.body, 2)
+        failure <- data.body.read().failed
+        issued = f.store.issued.get
+        again <- data.body.read().failed
+      yield
+        failure shouldBe a [InvalidObject]
+        again should be theSameInstanceAs failure
+        f.store.issued.get shouldBe issued
+
+  atest("a segment lost from the tree a download went on in fails the download"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(RewrittenSize)))
+        data <- get(f, "k")
+        _ <- f.rewriteAs("k", uniformSizes(RewrittenSize, 5000))
+        _ <- f.freeFirst("k")
+        _ <- f.loseSegment("k", 10000, TreeSlot.Second)
+        _ <- readBuffers(data.body, 2)
+        failure <- data.body.read().failed
+      yield
+        failure shouldBe a [InvalidObject]
+
+  /** A stream of the whole of `key`'s object from its first slot, asking `moved` */
+  private def firstSlotStream(f: Fixture, key: String, size: Int)
+                             (moved: () => Future[Option[SegmentStream.Layout]]): Future[SegmentStream] =
+    f.rootOf(key).map: rootObject =>
+      val layout = SegmentStream.Uniform(() => RootObjects.tree(client, rootObject, Some(client.settledReader)),
+        Segment, size)
+      SegmentStream(f.store, layout, 0, size - 1L, moved)
+
+  atest("a download cancelled while it changes trees issues no further read"):
+    audited: _ =>
+      val asked = Promise[Unit]()
+      val answer = Promise[Option[SegmentStream.Layout]]()
+      val lookups = new AtomicInteger(0)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(RewrittenSize)))
+        rootObject <- f.rootOf("k")
+        _ <- f.rewriteAs("k", uniformSizes(RewrittenSize, 5000))
+        _ <- f.freeFirst("k")
+        body <- firstSlotStream(f, "k", RewrittenSize): () =>
+          asked.trySuccess(())
+          answer.future
+        pending = body.read()
+        _ <- asked.future
+        // The read-ahead of the freed tree ends
+        _ <- pause(300)
+        issued = f.store.issued.get
+        _ = body.cancel()
+        _ = answer.success(Some(SegmentStream.Uniform(() =>
+          lookups.incrementAndGet()
+          RootObjects.tree(client, rootObject, Some(client.settledReader), TreeSlot.Second), 5000, RewrittenSize)))
+        aborted <- pending.failed
+        _ <- pause(300)
+        later <- body.read().failed
+      yield
+        aborted shouldBe a [StreamAborted]
+        later shouldBe a [StreamAborted]
+        lookups.get shouldBe 0
+        f.store.issued.get shouldBe issued
+
+  atest("a download whose root object cannot be read after a failure fails with the original failure"):
+    audited: _ =>
+      val asked = new AtomicInteger(0)
+      for
+        f <- setup()
+        _ <- f.store.put(putRequest("k", bytesOf(RewrittenSize)))
+        _ <- f.loseSegment("k", 0)
+        body <- firstSlotStream(f, "k", RewrittenSize): () =>
+          asked.incrementAndGet()
+          throw new Exception("test: the root object cannot be read")
+        failure <- body.read().failed
+        again <- body.read().failed
+      yield
+        failure shouldBe a [InvalidObject]
+        again should be theSameInstanceAs failure
+        asked.get shouldBe 1
 
   // Retries and failure
 

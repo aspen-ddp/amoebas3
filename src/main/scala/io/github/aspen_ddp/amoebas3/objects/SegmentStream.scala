@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
 
 import java.nio.ByteBuffer
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Success, Try}
 
 private[objects] object SegmentStream:
   /** A segment's place in its object: its offset and size */
@@ -66,24 +67,36 @@ private[objects] object SegmentStream:
       tree.foreachFrom(RootObjects.offsetKey(offset + 1), visit, () => found.isDefined)
         .map(_ => found.fold(objectSize)(RootObjects.offsetOf))
 
-/** The bytes `first` to `last` (inclusive) of a segmented object laid out as `layout` says, one buffer per segment,
+  /** The fetch of one segment's part of the range: the byte it starts at (None: past the range), and its bytes */
+  private final case class Fetch(at: Future[Option[Long]], buffer: Future[Option[ByteBuffer]])
+
+/** The bytes `first` to `last` (inclusive) of a segmented object laid out as `initial` says, one buffer per segment,
   * the first and last cut to the range.
   *
   * Reads one segment ahead: when a segment is handed out the next one's lookup and read are issued, so at most two
   * segments are buffered. Where the layout needs a segment's lookup to find the next segment, the next lookup follows
-  * it. A segment missing from the tree, or of another size than the layout gives it, fails `read()` with
-  * `IllegalStateException`, and so does every `read()` after. A `read()` issued before the previous one completed
-  * fails `IllegalStateException`, without ending the stream; one pending at `cancel()` fails `StreamAborted`. Once
-  * cancelled, no further lookup or segment read is issued
+  * it. A segment missing from the tree, or of another size than the layout gives it, is an `IllegalStateException`.
+  *
+  * The object's data may be rewritten into another tree, and the one in use freed. So when the lookup or the read of
+  * the segment to hand out fails, `moved` is asked, once for each such failure: a layout it answers is where the
+  * stream goes on, at the first byte not yet handed out, wherever in a segment that falls. With `None`, or if `moved`
+  * itself fails, the original failure fails `read()`, and every `read()` after. `moved` must not answer the layout in
+  * use again, which would be tried without end.
+  *
+  * A `read()` issued before the previous one completed fails `IllegalStateException`, without ending the stream; one
+  * pending at `cancel()` fails `StreamAborted`. Once cancelled, no further lookup or segment read is issued, and
+  * `moved` is not asked
   */
-private[objects] final class SegmentStream(store: ObjectStore, layout: SegmentStream.Layout, first: Long, last: Long)
+private[objects] final class SegmentStream(store: ObjectStore, initial: SegmentStream.Layout, first: Long, last: Long,
+                                           moved: () => Future[Option[SegmentStream.Layout]])
                                           (using ExecutionContext) extends ByteStream:
-  import SegmentStream.Span
+  import SegmentStream.{Fetch, Span}
 
-  // The start of the next segment to read ahead (None: past the range), and the reads issued and not yet handed out,
-  // in order (None: the end)
+  private var layout = initial
+  // The start of the next segment to read ahead (None: past the range), and the fetches issued and not yet handed
+  // out, in order (None: the end)
   private var next: Future[Option[Long]] = Future.successful(Some(first))
-  private var pending = Vector.empty[Future[Option[ByteBuffer]]]
+  private var pending = Vector.empty[Fetch]
   // The read the consumer waits for, until it completes
   private var current: Option[Promise[Option[ByteBuffer]]] = None
   private var cancelled = false
@@ -97,48 +110,74 @@ private[objects] final class SegmentStream(store: ObjectStore, layout: SegmentSt
     else if current.isDefined then
       Future.failed(new IllegalStateException("A read was issued before the previous one completed"))
     else
-      while pending.size < 2 && !next.value.contains(scala.util.Success(None)) do
-        pending = pending :+ fetch()
-      pending.headOption match
-        case None => Future.successful(None)
-        case Some(buffer) =>
-          pending = pending.tail
-          val result = Promise[Option[ByteBuffer]]()
-          current = Some(result)
-          buffer.onComplete: outcome =>
-            synchronized:
-              if current.contains(result) then
-                current = None
-              outcome.failed.foreach(err => if failure.isEmpty then failure = Some(err))
-            result.tryComplete(outcome)
-          result.future
+      val result = Promise[Option[ByteBuffer]]()
+      current = Some(result)
+      handOutNext(result)
+      result.future
 
   def cancel(): Unit = synchronized:
     cancelled = true
     pending = Vector.empty
     current.foreach(_.tryFailure(StreamAborted("Stream cancelled")))
 
+  /** Reads ahead and completes `result`, the current read, with the first pending fetch. Called under the lock */
+  private def handOutNext(result: Promise[Option[ByteBuffer]]): Unit =
+    while pending.size < 2 && !next.value.contains(Success(None)) do
+      pending = pending :+ fetch()
+    pending.headOption match
+      case None => complete(result, Success(None))
+      case Some(head) =>
+        pending = pending.tail
+        head.buffer.onComplete:
+          case Failure(err) => goOn(result, head, err)
+          case outcome => complete(result, outcome)
+
+  private def complete(result: Promise[Option[ByteBuffer]], outcome: Try[Option[ByteBuffer]]): Unit =
+    synchronized:
+      current = None
+      outcome.failed.foreach(err => failure = Some(err))
+    result.tryComplete(outcome)
+
+  /** After `failed`, the fetch `result` waits for, failed with `err`: fetches again from where it started in the
+    * layout `moved` answers, what was read ahead dropped, or fails `result` with `err`
+    */
+  private def goOn(result: Promise[Option[ByteBuffer]], failed: Fetch, err: Throwable): Unit =
+    unlessCancelled(moved()).onComplete:
+      case Success(Some(other)) =>
+        synchronized:
+          // Cancelled, `cancel()` has failed `result`
+          if !cancelled then
+            layout = other
+            next = failed.at
+            pending = Vector.empty
+            handOutNext(result)
+      case _ => complete(result, Failure(err))
+
   /** The part in the range of the segment after the last one fetched (None past the range), advancing `next`. Never
     * throws: `read()` hands out its failure. Called under the lock
     */
-  private def fetch(): Future[Option[ByteBuffer]] =
-    val located = next.flatMap:
+  private def fetch(): Fetch =
+    val start = next
+    val from = layout
+    val located = start.flatMap:
       case None => Future.successful(None)
-      case Some(at) => unlessCancelled(Future.successful(Some(layout.locate(at))))
+      case Some(at) => unlessCancelled(Future.successful(Some((at, from.locate(at)))))
     next = located.flatMap:
       case None => Future.successful(None)
-      case Some((span, _)) => span.map(s => Some(s.offset + s.bytes).filter(_ <= last))
-    located.flatMap:
+      case Some((_, (span, _))) => span.map(s => Some(s.offset + s.bytes).filter(_ <= last))
+    val buffer = located.flatMap:
       case None => Future.successful(None)
-      case Some((span, pointer)) =>
+      case Some((at, (span, pointer))) =>
         for
           s <- span
           p <- pointer
-          buffer <- unlessCancelled(cut(s, p))
-        yield Some(buffer)
+          bytes <- unlessCancelled(cut(s, p, at))
+        yield Some(bytes)
+    Fetch(start, buffer)
 
-  private def cut(span: Span, pointer: DataObjectPointer): Future[ByteBuffer] =
-    val from = (math.max(first, span.offset) - span.offset).toInt
+  /** The bytes of the segment `pointer`, which lies at `span`, from byte `at` of the object to the range's end */
+  private def cut(span: Span, pointer: DataObjectPointer, at: Long): Future[ByteBuffer] =
+    val from = (at - span.offset).toInt
     val until = (math.min(last, span.offset + span.bytes - 1) - span.offset).toInt + 1
     store.readSegment(pointer, from, until - from, span.bytes)
 
