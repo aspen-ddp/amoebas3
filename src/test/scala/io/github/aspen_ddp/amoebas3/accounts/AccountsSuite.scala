@@ -388,7 +388,7 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
     yield
       err shouldBe a [S3Error.ServiceUnavailable]
 
-  atest("a bucket's creation that starts again, its name freed, remembers an attempt that may have committed"):
+  atest("a bucket's creation that may have committed does not start again when the name it found taken is freed"):
     for
       service <- newService()
       others = new BucketRegistry(service)
@@ -397,21 +397,16 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
         () => others.create("bucket-a", Stranger).flatMap(_ => Future.failed(unknown())))
       gets = new AtomicInteger
       buckets = new BucketRegistry(service, raced):
-        // The second read is made once the second attempt found the name taken: it is freed first, and the account
-        // marked
+        // The first read, after the Unknown, finds the name taken; it is freed before the second
         override def getUnchecked(name: String): Future[Option[BucketRecord]] =
           if gets.incrementAndGet() == 2 then
-            for
-              _ <- freeName(service, name)
-              _ <- mark(service, Owner)
-              record <- super.getUnchecked(name)
-            yield record
+            freeName(service, name).flatMap(_ => super.getUnchecked(name))
           else
             super.getUnchecked(name)
       err <- buckets.create("bucket-a", Owner).failed
     yield
       gets.get shouldBe 2
-      raced.guards.get shouldBe 2
+      raced.guards.get shouldBe 1
       err shouldBe a [S3Error.ServiceUnavailable]
 
   /** Removes the record of the bucket `name` */

@@ -77,13 +77,6 @@ Freeing a tree may leak what lies right of an unfinished split (Aspen)
   replaced, a deleted object's trees and those of abandoned uploads all go through it.
   The fix belongs in Aspen: check the link in the transaction that deletes the head, and go on if there is one.
 
-A bucket created and deleted while its create's outcome is unknown may come back, empty
-  BucketRegistry.create tries again when it finds no record after an attempt of unknown outcome. If that attempt had
-  committed and the bucket was deleted since, the bucket is created again, under the same creation id, which other code
-  takes to be new for each bucket (tier caches, AccessCheck, BucketGrants, the cleanup handlers). Found by reading, not
-  reproduced. In the worst case a write through a cached node of the old index is acknowledged and then lost.
-  Fix: answer ServiceUnavailable instead of trying again; a client's retry then makes a bucket with a new id.
-
 A command may not say that its change may have been made
   If the settled read after an attempt of unknown outcome fails (a timeout), the grant, account and key commands show
   the read's error alone.

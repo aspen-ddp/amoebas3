@@ -20,6 +20,7 @@ import com.google.protobuf.ByteString
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.util.{Failure, Random, Success}
@@ -224,18 +225,6 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       yield
         audit.built should not be empty
 
-  atest("create's recognition finds its own record by creation id"):
-    for
-      (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.getUnchecked("bucket-a")
-      own = Buckets.creationId(record.get)
-      same <- buckets.recognisedCreate("bucket-a", own)
-      other <- buckets.recognisedCreate("bucket-a", UUID.randomUUID())
-      absent <- buckets.recognisedCreate("bucket-b", own)
-    yield
-      (same, other, absent) shouldBe (Some(Buckets.info("bucket-a", record.get)), None, None)
-
   atest("a create reported TransactionOutcomeUnknown recognises its own commit"):
     for
       (_, buckets) <- registry()
@@ -248,6 +237,30 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       net.pendingUnknownCommits shouldBe 0
       created shouldBe Buckets.info("bucket-a", record.get)
       listed shouldBe Vector(created)
+
+  atest("a create that committed, reported Unknown, does not bring back the bucket deleted since"):
+    for
+      (service, buckets) <- registry()
+      gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
+      _ <- waitForTransactionsToComplete()
+      reads = new AtomicInteger
+      retried = new BucketRegistry(service):
+        // The first read follows the attempt's Unknown: the bucket is deleted before it
+        override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+          if reads.incrementAndGet() == 1 then
+            buckets.delete(name, gateway, Authorize.Always).flatMap(_ => super.getUnchecked(name))
+          else
+            super.getUnchecked(name)
+      _ = net.reportCommitAsUnknown(_ => true)
+      err <- retried.create("bucket-a", Owner).failed
+      record <- buckets.getUnchecked("bucket-a")
+      again <- buckets.create("bucket-a", Owner)
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      reads.get shouldBe 1
+      err shouldBe a [S3Error.ServiceUnavailable]
+      record shouldBe None
+      again.name shouldBe "bucket-a"
 
   /** The registry's value for the bucket `name` written over, or written new */
   private def writeRecord(service: Service, name: String, bytes: Array[Byte]): Future[Unit] =

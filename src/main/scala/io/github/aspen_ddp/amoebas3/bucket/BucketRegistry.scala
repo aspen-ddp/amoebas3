@@ -72,14 +72,12 @@ class BucketRegistry(service: Service, accounts: Accounts):
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
-    * (`prepareSetPinned`): bucket creates are rare. A retry after TransactionOutcomeUnknown accepts the record
-    * holding this call's creation id as its own commit. An account refused then is ServiceUnavailable, not
-    * AccessDenied: what the attempt did is not known.
+    * (`prepareSetPinned`): bucket creates are rare. After TransactionOutcomeUnknown nothing is written again: a record
+    * holding this call's creation id is its own commit, another's is judged as above, and with none the call fails
+    * ServiceUnavailable. The attempt may have committed and the bucket been deleted since; made again, it would come
+    * back, under the creation id of the deleted one.
     */
-  def create(name: String, owner: AccountId): Future[BucketInfo] = create(name, owner, unknownBefore = false)
-
-  /** `create`. `unknownBefore`: an attempt of the same request, under another creation id, may have committed */
-  private def create(name: String, owner: AccountId, unknownBefore: Boolean): Future[BucketInfo] =
+  def create(name: String, owner: AccountId): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
     val retry = StopRetrying.collisionRetry()
@@ -88,11 +86,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
       given Transaction = tx
       for
         _ <- accounts.prepareGuardLive(owner).recover:
-          case _: NoSuchAccount | _: AccountBeingRemoved =>
-            if unknownBefore || retry.mayHaveCommitted then
-              throw S3Error.ServiceUnavailable()
-            else
-              throw S3Error.AccessDenied()
+          case _: NoSuchAccount | _: AccountBeingRemoved => throw S3Error.AccessDenied()
         allocator <- service.indexAllocator
         nodes = Service.treeNodeAllocator(client, allocator)
         indexRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
@@ -118,9 +112,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
     val onFailure = RetryCounters.counting("bucket.create")(Accounts.retried(retry.onFailure))
     client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
-        recognisedCreate(name, creationId).flatMap:
-          case Some(created) => Future.successful(created)
-          case None => attempt()
+        getUnchecked(name).map:
+          case Some(record) if Buckets.creationId(record) == creationId => info(name, record)
+          case Some(_) => throw NameTaken()
+          case None => throw S3Error.ServiceUnavailable()
       else
         attempt()
     .recoverWith:
@@ -129,9 +124,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
           case Some(record) if Buckets.creationId(record) == creationId => Future.successful(info(name, record))
           case Some(record) if isOwnedBy(name, record, owner) => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
+          case None if retry.mayHaveCommitted => Future.failed(S3Error.ServiceUnavailable())
           // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
           // another request to create the name and a DeleteBucket to finish in between
-          case None => create(name, owner, unknownBefore || retry.mayHaveCommitted)
+          case None => create(name, owner)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
     * there is no bucket of the name, `authorize`'s refusal before anything else of it is looked at, BucketNotEmpty if
@@ -227,13 +223,6 @@ class BucketRegistry(service: Service, accounts: Accounts):
       .andThen:
         case Failure(_: S3Error.ServiceUnavailable) => found.foreach(gateway.rememberUnanswered(name, _))
     AccessCheck.unlessUncertain(mayHaveCommitted)(outcome)
-
-  /** The bucket the record holding `creationId` under `name` describes, if there is one: the post-state of a create
-    * that chose `creationId`
-    */
-  private[bucket] def recognisedCreate(name: String, creationId: UUID): Future[Option[BucketInfo]] =
-    getUnchecked(name).map:
-      _.filter(Buckets.creationId(_) == creationId).map(info(name, _))
 
   /** The record of the bucket `name`, from a settled read, once `check` passed it: a request's way to a bucket. Fails
     * NoSuchBucket if there is none, and with the check's refusal
