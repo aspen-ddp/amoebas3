@@ -4,8 +4,8 @@
 # without its clients noticing: brings up scripts/cluster.sh with a grace period of 20 s, uploads 200 MiB in 5 MiB parts
 # (40 segments, where 25 are enough), copies the object, and reads both without a pause, comparing their SHA-256, until
 # the rewrite is over and the tree it replaced is freed. One more GET of the whole object begins before the rewrite and
-# reads slowly until the old tree is freed, then reads the rest. Then deletes both. Takes the cluster down on exit however it
-# ends.
+# reads slowly until the old tree is freed, then reads the rest. Then deletes both. Takes the cluster down on exit
+# however it ends.
 #
 # Exits 0 only if the gateway's output says that 40 segments became 25 and then that the replaced tree was freed,
 # gateway-list counted the waiting rewrite and none at the end, every read matched, both objects were read in each phase
