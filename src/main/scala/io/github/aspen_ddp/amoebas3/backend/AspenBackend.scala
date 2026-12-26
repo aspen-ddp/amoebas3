@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.backend
 
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
@@ -15,12 +15,13 @@ import scala.concurrent.{ExecutionContext, Future}
   * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the
   * library's own, over `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and
   * a source whose data is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the
-  * client's context
+  * client's context.
+  *
+  * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
+  * record it starts with, before anything else of the bucket is read or its body is
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
     extends StorageBackend:
-  // NOT SAFE TO SERVE STRANGERS YET: no operation calls its request's `authorize`, so any valid key may do anything in
-  // every bucket
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
 
   private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry) =
@@ -40,13 +41,11 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
     answer(buckets.create(request.name, request.owner))
 
   def deleteBucket(request: DeleteBucketRequest): Future[Unit] =
-    answer(buckets.delete(request.name, gateway))
+    answer(buckets.delete(request.name, gateway, request.authorize))
 
   def headBucket(request: HeadBucketRequest): Future[BucketInfo] =
     answer:
-      buckets.get(request.name).map:
-        case Some(record) => Buckets.info(request.name, record)
-        case None => throw S3Error.NoSuchBucket(request.name)
+      buckets.get(request.name, new AccessCheck(request.authorize)).map(Buckets.info(request.name, _))
 
   def listBuckets(request: ListBucketsRequest): Future[Vector[BucketInfo]] =
     answer(buckets.list(request.owner))

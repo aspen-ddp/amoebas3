@@ -94,7 +94,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       super.readSegment(pointer, offset, length, segmentBytes)
 
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, store: SmallSegments):
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def entry(key: String): Future[IndexValue.ObjectEntry] =
       record.flatMap: r =>
@@ -483,7 +483,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         oldRecord <- f.record
         put = f.store.put(putRequest("k", bytes, Some(body)))
         _ <- reading.future
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         _ <- f.buckets.create(Bucket, Owner)
         newRecord <- f.record
         _ = gate.success(())
@@ -1211,7 +1211,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       val markedId = UUID.randomUUID()
       for
         f <- setup()
-        deleted <- paused(f, deletedId)(() => f.buckets.delete(Bucket, f.gateway))
+        deleted <- paused(f, deletedId)(() => f.buckets.delete(Bucket, f.gateway, Authorize.Always))
         _ <- cleanedUp(f, deleted, deletedId)
         _ <- f.buckets.create(Bucket, Owner)
         marked <- paused(f, markedId): () =>

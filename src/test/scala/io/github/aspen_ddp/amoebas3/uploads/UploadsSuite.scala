@@ -38,7 +38,7 @@ class UploadsSuite extends AmoebaS3Suite:
     gateway = None
 
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, uploads: Uploads):
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     /** The uploads tree's entries, from a settled walk */
     def entries: Future[Map[Key, Array[Byte]]] =

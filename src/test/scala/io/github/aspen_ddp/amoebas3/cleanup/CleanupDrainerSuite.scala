@@ -53,7 +53,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
                 handlerLimit: FiniteDuration = CleanupDrainer.HandlerLimit): CleanupDrainer =
       CleanupDrainer.create(gateway, buckets, () => now, handlers, handlerLimit)
 
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def entry(key: String): Future[IndexValue.ObjectEntry] =
       record.flatMap: r =>

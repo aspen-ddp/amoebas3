@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.BucketInfo
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
@@ -32,9 +32,9 @@ private[amoebas3] final case class StaleWritePath() extends Exception("A write p
 /** The registry holds nothing under this name */
 case class NoBucketRecord(name: String) extends Exception(s"No bucket $name")
 
-/** The bucket's record still leads to its objects, so an S3 client can empty and delete the bucket */
+/** The bucket's record leads to its objects and names its owner, who can empty and delete the bucket over S3 */
 case class BucketNotDamaged(name: String)
-  extends Exception(s"The objects of bucket $name can still be reached: empty and delete the bucket over S3")
+  extends Exception(s"The record of bucket $name is not damaged: its owner can empty and delete the bucket over S3")
 
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
   * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
@@ -42,6 +42,9 @@ case class BucketNotDamaged(name: String)
   *
   * A bucket exists while its registry key does: get and list ignore the state. Content writes guard the state key
   * (`prepareGuardLive`), which DeleteBucket rewrites before it removes the record.
+  *
+  * A request takes a record only through its `AccessCheck` (`get`, `prepareGuardLive`), so none uses a bucket it was
+  * not checked against; background work reads it unchecked (`getUnchecked`).
   *
   * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
   */
@@ -122,7 +125,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
         attempt()
     .recoverWith:
       case NameTaken() =>
-        get(name).flatMap:
+        getUnchecked(name).flatMap:
           case Some(record) if Buckets.creationId(record) == creationId => Future.successful(info(name, record))
           case Some(record) if isOwnedBy(name, record, owner) => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
@@ -131,8 +134,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
           case None => create(name, owner, unknownBefore || retry.mayHaveCommitted)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
-    * there is no bucket of the name, BucketNotEmpty if it holds an object, and OperationAborted while another request
-    * deletes it, unless that deletion runs in `gateway`.
+    * there is no bucket of the name, `authorize`'s refusal before anything else of it is looked at, BucketNotEmpty if
+    * it holds an object, and OperationAborted while another request deletes it, unless that deletion runs in `gateway`.
+    * Each attempt checks the incarnation it marks; one refused after a mark that may have committed is
+    * ServiceUnavailable.
     *
     * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin; a bucket
     * without a state object goes unmarked, as no content write into it can commit), and enrolls a
@@ -146,20 +151,29 @@ class BucketRegistry(service: Service, accounts: Accounts):
     *
     * A retry of a request answered ServiceUnavailable finds either the mark of a deletion running in `gateway`, and
     * waits for it as the request did, or no record: it succeeds if `gateway` deleted the bucket within
-    * `deletedBucketMemory` (`Gateway.owedDeletion`). Any other request finding no record fails NoSuchBucket, as on
-    * S3: a second DeleteBucket, and the retry of one whose success the client did not hear
+    * `deletedBucketMemory` (`Gateway.owedDeletion`) and `authorize` allows it there. Any other request finding no
+    * record fails NoSuchBucket, as on S3: a second DeleteBucket, and the retry of one whose success the client did not
+    * hear
     */
-  def delete(name: String, gateway: Gateway): Future[Unit] = delete(name, gateway, UUID.randomUUID())
+  def delete(name: String, gateway: Gateway, authorize: Authorize): Future[Unit] =
+    delete(name, gateway, authorize, UUID.randomUUID())
 
   /** `delete`, marking the bucket with `requestId` */
-  private[bucket] def delete(name: String, gateway: Gateway, requestId: UUID): Future[Unit] =
+  private[bucket] def delete(name: String, gateway: Gateway, authorize: Authorize, requestId: UUID): Future[Unit] =
+    val check = new AccessCheck(authorize)
+    // The access of the bucket the latest attempt found
+    @volatile var found: Option[BucketAccess] = None
+    // Whether an attempt's mark ended TransactionOutcomeUnknown
+    @volatile var mayHaveCommitted = false
+
     /** The task's completion, once the mark committed */
     def mark(reread: Boolean): Future[Future[Option[AnyRef]]] =
-      get(name).flatMap:
-        case None =>
-          if gateway.owedDeletion(name) then Future.successful(Future.successful(None))
-          else Future.failed(S3Error.NoSuchBucket(name))
-        case Some(record) =>
+      get(name, check).transformWith:
+        case Failure(_: S3Error.NoSuchBucket) if gateway.owedDeletion(name).exists(authorize(_).isRight) =>
+          Future.successful(Future.successful(None))
+        case Failure(err) => Future.failed(err)
+        case Success(record) =>
+          found = Some(Buckets.access(name, record))
           readStateAt(record).flatMap: (state, at) =>
             state.state match
               // A damaged or lost state must not keep the bucket from being deleted: marked over, at its revision, or
@@ -181,7 +195,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
                 for
                   completion <- prepared
                   _ <- tx.commit().recover:
-                    case _: TransactionOutcomeUnknown => ()
+                    case _: TransactionOutcomeUnknown => mayHaveCommitted = true
                 yield
                   completion
               // This request's own mark: an attempt reported TransactionOutcomeUnknown whose follow-up read of the
@@ -204,23 +218,41 @@ class BucketRegistry(service: Service, accounts: Accounts):
               case _ =>
                 Future.failed(new IllegalStateException(s"The state of bucket $name is of no known kind"))
 
-    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.delete")(StopRetrying.unlessCollision)):
-      mark(reread = false).flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
-    .flatMap:
-      case Some(refused: Throwable) => Future.failed(refused)
-      case _ => Future.unit
-    .andThen:
-      case Failure(_: S3Error.ServiceUnavailable) => gateway.rememberUnanswered(name)
+    val outcome =
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.delete")(StopRetrying.unlessCollision)):
+        mark(reread = false).flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
+      .flatMap:
+        case Some(refused: Throwable) => Future.failed(refused)
+        case _ => Future.unit
+      .andThen:
+        case Failure(_: S3Error.ServiceUnavailable) => found.foreach(gateway.rememberUnanswered(name, _))
+    AccessCheck.unlessUncertain(mayHaveCommitted)(outcome)
 
   /** The bucket the record holding `creationId` under `name` describes, if there is one: the post-state of a create
     * that chose `creationId`
     */
   private[bucket] def recognisedCreate(name: String, creationId: UUID): Future[Option[BucketInfo]] =
-    get(name).map:
+    getUnchecked(name).map:
       _.filter(Buckets.creationId(_) == creationId).map(info(name, _))
 
-  /** The bucket's record, from a settled read */
-  def get(name: String): Future[Option[BucketRecord]] =
+  /** The record of the bucket `name`, from a settled read, once `check` passed it: a request's way to a bucket. Fails
+    * NoSuchBucket if there is none, and with the check's refusal
+    */
+  def get(name: String, check: AccessCheck): Future[BucketRecord] =
+    getUnchecked(name).map:
+      case None => throw S3Error.NoSuchBucket(name)
+      case Some(record) =>
+        check(name, record)
+        record
+
+  /** Called with a bucket's name at each settled read of its record. A seam: tests count them */
+  private[amoebas3] def recordRead(name: String): Unit = ()
+
+  /** The record of the bucket `name`, from a settled read, unchecked: for background work, never for a request
+    * (`UncheckedReadsSuite`)
+    */
+  def getUnchecked(name: String): Future[Option[BucketRecord]] =
+    recordRead(name)
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
       _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
 
@@ -243,9 +275,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
     .map(_ => owned.toVector)
 
   /** Removes the bucket `name`, whose record is damaged (`Buckets.isDamagedRecord`), from the registry, whatever it
-    * holds: nothing says any more where its trees are, so its objects are lost and their space leaks. For an
-    * administrator only, as the record no longer says whose the bucket is. Fails NoBucketRecord if there is no such
-    * name, BucketNotDamaged if the record still leads to its objects.
+    * holds: its record no longer says where its trees are, or whose it is, so that nobody may delete it. Its objects
+    * are lost, those that accounts granted access can still read included, and their space leaks. For an administrator
+    * only. Fails NoBucketRecord if there is no such name, BucketNotDamaged if the record leads to its objects and names
+    * its owner.
     *
     * Pinned by the record's revision, so a record replaced since it was judged is not removed. A deletion task of the
     * bucket still enrolled finds no record of its bucket, and ends
@@ -254,6 +287,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
     val key = registryKey(name)
     val retry = StopRetrying.collisionRetry()
     client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.removeDamaged")(retry.onFailure)):
+      recordRead(name)
       service.tree(ServiceTree.Buckets).get(key).flatMap:
         // An attempt reported TransactionOutcomeUnknown removed it
         case None if retry.mayHaveCommitted => Future.unit
@@ -273,7 +307,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * stale (as one straight after CreateBucket can be), and the write may try again
     */
   def whyGone(name: String, creationId: UUID): Future[Option[S3Error]] =
-    get(name).flatMap:
+    getUnchecked(name).flatMap:
       case Some(record) if Buckets.creationId(record) == creationId =>
         readState(record).map: (state, _) =>
           if state.state.isDeleting then Some(S3Error.OperationAborted())
@@ -356,22 +390,31 @@ class BucketRegistry(service: Service, accounts: Accounts):
 
   /** Holds the bucket live until `tx` commits: a shared guard on its state key at the revision read (settled), so
     * concurrent content writes do not collide, and a DeleteBucket marking the bucket before the commit aborts `tx`.
-    * Fails NoSuchBucket if there is no bucket of the name, OperationAborted while it is being deleted. Not a pin. The
-    * record is the bucket's, for the trees the write goes on to use
+    * Fails NoSuchBucket if there is no bucket of the name, with `check`'s refusal, and OperationAborted while it is
+    * being deleted. Not a pin. The record is the bucket's, for the trees the write goes on to use
     */
-  def prepareGuardLive(name: String)(using tx: Transaction): Future[BucketRecord] =
-    get(name).flatMap:
-      case None => Future.failed(S3Error.NoSuchBucket(name))
-      case Some(record) =>
-        readState(record).map: (state, revision) =>
-          state.state match
-            case BucketState.State.Live(_) =>
-              tx.guardKeys(stateObject(record), None, List(SharedKeyGuard.Item.Present(StateKey, revision)))
-              record
-            case BucketState.State.Deleting(_) =>
-              throw S3Error.OperationAborted()
-            case BucketState.State.Empty =>
-              throw new IllegalStateException(s"The state object of bucket $name holds no state")
+  def prepareGuardLive(name: String, check: AccessCheck)(using Transaction): Future[BucketRecord] =
+    get(name, check).flatMap(guardLive(name, _))
+
+  /** `prepareGuardLive` of the bucket `record` describes, which the request was checked against: NoSuchBucket if the
+    * name now holds another incarnation. The record is as read now
+    */
+  def prepareGuardSame(name: String, record: BucketRecord)(using Transaction): Future[BucketRecord] =
+    getUnchecked(name).flatMap:
+      case Some(now) if creationId(now) == creationId(record) => guardLive(name, now)
+      case _ => Future.failed(S3Error.NoSuchBucket(name))
+
+  /** The guard of `prepareGuardLive` on the bucket `record` describes */
+  private def guardLive(name: String, record: BucketRecord)(using tx: Transaction): Future[BucketRecord] =
+    readState(record).map: (state, revision) =>
+      state.state match
+        case BucketState.State.Live(_) =>
+          tx.guardKeys(stateObject(record), None, List(SharedKeyGuard.Item.Present(StateKey, revision)))
+          record
+        case BucketState.State.Deleting(_) =>
+          throw S3Error.OperationAborted()
+        case BucketState.State.Empty =>
+          throw new IllegalStateException(s"The state object of bucket $name holds no state")
 
 object BucketRegistry:
   /** The write-path tier caches kept, the least recently used evicted */

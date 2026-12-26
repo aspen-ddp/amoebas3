@@ -6,6 +6,7 @@ import io.github.aspen_ddp.amoebas3.repack.WaitingList
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{FirstNodeRace, PerReadSettledReader}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.BucketAccess
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
   TieredKeyValueList}
@@ -281,10 +282,11 @@ final class Gateway private[gateway] (val service: Service,
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
   /** The names of the buckets whose DeleteBucket this gateway answered ServiceUnavailable while their deletion ran on:
-    * the only requests whose retry, finding no bucket, is owed success
+    * the only requests whose retry, finding no bucket, is owed success. With the access of the bucket, which the retry
+    * is checked against
     */
   private val unanswered =
-    Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
+    Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, BucketAccess]()
 
   /** A test seam: called with a bucket's name before each page of the emptiness scan of this gateway's deletion of
     * it, which waits for the future it returns
@@ -377,21 +379,23 @@ final class Gateway private[gateway] (val service: Service,
     */
   private[amoebas3] def rememberDeleted(name: String): Unit =
     deleted.put(name, ())
-    if unanswered.getIfPresent(name).isDefined then
-      unanswered.put(name, ())
+    unanswered.getIfPresent(name).foreach(unanswered.put(name, _))
 
   /** Forgets `rememberDeleted(name)`: the deletion did not remove the bucket after all */
   private[amoebas3] def forgetDeleted(name: String): Unit = deleted.invalidate(name)
 
-  /** Remembers that a DeleteBucket of `name` was answered ServiceUnavailable while its deletion ran on */
-  private[amoebas3] def rememberUnanswered(name: String): Unit = unanswered.put(name, ())
-
-  /** Whether a DeleteBucket finding no bucket `name` is the retry of one answered ServiceUnavailable whose deletion,
-    * of this gateway, removed it within `deletedBucketMemory`: only then is it answered success. Any other finds
-    * NoSuchBucket, as on S3, a retry after a lost success included
+  /** Remembers that a DeleteBucket of `name`, a bucket of `access`, was answered ServiceUnavailable while its deletion
+    * ran on
     */
-  private[amoebas3] def owedDeletion(name: String): Boolean =
-    recentlyDeleted(name) && unanswered.getIfPresent(name).isDefined
+  private[amoebas3] def rememberUnanswered(name: String, access: BucketAccess): Unit = unanswered.put(name, access)
+
+  /** The access of the bucket `name`, if a DeleteBucket finding none may be the retry of one answered
+    * ServiceUnavailable whose deletion, of this gateway, removed it within `deletedBucketMemory`: only then, and if
+    * allowed there, is it answered success. Any other finds NoSuchBucket, as on S3, a retry after a lost success
+    * included
+    */
+  private[amoebas3] def owedDeletion(name: String): Option[BucketAccess] =
+    unanswered.getIfPresent(name).filter(_ => recentlyDeleted(name))
 
   /** Whether a deletion of this gateway removed the bucket `name` within `deletedBucketMemory` */
   private[amoebas3] def recentlyDeleted(name: String): Boolean = deleted.getIfPresent(name).isDefined

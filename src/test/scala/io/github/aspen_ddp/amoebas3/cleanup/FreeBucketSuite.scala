@@ -50,7 +50,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
     def drainer(handlers: Option[CleanupHandlers] = None): CleanupDrainer =
       CleanupDrainer.create(gateway, buckets, () => now, handlers)
 
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def freeBuckets: Future[List[(Long, CleanupEntry.FreeBucket)]] =
       queued(gateway).map(_.collect { case (due, CleanupEntry(CleanupEntry.Entry.FreeBucket(b), _)) => (due, b) })
@@ -148,7 +148,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- delete(f, "one")
         _ <- delete(f, "two")
         record <- f.record
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         frees <- f.freeBuckets
         (index, uploads) <- trees(frees.head._2)
         data <- partsData(uploads)
@@ -171,7 +171,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       f <- setup()
       before = System.currentTimeMillis()
-      _ <- f.buckets.delete(Bucket, f.gateway)
+      _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
       after = System.currentTimeMillis()
       frees <- f.freeBuckets
     yield
@@ -192,7 +192,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", id, parts))
         objectData <- objectOf(f, "k")
         _ <- delete(f, "k")
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         _ <- waitForTransactionsToComplete()
         all = (partData.flatten ++ objectData).distinct
         _ = f.now = System.currentTimeMillis() + BucketDeletionTask.FreeBucketDelay.toMillis
@@ -223,7 +223,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- put(f, "one", bytesOf(Small, 10))
         _ <- delete(f, "one")
         record <- f.record
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         frees <- f.freeBuckets
         (index, uploads) <- trees(frees.head._2)
         data <- partsData(uploads)

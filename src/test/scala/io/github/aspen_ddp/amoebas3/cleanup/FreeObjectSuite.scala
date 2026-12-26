@@ -106,7 +106,7 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- CleanupDrainer.create(started, buckets, () => later).drainOnce()
       left <- queued(started)
       _ = left shouldBe empty
-      record <- buckets.get(Bucket).map(_.get)
+      record <- buckets.getUnchecked(Bucket).map(_.get)
       held <- buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
       root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
       tree <- segmentTree(client, root)

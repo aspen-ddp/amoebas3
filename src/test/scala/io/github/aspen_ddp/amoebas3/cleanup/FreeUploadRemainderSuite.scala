@@ -51,7 +51,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
 
     def drainer(): CleanupDrainer = CleanupDrainer.create(gateway, buckets, () => now)
 
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def partRecord(id: String, number: Int): Future[Option[PartRecord]] =
       record.flatMap: r =>
@@ -296,8 +296,8 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         (id, _, _) <- uploaded(f, Seq(Small))
         objects <- partObjects(f, id, 1)
         _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
-        _ <- f.buckets.delete(Bucket, f.gateway)
-        gone <- f.buckets.get(Bucket)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        gone <- f.buckets.getUnchecked(Bucket)
         // The remainder is due; the bucket's FreeBucket is not
         _ = f.now = System.currentTimeMillis()
         _ <- f.drainer().drainOnce()

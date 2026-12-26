@@ -37,7 +37,7 @@ class ObjectListingSuite extends AmoebaS3Suite:
     def walkCount: Int = synchronized(walks.size)
 
   private case class Fixture(buckets: BucketRegistry, store: WalkRecording):
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def put(key: String, size: Int = 1): Future[ObjectInfo] =
       val bytes = Array.fill[Byte](size)(7)

@@ -46,7 +46,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
 
   /** What a test works with: a fresh service, its gateway, bucket registry and object store, and one bucket */
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     /** The index value stored at `key`, from a settled read */
     def stored(key: String): Future[Option[(IndexValue, ObjectRevision)]] =
@@ -407,7 +407,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         put = f.store.put(putRequest("k", bytes, body = Some(body)))
         _ <- body.reading
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         _ = body.open()
         err <- put.failed
       yield
@@ -866,7 +866,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
           override private[amoebas3] def checkEarly(name: String, record: BucketRecord, key: String,
                                                     precondition: Option[WritePrecondition]) =
             for
-              _ <- f.buckets.delete(Bucket, f.gateway)
+              _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
               queue <- f.queued
               _ = queuedByDelete.set(queue)
               _ <- super.checkEarly(name, record, key, precondition)
@@ -882,7 +882,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         (matching, matchingBody, matchingAdded) <- deletedUnder(f, WritePrecondition.IfMatch("*"))
         _ <- f.buckets.create(Bucket, Owner)
         (none, _, noneAdded) <- deletedUnder(f, WritePrecondition.IfNoneMatch)
-        gone <- f.buckets.get(Bucket)
+        gone <- f.buckets.getUnchecked(Bucket)
       yield
         matching shouldBe S3Error.NoSuchKey("k")
         matchingBody.cancelled shouldBe true
@@ -1330,8 +1330,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
         _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
-        _ <- f.buckets.delete(Bucket, f.gateway)
-        gone <- f.buckets.get(Bucket)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        gone <- f.buckets.getUnchecked(Bucket)
       yield
         gone shouldBe None
 

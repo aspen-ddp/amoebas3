@@ -38,7 +38,7 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
 
     def drainer(): CleanupDrainer = CleanupDrainer.create(gateway, buckets, () => now)
 
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     def indexValue(key: String): Future[Option[Array[Byte]]] =
       record.flatMap(r => buckets.indexTree(Bucket, r).get(IndexEntries.indexKey(key)).map(_.map(_.value.bytes)))
@@ -156,8 +156,8 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- put(f, "k", Array[Byte](1))
         _ <- delete(f, "k")
         record <- f.record
-        _ <- f.buckets.delete(Bucket, f.gateway)
-        gone <- f.buckets.get(Bucket)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        gone <- f.buckets.getUnchecked(Bucket)
         _ = f.now = System.currentTimeMillis() + Delay
         _ <- f.drainer().drainOnce()
         queue <- queued(f.gateway)
@@ -173,7 +173,7 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- delete(f, "k")
         old <- queued(f.gateway).map(_.filter(_._2.entry.isPurgeTombstone))
         // Leaves the bucket's own entries in the queue; the purge is made by hand below
-        _ <- f.buckets.delete(Bucket, f.gateway)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
         _ <- f.buckets.create(Bucket, Owner)
         _ <- put(f, "k", Array[Byte](9))
         _ <- delete(f, "k")

@@ -244,7 +244,7 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       early = serving.settled.isCompleted
       _ <- serving.settled
       _ <- eventually("the object rewritten", 20.seconds)(waiting().map(_ == 0))
-      record <- buckets.get(Bucket).map(_.get)
+      record <- buckets.getUnchecked(Bucket).map(_.get)
       held <- buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
       root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
       info <- RootObjects.read(client, root, client.settledReader)

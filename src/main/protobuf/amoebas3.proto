@@ -52,6 +52,15 @@ message BucketRecord {
   bytes uploads_root = 7;
   // The pointer of the bucket's state object, whose value is a BucketState
   bytes state_object = 8;
+  // The rights of accounts that do not own the bucket. Several of one account add up
+  repeated Grant grants = 9;
+
+  message Grant {
+    // 32 bytes
+    bytes account_id = 1;
+    bool read = 2;
+    bool write = 3;
+  }
 }
 
 message BucketState {

@@ -35,14 +35,14 @@ class TreeFreesLaggingSuite extends AmoebaS3Suite with LaggingStores:
         service <- newService()
         buckets = new BucketRegistry(service)
         _ <- buckets.create(Bucket, Owner)
-        record <- buckets.get(Bucket).map(_.get)
+        record <- buckets.getUnchecked(Bucket).map(_.get)
         _ <- client.transact: tx =>
           given Transaction = tx
           tx.replaySafe("test: inserts of new keys")
           buckets.indexTree(Bucket, record, settled = false).prepareUpdates(
             List("a", "b", "c").map(k => TKVLInsert(key(k), Value(Array[Byte](1)))), Nil)
         _ <- waitForTransactionsToComplete()
-        current <- buckets.get(Bucket).map(_.get)
+        current <- buckets.getUnchecked(Bucket).map(_.get)
         held <- buckets.indexTree(Bucket, current).get(key("b"))
         release <- acknowledgedOnly:
           client.transact: tx =>

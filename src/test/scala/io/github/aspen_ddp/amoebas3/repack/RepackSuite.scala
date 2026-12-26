@@ -643,7 +643,7 @@ class RepackSuite extends RepackFixtures:
               found <- objectsOf(root)
               _ = objects = found
               _ <- f.delete("k")
-              _ <- f.buckets.delete(Bucket, f.gateway)
+              _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
               _ <- drainAll(f)
             yield ()
           _ <- if moment == "waiting" then deleting() else Future.unit
@@ -651,7 +651,7 @@ class RepackSuite extends RepackFixtures:
           outcome <- new SeamedRepack(f, offset =>
             if moment == "copying" && offset > 0 then deleting() else Future.unit).run(entry)
           _ <- if moment == "switched" then deleting() else Future.unit
-          gone <- f.buckets.get(Bucket)
+          gone <- f.buckets.getUnchecked(Bucket)
           more <- if copied then objectsOf(root) else Future.successful(Nil)
           _ <- drainAll(f)
           _ <-
@@ -847,7 +847,7 @@ class RepackSuite extends RepackFixtures:
   /** How many part records the bucket of `f` holds */
   private def partRecords(f: RepackFixture): Future[Int] =
     for
-      record <- f.buckets.get(Bucket).map(_.get)
+      record <- f.buckets.getUnchecked(Bucket).map(_.get)
       count <- f.buckets.uploadsTree(Bucket, record).foldLeft(0): (n, contents) =>
         n + contents.keys.count(UploadKeys.isPartKey)
     yield count
@@ -908,8 +908,8 @@ class RepackSuite extends RepackFixtures:
           live <- freedBeforeRemainder(f, root)
           _ <- f.delete("k")
           left <- partRecords(f)
-          _ <- f.buckets.delete(Bucket, f.gateway)
-          deleted <- f.buckets.get(Bucket)
+          _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+          deleted <- f.buckets.getUnchecked(Bucket)
           _ <- drainAll(f)
           gone <- freed(live)
           info <- rootInfoOf(root)

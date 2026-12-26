@@ -469,7 +469,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     */
   private def inBucket(name: String, creationId: UUID, finish: Finish)
                       (work: BucketRecord => Future[Unit]): Future[Unit] =
-    buckets.get(name).flatMap:
+    buckets.getUnchecked(name).flatMap:
       case Some(record) if Buckets.creationId(record) == creationId =>
         Future.delegate(work(record)).recoverWith:
           case _: HostEntryGone =>

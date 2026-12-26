@@ -176,7 +176,7 @@ class UploadListingSuite extends AmoebaS3Suite:
     for
       f <- setup()
       _ <- f.create(Seq("a", "c"))
-      record <- f.buckets.get(Bucket).map(_.get)
+      record <- f.buckets.getUnchecked(Bucket).map(_.get)
       _ <- client.transact: tx =>
         given Transaction = tx
         tx.replaySafe("test: an insert of a key absent until now")

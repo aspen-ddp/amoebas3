@@ -92,7 +92,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       given Transaction = tx
       tx.replaySafe("test: an insert of a key that is never deleted")
       for
-        record <- buckets.prepareGuardLive(name)
+        record <- buckets.prepareGuardLive(name, new AccessCheck(Authorize.Always))
         _ <- buckets.indexTree(name, record, settled = false)
           .prepareUpdates(keys.map(key => TKVLInsert(objectKey(key), value)), Nil)
       yield ()
@@ -134,11 +134,11 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       before = System.currentTimeMillis()
-      _ <- buckets.delete("bucket-a", gateway)
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
       after = System.currentTimeMillis()
-      gone <- buckets.get("bucket-a")
+      gone <- buckets.getUnchecked("bucket-a")
       listed <- buckets.list(Owner)
       queue <- queued(gateway)
     yield
@@ -155,8 +155,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- buckets.create("bucket-a", Owner)
       _ <- guardedWrite(buckets, "bucket-a", "one", tombstone)
       _ <- guardedWrite(buckets, "bucket-a", "two", tombstone)
-      _ <- buckets.delete("bucket-a", gateway)
-      gone <- buckets.get("bucket-a")
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+      gone <- buckets.getUnchecked("bucket-a")
       queue <- queued(gateway)
     yield
       gone shouldBe None
@@ -168,8 +168,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- buckets.create("bucket-a", Owner)
       _ <- guardedWrite(buckets, "bucket-a", "deleted", tombstone)
       _ <- guardedWrite(buckets, "bucket-a", "object", entry)
-      err <- buckets.delete("bucket-a", gateway).failed
-      record <- buckets.get("bucket-a")
+      err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+      record <- buckets.getUnchecked("bucket-a")
       (state, _) <- buckets.readState(record.get)
       queue <- queued(gateway)
       // Live: a guarded write commits again
@@ -192,8 +192,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
         _ <- guardedWrite(buckets, "bucket-a", "odd", value)
-        err <- buckets.delete("bucket-a", gateway).failed
-        record <- buckets.get("bucket-a")
+        err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+        record <- buckets.getUnchecked("bucket-a")
         (state, _) <- buckets.readState(record.get)
       yield
         err shouldBe S3Error.BucketNotEmpty("bucket-a")
@@ -202,7 +202,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
   /** The bucket's state written over with `bytes` */
   private def damageState(buckets: BucketRegistry, bytes: Array[Byte]): Future[Unit] =
     for
-      record <- buckets.get("bucket-a").map(_.get)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
       (_, revision) <- buckets.readState(record)
       _ <- client.transact: tx =>
         given Transaction = tx
@@ -225,18 +225,18 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           _ <- buckets.create("bucket-a", Owner)
           _ <- guardedWrite(buckets, "bucket-a", "object", entry)
           _ <- damageState(buckets, bytes)
-          refused <- buckets.delete("bucket-a", gateway).failed
-          record <- buckets.get("bucket-a").map(_.get)
+          refused <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+          record <- buckets.getUnchecked("bucket-a").map(_.get)
           (state, _) <- buckets.readState(record)
           // Damaged again, now after the task's mark
           _ = gateway.beforeScanPage = _ => damageState(buckets, bytes)
-          again <- buckets.delete("bucket-a", gateway).failed
+          again <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
           (after, _) <- buckets.readState(record)
           _ = gateway.beforeScanPage = _ => Future.unit
           _ <- removeObject(buckets)
           _ <- damageState(buckets, bytes)
-          _ <- buckets.delete("bucket-a", gateway)
-          gone <- buckets.get("bucket-a")
+          _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+          gone <- buckets.getUnchecked("bucket-a")
         yield
           refused shouldBe S3Error.BucketNotEmpty("bucket-a")
           state.state.isLive shouldBe true
@@ -257,15 +257,15 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           (gateway, buckets) <- setup()
           _ <- buckets.create("bucket-a", Owner)
           _ <- guardedWrite(buckets, "bucket-a", "object", entry)
-          obj <- buckets.get("bucket-a").map(record => Buckets.stateObject(record.get))
+          obj <- buckets.getUnchecked("bucket-a").map(record => Buckets.stateObject(record.get))
           _ <- lose(obj)
           write <- guardedWrite(buckets, "bucket-a", "another", entry).failed
-          refused <- buckets.delete("bucket-a", gateway).failed
+          refused <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
           writeAfter <- guardedWrite(buckets, "bucket-a", "object-2", tombstone).transform(Success(_))
           _ <- removeObject(buckets)
           _ <- lose(obj)
-          _ <- buckets.delete("bucket-a", gateway)
-          gone <- buckets.get("bucket-a")
+          _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+          gone <- buckets.getUnchecked("bucket-a")
           _ <- waitForTransactionsToComplete()
           _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
           queue <- queued(gateway)
@@ -284,12 +284,12 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           (gateway, buckets) <- setup()
           _ <- buckets.create("bucket-a", Owner)
           _ <- guardedWrite(buckets, "bucket-a", "object", entry)
-          obj <- buckets.get("bucket-a").map(record => Buckets.stateObject(record.get))
+          obj <- buckets.getUnchecked("bucket-a").map(record => Buckets.stateObject(record.get))
           _ = gateway.beforeScanPage = _ => lose(obj)
-          refused <- buckets.delete("bucket-a", gateway).failed
+          refused <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
           _ <- removeObject(buckets)
-          _ <- buckets.delete("bucket-a", gateway)
-          gone <- buckets.get("bucket-a")
+          _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+          gone <- buckets.getUnchecked("bucket-a")
         yield
           refused shouldBe S3Error.BucketNotEmpty("bucket-a")
           gone shouldBe None
@@ -297,7 +297,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
   /** The index entry at "object" of the bucket removed */
   private def removeObject(buckets: BucketRegistry): Future[Unit] =
     for
-      record <- buckets.get("bucket-a").map(_.get)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
       held <- buckets.indexTree("bucket-a", record).get(objectKey("object"))
       _ <- client.transact: tx =>
         given Transaction = tx
@@ -318,15 +318,15 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ = first.beforeScanPage = _ =>
           reached.trySuccess(())
           release.future
-        overtaken = buckets.delete("bucket-a", first).transform(Success(_))
+        overtaken = buckets.delete("bucket-a", first, Authorize.Always).transform(Success(_))
         _ <- reached.future
         _ <- damageState(buckets, Array[Byte](-1, -1))
-        refused <- buckets.delete("bucket-a", second).failed
+        refused <- buckets.delete("bucket-a", second, Authorize.Always).failed
         _ <- removeObject(buckets)
         // It now finds the bucket empty
         _ = release.success(())
         outcome <- overtaken
-        record <- buckets.get("bucket-a")
+        record <- buckets.getUnchecked("bucket-a")
         _ <- guardedWrite(buckets, "bucket-a", "another", entry)
         queue <- queued(first)
         _ = second.stop()
@@ -347,7 +347,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
-        record <- buckets.get("bucket-a").map(_.get)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
         // The removal waits at the network
         _ = net.dropTxMessage =
           case m: TxPrepare if removes(m.txd) =>
@@ -355,13 +355,13 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
             reached.trySuccess(())
             true
           case _ => false
-        deleted = buckets.delete("bucket-a", gateway).transform(Success(_))
+        deleted = buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
         _ <- bounded("the removal", 30.seconds)(reached.future)
         _ <- damageState(buckets, BucketState().withLive(BucketState.Live()).toByteArray)
         _ = net.dropTxMessage = _ => false
         _ = prepares.synchronized(prepares.toList).foreach(net.deliverTransactionMessage)
         outcome <- deleted
-        still <- buckets.get("bucket-a")
+        still <- buckets.getUnchecked("bucket-a")
         _ <- guardedWrite(buckets, "bucket-a", "object", entry)
         queue <- queued(gateway)
       yield
@@ -384,13 +384,13 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ = first.beforeScanPage = _ =>
           reached.trySuccess(())
           interrupt.future
-        deleted = buckets.delete("bucket-a", first, requestId).transform(Success(_))
+        deleted = buckets.delete("bucket-a", first, Authorize.Always, requestId).transform(Success(_))
         _ <- reached.future
         _ = first.stop()
         _ = interrupt.failure(new Exception("test: the process ended"))
         _ <- deleted
         _ <- damageState(buckets, Array[Byte](-1, -1))
-        _ <- buckets.delete("bucket-a", second).failed
+        _ <- buckets.delete("bucket-a", second, Authorize.Always).failed
         _ <- removeObject(buckets)
         resumed <- Gateway.start(client, cfg, resume = false)
         completes = Promise[Unit]()
@@ -400,7 +400,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         running = resumed.deletionRunning(requestId).get
         _ = completes.success(())
         outcome <- running
-        record <- buckets.get("bucket-a")
+        record <- buckets.getUnchecked("bucket-a")
         _ <- guardedWrite(buckets, "bucket-a", "another", entry)
         _ = second.stop()
         _ = resumed.stop()
@@ -412,7 +412,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       // Another request's mark, whose task is not running
       (_, revision) <- buckets.readState(record.get)
       other = BucketState().withDeleting(BucketState.Deleting(ByteString.copyFrom(uuid2byte(UUID.randomUUID()))))
@@ -420,8 +420,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         given Transaction = tx
         Buckets.prepareSetState(record.get, other, revision)
         Future.unit
-      err <- buckets.delete("bucket-a", gateway).failed
-      still <- buckets.get("bucket-a")
+      err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+      still <- buckets.getUnchecked("bucket-a")
       (state, _) <- buckets.readState(record.get)
     yield
       err shouldBe a [S3Error.OperationAborted]
@@ -432,7 +432,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       // Another request's mark, whose task completed (and left the running deletions) after this request read it
       (_, revision) <- buckets.readState(record.get)
       other = BucketState().withDeleting(BucketState.Deleting(ByteString.copyFrom(uuid2byte(UUID.randomUUID()))))
@@ -441,14 +441,14 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         Buckets.prepareSetState(record.get, other, revision)
         Future.unit
       _ = gateway.rememberDeleted("bucket-a")
-      _ <- buckets.delete("bucket-a", gateway, UUID.randomUUID())
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always, UUID.randomUUID())
     yield
       succeed
 
   atest("deleting an unknown bucket fails NoSuchBucket"):
     for
       (gateway, buckets) <- setup()
-      err <- buckets.delete("bucket-a", gateway).failed
+      err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
     yield
       err shouldBe S3Error.NoSuchBucket("bucket-a")
 
@@ -456,10 +456,10 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      first <- buckets.get("bucket-a")
-      _ <- buckets.delete("bucket-a", gateway)
+      first <- buckets.getUnchecked("bucket-a")
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
       _ <- buckets.create("bucket-a", Stranger)
-      second <- buckets.get("bucket-a")
+      second <- buckets.getUnchecked("bucket-a")
       (state, _) <- buckets.readState(second.get)
       _ <- guardedWrite(buckets, "bucket-a", "object", entry)
     yield
@@ -475,21 +475,21 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       buckets = new BucketRegistry(service)
       first <- Gateway.start(client, cfg)
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       // The process ends: the executor stops and the gateway is gone from lookup. The mark commits and enrolls the
       // task, which finds no gateway to run in
       _ = first.stop()
-      err <- buckets.delete("bucket-a", first).failed
+      err <- buckets.delete("bucket-a", first, Authorize.Always).failed
       second <- Gateway.start(client, cfg, resume = false)
       executorObject <- client.read(second.stateObject).map(kvos =>
         KeyValueObjectPointer(kvos.contents(Gateway.ExecutorKey).value.bytes))
       pendingBefore <- taskPending(executorObject)
-      recordBefore <- buckets.get("bucket-a")
+      recordBefore <- buckets.getUnchecked("bucket-a")
       (stateBefore, _) <- buckets.readState(record.get)
       queueBefore <- queued(second)
       _ = second.executor.resumeTasks()
       _ <- eventually("the resumed task completes")(taskPending(executorObject).map(!_))
-      recordAfter <- buckets.get("bucket-a")
+      recordAfter <- buckets.getUnchecked("bucket-a")
       queueAfter <- queued(second)
     yield
       err shouldBe GatewayNotStarted(cfg.gatewayId)
@@ -508,11 +508,13 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           val write = guardedWrite(buckets, name, "object", entry).transform(Success(_))
           // Started together, the mark wins: the write reads more before it commits. Starting the delete 1-3 ms later
           // lets the write win: both orders are run
-          val delete = client.after((i % 4).millis).flatMap(_ => buckets.delete(name, gateway)).transform(Success(_))
+          val delete = client.after((i % 4).millis).flatMap: _ =>
+            buckets.delete(name, gateway, Authorize.Always)
+          .transform(Success(_))
           for
             w <- write
             d <- delete
-            record <- buckets.get(name)
+            record <- buckets.getUnchecked(name)
           yield
             d match
               case Failure(err) => err shouldBe S3Error.BucketNotEmpty(name)
@@ -539,9 +541,9 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- buckets.create("full", Owner)
         _ <- guardedWrite(buckets, "tombstones", "deleted", tombstone)
         _ <- guardedWrite(buckets, "full", "object", entry)
-        _ <- buckets.delete("empty", gateway)
-        _ <- buckets.delete("tombstones", gateway)
-        _ <- buckets.delete("full", gateway).failed
+        _ <- buckets.delete("empty", gateway, Authorize.Always)
+        _ <- buckets.delete("tombstones", gateway, Authorize.Always)
+        _ <- buckets.delete("full", gateway, Authorize.Always).failed
       yield
         audit.built should not be empty
 
@@ -549,11 +551,11 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       _ <- waitForTransactionsToComplete()
       _ = net.reportCommitAsUnknown(_ => true)
-      _ <- buckets.delete("bucket-a", gateway)
-      after <- buckets.get("bucket-a")
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+      after <- buckets.getUnchecked("bucket-a")
       queue <- queued(gateway)
     yield
       net.pendingUnknownCommits shouldBe 0
@@ -565,15 +567,15 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      record <- buckets.get("bucket-a")
+      record <- buckets.getUnchecked("bucket-a")
       // The mark of an attempt reported Unknown whose task's follow-up read failed: committed, its task not running
       (_, revision) <- buckets.readState(record.get)
       _ <- client.transact: tx =>
         given Transaction = tx
         Buckets.prepareSetState(record.get, BucketDeletionTask.deleting(requestId), revision)
         Future.unit
-      err <- buckets.delete("bucket-a", gateway, requestId).failed
-      still <- buckets.get("bucket-a")
+      err <- buckets.delete("bucket-a", gateway, Authorize.Always, requestId).failed
+      still <- buckets.getUnchecked("bucket-a")
       (state, _) <- buckets.readState(record.get)
     yield
       err shouldBe a [S3Error.ServiceUnavailable]
@@ -587,10 +589,10 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       probe = new ScanProbe(gateway)
       (err, before) <- probe.during:
         for
-          err <- buckets.delete("bucket-a", gateway).failed
-          before <- buckets.get("bucket-a")
+          err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+          before <- buckets.getUnchecked("bucket-a")
           _ = probe.release()
-          _ <- eventually("the deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+          _ <- eventually("the deletion finishes")(buckets.getUnchecked("bucket-a").map(_.isEmpty))
         yield (err, before)
       queue <- queued(gateway)
     yield
@@ -610,17 +612,17 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- content.fold(Future.unit)(guardedWrite(buckets, "bucket-a", "object", _))
         probe = new ScanProbe(gateway)
         (first, retry, waited) <- probe.during:
-          val first = buckets.delete("bucket-a", gateway).transform(Success(_))
+          val first = buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
           for
             _ <- probe.reached
-            retry = buckets.delete("bucket-a", gateway).transform(Success(_))
+            retry = buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
             _ <- client.after(200.millis)
             waited = !retry.isCompleted
             _ = probe.release()
             f <- first
             r <- retry
           yield (f, r, waited)
-        record <- buckets.get("bucket-a")
+        record <- buckets.getUnchecked("bucket-a")
       yield
         waited shouldBe true
         // One deletion ran: the retry joined it rather than starting its own
@@ -638,8 +640,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     for
       (gateway, buckets) <- setup()
       _ <- buckets.create("bucket-a", Owner)
-      _ <- buckets.delete("bucket-a", gateway)
-      again <- buckets.delete("bucket-a", gateway).failed
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+      again <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
     yield
       again shouldBe S3Error.NoSuchBucket("bucket-a")
 
@@ -653,19 +655,22 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       probe = new ScanProbe(gateway)
       unavailable <- probe.during:
         for
-          err <- buckets.delete("bucket-a", gateway).failed
+          err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
           // The answer is remembered from the 503; the deletion's end restarts the memory
           _ = clock.advance(cfg.deletedBucketMemory - 1.second)
           _ = probe.release()
-          _ <- eventually("the deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+          _ <- eventually("the deletion finishes")(buckets.getUnchecked("bucket-a").map(_.isEmpty))
         yield err
       _ = clock.advance(2.seconds)
-      retried <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      // The bucket is as missing for another account as any
+      refused <- buckets.delete("bucket-a", gateway, _ => Left(S3Error.AccessDenied())).failed
+      retried <- buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
       _ = clock.advance(cfg.deletedBucketMemory)
-      late <- buckets.delete("bucket-a", gateway).failed
-      neverDeleted <- buckets.delete("bucket-b", gateway).failed
+      late <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+      neverDeleted <- buckets.delete("bucket-b", gateway, Authorize.Always).failed
     yield
       unavailable shouldBe a [S3Error.ServiceUnavailable]
+      refused shouldBe S3Error.NoSuchBucket("bucket-a")
       retried shouldBe Success(())
       late shouldBe S3Error.NoSuchBucket("bucket-a")
       neverDeleted shouldBe S3Error.NoSuchBucket("bucket-b")
@@ -679,10 +684,10 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       _ = gateway.beforeDeletionCompletes = _ =>
         reached.trySuccess(())
         released.future
-      first = buckets.delete("bucket-a", gateway).transform(Success(_))
+      first = buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
       _ <- reached.future
-      gone <- buckets.get("bucket-a")
-      second <- buckets.delete("bucket-a", gateway).transform(Success(_))
+      gone <- buckets.getUnchecked("bucket-a")
+      second <- buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
       _ = released.success(())
       f <- first
     yield
@@ -716,21 +721,21 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- buckets.create("bucket-a", Owner)
         // A deletion first, so the executor reuses its task object: the mark is the only transaction held
         _ <- buckets.create("warm-up", Owner)
-        _ <- buckets.delete("warm-up", gateway)
+        _ <- buckets.delete("warm-up", gateway, Authorize.Always)
         _ <- waitForTransactionsToComplete()
         _ = hold()
-        first = buckets.delete("bucket-a", gateway, requestId).transform(Success(_))
-        record <- buckets.get("bucket-a")
+        first = buckets.delete("bucket-a", gateway, Authorize.Always, requestId).transform(Success(_))
+        record <- buckets.getUnchecked("bucket-a")
         _ <- eventually(s"the mark is read ($why)", 10.seconds):
           buckets.readState(record.get).map(_._1 == BucketDeletionTask.deleting(requestId))
         tracked = gateway.deletionRunning(requestId).isDefined
-        retry = buckets.delete("bucket-a", gateway).transform(Success(_))
+        retry = buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_))
         _ <- client.after(200.millis)
         waited = !retry.isCompleted
         _ = release()
         f <- bounded(s"the first delete after the release ($why)", 10.seconds)(first)
         r <- bounded(s"the retry after the release ($why)", 10.seconds)(retry)
-        after <- buckets.get("bucket-a")
+        after <- buckets.getUnchecked("bucket-a")
       yield
         (tracked, waited) shouldBe (true, true)
         (f, r) shouldBe (Success(()), Success(()))
@@ -750,8 +755,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- last.fold(Future.unit)(guardedWrite(buckets, "bucket-a", "zz-object", _))
         probe = new ScanProbe(gateway)
         _ = probe.release()
-        outcome <- probe.during(buckets.delete("bucket-a", gateway).transform(Success(_)))
-        record <- buckets.get("bucket-a")
+        outcome <- probe.during(buckets.delete("bucket-a", gateway, Authorize.Always).transform(Success(_)))
+        record <- buckets.getUnchecked("bucket-a")
       yield
         if deletes then
           outcome shouldBe Success(())
@@ -795,7 +800,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         segmentTree(client, root).map(t => (t.segments, root :: t.nodes))
       case PartRecord.Data.Empty => Future.successful((Nil, Nil))
     for
-      record <- buckets.get("bucket-a").map(_.get)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
       info <- uploads.create(CreateUploadRequest(Authorize.Always, "bucket-a", key, Owner))
       id = UploadKeys.parseId(info.uploadId).get
       parts <- sizes.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
@@ -843,7 +848,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     val taken = uploads.flatMap(_.taken)
     val later = System.currentTimeMillis() + 1.day.toMillis
     for
-      gone <- buckets.get("bucket-a")
+      gone <- buckets.getUnchecked("bucket-a")
       left <- partKeys(gateway)
       takenFreed <- allProvenDeleted(taken)
       _ <- waitForTransactionsToComplete()
@@ -866,7 +871,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
         upload <- mixedUpload(gateway, buckets, "k")
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         _ <- settledThenDrained(gateway, buckets, upload)
       yield
         succeed
@@ -877,7 +882,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
         upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         left <- partKeys(gateway)
         _ <- drainedNow(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
@@ -905,7 +910,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         two <- mixedUpload(gateway, buckets, "k2")
         _ = gateway.beforeSettlingUpload = _ =>
           if calls.incrementAndGet() == 2 then Future.failed(new Exception("test: interrupted")) else Future.unit
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         _ <- settledThenDrained(gateway, buckets, one, two)
       yield
         // Both uploads' records in each run: the settled one is met again, without parts
@@ -915,7 +920,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
   private def rewritePart(buckets: BucketRegistry, id: UUID, number: Int)(change: Value => Value): Future[Unit] =
     val key = UploadKeys.partKey(id, number)
     for
-      record <- buckets.get("bucket-a").map(_.get)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
       held <- buckets.uploadsTree("bucket-a", record).get(key).map(_.get)
       _ <- client.transact: tx =>
         given Transaction = tx
@@ -945,7 +950,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
             reached.trySuccess(())
             true
           case _ => false
-        deleted = buckets.delete("bucket-a", gateway)
+        deleted = buckets.delete("bucket-a", gateway, Authorize.Always)
         _ <- bounded("the deletion of the part records", 30.seconds)(reached.future)
         // Queued with the records' deletion, so not at all yet
         freed <- allProvenDeleted(upload.untaken)
@@ -977,14 +982,14 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
             interrupt.future
           else
             Future.unit
-        deleted = buckets.delete("bucket-a", first).transform(Success(_))
+        deleted = buckets.delete("bucket-a", first, Authorize.Always).transform(Success(_))
         _ <- reached.future
         _ = first.stop()
         _ = interrupt.failure(new Exception("test: the process ended"))
         _ <- deleted
-        between <- buckets.get("bucket-a")
+        between <- buckets.getUnchecked("bucket-a")
         second <- Gateway.start(client, cfg)
-        _ <- eventually("the resumed deletion finishes")(buckets.get("bucket-a").map(_.isEmpty))
+        _ <- eventually("the resumed deletion finishes")(buckets.getUnchecked("bucket-a").map(_.isEmpty))
         _ <- settledThenDrained(second, buckets, one, two)
       yield
         between should not be None
@@ -999,7 +1004,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         now = System.currentTimeMillis()
         _ = gateway.beforeSettlingUpload = _ =>
           CleanupDrainer.create(gateway, buckets, () => now).drainOnce().map(n => handled.addAndGet(n)).map(_ => ())
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         _ <- settledThenDrained(gateway, buckets, upload)
       yield
         handled.get shouldBe 1
@@ -1019,7 +1024,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         now = System.currentTimeMillis()
         draining = CleanupDrainer.create(gateway, buckets, () => now, Some(held)).drainOnce()
         _ <- staged.future
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         _ = release.success(())
         removed <- draining
         remainders <- queued(gateway).map(_.count(_._2.entry.isFreeUploadRemainder))
@@ -1034,7 +1039,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
-        record <- buckets.get("bucket-a").map(_.get)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
         aborted = Value(UploadRecords.ended(endId, 1L, completed = false).toByteArray)
         keys = (0 to BucketDeletionTask.ScanPage).toList
           .map(i => UploadKeys.uploadKey(f"a-$i%05d", UploadKeys.newUploadId()))
@@ -1046,7 +1051,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
               buckets.uploadsTree("bucket-a", record, settled = false)
                 .prepareUpdates(batch.map(TKVLInsert(_, aborted)), Nil)
         upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         left <- partKeys(gateway)
         _ <- drainedNow(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
@@ -1071,7 +1076,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
-        record <- buckets.get("bucket-a").map(_.get)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
         upload <- mixedUpload(gateway, buckets, "k")
         key = UploadKeys.uploadKey("k", upload.id)
         held <- buckets.uploadsTree("bucket-a", record).get(key).map(_.get)
@@ -1079,8 +1084,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           given Transaction = tx
           buckets.uploadsTree("bucket-a", record, settled = false).prepareUpdates(
             List(TKVLInsert(key, Value(Array[Byte](-1, -1)), requiredRevision = Some(held.revision))), Nil)
-        _ <- buckets.delete("bucket-a", gateway)
-        gone <- buckets.get("bucket-a")
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+        gone <- buckets.getUnchecked("bucket-a")
         parts <- partKeys(gateway)
         left <- leftAfterDraining(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
@@ -1102,7 +1107,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         upload <- mixedUpload(gateway, buckets, "k")
         // Part 4 is one segment, which the object took
         _ <- rewritePart(buckets, upload.id, 4)(_ => Value(Array[Byte](-1, -1)))
-        _ <- buckets.delete("bucket-a", gateway)
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
         _ <- settledThenDrained(gateway, buckets, upload)
       yield
         succeed
@@ -1112,7 +1117,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         (gateway, buckets) <- setup()
         _ <- buckets.create("bucket-a", Owner)
-        record <- buckets.get("bucket-a").map(_.get)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
         upload <- mixedUpload(gateway, buckets, "k")
         // Part 3, which the object did not take, is a tree
         held <- buckets.uploadsTree("bucket-a", record).get(UploadKeys.partKey(upload.id, 3)).map(_.get)
@@ -1126,8 +1131,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
             List(KeyValueUpdate.KeyRevision(RootObjects.TreeKey, host.contents(RootObjects.TreeKey).revision)),
             List(Insert(RootObjects.TreeKey, Array[Byte](-1, -1))))
           Future.unit
-        _ <- buckets.delete("bucket-a", gateway)
-        gone <- buckets.get("bucket-a")
+        _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+        gone <- buckets.getUnchecked("bucket-a")
         parts <- partKeys(gateway)
         _ <- drainedNow(gateway, buckets)
         queue <- queued(gateway)

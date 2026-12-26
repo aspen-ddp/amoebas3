@@ -60,7 +60,7 @@ class CompleteSuite extends AmoebaS3Suite:
 
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, objects: Segments, uploads: Uploads,
                              dataAllocations: AtomicInteger, segmentReads: AtomicInteger):
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     /** Uploads over the same buckets that no seam of this fixture's reaches: what another request runs through */
     val others: Uploads = new Uploads(gateway, buckets, new Segments(gateway, buckets))
@@ -775,7 +775,7 @@ class CompleteSuite extends AmoebaS3Suite:
             _ = atRead = () =>
               reads.incrementAndGet()
               for
-                _ <- f.buckets.delete(Bucket, f.gateway)
+                _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
                 queue <- f.queued
               yield
                 queuedByDelete.set(queue)

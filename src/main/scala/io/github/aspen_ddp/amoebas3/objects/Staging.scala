@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -204,22 +204,19 @@ private[amoebas3] final class Staging[T](store: ObjectStore,
     */
   private def commit(rootObject: KeyValueObjectPointer, bytes: Array[Byte], digests: BodyDigests): Future[T] =
     roots.commit(rootObject): now =>
-      buckets.prepareGuardLive(name).flatMap: live =>
-        // The bucket the upload started in is gone if the name now holds another incarnation: its allocators and
-        // the root object staged into it are not the new bucket's
-        if Buckets.creationId(live) != Buckets.creationId(record) then
-          Future.failed(S3Error.NoSuchBucket(name))
-        else
-          buckets.answeringGone(name, live):
-            for
-              data <- store.dataAllocator(live)
-              finalSegment <- SameAllocator(data).allocatorFor(bytes.length)
-              pointer <- finalSegment.allocateDataObject(DataBuffer(bytes))
-              _ <- RootObjects.tree(client, rootObject, None)
-                .set(RootObjects.offsetKey(lastOffset), Value(pointer.toArray), requireDoesNotExist = true)
-              committed <- target.prepareCommit(live, rootObject, digests, now)
-            yield
-              committed
+      // The bucket the upload was checked against and started in is gone if the name now holds another incarnation: its
+      // allocators and the root object staged into it are not the new bucket's
+      buckets.prepareGuardSame(name, record).flatMap: live =>
+        buckets.answeringGone(name, live):
+          for
+            data <- store.dataAllocator(live)
+            finalSegment <- SameAllocator(data).allocatorFor(bytes.length)
+            pointer <- finalSegment.allocateDataObject(DataBuffer(bytes))
+            _ <- RootObjects.tree(client, rootObject, None)
+              .set(RootObjects.offsetKey(lastOffset), Value(pointer.toArray), requireDoesNotExist = true)
+            committed <- target.prepareCommit(live, rootObject, digests, now)
+          yield
+            committed
     .map: result =>
       store.staged(lastOffset)
       result

@@ -72,7 +72,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
 
     /** The objects the index entry of `key` holds now (none if absent or inline) */
     def objectsOf(bucket: String, key: String): Future[List[ObjectPointer]] =
-      buckets.get(bucket).flatMap: r =>
+      buckets.getUnchecked(bucket).flatMap: r =>
         buckets.indexTree(bucket, r.get).get(IndexEntries.indexKey(key)).flatMap:
           case None => Future.successful(Nil)
           case Some(held) =>
@@ -106,7 +106,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
               backend.uploadPart(UploadPartRequest(Authorize.Always, bucket, key, info.uploadId, i + 1, b.length,
                 ByteStream(b), Future.successful(BodyDigests(b.length, md5(b), None))))
                 .map(p => acc :+ (CompletedPart(p.partNumber, p.etag), b))
-        record <- buckets.get(bucket).map(_.get)
+        record <- buckets.getUnchecked(bucket).map(_.get)
         data <- Future.traverse((1 to sizes.size).toList): n =>
           buckets.uploadsTree(bucket, record).get(UploadKeys.partKey(UploadKeys.parseId(info.uploadId).get, n))
             .flatMap(held => partObjects(UploadRecords.parsePart(held.get.value.bytes)))
@@ -189,7 +189,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.delete(Dropped, "x")
         _ <- f.delete(Dropped, "y")
         _ <- f.delete(Dropped, "z")
-        dropped <- f.buckets.get(Dropped).map(_.get)
+        dropped <- f.buckets.getUnchecked(Dropped).map(_.get)
         _ <- f.backend.deleteBucket(DeleteBucketRequest(Authorize.Always, Dropped))
         frees <- queued(f.gateway).map(_.collect:
           case (_, CleanupEntry(CleanupEntry.Entry.FreeBucket(b), _)) => b)
@@ -236,7 +236,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- waitForTransactionsToComplete()
         data <- f.objectsOf(Kept, "source")
         // As a copy leaves them: a second entry naming the root object, and a count of 2
-        record <- f.buckets.get(Kept).map(_.get)
+        record <- f.buckets.getUnchecked(Kept).map(_.get)
         held <- f.buckets.indexTree(Kept, record).get(IndexEntries.indexKey("source")).map(_.get)
         _ <- client.transact: tx =>
           given Transaction = tx

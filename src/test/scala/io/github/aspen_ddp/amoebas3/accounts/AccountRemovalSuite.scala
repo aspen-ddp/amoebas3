@@ -8,6 +8,7 @@ import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.Authorize
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.Value
@@ -86,7 +87,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
     for
       g <- gateway.fold(Gateway.start(client, GatewayConfig(f.service.name, UUID.randomUUID())))(Future.successful)
       _ = gateway = Some(g)
-      _ <- f.buckets.delete(name, g)
+      _ <- f.buckets.delete(name, g, Authorize.Always)
     yield ()
 
   atest("an account without a bucket goes, its keys too, and its name can be used again"):
@@ -176,7 +177,7 @@ class AccountRemovalSuite extends AmoebaS3Suite, AccountFixtures:
       for
         f <- setup()
         _ <- f.buckets.create("bucket-a", Owner)
-        record <- f.buckets.get("bucket-a").map(_.get)
+        record <- f.buckets.getUnchecked("bucket-a").map(_.get)
         ownerless = record.withOwner(ByteString.copyFrom(new Array[Byte](31))).toByteArray
         _ <- client.transact: tx =>
           given Transaction = tx

@@ -251,7 +251,7 @@ class AdminSuite extends AmoebaS3Suite with AccountFixtures:
       out <- Admin.deleteDamagedBucket(client, ServiceName, "broken")
       again <- Admin.deleteDamagedBucket(client, ServiceName, "broken").failed
       intact <- Admin.deleteDamagedBucket(client, ServiceName, "good").failed
-      still <- buckets.get("good")
+      still <- buckets.getUnchecked("good")
     yield
       out should include("broken")
       again.getMessage should include("broken")

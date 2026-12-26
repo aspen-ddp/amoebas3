@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
-import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -144,7 +144,8 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
           // Not printed: megabytes
           got.sameElements(bytes) shouldBe true
 
-    def entry(bucket: String, key: String): Future[IndexValue.ObjectEntry] = store.readHeld(bucket, key).map(_.entry)
+    def entry(bucket: String, key: String): Future[IndexValue.ObjectEntry] =
+      store.readHeld(bucket, key, new AccessCheck(Authorize.Always)).map(_.entry)
 
     def root(bucket: String, key: String): Future[KeyValueObjectPointer] =
       entry(bucket, key).map(IndexEntries.rootObject(_).get)
@@ -172,7 +173,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
 
     def markDeleting(bucket: String): Future[Unit] =
       for
-        record <- buckets.get(bucket).map(_.get)
+        record <- buckets.getUnchecked(bucket).map(_.get)
         (_, revision) <- buckets.readState(record)
         _ <- client.transact: tx =>
           given Transaction = tx
@@ -320,7 +321,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         val bytes = partsOf(kind).flatten.toArray
         def damageOwner(f: Fixture): Future[Unit] =
           for
-            record <- f.buckets.get(A).map(_.get)
+            record <- f.buckets.getUnchecked(A).map(_.get)
             entry <- f.entry(A, "src")
             damaged = entry.withOwner(ByteString.copyFrom(new Array[Byte](31)))
             _ <- client.transact: tx =>
@@ -682,7 +683,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
   private def indexNodes(f: Fixture, bucket: String): Future[Int] =
     for
       _ <- waitForTransactionsToComplete()
-      record <- f.buckets.get(bucket).map(_.get)
+      record <- f.buckets.getUnchecked(bucket).map(_.get)
       walked <- walk(client, Root(client, record.indexRoot.toByteArray))
     yield walked.nodes.size
 
@@ -725,7 +726,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- each(0 until 3)(i => f.put(A, s"filler-$i", bytesOf(4096, i)))
         _ <- f.put(A, "filler-3", bytesOf(2600, 3))
         before <- indexNodes(f, A)
-        record <- f.buckets.get(A).map(_.get)
+        record <- f.buckets.getUnchecked(A).map(_.get)
         host = f.gateway.service.tree(ServiceTree.Buckets, settled = false).rootManager
         stale <- f.buckets.indexTree(A, record, settled = false).rootManager.getFreshRootNode()
         // The source's entry gets another revision
@@ -766,7 +767,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         for
           f <- setup()
           _ <- f.make(kind, A, "src")
-          record <- f.buckets.get(A).map(_.get)
+          record <- f.buckets.getUnchecked(A).map(_.get)
           // Only once: a copy that tried again would succeed
           _ = f.store.onPrepared = once(Future.failed(ConflictingRequirements(Buckets.stateObject(record))))
           err <- f.store.copy(request(A -> "src", to, metadata = Some(Replacement))).failed
@@ -880,9 +881,9 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
           objects <- f.objectsOf(B, "copy")
           _ <- f.delete(A, "src")
           remainders <- queued(f.gateway).map(_.count(_._2.entry.isFreeUploadRemainder))
-          _ <- f.buckets.delete(A, f.gateway)
+          _ <- f.buckets.delete(A, f.gateway, Authorize.Always)
           _ <- drain(f)
-          gone <- f.buckets.get(A)
+          gone <- f.buckets.getUnchecked(A)
           _ <- allFreed("the copy's data", objects, false)
           count <- f.count(B, "copy")
           _ <- f.holds(B, "copy", info, partsOf(kind).flatten.toArray)
@@ -899,7 +900,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup()
         _ <- f.make(Kind.Rooted, A, "src")
-        _ = f.store.onRead = once(f.delete(A, "src").flatMap(_ => f.buckets.delete(A, f.gateway)))
+        _ = f.store.onRead = once(f.delete(A, "src").flatMap(_ => f.buckets.delete(A, f.gateway, Authorize.Always)))
         err <- f.store.copy(request(A -> "src", B -> "copy")).failed
         _ <- f.absent(B, "copy")
       yield
@@ -918,7 +919,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         store = new Store(f.gateway, f.buckets):
           override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                                     (using Transaction) =
-            f.buckets.delete(name, f.gateway).flatMap(_ => super.indexWrite(name, record, insert))
+            f.buckets.delete(name, f.gateway, Authorize.Always).flatMap(_ => super.indexWrite(name, record, insert))
         deleted <- store.copy(request(A -> "src", "bucket-d" -> "copy")).failed
         count <- f.count(A, "src")
       yield
@@ -977,7 +978,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
 
   // What is refused
 
-  atest("the source is judged first; a refused copy changes nothing"):
+  atest("the target's bucket comes first, then the source, then the target's key; a refused copy changes nothing"):
     audited: _ =>
       val refusal = S3Error.PreconditionFailed("x-amz-copy-source-if-match")
       val calls = new AtomicInteger
@@ -986,9 +987,12 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         source <- f.make(Kind.Rooted, A, "src")
         old <- f.put(B, "dst", bytesOf(Small, 5))
         _ <- drain(f)
-        noBucket <- f.store.copy(request("bucket-c" -> "src", "bucket-d" -> "dst")).failed
-        noKey <- f.store.copy(request(A -> "absent", "bucket-d" -> "dst")).failed
-        refused <- f.store.copy(request(A -> "src", "bucket-d" -> "dst",
+        noTarget <- f.store.copy(request("bucket-c" -> "src", "bucket-d" -> "dst")).failed
+        noBucket <- f.store.copy(request("bucket-c" -> "src", B -> "dst",
+          precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        noKey <- f.store.copy(request(A -> "absent", B -> "dst",
+          precondition = Some(WritePrecondition.IfNoneMatch))).failed
+        refused <- f.store.copy(request(A -> "src", B -> "dst",
           selectSource = i => { calls.incrementAndGet(); i shouldBe source; Left(refusal) },
           precondition = Some(WritePrecondition.IfNoneMatch))).failed
         _ <- each(Seq[(String, WritePrecondition, S3Error => Boolean)](
@@ -1005,6 +1009,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.holds(B, "dst", old, bytesOf(Small, 5))
         _ <- f.absent(B, "new")
       yield
+        noTarget shouldBe S3Error.NoSuchBucket("bucket-d")
         noBucket shouldBe S3Error.NoSuchBucket("bucket-c")
         noKey shouldBe S3Error.NoSuchKey("absent")
         refused shouldBe refusal

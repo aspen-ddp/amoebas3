@@ -14,6 +14,9 @@ object AccountIds:
 
   def encode(id: AccountId): ByteString = ByteString.copyFrom(id.bytes)
 
+  /** Whether `bytes` are the id of an account: 32 bytes, and not `Unknown`'s */
+  def isKnown(bytes: ByteString): Boolean = bytes.size == Length && bytes != encode(Unknown)
+
   /** The id in `bytes`. Anything but 32 bytes is `Unknown`, and logged as an error naming `what` they are */
   def decode(bytes: ByteString, what: => String): AccountId =
     if bytes.size == Length then

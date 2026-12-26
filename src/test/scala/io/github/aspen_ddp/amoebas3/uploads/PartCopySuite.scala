@@ -91,7 +91,7 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
 
     def sourceSegments: Future[List[ObjectPointer]] =
       for
-        record <- buckets.get(Bucket).map(_.get)
+        record <- buckets.getUnchecked(Bucket).map(_.get)
         held <- buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("src"))
         root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
         tree <- segmentTree(client, root)
@@ -203,7 +203,7 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
       val source = bytesOf(2 * Segment, 1)
       for
         f <- setup(source)
-        record <- f.buckets.get(Bucket).map(_.get)
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
         damaged = UploadKeys.partKey(UploadKeys.parseId(f.upload.uploadId).get, 2)
         _ <- client.transact: tx =>
           given Transaction = tx

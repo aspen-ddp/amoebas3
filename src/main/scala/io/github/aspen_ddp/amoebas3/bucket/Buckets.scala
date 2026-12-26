@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.BucketInfo
+import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, BucketInfo, Permission}
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
@@ -55,17 +55,34 @@ object Buckets:
   def owner(name: String, record: BucketRecord): AccountId =
     AccountIds.decode(record.owner, s"bucket $name's owner")
 
+  /** Who has access to the bucket `name`. A malformed owner is replaced by an id made up here, which is nobody's:
+    * `AccountIds.Unknown` would make an owner of a caller of that id. A grant whose account id is malformed is logged
+    * and gives nothing; the grants of one account add up
+    */
+  def access(name: String, record: BucketRecord): BucketAccess =
+    val recorded = owner(name, record)
+    val holder = if recorded == AccountIds.Unknown then AccountId.random() else recorded
+    val grants =
+      for
+        grant <- record.grants
+        account = AccountIds.decode(grant.accountId, s"a grant on bucket $name")
+        if account != AccountIds.Unknown
+      yield
+        account -> (Option.when(grant.read)(Permission.Read) ++ Option.when(grant.write)(Permission.Write)).toSet
+    BucketAccess(holder, grants.groupMapReduce(_._1)(_._2)(_ ++ _))
+
   /** What S3 reports of the bucket `name` */
   def info(name: String, record: BucketRecord): BucketInfo =
     BucketInfo(name, owner(name, record), Instant.ofEpochMilli(record.createdMillis))
 
-  /** Whether the registry's value `value` no longer leads to the bucket's objects: it does not parse, or lacks a
-    * creation id or an index root that can be decoded. (A value of no bytes parses, as a record with nothing in it.)
-    * Only then may `BucketRegistry.removeDamaged` remove the bucket. With any other field damaged the objects can still
-    * be read, and the bucket emptied and deleted
+  /** Whether the registry's value `value` no longer leads to the bucket's objects, or names no owner who could delete
+    * it: it does not parse, lacks a creation id or an index root that can be decoded, or its owner is malformed. (A
+    * value of no bytes parses, as a record with nothing in it.) Only then may `BucketRegistry.removeDamaged` remove the
+    * bucket. With any other field damaged the owner can still empty and delete it
     */
   def isDamagedRecord(value: Value, client: AspenClient): Boolean =
-    RootField.BucketIndex.read(value, client).isEmpty
+    RootField.BucketIndex.read(value, client).isEmpty ||
+      !AccountIds.isKnown(BucketRecord.parseFrom(value.bytes).owner)
 
   /** The state in the bytes `bytes`, logged and without a case if they do not parse */
   def parseState(record: BucketRecord, bytes: Array[Byte]): BucketState =

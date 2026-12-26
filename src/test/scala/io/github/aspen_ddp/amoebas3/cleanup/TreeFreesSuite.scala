@@ -40,7 +40,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry):
     val store = new SmallTreeStore(gateway, buckets, Segment, NodeSize)
 
-    def record: Future[BucketRecord] = buckets.get(Bucket).map(_.get)
+    def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
     /** The root object of `key`'s tree of segments */
     def rootObject(key: String): Future[KeyValueObjectPointer] =

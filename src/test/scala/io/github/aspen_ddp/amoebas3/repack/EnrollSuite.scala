@@ -61,7 +61,7 @@ class EnrollSuite extends RepackFixtures:
         _ <- f.uploads.complete(request)
         after = System.currentTimeMillis()
         _ <- enrolled(f, "k")
-        record <- f.buckets.get(Bucket).map(_.get)
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
         (due, entry) <- f.waitingEntries.map(_.head)
         read <- f.bytes("k")
       yield

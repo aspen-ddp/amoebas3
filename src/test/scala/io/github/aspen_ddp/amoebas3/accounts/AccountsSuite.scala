@@ -262,7 +262,7 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
         missing <- buckets.create("bucket-a", Missing).failed
         _ <- mark(service, Stranger)
         removing <- buckets.create("bucket-a", Stranger).failed
-        record <- buckets.get("bucket-a")
+        record <- buckets.getUnchecked("bucket-a")
         _ <- buckets.create("bucket-a", Owner)
       yield
         missing shouldBe S3Error.AccessDenied()
@@ -287,7 +287,7 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
         service <- newService()
         raced = new RacedAccounts(service, () => mark(service, Owner))
         err <- new BucketRegistry(service, raced).create("bucket-a", Owner).failed
-        record <- new BucketRegistry(service).get("bucket-a")
+        record <- new BucketRegistry(service).getUnchecked("bucket-a")
       yield
         raced.guards.get shouldBe 1
         err shouldBe S3Error.AccessDenied()
@@ -326,15 +326,15 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
       buckets = new BucketRegistry(service, raced):
         // The second read is made once the second attempt found the name taken: it is freed first, and the account
         // marked
-        override def get(name: String): Future[Option[BucketRecord]] =
+        override def getUnchecked(name: String): Future[Option[BucketRecord]] =
           if gets.incrementAndGet() == 2 then
             for
               _ <- freeName(service, name)
               _ <- mark(service, Owner)
-              record <- super.get(name)
+              record <- super.getUnchecked(name)
             yield record
           else
-            super.get(name)
+            super.getUnchecked(name)
       err <- buckets.create("bucket-a", Owner).failed
     yield
       gets.get shouldBe 2

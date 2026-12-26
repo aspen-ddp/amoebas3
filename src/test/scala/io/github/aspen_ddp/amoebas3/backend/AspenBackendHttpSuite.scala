@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.codec.IndexValue
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -207,7 +207,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       new AspenBackend(gateway, new BucketRegistry(withReadDeadline(gateway.service, 300.millis)))
     for
       (port, credentials, started) <- serve(slow)
-      release <- undecided(new BucketRegistry(started.service).create("held", Stranger).map(_ => ()))
+      release <- undecided(new BucketRegistry(started.service).create("held", Owner).map(_ => ()))
       sent = System.nanoTime()
       head <- send(port, "HEAD", "/held", credentials)
       waitedMillis = (System.nanoTime() - sent) / 1_000_000
@@ -315,7 +315,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         given Transaction = tx
         tx.replaySafe("test: an insert of a key that is never deleted")
         for
-          record <- buckets.prepareGuardLive("full")
+          record <- buckets.prepareGuardLive("full", new AccessCheck(Authorize.Always))
           _ <- buckets.indexTree("full", record, settled = false)
             .prepareUpdates(List(TKVLInsert(Key("object".getBytes), entry)), Nil)
         yield ()

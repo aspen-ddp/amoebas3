@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, RepackEntry,
   StagingState, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
@@ -70,8 +70,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Starts an upload of `r.key`: see `create(r, id)` */
   def create(r: CreateUploadRequest): Future[UploadInfo] = create(r, UploadKeys.newUploadId())
 
-  /** Starts the upload `id` of `r.key`, holding the request's metadata and checksum settings. Fails NoSuchBucket, and
-    * OperationAborted while the bucket is being deleted.
+  /** Starts the upload `id` of `r.key`, holding the request's metadata and checksum settings. Fails NoSuchBucket, with
+    * `authorize`'s refusal, and OperationAborted while the bucket is being deleted.
     *
     * One transaction holds the bucket live (`prepareGuardLive`) and inserts the `Live` record under DoesNotExist,
     * replay safe because a key is absent only once the replay window of whatever removed it has closed (upload records
@@ -84,12 +84,13 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val info = UploadInfo(r.key, UploadKeys.render(id), Instant.ofEpochMilli(System.currentTimeMillis()), r.owner,
       r.metadata, r.checksumAlgorithm, r.checksumType)
     val value = Value(UploadRecords.live(info).toByteArray)
+    val check = new AccessCheck(r.authorize)
     // The record the latest attempt wrote through: what a retry reads the key through
     @volatile var attempted: Option[BucketRecord] = None
 
     def attempt(): Future[UploadInfo] = client.transact: tx =>
       given Transaction = tx
-      buckets.prepareGuardLive(name).flatMap: record =>
+      buckets.prepareGuardLive(name, check).flatMap: record =>
         attempted = Some(record)
         tx.replaySafe("tombstones: a key is absent only after its replay window closed")
         buckets.answeringGone(name, record):
@@ -106,9 +107,10 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   def complete(r: CompleteUploadRequest): Future[ObjectInfo] = complete(r, UUID.randomUUID(), UUID.randomUUID())
 
   /** Completes the upload into the object at `r.key`, the upload's tombstone marked with `endId` and the object's
-    * entry with `writeId`. Fails NoSuchBucket, OperationAborted while the bucket is being deleted, as
-    * `WritePrecondition.check` for a precondition false while the upload is live (which leaves the upload and its parts
-    * as they were), and as `Multipart.complete` and `Multipart.retried` say.
+    * entry with `writeId`. Fails NoSuchBucket, with `authorize`'s refusal before the upload is looked at,
+    * OperationAborted while the bucket is being deleted, as `WritePrecondition.check` for a precondition false while
+    * the upload is live (which leaves the upload and its parts as they were), and as `Multipart.complete` and
+    * `Multipart.retried` say.
     *
     *  1. Settled reads of the bucket record and of the upload record
     *  1. An upload absent or `Ended`: the object at the key, if it is the one these parts produced, answers the
@@ -119,7 +121,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *     is built for nothing. The commit judges it again, on the value it replaces (`ObjectStore.stageEntry`)
     *  1. The layout (`layoutOf`): empty, or one part of one segment, which the entry names; else an `Assembly`
     *     builds the object's tree from the listed parts' segments
-    *  1. One transaction: the bucket held live (`prepareGuardLive`; NoSuchBucket for another incarnation), the
+    *  1. One transaction: the bucket held live (`prepareGuardSame`; NoSuchBucket for another incarnation), the
     *     writes of `commitComplete` and one `prepareQueueAll` of its cleanups; for an assembly, its commit's
     *     transaction (`StagedRoot.commit`), which adds the Staging key's delete and the in-flight tombstone
     *
@@ -144,17 +146,17 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     */
   private[uploads] def complete(r: CompleteUploadRequest, endId: UUID, writeId: UUID): Future[ObjectInfo] =
     val name = r.bucket
+    val check = new AccessCheck(r.authorize)
+    // Whether an assembly made a second attempt of its commit: the first may have ended TransactionOutcomeUnknown
+    @volatile var recommitted = false
     // The latest attempt's commit: what a retry recognises it by, and what it answered
     @volatile var attempted: Option[(CompleteRead, ObjectInfo)] = None
 
     // Stages the commit of `read` into the caller's transaction: the bucket held live, then `commitComplete`
     def prepare(read: CompleteRead, layout: Layout, now: Long)
                (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
-      buckets.prepareGuardLive(name).flatMap: live =>
-        if Buckets.creationId(live) != Buckets.creationId(read.record) then
-          Future.failed(S3Error.NoSuchBucket(name))
-        else
-          buckets.answeringGone(name, live)(commitComplete(r, live, read, endId, writeId, layout, now))
+      buckets.prepareGuardSame(name, read.record).flatMap: live =>
+        buckets.answeringGone(name, live)(commitComplete(r, live, read, endId, writeId, layout, now))
 
     def commit(read: CompleteRead, layout: Layout): Future[ObjectInfo] = client.transact: tx =>
       given Transaction = tx
@@ -173,13 +175,18 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       @volatile var retry = false
       val assembly = Assembly(this, gateway, name, r.key, read.record, offsets.zip(listed), UUID.randomUUID(), read.id)
       assembly.run: (rootObject, repack, now) =>
-        val current = if retry then unchanged(r, read) else Future.unit
+        val current =
+          if retry then
+            recommitted = true
+            unchanged(r, read)
+          else
+            Future.unit
         retry = true
         current.flatMap(_ => prepare(read, Layout.Assembled(rootObject, repack), now))
 
     def attempt(): Future[ObjectInfo] =
       attempted = None
-      withBucket(name): record =>
+      withBucket(name, check): record =>
         readCompletion(r, record).flatMap:
           case None => retriedAnswer(r, record)
           case Some(read) =>
@@ -215,7 +222,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
               Future.successful(None)
             case _ => retriedAnswer(r, read.record).map(Some(_))
 
-    WriteRetries.retried(client, "upload.complete")(recognise)(attempt)
+    AccessCheck.unlessUncertain(recommitted)(WriteRetries.retried(client, "upload.complete")(recognise)(attempt))
 
   /** Succeeds if the upload record and every part record `read` lists are still at the revisions it read (settled
     * reads); else fails AssemblyLost
@@ -285,7 +292,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         case _ => None
 
   /** The commit of a completion, staged into `tx`, which its caller opened and in which it holds the bucket `live`
-    * describes (`prepareGuardLive`, the incarnation `read` was read in):
+    * describes (`prepareGuardSame`, the incarnation `read` was read in):
     *  - one `prepareUpdates` on the uploads tree: the `Ended` tombstone (`completed`, `endId`, the listed parts
     *    as taken) at the upload record, requiring its revision as read (the pin), guarding every listed part record at
     *    the revision read
@@ -370,8 +377,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Ends the upload `r` names: see `abort(r, endId)` */
   def abort(r: AbortUploadRequest): Future[Unit] = abort(r, UUID.randomUUID())
 
-  /** Ends the upload, its tombstone marked with `endId`. Fails NoSuchBucket, and NoSuchUpload for an id that is not
-    * one, or names no live upload of `r.key`.
+  /** Ends the upload, its tombstone marked with `endId`. Fails NoSuchBucket, with `authorize`'s refusal before
+    * the upload is looked at, and NoSuchUpload for an id that is not one, or names no live upload of `r.key`.
     *
     * One transaction replaces the `Live` record, at its revision as read (a pin), by the `Ended` tombstone
     * (`completed = false`), and queues the upload's `FreeUploadRemainder` with nothing taken (due at once), which later
@@ -380,11 +387,12 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     */
   private[uploads] def abort(r: AbortUploadRequest, endId: UUID): Future[Unit] =
     val name = r.bucket
+    val check = new AccessCheck(r.authorize)
     // The record the latest attempt read the upload through
     @volatile var attempted: Option[BucketRecord] = None
 
     def attempt(): Future[Unit] =
-      withBucket(name): record =>
+      withBucket(name, check): record =>
         attempted = Some(record)
         liveUpload(name, record, r.key, r.uploadId).flatMap: (id, _, revision) =>
           client.transact: tx =>
@@ -414,8 +422,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   def uploadPart(r: UploadPartRequest): Future[PartInfo] = uploadPart(r, UUID.randomUUID())
 
   /** Stores the part `r.partNumber` of the upload `r` names, its record marked with `writeId`, replacing any part of
-    * that number. Fails NoSuchBucket, and NoSuchUpload for an id that is not one or names no live upload of `r.key`
-    * (settled reads, before the body is read); either cancels the body.
+    * that number. Fails NoSuchBucket, with `authorize`'s refusal, and NoSuchUpload for an id that is not one or names
+    * no live upload of `r.key` (settled reads, before the body is read); each cancels the body.
     *
     * A part larger than the bucket's segment size is staged as a large PUT (`Staging`), its commit the part's
     * (`PartTarget`): its record names the root object of its tree of segments. Its retry recognises the commit as a
@@ -432,8 +440,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * replaced it, queuing its data: either way the part is written again, as the latest upload of its number
     */
   private[uploads] def uploadPart(r: UploadPartRequest, writeId: UUID): Future[PartInfo] =
+    val check = new AccessCheck(r.authorize)
     val accepted =
-      withBucket(r.bucket): record =>
+      withBucket(r.bucket, check): record =>
         for
           (id, info, revision) <- liveUpload(r.bucket, record, r.key, r.uploadId)
           size <- objects.segmentSize(record)
@@ -458,15 +467,16 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
               if digests.length != r.length || bytes.length != r.length then
                 throw S3Error.IncompleteBody()
             checksum = Multipart.partChecksum(info, digests).fold(err => throw err, identity)
-            part <- writePart(r, writeId, id, (record, revision), bytes, digests, checksum)
+            part <- writePart(r, check, writeId, id, (record, revision), bytes, digests, checksum)
           yield
             UploadRecords.partInfo(r.partNumber, part)
 
   /** The transaction of `uploadPart` and its retry. `read` is the bucket record and the upload record's revision of
     * step 1, which the first attempt uses
     */
-  private def writePart(r: UploadPartRequest, writeId: UUID, id: UUID, read: (BucketRecord, ObjectRevision),
-                        bytes: Array[Byte], digests: BodyDigests, checksum: Option[Checksum]): Future[PartRecord] =
+  private def writePart(r: UploadPartRequest, check: AccessCheck, writeId: UUID, id: UUID,
+                        read: (BucketRecord, ObjectRevision), bytes: Array[Byte], digests: BodyDigests,
+                        checksum: Option[Checksum]): Future[PartRecord] =
     val name = r.bucket
     val key = UploadKeys.partKey(id, r.partNumber)
     // What the next attempt starts from; after the first, the upload record is read again
@@ -479,7 +489,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         known = None
         Future.successful(first)
       case None =>
-        withBucket(name): record =>
+        withBucket(name, check): record =>
           liveUpload(name, record, r.key, r.uploadId).map((_, _, revision) => (record, revision))
 
     def attempt(): Future[PartRecord] =
@@ -518,7 +528,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     WriteRetries.retried(client, "upload.part")(recognise)(attempt)
 
   /** The commit of a part of up to one segment, staged into `tx`, which its caller opened: the bucket held live
-    * (`prepareGuardLive`; NoSuchBucket if the name now holds another incarnation than the one `record` describes,
+    * (`prepareGuardSame`; NoSuchBucket if the name now holds another incarnation than the one `record` describes,
     * whose allocators the part's data came from), the part record written (`preparePartRecord`) and the replaced
     * part's data queued, in the transaction's one `prepareQueueAll`. A staged part's commit is Staging's, which holds
     * the bucket and queues itself, around `PartTarget`
@@ -526,14 +536,11 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   private[uploads] def partCommit(name: String, record: BucketRecord, key: String, id: UUID, partNumber: Int,
                                   uploadRevision: ObjectRevision, part: PartRecord)
                                  (using tx: Transaction): Future[Unit] =
-    buckets.prepareGuardLive(name).flatMap: live =>
-      if Buckets.creationId(live) != Buckets.creationId(record) then
-        Future.failed(S3Error.NoSuchBucket(name))
-      else
-        buckets.answeringGone(name, live):
-          preparePartRecord(name, live, key, id, partNumber, uploadRevision, part).flatMap:
-            case Nil => Future.unit
-            case freed => gateway.prepareQueueAll(freed)
+    buckets.prepareGuardSame(name, record).flatMap: live =>
+      buckets.answeringGone(name, live):
+        preparePartRecord(name, live, key, id, partNumber, uploadRevision, part).flatMap:
+          case Nil => Future.unit
+          case freed => gateway.prepareQueueAll(freed)
 
   /** Stages into `tx`, in one `prepareUpdates` on the uploads tree of the bucket `live` describes, `part` at
     * `(id, partNumber)` (over a record requiring its revision as read, settled: the pin; at an absent key under
@@ -605,11 +612,11 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
 
   /** A page of the upload's parts, in part-number order, from `r.afterPart + 1`: a settled read of the upload record
     * (NoSuchUpload unless `Live`), then a settled walk of its part records, each node read with its own deadline,
-    * which takes `r.maxParts + 1` records to know whether the page is truncated. Fails NoSuchBucket, and
-    * IllegalStateException for a part record that does not parse
+    * which takes `r.maxParts + 1` records to know whether the page is truncated. Fails NoSuchBucket, with
+    * `authorize`'s refusal, and IllegalStateException for a part record that does not parse
     */
   def listParts(r: ListPartsRequest): Future[ListPartsResult] =
-    withBucket(r.bucket): record =>
+    withBucket(r.bucket, new AccessCheck(r.authorize)): record =>
       liveUpload(r.bucket, record, r.key, r.uploadId).flatMap: (id, info, _) =>
         if r.maxParts <= 0 then
           Future.successful(ListPartsResult(info, Vector.empty, truncated = false))
@@ -621,10 +628,10 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
 
   /** ListMultipartUploads: a settled read of the bucket record, then a settled walk of the uploads tree's upload
     * records, each node read with its own deadline (`UploadListing`, which leaves out a damaged record).
-    * Fails NoSuchBucket
+    * Fails NoSuchBucket, and with `authorize`'s refusal
     */
   def listUploads(r: ListUploadsRequest): Future[ListUploadsResult] =
-    withBucket(r.bucket): record =>
+    withBucket(r.bucket, new AccessCheck(r.authorize)): record =>
       UploadListing.page(buckets.uploadsTree(r.bucket, record, deadlinePerRead = true), r, listWalkStarted)
 
   /** Told the key each listing walk of an uploads tree starts at. A seam: tests count the walks */
@@ -657,8 +664,6 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
                                     guards: List[(Key, ObjectRevision)] = Nil)(using Transaction): Future[Unit] =
     buckets.uploadsTree(name, record, settled = false).prepareUpdates(inserts, Nil, guardAtRevision = guards)
 
-  /** `f` with the bucket's record (a settled read); NoSuchBucket without one */
-  private def withBucket[T](name: String)(f: BucketRecord => Future[T]): Future[T] =
-    buckets.get(name).flatMap:
-      case None => Future.failed(S3Error.NoSuchBucket(name))
-      case Some(record) => f(record)
+  /** `f` with the bucket's record (a settled read) once `check` passed it; NoSuchBucket without one */
+  private def withBucket[T](name: String, check: AccessCheck)(f: BucketRecord => Future[T]): Future[T] =
+    buckets.get(name, check).flatMap(f)
