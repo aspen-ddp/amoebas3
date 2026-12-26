@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.cmdline
 import io.github.aspen_ddp.amoebas3.StaticTypeRegistry
 import io.github.aspen_ddp.amoebas3.bench.{BenchSettings, Patterns, Sizes}
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.storage.Permission
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
 import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
@@ -206,6 +207,22 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         action((x, c) => c.copy(bucket = x)).
         validate(nonEmpty("Bucket name")))
 
+  private def bucketAccountArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    bucketArgs(p) ::: List(accountArg(p))
+
+  /** What `grant` can give, by its argument */
+  private val Rights: Map[String, Set[Permission]] = Map(
+    "read" -> Set(Permission.Read),
+    "write" -> Set(Permission.Write),
+    "read-write" -> Set(Permission.Read, Permission.Write))
+
+  private def grantArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    bucketAccountArgs(p) ::: List(
+      p.arg[String]("<rights>").text("read, write or read-write. Write does not include read").
+        validate(x => if Rights.contains(x) then p.success
+                      else p.failure(s"'$x' is not a right: one of read, write or read-write")).
+        action((x, c) => c.copy(rights = Rights.getOrElse(x, Set.empty))))
+
   private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
     oneAccountArgs(p) ::: List(
       keyIdArg(p),
@@ -243,6 +260,14 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.removeKey(_, c.service, c.keyId))),
     Command("key-list", "Lists the access keys of a service, with their accounts", serviceArgs,
       c => admin(c)(Admin.listKeys(_, c.service))),
+    Command("grant", "Sets what an account may do in a bucket it does not own, in place of what it could do before",
+      grantArgs,
+      c => admin(c)(Admin.grant(_, c.service, c.bucket, c.account, c.rights))),
+    Command("revoke", "Revokes what an account was granted in a bucket", bucketAccountArgs,
+      c => admin(c)(Admin.revoke(_, c.service, c.bucket, c.account))),
+    Command("grant-list", "Lists who has access to a bucket: its owner, then the accounts granted rights in it",
+      bucketArgs,
+      c => admin(c)(Admin.listGrants(_, c.service, c.bucket))),
     Command("gateway-list", "Lists the gateways of a service, with their stamps, queues and waiting rewrites",
       serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),

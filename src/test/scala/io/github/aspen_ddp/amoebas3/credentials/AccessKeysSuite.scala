@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.{AccountIds, AccountRemoval}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
-import io.github.aspen_ddp.amoebas3.service.ServiceTree
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.Credentials
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -153,6 +153,26 @@ class AccessKeysSuite extends AmoebaS3Suite:
       disabled shouldBe None
       // A miss is not cached: enabled again, the key works at once
       enabled shouldBe before
+
+  atest("a key disabled through the service stops on a second gateway once its cache's time passes"):
+    val clock = new ManualTicker
+    for
+      service <- newService()
+      keys = new AccessKeys(service)
+      _ <- keys.add(Owner, "AKEY", "s3cret")
+      // What a second gateway serves from: its own view of the service, and its own cache
+      second <- Service.load(client, service.name).map: loaded =>
+        new AspenCredentialProvider(new AccessKeys(loaded), Ttl, clock)
+      before <- second.lookup("AKEY")
+      _ <- keys.setEnabled("AKEY", false)
+      _ = clock.advance(Ttl - 1.second)
+      cached <- second.lookup("AKEY")
+      _ = clock.advance(2.seconds)
+      after <- second.lookup("AKEY")
+    yield
+      before shouldBe Some(Credentials("AKEY", "s3cret", Owner))
+      cached shouldBe before
+      after shouldBe None
 
   atest("a removed key keeps working from the cache until the cache time passes"):
     val clock = new ManualTicker

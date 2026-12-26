@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -95,6 +96,28 @@ class MainSuite extends AnyFunSuite with Matchers:
     (c.mode, c.service, c.account) shouldBe (("key-create", "svc", "acct"))
     parse("key-create", "svc") shouldBe None
 
+  test("grant takes service, bucket, account and rights: read, write or read-write"):
+    val c = parse("grant", "svc", "bucket-a", "alice", "read").get
+    (c.mode, c.service, c.bucket, c.account, c.rights) shouldBe (("grant", "svc", "bucket-a", "alice", Set(Read)))
+    parse("grant", "svc", "bucket-a", "alice", "write").get.rights shouldBe Set(Write)
+    parse("grant", "svc", "bucket-a", "alice", "read-write").get.rights shouldBe Set(Read, Write)
+    for bad <- List("", "READ", "write-read", "full", "read,write") do
+      val err = new ByteArrayOutputStream()
+      Console.withErr(err):
+        parse("grant", "svc", "bucket-a", "alice", bad) shouldBe None
+      err.toString should include("read, write or read-write")
+    parse("grant", "svc", "bucket-a", "alice") shouldBe None
+    parse("grant", "svc", "", "alice", "read") shouldBe None
+    parse("grant", "svc", "bucket-a", "", "read") shouldBe None
+
+  test("revoke takes service, bucket and account, and grant-list service and bucket"):
+    val r = parse("revoke", "svc", "bucket-a", "alice").get
+    (r.mode, r.service, r.bucket, r.account) shouldBe (("revoke", "svc", "bucket-a", "alice"))
+    parse("revoke", "svc", "bucket-a") shouldBe None
+    val l = parse("grant-list", "svc", "bucket-a").get
+    (l.mode, l.service, l.bucket) shouldBe (("grant-list", "svc", "bucket-a"))
+    parse("grant-list", "svc") shouldBe None
+
   test("the other commands parse their arguments"):
     val c = parse("service-create", "--data-allocator", "d", "svc", "pool").get
     (c.service, c.allocator, c.dataAllocator) shouldBe (("svc", "pool", Some("d")))
@@ -136,10 +159,10 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("bench", "queue", "--service", "s", "--repeat", "0") shouldBe None
     parse("bench", "queue") shouldBe None
 
-  test("the commands are these sixteen, in this order"):
+  test("the commands are these nineteen, in this order"):
     Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "account-create",
       "account-list", "account-rename", "account-remove", "key-create", "key-add", "key-disable", "key-enable",
-      "key-remove", "key-list", "gateway-list", "bucket-delete-damaged", "bench")
+      "key-remove", "key-list", "grant", "revoke", "grant-list", "gateway-list", "bucket-delete-damaged", "bench")
 
   test("every command has a description in --help"):
     val help = Main.helpRequest(Seq("--help")).get

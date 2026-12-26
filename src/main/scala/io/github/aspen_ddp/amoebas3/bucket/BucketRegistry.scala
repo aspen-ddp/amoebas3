@@ -44,7 +44,7 @@ case class BucketNotDamaged(name: String)
   * (`prepareGuardLive`), which DeleteBucket rewrites before it removes the record.
   *
   * A request takes a record only through its `AccessCheck` (`get`, `prepareGuardLive`), so none uses a bucket it was
-  * not checked against; background work reads it unchecked (`getUnchecked`).
+  * not checked against; background work, and an administrator's `BucketGrants`, read it unchecked (`getUnchecked`).
   *
   * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
   */
@@ -248,8 +248,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
   /** Called with a bucket's name at each settled read of its record. A seam: tests count them */
   private[amoebas3] def recordRead(name: String): Unit = ()
 
-  /** The record of the bucket `name`, from a settled read, unchecked: for background work, never for a request
-    * (`UncheckedReadsSuite`)
+  /** The record of the bucket `name`, from a settled read, unchecked: for background work and an
+    * administrator's grants, never for a request (`UncheckedReadsSuite`)
     */
   def getUnchecked(name: String): Future[Option[BucketRecord]] =
     recordRead(name)
@@ -405,7 +405,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
       case _ => Future.failed(S3Error.NoSuchBucket(name))
 
   /** The guard of `prepareGuardLive` on the bucket `record` describes */
-  private def guardLive(name: String, record: BucketRecord)(using tx: Transaction): Future[BucketRecord] =
+  private[bucket] def guardLive(name: String, record: BucketRecord)(using tx: Transaction): Future[BucketRecord] =
     readState(record).map: (state, revision) =>
       state.state match
         case BucketState.State.Live(_) =>

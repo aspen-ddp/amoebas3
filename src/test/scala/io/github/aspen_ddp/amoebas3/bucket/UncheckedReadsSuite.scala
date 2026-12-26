@@ -3,13 +3,27 @@ package io.github.aspen_ddp.amoebas3.bucket
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-/** Keeps requests from taking a bucket's record without being checked: only the registry itself and the cleanup, which
-  * acts for no account, call `getUnchecked`. A request's way is `BucketRegistry.get`, with an `AccessCheck`
+/** Keeps requests from taking a bucket's record without being checked. A request's way is `BucketRegistry.get`, with an
+  * `AccessCheck` of its own. Only the registry itself, the cleanup, which acts for no account, and the administrator's
+  * grants read a record unchecked
   */
 class UncheckedReadsSuite extends AnyFunSuite with Matchers:
   private val main = os.pwd / "src" / "main" / "scala"
 
-  test("only the bucket registry and the cleanup handlers read a bucket's record unchecked"):
-    val files = os.walk(main).filter(_.ext == "scala")
-    files.filter(f => os.read(f).contains("getUnchecked(")).map(_.last).toSet shouldBe
-      Set("BucketRegistry.scala", "CleanupHandlers.scala")
+  /** The main source files that contain `text` */
+  private def using(text: String): Set[String] =
+    os.walk(main).filter(f => f.ext == "scala" && os.read(f).contains(text)).map(_.last).toSet
+
+  test("only the bucket registry, the cleanup handlers and the grants read a bucket's record unchecked"):
+    using("getUnchecked(") shouldBe Set("BucketRegistry.scala", "CleanupHandlers.scala", "BucketGrants.scala")
+
+  test("only the object store, for DeleteObjects (each key is checked), makes a check that refuses nothing"):
+    using("Authorize.Always") shouldBe Set("ObjectStore.scala")
+    using("Authorize.*") shouldBe empty
+    using("Authorize.{") shouldBe empty
+
+  test("only the bucket registry, a bucket's deletion task and the grants use the registry's tree"):
+    using("ServiceTree.Buckets") shouldBe
+      Set("BucketRegistry.scala", "BucketDeletionTask.scala", "BucketGrants.scala")
+    using("ServiceTree.*") shouldBe empty
+    using("ServiceTree.{") shouldBe empty

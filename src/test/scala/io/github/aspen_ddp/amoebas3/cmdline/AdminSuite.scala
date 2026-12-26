@@ -4,12 +4,13 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, AccountFixtures, AccountIds,
   AccountOwnsBuckets, Accounts, BadAccountName, NoSuchAccount}
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, GrantToOwner, NoBucketRecord}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
+import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
@@ -257,6 +258,68 @@ class AdminSuite extends AmoebaS3Suite with AccountFixtures:
       again.getMessage should include("broken")
       intact.getMessage should include("good")
       still should not be None
+
+  atest("grant says what the account may do; listGrants shows the owner, then each account in name order"):
+    for
+      service <- newService()
+      _ <- new BucketRegistry(service).create("bucket-a", Owner)
+      zoe <- new Accounts(service).create("zoe")
+      _ <- new Accounts(service).create("amy")
+      none <- Admin.listGrants(client, ServiceName, "bucket-a")
+      read <- Admin.grant(client, ServiceName, "bucket-a", "stranger", Set(Read))
+      write <- Admin.grant(client, ServiceName, "bucket-a", zoe.id.toString, Set(Write))
+      both <- Admin.grant(client, ServiceName, "bucket-a", "amy", Set(Read, Write))
+      listed <- Admin.listGrants(client, ServiceName, "bucket-a")
+      byName <- Admin.revoke(client, ServiceName, "bucket-a", "amy")
+      byId <- Admin.revoke(client, ServiceName, "bucket-a", zoe.id.toString)
+      again <- Admin.revoke(client, ServiceName, "bucket-a", "zoe")
+      left <- Admin.listGrants(client, ServiceName, "bucket-a")
+    yield
+      none shouldBe "owner owner"
+      read shouldBe "stranger may read bucket-a"
+      write shouldBe "zoe may write bucket-a"
+      both shouldBe "amy may read and write bucket-a"
+      listed shouldBe "owner owner\namy read-write\nstranger read\nzoe write"
+      byName shouldBe "amy has no grant on bucket-a"
+      byId shouldBe "zoe has no grant on bucket-a"
+      again shouldBe byId
+      left shouldBe "owner owner\nstranger read"
+
+  atest("listGrants shows a removed account by its id, which revoke takes"):
+    for
+      service <- newService()
+      _ <- new BucketRegistry(service).create("bucket-a", Owner)
+      _ <- Admin.grant(client, ServiceName, "bucket-a", "stranger", Set(Read))
+      _ <- Admin.removeAccount(client, ServiceName, "stranger")
+      listed <- Admin.listGrants(client, ServiceName, "bucket-a")
+      grant <- Admin.grant(client, ServiceName, "bucket-a", Stranger.toString, Set(Write)).failed
+      revoked <- Admin.revoke(client, ServiceName, "bucket-a", Stranger.toString)
+      left <- Admin.listGrants(client, ServiceName, "bucket-a")
+    yield
+      listed shouldBe s"owner owner\n$Stranger read"
+      grant shouldBe NoSuchAccount(Stranger.toString)
+      revoked shouldBe s"$Stranger has no grant on bucket-a"
+      left shouldBe "owner owner"
+
+  atest("the grant commands fail with printable messages"):
+    for
+      service <- newService()
+      _ <- new BucketRegistry(service).create("bucket-a", Owner)
+      noService <- Admin.grant(client, "missing", "bucket-a", "stranger", Set(Read)).failed
+      noBucket <- Admin.grant(client, ServiceName, "bucket-b", "stranger", Set(Read)).failed
+      noBucketRevoke <- Admin.revoke(client, ServiceName, "bucket-b", "stranger").failed
+      noBucketList <- Admin.listGrants(client, ServiceName, "bucket-b").failed
+      noAccount <- Admin.grant(client, ServiceName, "bucket-a", "nobody", Set(Read)).failed
+      noAccountRevoke <- Admin.revoke(client, ServiceName, "bucket-a", "nobody").failed
+      toOwner <- Admin.grant(client, ServiceName, "bucket-a", "owner", Set(Read)).failed
+    yield
+      noService shouldBe a[NoSuchService]
+      List(noBucket, noBucketRevoke, noBucketList).foreach(_ shouldBe NoBucketRecord("bucket-b"))
+      List(noAccount, noAccountRevoke).foreach(_ shouldBe NoSuchAccount("nobody"))
+      toOwner shouldBe GrantToOwner("bucket-a")
+      all(List(noBucket, noAccount, toOwner).map(_.getMessage.linesIterator.size)) shouldBe 1
+      noBucket.getMessage should include("bucket-b")
+      toOwner.getMessage should include("bucket-a")
 
   atest("listGateways shows a named gateway's name, id, stamp age, queue length and waiting rewrites, " +
     "and '-' for an unnamed one"):

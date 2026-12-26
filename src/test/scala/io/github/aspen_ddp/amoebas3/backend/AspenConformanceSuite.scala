@@ -2,25 +2,25 @@ package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.accounts.Accounts
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.bucket.{BucketGrants, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.StorageBackend
-import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, CopyConformance, ListingConformance,
-  MultipartConformance, ObjectConformance, PartCopyConformance}
+import io.github.aspen_ddp.asyncs3.storage.{Permission, StorageBackend}
+import io.github.aspen_ddp.asyncs3.testkit.{AccessConformance, BucketConformance, CopyConformance,
+  ListingConformance, MultipartConformance, ObjectConformance, PartCopyConformance}
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-/** The library's bucket, object, listing, multipart, copy and part copy conformance tests against AspenBackend, on a fresh Aspen
-  * system, service and gateway per test, every transaction audited for its pin
+/** The library's bucket, object, listing, multipart, copy, part copy and access conformance tests against AspenBackend,
+  * on a fresh Aspen system, service and gateway per test, every transaction audited for its pin
   */
 class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with ObjectConformance
   with ListingConformance with MultipartConformance with CopyConformance with PartCopyConformance
-  with CleanupFixtures:
+  with AccessConformance with CleanupFixtures:
   private var gateway: Option[Gateway] = None
   private var drainer: Option[CleanupDrainer] = None
   /** The drainer's clock: past every due time, and moved on past the backoff of an entry skipped */
@@ -51,6 +51,14 @@ class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with Ob
   override protected def newAccount(): Future[AccountId] =
     val started = gateway.getOrElse(throw IllegalStateException("an account asked for outside a test"))
     new Accounts(started.service).create(s"account-${UUID.randomUUID()}").map(_.id)
+
+  override protected def setGrants(bucket: String, grants: Map[AccountId, Set[Permission]]): Future[Unit] =
+    val started = gateway.getOrElse(throw IllegalStateException("grants set outside a test"))
+    val granted = new BucketGrants(started.service)
+    granted.list(bucket).flatMap: access =>
+      val revoked = access.grants.keySet.diff(grants.keySet).map(_ -> Set.empty[Permission])
+      (revoked ++ grants).foldLeft(Future.unit):
+        case (done, (account, rights)) => done.flatMap(_ => granted.set(bucket, account, rights))
 
   override def subFixtureTeardown(): Unit =
     gateway.foreach(_.stop())

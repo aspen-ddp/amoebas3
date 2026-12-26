@@ -1,18 +1,21 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
-import io.github.aspen_ddp.amoebas3.accounts.{AccountRemoval, Accounts}
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.accounts.{AccountRemoval, Accounts, NoSuchAccount}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketGrants, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.asyncs3.auth.AccountId
+import io.github.aspen_ddp.asyncs3.storage.Permission
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
-  * what the user got wrong (an unknown service, account, key or allocator, an existing name, an account that owns
-  * buckets) fails the future with an exception whose message is printable. Only `createKey` ever shows a secret
+  * what the user got wrong (an unknown service, account, key, bucket or allocator, an existing name, an account that
+  * owns buckets, a grant to a bucket's owner) fails the future with an exception whose message is
+  * printable. Only `createKey` ever shows a secret
   */
 object Admin:
 
@@ -117,12 +120,51 @@ object Admin:
       loaded <- Service.load(client, service)
       found <- new AccessKeys(loaded).list()
       // After the keys: an account is there before its keys are
-      accounts <- new Accounts(loaded).list()
+      names <- accountNames(loaded)
     yield
-      val names = accounts.map(a => a.id -> a.name).toMap
       lines(found.map: k =>
         val account = names.getOrElse(k.account, k.account.toString)
         s"${k.id} $account ${if k.enabled then "enabled" else "disabled"}")
+
+  /** Gives the account of the name or id `account` exactly `rights` (at least one) in the bucket `bucket`, and answers
+    * what it may do there
+    */
+  def grant(client: AspenClient, service: String, bucket: String, account: String, rights: Set[Permission])
+  : Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      found <- new Accounts(loaded).find(account)
+      _ <- new BucketGrants(loaded).set(bucket, found.id, rights)
+    yield
+      s"${found.name} may ${named(rights, " and ")} $bucket"
+
+  /** Revokes what the account of the name or id `account` was granted in the bucket `bucket`, if anything. The id may
+    * be that of a removed account
+    */
+  def revoke(client: AspenClient, service: String, bucket: String, account: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      (id, name) <- new Accounts(loaded).find(account).map(a => (a.id, a.name)).recover:
+        case err: NoSuchAccount => (AccountId.parse(account).getOrElse(throw err), account)
+      _ <- new BucketGrants(loaded).set(bucket, id, Set.empty)
+    yield
+      s"$name has no grant on $bucket"
+
+  /** Who has access to the bucket `bucket`, one line each: its owner's name and `owner`, then each account granted
+    * rights and `read`, `write` or `read-write`, in name order. An account that is not found is shown by its id
+    */
+  def listGrants(client: AspenClient, service: String, bucket: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      access <- new BucketGrants(loaded).list(bucket)
+      names <- accountNames(loaded)
+    yield
+      def name(id: AccountId): String = names.getOrElse(id, id.toString)
+      val granted = access.grants.toList.map((id, rights) => name(id) -> named(rights, "-")).sorted
+      lines(s"${name(access.owner)} owner" :: granted.map((account, rights) => s"$account $rights"))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
     * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process
@@ -152,6 +194,16 @@ object Admin:
   private def accounts(client: AspenClient, service: String): Future[Accounts] =
     given ExecutionContext = client.clientContext
     Service.load(client, service).map(new Accounts(_))
+
+  /** The name of each account of `service` */
+  private def accountNames(service: Service): Future[Map[AccountId, String]] =
+    given ExecutionContext = service.client.clientContext
+    new Accounts(service).list().map(_.map(a => a.id -> a.name).toMap)
+
+  /** `rights` in words, `and` between two */
+  private def named(rights: Set[Permission], and: String): String =
+    val words = List(Permission.Read -> "read", Permission.Write -> "write")
+    words.collect { case (right, word) if rights(right) => word }.mkString(and)
 
   private def keys(client: AspenClient, service: String): Future[AccessKeys] =
     given ExecutionContext = client.clientContext

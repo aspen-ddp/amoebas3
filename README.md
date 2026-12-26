@@ -56,7 +56,16 @@ by id. `account-remove` removes the account's keys with it, and refuses an accou
 of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys;
 `service-list` lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything
 in it, whose registry record is so damaged that its objects cannot be reached, or that it has no owner; it refuses any
-other bucket. A gateway is named on its first `serve`, which registers the name; later starts load it.
+other bucket.
+
+Only its owner has access to a bucket, until another account is granted some:
+`grant <service> <bucket> <account> read|write|read-write` sets what the account may do there, in place of what it could
+do before (write does not include read), `revoke <service> <bucket> <account>` takes it back, and
+`grant-list <service> <bucket>` shows the owner and each grant. A change holds for every request that starts after it,
+on every gateway. A bucket takes up to 100 grants. The grants of a removed account stay, and give nothing: `grant-list`
+shows them by its id, which `revoke` takes.
+
+A gateway is named on its first `serve`, which registers the name; later starts load it.
 
 A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
 5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.storage.Permission
 import io.github.aspen_ddp.aspen.cmdline.{ClientArgs, ProgramArgs}
 
 import scala.concurrent.duration.*
@@ -23,6 +24,7 @@ case class AmoebaS3Args(mode: String = "",
                         newName: String = "",
                         keyId: String = "",
                         bucket: String = "",
+                        rights: Set[Permission] = Set.empty,
                         secret: String = "",
                         allocator: String = "",
                         dataAllocator: Option[String] = None,

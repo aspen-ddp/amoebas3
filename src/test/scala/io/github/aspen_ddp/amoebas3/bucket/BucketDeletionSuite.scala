@@ -10,10 +10,11 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTre
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   DeleteObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
+import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
@@ -561,6 +562,52 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       net.pendingUnknownCommits shouldBe 0
       after shouldBe None
       queue.map(_._2) shouldBe List(freeBucket(record.get))
+
+  private val lostMark = "a DeleteBucket whose mark ends Unknown, its bucket then recreated by another account, " +
+    "answers ServiceUnavailable, not AccessDenied"
+
+  // The mark never reaches a store: its client gives up past the horizon, which heartbeats must then drive
+  override def testHostOptionsFor(name: String): TestNetwork.HostOptions =
+    if name == lostMark then
+      TestNetwork.HostOptions(heartbeatPeriod = 100.millis, transactionHorizon = 2.seconds,
+        driveHeartbeat = Some(50.millis))
+    else
+      super.testHostOptionsFor(name)
+
+  atest(lostMark):
+    val gets = new AtomicInteger(0)
+    val lost = new AtomicInteger(0)
+    for
+      (gateway, others) <- setup()
+      _ <- others.create("bucket-a", Owner)
+      record <- others.getUnchecked("bucket-a").map(_.get)
+      state = Buckets.stateObject(record).id
+      _ <- waitForTransactionsToComplete()
+      _ = net.dropTxMessage =
+        case p: TxPrepare if p.txd.allReferencedObjectsSet.exists(_.id == state) =>
+          lost.incrementAndGet()
+          true
+        case _ => false
+      buckets = new BucketRegistry(gateway.service):
+        // The second attempt follows the first's Unknown: the bucket is recreated before it reads the record
+        override def get(name: String, check: AccessCheck): Future[BucketRecord] =
+          if gets.incrementAndGet() == 2 then
+            net.dropTxMessage = _ => false
+            for
+              _ <- others.delete(name, gateway, Authorize.Always)
+              _ <- others.create(name, Stranger)
+              record <- super.get(name, check)
+            yield record
+          else
+            super.get(name, check)
+      err <- buckets.delete("bucket-a", gateway,
+        Authorization.authorize(Owner, S3Action.DeleteBucket, "bucket-a", None)).failed
+      after <- others.getUnchecked("bucket-a").map(_.get)
+    yield
+      lost.get should be > 0
+      gets.get shouldBe 2
+      err shouldBe a [S3Error.ServiceUnavailable]
+      after.owner shouldBe AccountIds.encode(Stranger)
 
   atest("a retry finding this request's own mark answers ServiceUnavailable and leaves the mark"):
     val requestId = UUID.randomUUID()

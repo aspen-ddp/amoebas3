@@ -61,7 +61,11 @@ object Buckets:
     */
   def access(name: String, record: BucketRecord): BucketAccess =
     val recorded = owner(name, record)
-    val holder = if recorded == AccountIds.Unknown then AccountId.random() else recorded
+    val holder =
+      if recorded == AccountIds.Unknown then
+        AccountId.random()
+      else
+        recorded
     val grants =
       for
         grant <- record.grants
