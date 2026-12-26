@@ -151,7 +151,8 @@ Memory per copy is at most four segments (32 MiB): two read ahead from the sourc
   `test_upload_part_copy_percent_encoded_key`, on the Phase 1 list while the operation is refused, must still pass
 - **Smoke scripts**, on the three hosts: `aws s3 cp` between buckets of a 20 MiB object (the CLI copies over 8 MiB in
   parts), boto3's managed `copy`, and s3fs renaming a file with `singlepart_copy_limit` and `multipart_copy_size`
-  lowered, so that a 12 MiB file is enough. The script takes an installed `aws` first, else version 1 through `uvx`. As
+  lowered, so that a 12 MiB file is enough. As built, s3fs copies that file in one part: with more, s3fs 1.96 and 1.97
+  fail on any server (s3fs-fuse issue 2989), so its rename in several parts is not tested. The script takes an installed `aws` first, else version 1 through `uvx`. As
   that may never be version 2, the large copy is also run once by hand with version 2, and the result reported
 
 ## Documentation
