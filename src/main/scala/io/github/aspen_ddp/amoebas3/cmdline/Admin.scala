@@ -10,6 +10,8 @@ import io.github.aspen_ddp.asyncs3.storage.Permission
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
+import com.google.protobuf.InvalidProtocolBufferException
+
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
@@ -140,14 +142,15 @@ object Admin:
       s"${found.name} may ${named(rights, " and ")} $bucket"
 
   /** Revokes what the account of the name or id `account` was granted in the bucket `bucket`, if anything. The id may
-    * be that of a removed account
+    * be that of an account that is removed, or whose record is damaged
     */
   def revoke(client: AspenClient, service: String, bucket: String, account: String): Future[String] =
     given ExecutionContext = client.clientContext
     for
       loaded <- Service.load(client, service)
       (id, name) <- new Accounts(loaded).find(account).map(a => (a.id, a.name)).recover:
-        case err: NoSuchAccount => (AccountId.parse(account).getOrElse(throw err), account)
+        case err @ (_: NoSuchAccount | _: InvalidProtocolBufferException) =>
+          (AccountId.parse(account).getOrElse(throw err), account)
       _ <- new BucketGrants(loaded).set(bucket, id, Set.empty)
     yield
       s"$name has no grant on $bucket"

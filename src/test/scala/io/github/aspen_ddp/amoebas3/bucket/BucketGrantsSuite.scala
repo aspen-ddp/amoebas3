@@ -4,6 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.{AccountFixtures, AccountIds, Accounts}
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
@@ -16,7 +17,7 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, HeadBucketR
 import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{TieredKeyValueList, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
 
 import com.google.protobuf.ByteString
 
@@ -28,7 +29,7 @@ import scala.concurrent.{Future, Promise}
 import scala.util.{Failure, Success}
 
 /** What the suites of grants share */
-trait GrantFixtures extends AccountFixtures:
+trait GrantFixtures extends AccountFixtures, CleanupFixtures:
   this: AmoebaS3Suite =>
 
   protected val Bucket = "bucket-a"
@@ -43,6 +44,17 @@ trait GrantFixtures extends AccountFixtures:
       _ <- buckets.create(Bucket, Owner)
     yield
       (service, buckets, new BucketGrants(service))
+
+  /** Rewrites the record of `Bucket`, at its revision */
+  protected def change(service: Service)(f: BucketRecord => BucketRecord): Future[Unit] =
+    val key = Buckets.registryKey(Bucket)
+    service.tree(ServiceTree.Buckets).get(key).flatMap: held =>
+      client.transact: tx =>
+        given Transaction = tx
+        service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(List(TKVLInsert(key,
+          Value(f(BucketRecord.parseFrom(held.get.value.bytes)).toByteArray),
+          requiredRevision = Some(held.get.revision))), Nil)
+    .map(_ => ())
 
   /** `f` of each, one after another */
   protected def inTurn[A](items: Iterable[A])(f: A => Future[Any]): Future[Unit] =
@@ -70,16 +82,19 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
       else
         Future.unit
 
-  /** Rewrites the record of `Bucket`, at its revision */
-  private def change(service: Service)(f: BucketRecord => BucketRecord): Future[Unit] =
-    val key = Buckets.registryKey(Bucket)
-    service.tree(ServiceTree.Buckets).get(key).flatMap: held =>
-      client.transact: tx =>
-        given Transaction = tx
-        service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(List(TKVLInsert(key,
-          Value(f(BucketRecord.parseFrom(held.get.value.bytes)).toByteArray),
-          requiredRevision = Some(held.get.revision))), Nil)
-    .map(_ => ())
+  /** Grants that run what `atPrepare` gives for the number of a change prepared, before its transaction commits, and
+    * what `atRead` gives for the number of a read of the record, before it
+    */
+  private class SeamGrants(service: Service,
+                           atPrepare: PartialFunction[Int, Future[Any]] = PartialFunction.empty,
+                           atRead: PartialFunction[Int, Future[Any]] = PartialFunction.empty)
+      extends BucketGrants(service):
+    val prepares = new AtomicInteger
+    val reads = new AtomicInteger
+    override private[bucket] def prepared(): Future[Unit] =
+      atPrepare.applyOrElse(prepares.incrementAndGet(), _ => Future.unit).map(_ => ())
+    override private[bucket] def read(bucket: String): Future[Option[(BucketRecord, ObjectRevision)]] =
+      atRead.applyOrElse(reads.incrementAndGet(), _ => Future.unit).flatMap(_ => super.read(bucket))
 
   private def grants(entries: (AccountId, Set[Permission])*): BucketAccess = BucketAccess(Owner, entries.toMap)
 
@@ -248,6 +263,62 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
           unsent.attempts.get shouldBe 2
           access.grants.getOrElse(Stranger, Set.empty) shouldBe rights
 
+  // A change and the one another administrator makes after it
+  private val opposed = List(
+    ("set", Set[Permission](Read), "revoke", Set.empty[Permission]),
+    ("revoke", Set.empty[Permission], "set", Set[Permission](Read)))
+
+  for (what, rights, other, others) <- opposed do
+    atest(s"a $what that committed, reported Unknown, does not undo the $other that followed it"):
+      audited: _ =>
+        for
+          (service, _, grants) <- setup()
+          _ <- grants.set(Bucket, Stranger, others)
+          _ <- waitForTransactionsToComplete()
+          retried = new SeamGrants(service, atRead = { case 2 => grants.set(Bucket, Stranger, others) })
+          _ = net.reportCommitAsUnknown(_ => true)
+          err <- retried.set(Bucket, Stranger, rights).failed
+          access <- grants.list(Bucket)
+        yield
+          net.pendingUnknownCommits shouldBe 0
+          (retried.reads.get, retried.prepares.get) shouldBe (2, 1)
+          err shouldBe GrantOutcomeUnknown(Bucket)
+          err.getMessage should include("grant-list")
+          access.grants.getOrElse(Stranger, Set.empty) shouldBe others
+
+    // The first attempt ends Unknown unsent. What it would have written is written once the second has read the record
+    // as the first required it: the first's commit, come late
+    atest(s"a $what whose first attempt commits late, under the second, does not undo the $other that followed it"):
+      audited: _ =>
+        for
+          (service, _, grants) <- setup()
+          _ <- grants.set(Bucket, Stranger, others)
+          retried = new SeamGrants(service, atPrepare = {
+            case 1 => Future.failed(unknown())
+            case 2 => grants.set(Bucket, Stranger, rights).flatMap(_ => grants.set(Bucket, Stranger, others))
+          })
+          err <- retried.set(Bucket, Stranger, rights).failed
+          access <- grants.list(Bucket)
+        yield
+          retried.prepares.get shouldBe 2
+          err shouldBe GrantOutcomeUnknown(Bucket)
+          access.grants.getOrElse(Stranger, Set.empty) shouldBe others
+
+    atest(s"a $what whose first attempt commits late, under the second, is done"):
+      audited: _ =>
+        for
+          (service, _, grants) <- setup()
+          _ <- grants.set(Bucket, Stranger, others)
+          retried = new SeamGrants(service, atPrepare = {
+            case 1 => Future.failed(unknown())
+            case 2 => grants.set(Bucket, Stranger, rights)
+          })
+          _ <- retried.set(Bucket, Stranger, rights)
+          access <- grants.list(Bucket)
+        yield
+          retried.prepares.get shouldBe 2
+          access.grants.getOrElse(Stranger, Set.empty) shouldBe rights
+
   // Deletion
 
   /** Deletes `Bucket`, and creates it for `account(1)` */
@@ -339,6 +410,23 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
       yield
         access shouldBe BucketAccess(AccountIds.Unknown, Map(Owner -> Set(Read)))
 
+  for (what, state) <- List("damaged" -> Some(Array[Byte](-1)), "lost" -> None) do
+    atest(s"a bucket whose state is $what takes no change; only its owner can remove it, over S3"):
+      for
+        (service, buckets, grants) <- setup()
+        gateway <- startGateway(service)
+        record <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- setKey(client, Buckets.stateObject(record), Buckets.StateKey, state)
+        set <- grants.set(Bucket, Stranger, Set(Read)).failed
+        revoke <- grants.set(Bucket, Stranger, Set.empty).failed
+        damaged <- buckets.removeDamaged(Bucket).failed
+        _ <- buckets.delete(Bucket, gateway, Authorization.authorize(Owner, S3Action.DeleteBucket, Bucket, None))
+        gone <- buckets.getUnchecked(Bucket)
+      yield
+        List(set, revoke) shouldBe List.fill(2)(BucketStateDamaged(Bucket))
+        damaged shouldBe BucketNotDamaged(Bucket)
+        gone shouldBe None
+
   // Gateways
 
   atest("a grant, then its revocation, decides the next request on both gateways of the service"):
@@ -396,7 +484,25 @@ class SmallNodeGrantsSuite extends AmoebaS3Suite, GrantFixtures:
       yield
         nodeSize should be < 4096
         refused shouldBe TooManyGrants(Bucket)
+        refused.getMessage should include("fewer")
         count should (be > 5 and be < 100)
         full.serializedSize should (be <= nodeSize / 2 and be > nodeSize / 2 - 50)
         access.grants shouldBe
           (1 to count).map(i => account(i) -> Set(Read)).toMap.updated(account(1), Set(Write)) - account(2)
+
+  atest("in a record already larger than half a node, a grant is replaced unless that enlarges the record"):
+    def stored(i: Int): BucketRecord.Grant =
+      BucketRecord.Grant(AccountIds.encode(account(i)), read = true, write = true)
+    audited: _ =>
+      for
+        (service, _, grants) <- setup()
+        _ <- change(service)(_.withGrants((1 to 40).map(stored)))
+        _ <- grants.set(Bucket, account(1), Set(Read))
+        _ <- grants.set(Bucket, account(1), Set(Write))
+        larger <- grants.set(Bucket, account(1), Set(Read, Write)).failed
+        another <- grants.set(Bucket, account(41), Set(Read)).failed
+        access <- grants.list(Bucket)
+      yield
+        larger shouldBe TooManyGrants(Bucket)
+        another shouldBe TooManyGrants(Bucket)
+        access.grants shouldBe (1 to 40).map(i => account(i) -> Set(Read, Write)).toMap.updated(account(1), Set(Write))

@@ -217,10 +217,15 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     "read-write" -> Set(Permission.Read, Permission.Write))
 
   private def grantArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    def known(x: String): Either[String, Unit] =
+      if Rights.contains(x) then
+        p.success
+      else
+        p.failure(s"'$x' is not a right: one of read, write or read-write")
+
     bucketAccountArgs(p) ::: List(
       p.arg[String]("<rights>").text("read, write or read-write. Write does not include read").
-        validate(x => if Rights.contains(x) then p.success
-                      else p.failure(s"'$x' is not a right: one of read, write or read-write")).
+        validate(known).
         action((x, c) => c.copy(rights = Rights.getOrElse(x, Set.empty))))
 
   private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =

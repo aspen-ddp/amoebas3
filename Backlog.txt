@@ -61,11 +61,13 @@ A damaged length in an object pointer can exhaust the heap (Aspen)
   damaged length near 2^31 is an OutOfMemoryError, which no Try here catches. Fix in Aspen: reject a length above
   bb.remaining.
 
-Three more tests fail now and then
+Four more tests fail now and then
   - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work
   - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
     (delete-objects: 100 of 100 operations failed at once)
   - RunnerSuite "warm-up operations are not counted": once, on a loaded machine (32 operations of the 40 wanted)
+  - BenchSuite "a pattern with a shortest window measures that, and says so": 1 of several full runs (one window
+    measured as 0.0 s)
   The causes are not proven.
 
 Freeing a tree may leak what lies right of an unfinished split (Aspen)

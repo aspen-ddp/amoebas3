@@ -301,6 +301,24 @@ class AdminSuite extends AmoebaS3Suite with AccountFixtures:
       revoked shouldBe s"$Stranger has no grant on bucket-a"
       left shouldBe "owner owner"
 
+  atest("revoke takes the id of an account whose record is damaged, which listGrants shows"):
+    for
+      service <- newService()
+      _ <- new BucketRegistry(service).create("bucket-a", Owner)
+      _ <- Admin.grant(client, ServiceName, "bucket-a", "stranger", Set(Read))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: writes a fixed value over a record nothing else writes")
+        service.tree(ServiceTree.Accounts, settled = false)
+          .prepareUpdates(List(TKVLInsert(Key(1.toByte +: Stranger.bytes), Value(Array[Byte](-1)))), Nil)
+      listed <- Admin.listGrants(client, ServiceName, "bucket-a")
+      revoked <- Admin.revoke(client, ServiceName, "bucket-a", Stranger.toString)
+      left <- Admin.listGrants(client, ServiceName, "bucket-a")
+    yield
+      listed shouldBe s"owner owner\n$Stranger read"
+      revoked shouldBe s"$Stranger has no grant on bucket-a"
+      left shouldBe "owner owner"
+
   atest("the grant commands fail with printable messages"):
     for
       service <- newService()

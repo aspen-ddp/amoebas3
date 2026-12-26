@@ -405,7 +405,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
       case _ => Future.failed(S3Error.NoSuchBucket(name))
 
   /** The guard of `prepareGuardLive` on the bucket `record` describes */
-  private[bucket] def guardLive(name: String, record: BucketRecord)(using tx: Transaction): Future[BucketRecord] =
+  private def guardLive(name: String, record: BucketRecord)(using tx: Transaction): Future[BucketRecord] =
     readState(record).map: (state, revision) =>
       state.state match
         case BucketState.State.Live(_) =>
