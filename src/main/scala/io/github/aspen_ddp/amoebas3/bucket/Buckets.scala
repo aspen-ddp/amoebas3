@@ -5,12 +5,28 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+
+/** Where a settled read found a bucket's state. The state object always holds the state key, unless it was damaged or
+  * lost: the bucket then has no state (`Buckets.isDamaged`), which must not keep it from being deleted
+  */
+private[amoebas3] enum StateAt:
+  /** Under the state key, at `revision` */
+  case Held(revision: ObjectRevision)
+
+  /** The state object, at `objectRevision`, does not hold the key */
+  case NoKey(objectRevision: ObjectRevision)
+
+  /** The state object is proven deleted. For good, as object ids are never reused: no content write, each of which
+    * guards the state, can commit any more
+    */
+  case NoObject
 
 /** The bucket record's and the bucket state object's layout */
 object Buckets:
@@ -50,3 +66,23 @@ object Buckets:
   def prepareSetState(record: BucketRecord, state: BucketState, revision: ObjectRevision)(using tx: Transaction): Unit =
     tx.update(stateObject(record), None, None, List(KeyRevision(StateKey, revision)),
       List(new Insert(StateKey, state.toByteArray)))
+
+  /** `prepareSetState` of a state found `at`: a missing key is written under the object's revision (a pin). Without a
+    * state object nothing is staged, as there is nowhere to write it
+    */
+  def prepareSetStateAt(record: BucketRecord, state: BucketState, at: StateAt)(using tx: Transaction): Unit = at match
+    case StateAt.Held(revision) => prepareSetState(record, state, revision)
+    case StateAt.NoKey(revision) =>
+      tx.update(stateObject(record), Some(revision), None, List(DoesNotExist(StateKey)),
+        List(new Insert(StateKey, state.toByteArray)))
+    case StateAt.NoObject => ()
+
+  /** Guards the bucket's state as it was found `at` until the transaction commits. Not a pin. A state object that is
+    * gone needs no guard: it stays gone
+    */
+  def prepareGuardStateAt(record: BucketRecord, at: StateAt)(using tx: Transaction): Unit = at match
+    case StateAt.Held(revision) =>
+      tx.guardKeys(stateObject(record), None, List(SharedKeyGuard.Item.Present(StateKey, revision)))
+    case StateAt.NoKey(_) =>
+      tx.guardKeys(stateObject(record), None, List(SharedKeyGuard.Item.Absent(StateKey)))
+    case StateAt.NoObject => ()

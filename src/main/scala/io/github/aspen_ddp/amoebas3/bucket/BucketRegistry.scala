@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, FirstNodeRace, HostE
   RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
@@ -131,15 +131,16 @@ class BucketRegistry(service: Service):
           if gateway.owedDeletion(name) then Future.successful(Future.successful(None))
           else Future.failed(S3Error.NoSuchBucket(name))
         case Some(record) =>
-          readState(record).flatMap: (state, revision) =>
+          readStateAt(record).flatMap: (state, at) =>
             state.state match
-              // A damaged state must not keep the bucket from being deleted: marked over, at its revision. If another
+              // A damaged or lost state must not keep the bucket from being deleted: marked over, at its revision, or
+              // not at all without a state object, when the task's enrollment alone pins the transaction. If another
               // deletion's mark was damaged, both tasks run: one that finds neither its own mark nor a damaged state
               // leaves the bucket alone (`BucketDeletionTask`), and the record's revision lets only one remove it
               case _ if state.state.isLive || Buckets.isDamaged(state) =>
                 val tx = client.newTransaction()
                 given Transaction = tx
-                prepareSetState(record, BucketDeletionTask.deleting(requestId), revision)
+                prepareSetStateAt(record, BucketDeletionTask.deleting(requestId), at)
                 val prepared = Future.delegate(BucketDeletionTask.prepare(gateway, name, record, requestId))
                 prepared.failed.foreach(err => tx.abort(err))
                 // Tracked before the commit: another request may read the mark as soon as it commits, before this
@@ -273,12 +274,29 @@ class BucketRegistry(service: Service):
         if settled then TierCache.default() else writeTierCache(name, record, field), readWith))
 
   /** The bucket's state and the state key's revision, from a settled read. A value that does not parse is a state
-    * without a case (`Buckets.isDamaged`)
+    * without a case (`Buckets.isDamaged`). Fails IllegalStateException for a state that is lost
     */
   def readState(record: BucketRecord): Future[(BucketState, ObjectRevision)] =
+    readStateAt(record).map:
+      case (state, StateAt.Held(revision)) => (state, revision)
+      case (_, lost) =>
+        throw new IllegalStateException(s"The state of the bucket created as ${creationId(record)} is lost: $lost")
+
+  /** `readState` for a deletion, which a lost state must not stop: that is a state without a case, with what was found
+    * in its place. A state object that cannot be read, but is not proven deleted, fails
+    */
+  private[bucket] def readStateAt(record: BucketRecord): Future[(BucketState, StateAt)] =
     client.settledReaderBy(service.readDeadline.fromNow).read(stateObject(record)).map: kvos =>
-      val vs = kvos.contents(StateKey)
-      (Buckets.parseState(record, vs.value.bytes), vs.revision)
+      kvos.contents.get(StateKey) match
+        case Some(vs) => (Buckets.parseState(record, vs.value.bytes), StateAt.Held(vs.revision))
+        case None => (BucketState(), StateAt.NoKey(kvos.revision))
+    .recover:
+      case err: InvalidObject if err.provesDeletion => (BucketState(), StateAt.NoObject)
+    .map: (state, at) =>
+      at match
+        case StateAt.Held(_) => ()
+        case lost => scribe.error(s"The state of the bucket created as ${creationId(record)} is lost: $lost")
+      (state, at)
 
   /** Holds the bucket live until `tx` commits: a shared guard on its state key at the revision read (settled), so
     * concurrent content writes do not collide, and a DeleteBucket marking the bucket before the commit aborts `tx`.

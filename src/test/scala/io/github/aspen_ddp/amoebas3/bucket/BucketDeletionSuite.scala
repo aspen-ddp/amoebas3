@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish, Frees}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
@@ -238,6 +238,56 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           state.state.isLive shouldBe true
           again shouldBe S3Error.BucketNotEmpty("bucket-a")
           after.state.isLive shouldBe true
+          gone shouldBe None
+
+  /** Ways a bucket loses its state, and whether a refused deletion can write it again */
+  private val lostStates: List[(String, KeyValueObjectPointer => Future[Unit], Boolean)] = List(
+    ("state key", obj => setKey(client, obj, Buckets.StateKey, None), true),
+    ("state object", obj => Frees.free(client, List(obj)), false))
+
+  for (what, lose, restored) <- lostStates do
+    atest(s"a bucket that lost its $what is deleted, or refused while it holds an object"):
+      audited: _ =>
+        val later = System.currentTimeMillis() + 1.day.toMillis
+        for
+          (gateway, buckets) <- setup()
+          _ <- buckets.create("bucket-a", "AKEY")
+          _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+          obj <- buckets.get("bucket-a").map(record => Buckets.stateObject(record.get))
+          _ <- lose(obj)
+          write <- guardedWrite(buckets, "bucket-a", "another", entry).failed
+          refused <- buckets.delete("bucket-a", gateway).failed
+          writeAfter <- guardedWrite(buckets, "bucket-a", "object-2", tombstone).transform(Success(_))
+          _ <- removeObject(buckets)
+          _ <- lose(obj)
+          _ <- buckets.delete("bucket-a", gateway)
+          gone <- buckets.get("bucket-a")
+          _ <- waitForTransactionsToComplete()
+          _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
+          queue <- queued(gateway)
+          freed <- provenDeleted(client, obj)
+        yield
+          write should not be a [S3Error.NoSuchBucket]
+          refused shouldBe S3Error.BucketNotEmpty("bucket-a")
+          writeAfter.isSuccess shouldBe restored
+          gone shouldBe None
+          queue shouldBe empty
+          freed shouldBe true
+
+    atest(s"a bucket that loses its $what once its deletion began is deleted, or refused while it holds an object"):
+      audited: _ =>
+        for
+          (gateway, buckets) <- setup()
+          _ <- buckets.create("bucket-a", "AKEY")
+          _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+          obj <- buckets.get("bucket-a").map(record => Buckets.stateObject(record.get))
+          _ = gateway.beforeScanPage = _ => lose(obj)
+          refused <- buckets.delete("bucket-a", gateway).failed
+          _ <- removeObject(buckets)
+          _ <- buckets.delete("bucket-a", gateway)
+          gone <- buckets.get("bucket-a")
+        yield
+          refused shouldBe S3Error.BucketNotEmpty("bucket-a")
           gone shouldBe None
 
   /** The index entry at "object" of the bucket removed */

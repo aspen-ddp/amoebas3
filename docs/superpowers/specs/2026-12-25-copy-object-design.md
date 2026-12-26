@@ -175,6 +175,10 @@ BucketNotEmpty leaves it live; until then content writes fail. A deletion whose 
 that stops (OperationAborted) unless the bucket still carries its mark or a damaged state, so it never removes a bucket
 in use again. A damaged upload record is left out of listings.
 
+A lost state (the state key, or the whole state object, proven deleted) counts as a damaged one. Without a state object
+there is nowhere to put the mark, and none is needed: every content write guards the state, so none can commit any more.
+Such a bucket stays read-only, but it can be emptied and deleted.
+
 A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
 usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it
 fail.

@@ -34,7 +34,7 @@ FreeBucket stalls on a part whose data cannot be read
   freed. The bucket is gone for its clients: only space leaks.
   Possible fix: queue each part's free as BucketDeletionTask does (CleanupHandlers.queueParts), then free the tree.
 
-A bucket that lost its state object, its registry record or a tree node cannot be deleted
-  A damaged value never blocks a deletion, but a lost object does: DeleteBucket and its task read the bucket's state
-  object (or its state key), its record and its index and uploads trees, and fail or retry for ever without them.
-  Possible fix for the state object: treat a missing state key, or a state object proven deleted, as a damaged state.
+A bucket whose registry record or a tree node is lost, or whose state object cannot be read, cannot be deleted
+  A damaged value or a lost state never blocks a deletion, but these do: DeleteBucket and its task read the bucket's
+  record, its state object and its index and uploads trees, and fail or retry for ever without them. A state object that
+  cannot be read, but is not proven deleted, may come back, and a write may then still commit.

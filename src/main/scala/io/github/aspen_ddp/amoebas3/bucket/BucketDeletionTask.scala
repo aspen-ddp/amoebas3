@@ -11,7 +11,6 @@ import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import io.github.aspen_ddp.aspen.common.network.Codec
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
-import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, SteppedDurableTask,
   TaskExecutor}
@@ -160,8 +159,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     Try(IndexValue.parseFrom(vs.value.bytes)).toOption.exists(_.value.isTombstone)
 
   /** Whether this task may go on deleting a bucket whose state is `bucketState`: it holds the task's mark, or is
-    * damaged. A mark that was damaged may have been marked over by another request, whose task may have made the bucket
-    * live again, and in use, since: then this task must leave it alone
+    * damaged or lost. A mark that was damaged may have been marked over by another request, whose task may have made
+    * the bucket live again, and in use, since: then this task must leave it alone
     */
   private def mayProceed(state: State, bucketState: BucketState): Boolean =
     bucketState == deleting(byte2uuid(state(RequestKey))) || Buckets.isDamaged(bucketState)
@@ -170,7 +169,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     ownRecord(state).flatMap:
       case None => Future.successful(Gone)
       case Some((record, _)) =>
-        buckets.readState(record).flatMap: (bucketState, _) =>
+        buckets.readStateAt(record).flatMap: (bucketState, _) =>
           if !mayProceed(state, bucketState) then Future.successful(Overtaken)
           else holdsObject(name(state), record).map(found => if found then NotEmpty else Empty)
     .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
@@ -240,17 +239,19 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           if mayRemove then state else state + (OutcomeKey -> Overtaken.getBytes(UTF_8))
       case _ => Future.successful(state)
 
-  /** The state key back to live, if it still holds this task's mark, or holds a damaged state */
+  /** The state key back to live, if it still holds this task's mark, or holds a damaged state. A bucket without a
+    * state object stays without: content writes fail, but it can still be emptied and deleted
+    */
   private def restoreLive(state: State)(using Transaction): Future[Unit] =
     ownRecord(state).flatMap:
       case None => Future.unit
       case Some((record, _)) =>
-        buckets.readState(record).map: (bucketState, revision) =>
+        buckets.readStateAt(record).map: (bucketState, at) =>
           if mayProceed(state, bucketState) then
-            Buckets.prepareSetState(record, BucketState().withLive(BucketState.Live()), revision)
+            Buckets.prepareSetStateAt(record, BucketState().withLive(BucketState.Live()), at)
 
   /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing. The
-    * state is guarded at the revision read, so the bucket goes only while it is still this task's to delete
+    * state is guarded as read, so the bucket goes only while it is still this task's to delete
     * (`mayProceed`); otherwise this stages nothing and answers false. The record's revision would not tell: a bucket
     * made live again, and written to, may keep its record as it was.
     *
@@ -261,14 +262,13 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     * reported TransactionOutcomeUnknown) committed. A transaction that does not commit leaves the record, and the step
     * runs again until one does
     */
-  private def remove(state: State)(using tx: Transaction): Future[Boolean] =
+  private def remove(state: State)(using Transaction): Future[Boolean] =
     ownRecord(state).flatMap:
       case None => Future.successful(true)
       case Some((record, revision)) =>
-        buckets.readState(record).flatMap: (bucketState, stateRevision) =>
+        buckets.readStateAt(record).flatMap: (bucketState, at) =>
           if mayProceed(state, bucketState) then
-            tx.guardKeys(Buckets.stateObject(record), None,
-              List(SharedKeyGuard.Item.Present(Buckets.StateKey, stateRevision)))
+            Buckets.prepareGuardStateAt(record, at)
             prepareRemoval(state, record, revision).map(_ => true)
           else
             // An attempt of this step that aborted may have remembered it
