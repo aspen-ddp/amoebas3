@@ -480,7 +480,7 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
       _ <- f.put(Always, "a", Small)
       _ <- f.put(Always, "b", Small)
       results <- f.backend.deleteObjects(DeleteObjectsRequest(
-        key => by(if key == "a" then Owner else Stranger, S3Action.DeleteObject), Bucket,
+        id => by(if id.key == "a" then Owner else Stranger, S3Action.DeleteObject), Bucket,
         Vector(ObjectIdentifier("a"), ObjectIdentifier("b"), ObjectIdentifier("absent"))))
       left <- f.quiet.listObjects(ListObjectsRequest(Always, Bucket))
     yield

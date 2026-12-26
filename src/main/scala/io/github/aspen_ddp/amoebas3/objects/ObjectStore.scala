@@ -521,7 +521,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           if i >= ids.size then
             Future.unit
           else
-            delete(DeleteObjectRequest(request.authorize(ids(i).key), request.bucket, ids(i).key,
+            delete(DeleteObjectRequest(request.authorize(ids(i)), request.bucket, ids(i).key,
               condition = ids(i).condition))
               .transform(outcome => Success(outcome.toEither.left.map(S3Errors.toS3Error)))
               .flatMap: result =>

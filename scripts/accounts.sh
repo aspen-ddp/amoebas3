@@ -218,7 +218,11 @@ for name, call in either.items():
 check(content(first, BUCKET, "put") == small and content(first, BUCKET, "uploaded") == large,
       "the bucket's owner does not read what the second account wrote")
 refused("granted write", reads | owners | {
-    "GetObject of its own object": lambda: second.get_object(Bucket=BUCKET, Key="put")})
+    "GetObject of its own object": lambda: second.get_object(Bucket=BUCKET, Key="put"),
+    "PutObject with If-Match": lambda: second.put_object(Bucket=BUCKET, Key="put", Body=small, IfMatch="no"),
+    "DeleteObject with If-Match": lambda: second.delete_object(Bucket=BUCKET, Key="put", IfMatch="no")})
+check(error_of(lambda: second.put_object(Bucket=BUCKET, Key="put", Body=small, IfNoneMatch="*"))
+      == (412, "PreconditionFailed"), "granted write, a PUT with If-None-Match over an object did not fail with 412")
 aborted = {"Bucket": BUCKET, "Key": "aborted"}
 aborted["UploadId"] = second.create_multipart_upload(**aborted)["UploadId"]
 second.upload_part(**aborted, PartNumber=1, Body=small)
@@ -234,6 +238,8 @@ delete_objects(second, BUCKET, "uploaded")
 check_unchanged("granted write")
 
 admin("grant", BUCKET, SECOND, "read-write")
+check(error_of(lambda: second.put_object(Bucket=BUCKET, Key="small", Body=b"other", IfMatch="no"))
+      == (412, "PreconditionFailed"), "granted read-write, a PUT with another ETag in If-Match did not fail with 412")
 for key, data in [("small", small), ("large", large)]:
     second.copy_object(Bucket=OTHERS, Key=key, CopySource={"Bucket": BUCKET, "Key": key})
     second.copy_object(Bucket=BUCKET, Key=f"{key}-back", CopySource={"Bucket": OTHERS, "Key": key})

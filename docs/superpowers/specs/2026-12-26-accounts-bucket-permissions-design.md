@@ -78,8 +78,10 @@ Before this item any valid key could read, write and delete in every bucket.
 | ListBuckets | `s3:ListAllMyBuckets` | every account; it lists the buckets it owns |
 
 - Write does not include read. A write-only account can still overwrite and delete
-- A condition on a write or a delete needs only the right of that operation. A write-only account can thus test an
-  object's ETag, and with a DELETE's conditions its size and date
+- Conditions follow AWS's documentation: `If-Match` on a write (`*` included), and an ETag to match on a delete, need
+  `s3:GetObject` besides the operation's own action, so a write-only account cannot test an ETag. `If-None-Match: *`,
+  and `If-Match: *` on a delete, do not. A size or a date to match on a delete, of which AWS says nothing, needs it as
+  an ETag does (my call)
 - Rights hold for the whole bucket. Who wrote an object is recorded and shown, but gives no rights: the writer of an
   object in another's bucket cannot read it without a read grant, and the bucket's owner can always read it
 - Grants are made by the administrator only

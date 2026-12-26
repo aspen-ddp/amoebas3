@@ -279,7 +279,8 @@ object Patterns:
   private def deleteAll(ctx: PointContext, keys: Seq[String])(using ExecutionContext): Future[Unit] =
     keys.grouped(1000).foldLeft(Future.unit): (prior, batch) =>
       prior.flatMap: _ =>
-        ctx.backend(0).deleteObjects(DeleteObjectsRequest(ctx.authorize(S3Action.DeleteObject, _), ctx.bucket,
+        ctx.backend(0).deleteObjects(DeleteObjectsRequest(
+          id => ctx.authorize(S3Action.DeleteObject, id.key), ctx.bucket,
           batch.map(ObjectIdentifier(_)).toVector))
           .flatMap: results =>
             results.collectFirst { case (id, Left(err)) => (id, err) } match
@@ -296,7 +297,8 @@ object Patterns:
     if batch.isEmpty then
       Future.successful(0L)
     else
-      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(ctx.authorize(S3Action.DeleteObject, _), ctx.bucket,
+      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(
+        id => ctx.authorize(S3Action.DeleteObject, id.key), ctx.bucket,
         batch.map(ObjectIdentifier(_))))
         .flatMap: results =>
           results.collectFirst { case (id, Left(err)) => (id, err) } match

@@ -105,8 +105,9 @@ The bucket is created over S3, with any client, while the gateway of the steps a
 bucket:
 
 - `read`: GET and HEAD of objects, listing them, and HeadBucket
-- `write`: PUT, multipart uploads and DELETE. It does not include read. The conditions of a write or a delete need no
-  other right, so an account that may only write can still test an object's ETag, size and date with them
+- `write`: PUT, multipart uploads and DELETE. It does not include read. As on AWS, a write with
+  `If-Match` needs read too, and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and a
+  delete with `If-Match: *`, do not
 - a copy needs read where its source is and write where its target is
 - either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
 - deleting the bucket, and the ACL calls, stay the owner's alone
