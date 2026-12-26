@@ -100,7 +100,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def freeBucket(record: BucketRecord): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
-      indexRoot = record.indexRoot, uploadsRoot = record.uploadsRoot, stateObject = record.stateObject)))
+      indexRoot = record.indexRoot, uploadsRoot = record.uploadsRoot, stateObject = record.stateObject,
+      settingsObject = record.settingsObject)))
 
   /** Whether `err` is how a guarded write fails when a delete wins: the guard read the mark or found no bucket, the
     * mark committed before the write (its guard collides), or the record went before the write's tree read it
@@ -180,6 +181,17 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       record should not be None
       state.state.isLive shouldBe true
       queue shouldBe empty
+
+  atest("a deletion that finds an object leaves the settings"):
+    for
+      (gateway, buckets) <- setup()
+      _ <- buckets.create("bucket-a", Owner)
+      _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
+      _ <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+      settings <- client.read(Buckets.settingsObject(record))
+    yield
+      settings.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
 
   // Not a tombstone, so not known to be deleted: a value of no kind (as a later chunk's kind reads to an earlier
   // gateway) and one that does not parse both count as an object

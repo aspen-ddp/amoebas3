@@ -6,6 +6,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -15,6 +16,8 @@ import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
+
+import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -136,7 +139,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
       uploads <- walk(client, Root(client, b.uploadsRoot.toByteArray))
     yield (index, uploads)
 
-  atest("a deleted bucket's trees, part data and state object are freed"):
+  atest("a deleted bucket's trees, part data, state and settings objects are freed"):
     audited: _ =>
       for
         f <- setup()
@@ -155,7 +158,8 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- waitForTransactionsToComplete()
         _ = f.now = System.currentTimeMillis() + Later
         _ <- f.drainer().drainOnce()
-        freed <- allProvenDeleted(data ++ index.nodes ++ uploads.nodes :+ Buckets.stateObject(record))
+        freed <- allProvenDeleted(data ++ index.nodes ++ uploads.nodes :+ Buckets.stateObject(record) :+
+          Buckets.settingsObject(record))
         queue <- queued(f.gateway)
       yield
         frees.size shouldBe 1
@@ -165,6 +169,27 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         index.nodes should not be empty
         uploads.nodes should not be empty
         freed should contain only true
+        queue shouldBe empty
+
+  atest("a FreeBucket whose settings pointer is damaged frees the rest"):
+    audited: _ =>
+      for
+        f <- setup()
+        record <- f.record
+        damaged = record.withSettingsObject(ByteString.copyFrom(Array[Byte](1, 2, 3)))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+          f.gateway.service.tree(ServiceTree.Buckets, settled = false)
+            .prepareUpdates(List(TKVLInsert(Buckets.registryKey(Bucket), Value(damaged.toByteArray))), Nil)
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        _ <- waitForTransactionsToComplete()
+        _ = f.now = System.currentTimeMillis() + Later
+        _ <- f.drainer().drainOnce()
+        stateFreed <- provenDeleted(client, Buckets.stateObject(record))
+        queue <- queued(f.gateway)
+      yield
+        stateFreed shouldBe true
         queue shouldBe empty
 
   atest("FreeBucket falls due dataGracePeriod after the removal"):

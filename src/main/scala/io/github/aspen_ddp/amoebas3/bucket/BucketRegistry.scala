@@ -37,8 +37,8 @@ case class BucketNotDamaged(name: String)
   extends Exception(s"The record of bucket $name is not damaged: its owner can empty and delete the bucket over S3")
 
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
-  * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
-  * says whether it is live or being deleted.
+  * its index and uploads trees, kept there by EntryRootManager, the pointer of its state object, whose state key
+  * says whether it is live or being deleted, and that of its settings object (`BucketSetting`).
   *
   * A bucket exists while its registry key does: get and list ignore the state. Content writes guard the state key
   * (`prepareGuardLive`), which DeleteBucket rewrites before it removes the record.
@@ -65,10 +65,11 @@ class BucketRegistry(service: Service, accounts: Accounts):
     val owner = Buckets.owner(name, record)
     owner != AccountIds.Unknown && owner == account
 
-  /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its record, with two
-    * empty trees whose nodes will come from the service's index allocator, under the name. Fails
-    * AccessDenied if there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a
-    * bucket of the name, BucketAlreadyExists if another owner has, or the owner on record is malformed.
+  /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
+    * (every setting's key, empty: not set), its record, with two empty trees whose nodes will come from the service's
+    * index allocator, under the name. Fails AccessDenied if there is no account `owner` or it is being removed,
+    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the
+    * owner on record is malformed.
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -93,6 +94,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
         uploadsRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
         state <- allocator.allocateKeyValueObject(
           Map(StateKey -> Value(BucketState().withLive(BucketState.Live()).toByteArray)))
+        settings <- allocator.allocateKeyValueObject(BucketSetting.initialContent)
         record = BucketRecord(
           owner = AccountIds.encode(owner),
           createdMillis = System.currentTimeMillis(),
@@ -101,7 +103,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
           dataAllocator = ByteString.copyFrom(service.dataAllocatorId.toArray),
           indexRoot = ByteString.copyFrom(indexRoot.encode()),
           uploadsRoot = ByteString.copyFrom(uploadsRoot.encode()),
-          stateObject = ByteString.copyFrom(state.toArray))
+          stateObject = ByteString.copyFrom(state.toArray),
+          settingsObject = ByteString.copyFrom(settings.toArray))
         _ <- service.tree(ServiceTree.Buckets, settled = false)
           .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:

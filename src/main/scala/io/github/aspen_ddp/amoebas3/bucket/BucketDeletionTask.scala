@@ -44,19 +44,19 @@ import scala.util.{Success, Try}
   *  1. finish (nothing, if the bucket no longer carries this task's mark, which every step that decides checks: see
   *     `mayProceed`): an entry found -> the state key back to live, under its `KeyRevision`, and the result
   *     BucketNotEmpty; none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming
-  *     the record's trees and state object as that revision holds them, queued in the gateway's cleanup queue, due
-  *     `freeBucketDelay` from now
+  *     the record's trees, state object and settings object as that revision holds them, queued in the gateway's
+  *     cleanup queue, due `freeBucketDelay` from now
   *
   * Hosts load the type with the rest of `StaticTypeRegistry` but never run it: only a gateway's executor enrolls it
   */
 object BucketDeletionTask extends DurableTaskFactory:
   val typeUUID: UUID = UUID.fromString("bda18159-2b84-4901-9934-c2d3fea930f3")
 
-  /** How long after the record's removal its FreeBucket entry falls due. A drainer frees the bucket's state object and
-    * trees, and `BucketRegistry.prepareGuardLive` reads the record, then the state object: a settled read in flight
-    * when the record went (its deadline is 10 s) may still read them. Freeing waits past any such read, so a drainer
-    * that honours due times is safe by construction. The entry falls due after `freeBucketDelay`, which is at least
-    * this
+  /** How long after the record's removal its FreeBucket entry falls due. A drainer frees the bucket's state and
+    * settings objects and trees, and `BucketRegistry.prepareGuardLive` reads the record, then the state object: a
+    * settled read in flight when the record went (its deadline is 10 s) may still read them. Freeing waits past any
+    * such read, so a drainer that honours due times is safe by construction. The entry falls due after
+    * `freeBucketDelay`, which is at least this
     */
   val FreeBucketDelay: FiniteDuration = 60.seconds
 
@@ -250,8 +250,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           if mayProceed(state, bucketState) then
             Buckets.prepareSetStateAt(record, BucketState().withLive(BucketState.Live()), at)
 
-  /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing. The
-    * state is guarded as read, so the bucket goes only while it is still this task's to delete
+  /** The registry key deleted at the revision read, and the bucket's trees, state object and settings object queued
+    * for freeing. The state is guarded as read, so the bucket goes only while it is still this task's to delete
     * (`mayProceed`); otherwise this stages nothing and answers false. The record's revision would not tell: a bucket
     * made live again, and written to, may keep its record as it was.
     *
@@ -279,7 +279,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
   /** Stages `remove`'s writes */
   private def prepareRemoval(state: State, record: BucketRecord, revision: ObjectRevision)
                             (using Transaction): Future[Unit] =
-    val free = CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject)
+    val free = CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject,
+      record.settingsObject)
     for
       _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
         deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))

@@ -292,11 +292,12 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * object, or a copy of it in another bucket, may hold; no object took those of any other upload); then the index
     * tree, each object entry's data (none should be left: the bucket was empty) handled as a DELETE would queue it,
     * except that a root object of a count above 1 is left as it is (`freeObject`); then one transaction frees the state
-    * object and ends the entry. The trees' nodes go as they are walked, each read settled: a stale node could show an
-    * entry already removed, whose data others may hold. Each step reruns after an interruption: a tree whose nodes are
-    * deleted reads as empty, and an object proven deleted is skipped. A part record or index entry that does not parse
-    * is logged and passed over: the data it names is not known, so it is leaked, and the rest of the bucket freed;
-    * and so is a root or state object pointer that does not decode
+    * object and the settings object and ends the entry. The trees' nodes go as they are walked, each read settled: a
+    * stale node could show an entry already removed, whose data others may hold. Each step reruns after an
+    * interruption: a tree whose nodes are deleted reads as empty, and an object proven deleted is skipped. A part
+    * record or index entry that does not parse is logged and passed over: the data it names is not known, so it is
+    * leaked, and the rest of the bucket freed; and so is a root, state object or settings object pointer that does not
+    * decode
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
     def decodedOrLeaked[T](what: String, bytes: ByteString)(decode: Array[Byte] => T): Option[T] =
@@ -311,6 +312,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     val uploadsRoot = decodedOrLeaked("uploads root", b.uploadsRoot)(root)
     val indexRoot = decodedOrLeaked("index root", b.indexRoot)(root)
     val stateObject = decodedOrLeaked("state object", b.stateObject)(KeyValueObjectPointer(_))
+    val settingsObject = decodedOrLeaked("settings object", b.settingsObject)(KeyValueObjectPointer(_))
     def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =
       if UploadKeys.isPartKey(key) then
         val part = Try(UploadRecords.parsePart(vs.value.bytes))
@@ -329,7 +331,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     for
       _ <- uploadsRoot.fold(Future.unit)(freeRecordedTree(_, freeUploadsEntry))
       _ <- indexRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
-      _ <- last(finish)(Frees.prepareFree(client, stateObject.toList))
+      _ <- last(finish)(Frees.prepareFree(client, stateObject.toList ++ settingsObject))
     yield ()
 
   /** `FreeUploadRemainder`: `taken` decoded (a bit past part 10000 is unparsable), then, in the live bucket of the

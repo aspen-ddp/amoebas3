@@ -88,6 +88,26 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       state.state.isLive shouldBe true
       index shouldBe None
 
+  atest("a new bucket has a settings object holding every setting, empty"):
+    audited: _ =>
+      for
+        (_, buckets) <- registry()
+        _ <- buckets.create("bucket-a", Owner)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
+        settings <- client.read(Buckets.settingsObject(record))
+      yield
+        settings.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
+        settings.contents.values.map(_.value.bytes.length).toSet shouldBe Set(0)
+
+  atest("a bucket whose settings pointer is damaged is not a damaged bucket"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", Owner)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
+      damaged = record.withSettingsObject(ByteString.copyFrom(Array[Byte](1, 2, 3)))
+    yield
+      Buckets.isDamagedRecord(Value(damaged.toByteArray), client) shouldBe false
+
   atest("create of a taken name: same owner BucketAlreadyOwnedByYou, other owner BucketAlreadyExists"):
     for
       (_, buckets) <- registry()

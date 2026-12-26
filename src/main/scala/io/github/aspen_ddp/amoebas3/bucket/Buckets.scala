@@ -33,7 +33,7 @@ private[amoebas3] enum StateAt:
     */
   case NoObject
 
-/** The bucket record's and the bucket state object's layout */
+/** The bucket record's and the bucket state object's layout, and the record's pointer of the settings object */
 object Buckets:
   /** The state object's one key, whose value is a BucketState */
   val StateKey: Key = Key(1)
@@ -50,6 +50,10 @@ object Buckets:
     byte2uuid(record.creationId.toByteArray)
 
   def stateObject(record: BucketRecord): KeyValueObjectPointer = KeyValueObjectPointer(record.stateObject.toByteArray)
+
+  /** The pointer of the bucket's settings object, which holds a key for each `BucketSetting` */
+  def settingsObject(record: BucketRecord): KeyValueObjectPointer =
+    KeyValueObjectPointer(record.settingsObject.toByteArray)
 
   /** The account that owns the bucket `name`: `AccountIds.Unknown`, logged, if the record's is malformed */
   def owner(name: String, record: BucketRecord): AccountId =

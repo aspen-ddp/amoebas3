@@ -54,6 +54,9 @@ message BucketRecord {
   bytes state_object = 8;
   // The rights of accounts that do not own the bucket. Several of one account add up
   repeated Grant grants = 9;
+  // The pointer of the bucket's settings object, which holds one key for each setting (BucketSetting). An empty value:
+  // not set
+  bytes settings_object = 10;
 
   message Grant {
     // 32 bytes
@@ -61,6 +64,19 @@ message BucketRecord {
     bool read = 2;
     bool write = 3;
   }
+}
+
+// A bucket's CORS rules, under the CORS key of its settings object. No rules: not set
+message CorsSettings {
+  message Rule {
+    optional string id = 1;
+    repeated string allowed_methods = 2;
+    repeated string allowed_origins = 3;
+    repeated string allowed_headers = 4;
+    repeated string expose_headers = 5;
+    optional int32 max_age_seconds = 6;
+  }
+  repeated Rule rules = 1;
 }
 
 message BucketState {
@@ -221,11 +237,12 @@ message IndexValue {
 
 // An entry of a gateway's cleanup queue
 message CleanupEntry {
-  // Frees what a deleted bucket left: its trees and its state object
+  // Frees what a deleted bucket left: its trees, its state object and its settings object
   message FreeBucket {
     bytes index_root = 1;
     bytes uploads_root = 2;
     bytes state_object = 3;
+    bytes settings_object = 4;
   }
   // Removes a tombstone from a bucket's index once its replay window has closed, unless the key has moved on
   message PurgeTombstone {
