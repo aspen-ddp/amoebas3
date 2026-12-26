@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, S3Errors}
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
@@ -36,7 +37,6 @@ import scala.util.{Failure, Random, Success, Try}
 class CompleteSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   // Segments of 1 MiB: a part of Multipart.MinPartSize (5 MiB) is staged in five
   private val Segment = 1 << 20
   private val MiB5 = (5 << 20)
@@ -132,19 +132,21 @@ class CompleteSuite extends AmoebaS3Suite:
     new Random(seed).nextBytes(b)
     b
 
-  private def createRequest(key: String): CreateUploadRequest = CreateUploadRequest(Bucket, key, Owner)
+  private def createRequest(key: String): CreateUploadRequest =
+    CreateUploadRequest(Authorize.Always, Bucket, key, Owner)
 
   private def partRequest(key: String, id: String, number: Int, bytes: Array[Byte],
                           body: Option[ByteStream] = None): UploadPartRequest =
-    UploadPartRequest(Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
+    UploadPartRequest(Authorize.Always, Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)))
 
   private def putRequest(key: String, bytes: Array[Byte]): PutObjectRequest =
-    PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)
 
   private def completeRequest(key: String, id: String, parts: PartInfo*): CompleteUploadRequest =
-    CompleteUploadRequest(Bucket, key, id, parts.map(p => CompletedPart(p.partNumber, p.etag)).toVector)
+    CompleteUploadRequest(Authorize.Always, Bucket, key, id,
+      parts.map(p => CompletedPart(p.partNumber, p.etag)).toVector)
 
   private def markDeleting(f: Fixture): Future[Unit] =
     for
@@ -265,7 +267,7 @@ class CompleteSuite extends AmoebaS3Suite:
         done <- f.uploads.complete(completeRequest("k", info.uploadId, part))
         stored <- f.entry("k")
         entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
-        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        got <- f.objects.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         body <- ByteStream.readAll(got.body, 1)
       yield
         done.size shouldBe 0
@@ -295,7 +297,7 @@ class CompleteSuite extends AmoebaS3Suite:
         entry = stored.flatMap(_.value.entry).getOrElse(fail(s"no entry: $stored"))
         upload <- f.uploadRecord("k", info.uploadId)
         queue <- f.queued
-        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        got <- f.objects.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         body <- ByteStream.readAll(got.body, bytes.length)
       yield
         done.etag shouldBe multipartEtag(bytes)
@@ -376,7 +378,7 @@ class CompleteSuite extends AmoebaS3Suite:
       val old = bytesOf(5000, 9)
       for
         f <- setup()
-        _ <- f.objects.put(PutObjectRequest(Bucket, "k", old.length, ByteStream(old),
+        _ <- f.objects.put(PutObjectRequest(Authorize.Always, Bucket, "k", old.length, ByteStream(old),
           Future.successful(BodyDigests(old.length, md5(old), None)), Owner))
         replaced <- f.entry("k").map(_.flatMap(_.value.entry).get)
         info <- f.uploads.create(createRequest("k"))
@@ -476,7 +478,7 @@ class CompleteSuite extends AmoebaS3Suite:
         reported <- nextReportedUnknown(isCommitOf("k", info.uploadId))
         _ = tclient.beforeRetry =
           case _: TransactionOutcomeUnknown if overwritten.compareAndSet(false, true) =>
-            f.objects.put(PutObjectRequest(Bucket, "k", other.length, ByteStream(other),
+            f.objects.put(PutObjectRequest(Authorize.Always, Bucket, "k", other.length, ByteStream(other),
               Future.successful(BodyDigests(other.length, md5(other), None)), Owner)).map(_ => ())
           case _ => Future.unit
         done <- f.uploads.complete(completeRequest("k", info.uploadId, part), endId, UUID.randomUUID())
@@ -524,7 +526,7 @@ class CompleteSuite extends AmoebaS3Suite:
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
         part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytesOf(100)))
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId))
         err <- f.uploads.complete(completeRequest("k", info.uploadId, part)).failed
         malformed <- f.uploads.complete(completeRequest("k", "nope", part)).failed
         missingBucket <- f.uploads.complete(completeRequest("k", info.uploadId, part).copy(bucket = "none")).failed
@@ -752,7 +754,7 @@ class CompleteSuite extends AmoebaS3Suite:
         _ = atRead = once: () =>
           for
             _ <- f.others.objects.put(putRequest("k", bytesOf(50, 9)))
-            _ <- f.others.abort(AbortUploadRequest(Bucket, "k", id))
+            _ <- f.others.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
           yield ()
         err <- f.uploads.complete(completeRequest("k", id, parts*)
           .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
@@ -938,7 +940,7 @@ class CompleteSuite extends AmoebaS3Suite:
         table <- partTableOf(root)
         queue <- f.queued
         inFlight <- inFlightEntries(f)
-        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        got <- f.objects.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         body <- ByteStream.readAll(got.body, 11 << 20)
       yield
         root shouldBe RootInfo(1, root.countRevision, Segment, true, root.partTable, root.layoutRevision,
@@ -997,7 +999,7 @@ class CompleteSuite extends AmoebaS3Suite:
       for
         f <- setup(() => reupload())
         _ = fixture = Some(f)
-        _ <- f.objects.put(PutObjectRequest(Bucket, "k", old.length, ByteStream(old),
+        _ <- f.objects.put(PutObjectRequest(Authorize.Always, Bucket, "k", old.length, ByteStream(old),
           Future.successful(BodyDigests(old.length, md5(old), None)), Owner))
         before <- f.entry("k")
         (uploadId, parts, _, records) <- uploaded(f, "k", MiB5, 1000)
@@ -1095,7 +1097,7 @@ class CompleteSuite extends AmoebaS3Suite:
         stored <- f.entry("k")
         entries <- treeEntries(rootObjectOf(stored))
         expected <- assembledFrom(records)
-        got <- f.objects.get(GetObjectRequest(Bucket, "k"))
+        got <- f.objects.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         body <- ByteStream.readAll(got.body, 11 << 20)
       yield
         entries.size shouldBe 11
@@ -1117,7 +1119,7 @@ class CompleteSuite extends AmoebaS3Suite:
 
   private def get(f: Fixture, key: String, range: Option[ByteRange] = None,
                   partNumber: Option[Int] = None): Future[ObjectData] =
-    f.objects.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+    f.objects.get(GetObjectRequest(Authorize.Always, Bucket, key, _ => Right(range), partNumber = partNumber))
 
   private def readAll(data: ObjectData): Future[Array[Byte]] = ByteStream.readAll(data.body, 16 << 20)
 
@@ -1252,8 +1254,8 @@ class CompleteSuite extends AmoebaS3Suite:
       for
         f <- setup()
         (done, _, bytes) <- completedWithChecksums(f, "k", Unaligned*)
-        head <- f.objects.head(HeadObjectRequest(Bucket, "k"))
-        listed <- f.objects.list(ListObjectsRequest(Bucket))
+        head <- f.objects.head(HeadObjectRequest(Authorize.Always, Bucket, "k"))
+        listed <- f.objects.list(ListObjectsRequest(Authorize.Always, Bucket))
       yield
         done.etag shouldBe multipartEtag(bytes*)
         done.partsCount shouldBe Some(3)

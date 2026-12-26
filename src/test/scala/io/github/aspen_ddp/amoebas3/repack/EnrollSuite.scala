@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.repack
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish, QueueEntry, RacingHandlers}
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.uploads.HeldCommitUploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{PutObjectRequest, WritePrecondition}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, PutObjectRequest, WritePrecondition}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.objects.{Delete, KeyValueObjectPointer}
@@ -128,8 +129,9 @@ class EnrollSuite extends RepackFixtures:
         f <- setup()
         request <- f.parts("k", Wasting*)
         racing = new HeldCommitUploads(f.gateway, f.buckets, f.store, () =>
-          f.store.put(PutObjectRequest(Bucket, "k", other.length, ByteStream(other), Future.successful(BodyDigests(
-            other.length, MessageDigest.getInstance("MD5").digest(other), None)), Owner)).map(_ => ()))
+          f.store.put(PutObjectRequest(Authorize.Always, Bucket, "k", other.length, ByteStream(other),
+            Future.successful(BodyDigests(other.length, MessageDigest.getInstance("MD5").digest(other), None)), Owner))
+            .map(_ => ()))
         err <- racing.complete(request.copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
         abandoned <- queued(f.gateway).map(_.collect:
           case (_, CleanupEntry(CleanupEntry.Entry.FreeTree(t), _)) => KeyValueObjectPointer(t.rootObject.toByteArray))

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
@@ -18,7 +19,6 @@ import scala.concurrent.Future
 class UploadListingSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
 
   private var gateway: Option[Gateway] = None
 
@@ -40,11 +40,13 @@ class UploadListingSuite extends AmoebaS3Suite:
     def create(keys: Seq[String], pad: Int = 0): Future[Vector[UploadInfo]] =
       val metadata = if pad == 0 then ObjectMetadata() else ObjectMetadata(user = Vector("pad" -> "x" * pad))
       keys.foldLeft(Future.successful(Vector.empty[UploadInfo])): (prev, key) =>
-        prev.flatMap(acc => uploads.create(CreateUploadRequest(Bucket, key, Owner, metadata)).map(acc :+ _))
+        prev.flatMap(acc =>
+          uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner, metadata)).map(acc :+ _))
 
     def list(prefix: String = "", delimiter: Option[String] = None, afterKey: Option[String] = None,
              afterUploadId: Option[String] = None, maxUploads: Int = 1000): Future[ListUploadsResult] =
-      uploads.listUploads(ListUploadsRequest(Bucket, prefix, delimiter, afterKey, afterUploadId, maxUploads))
+      uploads.listUploads(ListUploadsRequest(Authorize.Always, Bucket, prefix, delimiter, afterKey, afterUploadId,
+        maxUploads))
 
   private def setup(): Future[Fixture] =
     for
@@ -72,9 +74,9 @@ class UploadListingSuite extends AmoebaS3Suite:
         f <- setup()
         infos <- f.create(Seq("b", "a", "c", "a", "b", "a"))
         aborted = infos(4)
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, aborted.key, aborted.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, aborted.key, aborted.uploadId))
         r <- f.list()
-        missing <- f.uploads.listUploads(ListUploadsRequest("nope")).failed
+        missing <- f.uploads.listUploads(ListUploadsRequest(Authorize.Always, "nope")).failed
       yield
         pairs(r) shouldBe ordered(infos.filterNot(_ == aborted))
         r.uploads.head shouldBe infos.filter(_.key == "a").minBy(_.uploadId)

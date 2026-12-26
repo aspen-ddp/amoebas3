@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RootLayout}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -9,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTre
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   GetObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -35,7 +36,6 @@ import scala.util.Random
 class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val Segment = 4096 + 1
   /** The preferred size of the nodes of a tree of segments */
   private val NodeSize = 256
@@ -62,7 +62,8 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
     def count: Future[Long] = RootObjects.read(client, root, client.settledReader).map(_.count)
 
     def read: Future[Seq[Byte]] =
-      store.get(GetObjectRequest(Bucket, "k")).flatMap(d => ByteStream.readAll(d.body, 1 << 20)).map(_.toSeq)
+      store.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
+        .flatMap(d => ByteStream.readAll(d.body, 1 << 20)).map(_.toSeq)
 
     val free: CleanupEntry =
       CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(ByteString.copyFrom(root.toArray))))
@@ -94,10 +95,10 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- buckets.create(Bucket, Owner)
       store = new SmallTreeStore(started, buckets, Segment, NodeSize)
       uploads = new Uploads(started, buckets, store)
-      created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-      part <- uploads.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, 1, bytes.length,
+      created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+      part <- uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", created.uploadId, 1, bytes.length,
         ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5, None))))
-      _ <- uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+      _ <- uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", created.uploadId,
         Vector(CompletedPart(1, part.etag))))
       _ <- waitForTransactionsToComplete()
       // The upload's own cleanups, so that a test's queue holds its references only

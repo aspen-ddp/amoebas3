@@ -4,6 +4,7 @@ import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
@@ -43,13 +44,15 @@ object Admin:
   /** Adds a key with generated credentials; answers its id and secret, the only place a command shows a secret */
   def createKey(client: AspenClient, service: String): Future[String] =
     given ExecutionContext = client.clientContext
-    keys(client, service).flatMap(_.create()).map: credentials =>
+    // The key's account is a stand-in, which goes when accounts exist
+    keys(client, service).flatMap(_.createFor(AccountId.hashOf)).map: credentials =>
       s"Access key id: ${credentials.accessKeyId}\nSecret access key: ${credentials.secretAccessKey}"
 
   /** Adds the key `id` with the given secret */
   def addKey(client: AspenClient, service: String, id: String, secret: String): Future[String] =
     given ExecutionContext = client.clientContext
-    keys(client, service).flatMap(_.add(id, secret)).map(_ => s"Added access key $id")
+    // The key's account is a stand-in, which goes when accounts exist
+    keys(client, service).flatMap(_.add(AccountId.hashOf(id), id, secret)).map(_ => s"Added access key $id")
 
   /** Enables or disables the key `id` */
   def setKeyEnabled(client: AspenClient, service: String, id: String, enabled: Boolean): Future[String] =
@@ -66,7 +69,7 @@ object Admin:
   def listKeys(client: AspenClient, service: String): Future[String] =
     given ExecutionContext = client.clientContext
     keys(client, service).flatMap(_.list()).map: found =>
-      lines(found.map((id, enabled) => s"$id ${if enabled then "enabled" else "disabled"}"))
+      lines(found.map(k => s"${k.id} ${if k.enabled then "enabled" else "disabled"}"))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
     * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process

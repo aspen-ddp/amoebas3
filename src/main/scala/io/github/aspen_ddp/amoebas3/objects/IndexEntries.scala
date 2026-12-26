@@ -1,7 +1,9 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata}
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectInfo, ObjectMetadata, UploadInfo}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
@@ -27,7 +29,7 @@ object IndexEntries:
   /** A key's place in the index tree: its UTF-8 bytes */
   def indexKey(key: String): Key = Key(key.getBytes(UTF_8))
 
-  def objectEntry(key: String, size: Long, digests: BodyDigests, owner: String, metadata: ObjectMetadata,
+  def objectEntry(key: String, size: Long, digests: BodyDigests, owner: AccountId, metadata: ObjectMetadata,
                   writeId: UUID, lastModifiedMillis: Long, data: IndexValue.ObjectEntry.Data)
       : IndexValue.ObjectEntry =
     val checksum = digests.checksum.map: (alg, digest) =>
@@ -38,7 +40,7 @@ object IndexEntries:
       checksum = checksum,
       metadata = Some(toProto(metadata)),
       lastModifiedMillis = lastModifiedMillis,
-      owner = owner,
+      owner = AccountIds.encode(owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data)
 
@@ -58,7 +60,7 @@ object IndexEntries:
       checksum = c.checksum.map(checksumToProto),
       metadata = Some(toProto(upload.metadata)),
       lastModifiedMillis = millis,
-      owner = upload.owner,
+      owner = AccountIds.encode(upload.owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data,
       partsCount = c.parts.size,
@@ -67,19 +69,19 @@ object IndexEntries:
   /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
     * count are the source's, its metadata `metadata` or, with `None`, the source's
     */
-  def copyEntry(source: IndexValue.ObjectEntry, owner: String, metadata: Option[ObjectMetadata], writeId: UUID,
+  def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], writeId: UUID,
                 millis: Long, data: IndexValue.ObjectEntry.Data): IndexValue.ObjectEntry =
     source.copy(
       metadata = metadata.map(toProto).orElse(source.metadata),
       lastModifiedMillis = millis,
-      owner = owner,
+      owner = AccountIds.encode(owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data)
 
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
 
-  /** What S3 reports of `entry`, stored under `key` */
+  /** What S3 reports of `entry`, stored under `key`. A malformed owner is shown as `AccountIds.Unknown` */
   def info(key: String, entry: IndexValue.ObjectEntry): ObjectInfo =
     val hex = entry.md5.toByteArray.map(b => f"${b & 0xFF}%02x").mkString
     ObjectInfo(
@@ -88,7 +90,7 @@ object IndexEntries:
       etag = if entry.partsCount > 0 then s"$hex-${entry.partsCount}" else hex,
       partsCount = if entry.partsCount > 0 then Some(entry.partsCount) else None,
       lastModified = Instant.ofEpochMilli(entry.lastModifiedMillis),
-      owner = entry.owner,
+      owner = AccountIds.decode(entry.owner, s"object $key's owner"),
       metadata = entry.metadata.fold(ObjectMetadata())(fromProto),
       checksum = entry.checksum.map(fromProto))
 
@@ -114,7 +116,7 @@ object IndexEntries:
   private val Damaged: IndexValue =
     val zeros = ByteString.copyFrom(new Array[Byte](16))
     IndexValue().withEntry(IndexValue.ObjectEntry(md5 = zeros, writeId = zeros,
-      data = IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)))
+      owner = AccountIds.encode(AccountIds.Unknown), data = IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)))
 
   /** `parse` for what must not be stopped by a damaged value: the writes and deletes that replace the one at `key`, and
     * listings, so that a client can always find it, delete it and so empty its bucket. A value `parse` refuses, or an

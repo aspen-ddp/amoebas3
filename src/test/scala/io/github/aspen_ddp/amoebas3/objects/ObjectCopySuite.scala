@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
@@ -16,9 +18,11 @@ import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject,
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, Root, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision,
+  Value}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
+import com.google.protobuf.ByteString
 import org.scalatest.Assertion
 
 import java.security.MessageDigest
@@ -55,8 +59,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val A = "bucket-a"
   private val B = "bucket-b"
-  private val Owner = "AKEY"
-  private val Copier = "BKEY"
+  private val Copier = Stranger
 
   private val Original = ObjectMetadata(contentType = Some("text/plain"), user = Vector("a" -> "1"))
   private val Replacement = ObjectMetadata(contentType = Some("image/png"), user = Vector("b" -> "2"))
@@ -101,8 +104,8 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
     val uploads = new Uploads(gateway, buckets, store)
 
     def put(bucket: String, key: String, bytes: Array[Byte], metadata: ObjectMetadata = Original): Future[ObjectInfo] =
-      store.put(PutObjectRequest(bucket, key, bytes.length, ByteStream(bytes), Future.successful(digestsOf(bytes)),
-        Owner, metadata))
+      store.put(PutObjectRequest(Authorize.Always, bucket, key, bytes.length, ByteStream(bytes),
+        Future.successful(digestsOf(bytes)), Owner, metadata))
 
     /** An object of `kind` at `key` */
     def make(kind: Kind, bucket: String, key: String, seed: Int = 1): Future[ObjectInfo] =
@@ -111,25 +114,25 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         put(bucket, key, parts.head)
       else
         for
-          created <- uploads.create(CreateUploadRequest(bucket, key, Owner, Original,
+          created <- uploads.create(CreateUploadRequest(Authorize.Always, bucket, key, Owner, Original,
             Some(ChecksumAlgorithm.SHA256), Some(ChecksumType.Composite)))
           sent <- parts.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
             case (done, (bytes, i)) =>
               for
                 acc <- done
-                p <- uploads.uploadPart(UploadPartRequest(bucket, key, created.uploadId, i + 1, bytes.length,
-                  ByteStream(bytes), Future.successful(digestsOf(bytes))))
+                p <- uploads.uploadPart(UploadPartRequest(Authorize.Always, bucket, key, created.uploadId, i + 1,
+                  bytes.length, ByteStream(bytes), Future.successful(digestsOf(bytes))))
               yield acc :+ CompletedPart(p.partNumber, p.etag, p.checksum.map(_.base64))
-          info <- uploads.complete(CompleteUploadRequest(bucket, key, created.uploadId, sent))
+          info <- uploads.complete(CompleteUploadRequest(Authorize.Always, bucket, key, created.uploadId, sent))
         yield info
 
     def delete(bucket: String, key: String): Future[Unit] =
-      store.delete(DeleteObjectRequest(bucket, key)).map(_ => ())
+      store.delete(DeleteObjectRequest(Authorize.Always, bucket, key)).map(_ => ())
 
     def read(bucket: String, key: String, range: Option[ByteRange] = None, partNumber: Option[Int] = None)
         : Future[(ObjectData, Array[Byte])] =
       for
-        data <- store.get(GetObjectRequest(bucket, key, _ => Right(range), partNumber = partNumber))
+        data <- store.get(GetObjectRequest(Authorize.Always, bucket, key, _ => Right(range), partNumber = partNumber))
         bytes <- ByteStream.readAll(data.body, 32L * MiB)
       yield (data, bytes)
 
@@ -165,7 +168,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
             yield root :: tree.segments ++ tree.nodes ++ info.partTable
 
     def absent(bucket: String, key: String): Future[Assertion] =
-      store.head(HeadObjectRequest(bucket, key)).failed.map(_ shouldBe S3Error.NoSuchKey(key))
+      store.head(HeadObjectRequest(Authorize.Always, bucket, key)).failed.map(_ shouldBe S3Error.NoSuchKey(key))
 
     def markDeleting(bucket: String): Future[Unit] =
       for
@@ -198,7 +201,8 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
   private def request(from: (String, String), to: (String, String), metadata: Option[ObjectMetadata] = None,
                       selectSource: ObjectInfo => Either[S3Error, Unit] = _ => Right(()),
                       precondition: Option[WritePrecondition] = None): CopyObjectRequest =
-    CopyObjectRequest(to._1, to._2, CopySource(from._1, from._2), Copier, metadata, selectSource, precondition)
+    CopyObjectRequest(Authorize.Always, Authorize.Always, to._1, to._2, CopySource(from._1, from._2), Copier, metadata,
+      selectSource, precondition)
 
   /** Passes over the queues of `of` at once, every entry due, until all are empty */
   private def drain(of: Gateway*)(using buckets: BucketRegistry): Future[Unit] =
@@ -283,7 +287,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
             _ <- drain(f)
             // The source goes first
             (ofSource, ofCopy) <- copied(f, source)
-            copy <- f.store.head(HeadObjectRequest(bucket, "copy"))
+            copy <- f.store.head(HeadObjectRequest(Authorize.Always, bucket, "copy"))
             _ <- f.delete(A, "src")
             _ <- drain(f)
             _ <- allFreed("the source's own data", ofSource.diff(ofCopy), true)
@@ -309,6 +313,37 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
           yield
             left shouldBe Option.when(kind.rooted)(1L)
             left2 shouldBe Option.when(kind.rooted)(1L)
+
+  for kind <- Seq(Kind.Inline, Kind.Uniform) do
+    atest(s"${kind.name} whose owner is malformed is read, listed and copied, its owner shown as zeros"):
+      audited: _ =>
+        val bytes = partsOf(kind).flatten.toArray
+        def damageOwner(f: Fixture): Future[Unit] =
+          for
+            record <- f.buckets.get(A).map(_.get)
+            entry <- f.entry(A, "src")
+            damaged = entry.withOwner(ByteString.copyFrom(new Array[Byte](31)))
+            _ <- client.transact: tx =>
+              given Transaction = tx
+              tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+              f.buckets.indexTree(A, record, settled = false).prepareUpdates(List(
+                TKVLInsert(IndexEntries.indexKey("src"), Value(IndexValue().withEntry(damaged).toByteArray))), Nil)
+          yield ()
+        for
+          f <- setup()
+          made <- f.make(kind, A, "src")
+          _ <- damageOwner(f)
+          shown = made.copy(owner = AccountIds.Unknown)
+          head <- f.store.head(HeadObjectRequest(Authorize.Always, A, "src"))
+          listed <- f.store.list(ListObjectsRequest(Authorize.Always, A))
+          _ <- f.holds(A, "src", shown, bytes)
+          copy <- f.store.copy(request(A -> "src", B -> "copy"))
+          _ <- f.holds(B, "copy", copy, bytes)
+        yield
+          shown.owner.toString shouldBe "0" * 64
+          head shouldBe shown
+          listed.objects.map(o => o.key -> o.owner) shouldBe Vector("src" -> AccountIds.Unknown)
+          copy.owner shouldBe Copier
 
   atest("ranges and partNumber reads of copies of multipart objects, their sources gone"):
     audited: _ =>
@@ -435,7 +470,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.delete(A, "one")
         _ <- drain(f)
         last <- countOf(root)
-        two <- f.store.head(HeadObjectRequest(B, "two"))
+        two <- f.store.head(HeadObjectRequest(Authorize.Always, B, "two"))
         _ <- f.holds(B, "two", two, bytes)
         _ <- f.delete(B, "two")
         _ <- drain(f)
@@ -594,7 +629,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         // Only the count key and the source's entry could stop the copy, and the count is as the copy read it
         _ = f.store.onPrepared = once:
           for
-            _ <- f.store.delete(DeleteObjectRequest(A, "src"))
+            _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, A, "src"))
             drainer = CleanupDrainer.create(f.gateway, f.buckets, () => due, Some(failing))
             _ <- drainer.drainOnce()
             root <- countOf(KeyValueObjectPointer(objects.head.toArray))

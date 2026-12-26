@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.aspen.{LaggingStores, TestNetwork}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -33,7 +34,7 @@ class TreeFreesLaggingSuite extends AmoebaS3Suite with LaggingStores:
       for
         service <- newService()
         buckets = new BucketRegistry(service)
-        _ <- buckets.create(Bucket, "AKEY")
+        _ <- buckets.create(Bucket, Owner)
         record <- buckets.get(Bucket).map(_.get)
         _ <- client.transact: tx =>
           given Transaction = tx

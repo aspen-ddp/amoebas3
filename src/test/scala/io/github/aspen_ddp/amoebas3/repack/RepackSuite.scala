@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.repack
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish, Frees, QueueEntry, RacingHandlers, Walked}
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
@@ -154,12 +155,12 @@ class RepackSuite extends RepackFixtures:
         ByteStream.readAll(data.body, 64L * MiB).map: bytes =>
           s"${data.info} ${data.range} ${data.partChecksum} ${bytes.length} ${md5(bytes)}"
       .recover(err => s"$err")
-    val whole = GetObjectRequest(Bucket, key)
+    val whole = GetObjectRequest(Authorize.Always, Bucket, key)
     val requests = whole :: ranges.map(r => whole.copy(select = _ => Right(Some(r)))) :::
       (1 to parts + 1).toList.map(n => whole.copy(partNumber = Some(n)))
     for
-      head <- f.store.head(HeadObjectRequest(Bucket, key))
-      listing <- f.store.list(ListObjectsRequest(Bucket))
+      head <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, key))
+      listing <- f.store.list(ListObjectsRequest(Authorize.Always, Bucket))
       gets <- requests.foldLeft(Future.successful(List.empty[String])): (done, request) =>
         done.flatMap(acc => got(request).map(_ :: acc))
     yield
@@ -462,10 +463,12 @@ class RepackSuite extends RepackFixtures:
                   else data.body.read()
                 def cancel(): Unit = data.body.cancel())
         copied = (key: String) => backend.copyObject(
-          CopyObjectRequest(Bucket, key, CopySource(Bucket, "k"), Owner, None, _ => Right(()), None))
-        upload <- f.uploads.create(CreateUploadRequest(Bucket, "parts", Owner))
+          CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, key, CopySource(Bucket, "k"), Owner, None,
+            _ => Right(()), None))
+        upload <- f.uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "parts", Owner))
         part = (n: Int) => backend.uploadPartCopy(
-          UploadPartCopyRequest(Bucket, "parts", upload.uploadId, n, CopySource(Bucket, "k")))
+          UploadPartCopyRequest(Authorize.Always, Authorize.Always, Bucket, "parts", upload.uploadId, n,
+            CopySource(Bucket, "k")))
           .map(p => CompletedPart(n, p.etag))
         _ <- f.upload("k", Small*)
         entry <- entryOf(f)
@@ -486,7 +489,7 @@ class RepackSuite extends RepackFixtures:
         _ = duringRead.set(across)
         third <- part(3)
         old <- f.rootOf("k").flatMap(treeIn(_, TreeSlot.First))
-        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "parts", upload.uploadId,
+        _ <- f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "parts", upload.uploadId,
           Vector(parts.poll(), parts.poll(), third)))
         assembled <- f.bytes("parts")
         _ <- reads(f, "copied", Small)
@@ -498,8 +501,9 @@ class RepackSuite extends RepackFixtures:
 
   private def overwrite(f: RepackFixture, key: String): Future[Unit] =
     val bytes = Array.fill[Byte](50)(9)
-    f.store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes), Future.successful(BodyDigests(
-      bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner)).map(_ => ())
+    f.store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
+      Future.successful(BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner))
+      .map(_ => ())
 
   for (what, remove) <- Seq[(String, (RepackFixture, String) => Future[Unit])](
     "deleted" -> (_.delete(_)), "overwritten" -> (overwrite(_, _)))
@@ -630,7 +634,8 @@ class RepackSuite extends RepackFixtures:
           root <- f.rootOf("k")
           _ <-
             if copied then
-              f.store.copy(CopyObjectRequest(Other, "copy", CopySource(Bucket, "k"), Owner, None, _ => Right(()), None))
+              f.store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Other, "copy", CopySource(Bucket, "k"),
+                Owner, None, _ => Right(()), None))
             else Future.unit
           entry <- entryOf(f)
           deleting = once:
@@ -652,13 +657,13 @@ class RepackSuite extends RepackFixtures:
           _ <-
             if copied then
               for
-                read <- f.store.get(GetObjectRequest(Other, "copy"))
+                read <- f.store.get(GetObjectRequest(Authorize.Always, Other, "copy"))
                   .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
                 info <- rootInfoOf(root)
                 _ = read.sameElements(SmallContent) shouldBe true
                 _ = info.count shouldBe 1
                 _ = info.live shouldBe TreeSlot.Second
-                _ <- f.store.delete(DeleteObjectRequest(Other, "copy"))
+                _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Other, "copy"))
                 _ <- drainAll(f)
               yield ()
             else Future.unit
@@ -677,7 +682,7 @@ class RepackSuite extends RepackFixtures:
         _ <- f.upload("k", Small*)
         root <- f.rootOf("k")
         old <- treeIn(root, TreeSlot.First)
-        data <- f.store.get(GetObjectRequest(Bucket, "k"))
+        data <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         first <- data.body.read().map(_.get)
         head = new Array[Byte](first.remaining())
         _ = first.get(head)
@@ -704,7 +709,8 @@ class RepackSuite extends RepackFixtures:
         listed <- entryOf(f)
         info <- f.rootInfo("k")
         made <- treeIn(root, TreeSlot.Second)
-        readable <- f.store.get(GetObjectRequest(Bucket, "k", _ => Right(Some(ByteRange(0, 4L * MiB - 1)))))
+        readable <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k",
+          _ => Right(Some(ByteRange(0, 4L * MiB - 1)))))
           .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
         objects <- objectsOf(root)
         _ <- f.delete("k")
@@ -896,7 +902,8 @@ class RepackSuite extends RepackFixtures:
           _ <- f.upload("k", sizes*)
           root <- f.rootOf("k")
           _ <- f.store.copy(
-            CopyObjectRequest(Other, "copy", CopySource(Bucket, "k"), Owner, None, _ => Right(()), None))
+            CopyObjectRequest(Authorize.Always, Authorize.Always, Other, "copy", CopySource(Bucket, "k"), Owner, None,
+              _ => Right(()), None))
           _ <- rewrite(f)
           live <- freedBeforeRemainder(f, root)
           _ <- f.delete("k")
@@ -906,7 +913,7 @@ class RepackSuite extends RepackFixtures:
           _ <- drainAll(f)
           gone <- freed(live)
           info <- rootInfoOf(root)
-          read <- f.store.get(GetObjectRequest(Other, "copy"))
+          read <- f.store.get(GetObjectRequest(Authorize.Always, Other, "copy"))
             .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
         yield
           left shouldBe 2

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
@@ -27,7 +28,6 @@ import scala.util.{Success, Try}
 /** What a settled read of an object sees while a writer's change is undecided */
 class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val SmallSegment = 8192
 
   // LaggingStores's undecided changes need the client to forget what it committed
@@ -84,12 +84,12 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
 
   private def putRequest(key: String, text: String): PutObjectRequest =
     val bytes = text.getBytes(UTF_8)
-    PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner,
       ObjectMetadata())
 
   private def putRequest(key: String, bytes: Array[Byte]): PutObjectRequest =
-    PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner,
       ObjectMetadata())
 
@@ -113,7 +113,7 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         // The first PUT is decided everywhere before the second is held
         _ <- waitForTransactionsToComplete()
         release <- undecided(store.put(putRequest("key", "new")).map(_ => ()))
-        read = store.get(GetObjectRequest(Bucket, "key", _ => Right(None)))
+        read = store.get(GetObjectRequest(Authorize.Always, Bucket, "key", _ => Right(None)))
         // No event marks the GET waiting on the undecided write: a bounded chance to complete, well inside the
         // deadline, which it must not take
         _ <- client.after(200.millis)
@@ -122,7 +122,7 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         data <- read
         text <- readAll(data.body)
         _ <- waitForTransactionsToComplete()
-        later <- store.get(GetObjectRequest(Bucket, "key", _ => Right(None)))
+        later <- store.get(GetObjectRequest(Authorize.Always, Bucket, "key", _ => Right(None)))
         laterText <- readAll(later.body)
       yield
         waited shouldBe true
@@ -143,7 +143,7 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         _ <- store.put(putRequest("key", updated))
         _ = writeDone.success(())
         release <- holding.future.flatten
-        read = store.get(GetObjectRequest(Bucket, "key", _ => Right(None)))
+        read = store.get(GetObjectRequest(Authorize.Always, Bucket, "key", _ => Right(None)))
         _ <- client.after(200.millis)
         waited = !read.isCompleted
         _ = release()
@@ -160,11 +160,11 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
       for
         (store, backend) <- setup(300.millis)
         release <- undecided(store.put(putRequest("key", "held")).map(_ => ()))
-        err <- store.head(HeadObjectRequest(Bucket, "key")).failed
-        answered <- backend.headObject(HeadObjectRequest(Bucket, "key")).failed
+        err <- store.head(HeadObjectRequest(Authorize.Always, Bucket, "key")).failed
+        answered <- backend.headObject(HeadObjectRequest(Authorize.Always, Bucket, "key")).failed
         _ = release()
         _ <- waitForTransactionsToComplete()
-        info <- store.head(HeadObjectRequest(Bucket, "key"))
+        info <- store.head(HeadObjectRequest(Authorize.Always, Bucket, "key"))
       yield
         // The store's ReadTimeout, which the backend answers 503 ServiceUnavailable
         err shouldBe a [ReadTimeout]
@@ -178,11 +178,11 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         _ <- store.put(putRequest("a", "old"))
         _ <- waitForTransactionsToComplete()
         release <- undecided(store.put(putRequest("b", "held")).map(_ => ()))
-        err <- store.list(ListObjectsRequest(Bucket)).failed
-        answered <- backend.listObjects(ListObjectsRequest(Bucket)).failed
+        err <- store.list(ListObjectsRequest(Authorize.Always, Bucket)).failed
+        answered <- backend.listObjects(ListObjectsRequest(Authorize.Always, Bucket)).failed
         _ = release()
         _ <- waitForTransactionsToComplete()
-        listed <- store.list(ListObjectsRequest(Bucket))
+        listed <- store.list(ListObjectsRequest(Authorize.Always, Bucket))
       yield
         err shouldBe a [ReadTimeout]
         answered shouldBe a [S3Error.ServiceUnavailable]
@@ -205,7 +205,7 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
       (waited, outcome)
 
   private def textOf(store: ObjectStore, key: String): Future[String] =
-    store.get(GetObjectRequest(Bucket, key, _ => Right(None))).flatMap(data => readAll(data.body))
+    store.get(GetObjectRequest(Authorize.Always, Bucket, key, _ => Right(None))).flatMap(data => readAll(data.body))
 
   atest("a conditional PUT under an undecided first PUT waits, then judges it"):
     audited: _ =>
@@ -224,7 +224,8 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         (store, _) <- setup(10.seconds)
         _ <- store.put(putRequest("key", "old"))
         _ <- waitForTransactionsToComplete()
-        (waited, outcome) <- putUnder(store, store.delete(DeleteObjectRequest(Bucket, "key")).map(_ => ()))
+        (waited, outcome) <- putUnder(store,
+          store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "key")).map(_ => ()))
         text <- textOf(store, "key")
       yield
         waited shouldBe true
@@ -235,7 +236,7 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
   private def listUnder(store: ObjectStore, write: => Future[Unit]): Future[(Boolean, Vector[String])] =
     for
       release <- undecided(write)
-      read = store.list(ListObjectsRequest(Bucket))
+      read = store.list(ListObjectsRequest(Authorize.Always, Bucket))
       // As for GET: a bounded chance to complete, well inside the deadline, which it must not take
       _ <- client.after(200.millis)
       waited = !read.isCompleted
@@ -262,7 +263,8 @@ class ObjectStoreLaggingSuite extends AmoebaS3Suite with LaggingStores:
         _ <- store.put(putRequest("a", "old"))
         _ <- store.put(putRequest("b", "old"))
         _ <- waitForTransactionsToComplete()
-        (waited, keys) <- listUnder(store, store.delete(DeleteObjectRequest(Bucket, "b")).map(_ => ()))
+        (waited, keys) <- listUnder(store,
+          store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "b")).map(_ => ()))
       yield
         waited shouldBe true
         keys shouldBe Vector("a")

@@ -12,6 +12,8 @@ message AccessKeyRecord {
   string secret = 1;
   int64 created_millis = 2;
   bool disabled = 3;
+  // The account the key belongs to (32 bytes). A key without a sound one does not authenticate
+  bytes account_id = 4;
 }
 
 // A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway
@@ -26,8 +28,8 @@ message GatewayStamp {
 
 // A bucket, under its name in the service's bucket registry
 message BucketRecord {
-  // The access key id that created the bucket
-  string owner = 1;
+  // The account that created the bucket (32 bytes)
+  bytes owner = 1;
   int64 created_millis = 2;
   // Tells one bucket of a name from a later one of the same name (16 UUID bytes)
   bytes creation_id = 3;
@@ -170,8 +172,8 @@ message IndexValue {
     optional Checksum checksum = 3;
     Metadata metadata = 4;
     int64 last_modified_millis = 5;
-    // The access key id that wrote the object
-    string owner = 6;
+    // The account that wrote the object (32 bytes)
+    bytes owner = 6;
     // Chosen per write request (16 UUID bytes): tells this write's entry from another's
     bytes write_id = 7;
     oneof data {
@@ -274,7 +276,8 @@ enum ChecksumKind {
 message UploadRecord {
   message Live {
     int64 initiated_millis = 1;
-    string owner = 2;
+    // The account that started the upload (32 bytes), and owns the object it makes
+    bytes owner = 2;
     Metadata metadata = 3;
     // The checksum algorithm's name, or empty
     string checksum_algorithm = 4;

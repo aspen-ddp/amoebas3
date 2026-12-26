@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -24,7 +26,7 @@ class IndexEntriesSuite extends AnyFunSuite:
       contentLanguage = Some("en"), cacheControl = Some("no-cache"), expires = Some("Thu, 01 Dec 2033 16:00:00 GMT"),
       user = Vector("b" -> "2", "a" -> "1"))
     val writeId = UUID.randomUUID()
-    val entry = IndexEntries.objectEntry("k", 5, digests, "owner1", metadata, writeId, 1234567L, inline)
+    val entry = IndexEntries.objectEntry("k", 5, digests, Owner, metadata, writeId, 1234567L, inline)
     val parsed = IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray) match
       case IndexValue(IndexValue.Value.Entry(e), _) => e
       case other => fail(s"not an entry: $other")
@@ -32,7 +34,7 @@ class IndexEntriesSuite extends AnyFunSuite:
     assert(info.key == "k")
     assert(info.size == 5)
     assert(info.etag == digests.md5Hex)
-    assert(info.owner == "owner1")
+    assert(info.owner == Owner)
     assert(info.metadata == metadata)
     assert(info.lastModified == Instant.ofEpochMilli(1234567L))
     assert(info.checksum == Some(Checksum(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32.encode(crc),
@@ -42,11 +44,22 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   test("an entry without a checksum has none"):
     val digests = BodyDigests(0, md5, None)
-    val entry = IndexEntries.objectEntry("k", 0, digests, "o", ObjectMetadata(), UUID.randomUUID(), 1L,
+    val entry = IndexEntries.objectEntry("k", 0, digests, Owner, ObjectMetadata(), UUID.randomUUID(), 1L,
       IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY))
     val info = IndexEntries.info("k", entry)
     assert(info.checksum.isEmpty)
     assert(info.metadata == ObjectMetadata())
+
+  test("a malformed owner is shown as 64 zeros, and a damaged entry's too"):
+    val entry = entryWith(inline)
+    for size <- Seq(0, 31, 33) do
+      val damaged = entry.withOwner(ByteString.copyFrom(Array.fill[Byte](size)(1)))
+      assert(IndexEntries.info("k", damaged).owner.toString == "0" * 64)
+      // It is no reason to take the object for an empty one
+      val value = IndexValue().withEntry(damaged)
+      assert(IndexEntries.parseOrDamaged("k", value.toByteArray) == value)
+    val lost = IndexEntries.parseOrDamaged("k", Array.emptyByteArray).getEntry
+    assert(IndexEntries.info("k", lost).owner == AccountIds.Unknown)
 
   test("indexKey is the key's UTF-8 bytes"):
     val key = "pütöbject/𝄞"
@@ -66,7 +79,7 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   private val digests = BodyDigests(5, md5, None)
   private def entryWith(data: IndexValue.ObjectEntry.Data) =
-    IndexEntries.objectEntry("k", 5, digests, "o", ObjectMetadata(), UUID.randomUUID(), 1L, data)
+    IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), UUID.randomUUID(), 1L, data)
   private def kvPointer(n: Long) =
     new KeyValueObjectPointer(ObjectId(new UUID(1, n)), PoolId(new UUID(2, 0)), new Array[Byte](40))
 
@@ -103,7 +116,7 @@ class IndexEntriesSuite extends AnyFunSuite:
       PartInfo(i + 1, "00112233445566778899aabbccddeeff", 5L << 20, Instant.EPOCH, Some(partChecksum)))
     val etag = s"0123456789abcdef0123456789abcdef-$parts"
     val completion = Completion(infos, parts * (5L << 20), etag, Some(objectChecksum))
-    val upload = UploadInfo("k", "id", Instant.EPOCH, "owner2", ObjectMetadata(contentType = Some("a/b")))
+    val upload = UploadInfo("k", "id", Instant.EPOCH, Stranger, ObjectMetadata(contentType = Some("a/b")))
     val entry = IndexEntries.multipartEntry("k", completion, upload, UUID.randomUUID(), 77L, data)
     IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray).getEntry
 
@@ -115,7 +128,7 @@ class IndexEntriesSuite extends AnyFunSuite:
     assert(info.etag == "0123456789abcdef0123456789abcdef-2")
     assert(info.partsCount.contains(2))
     assert(info.size == 10L << 20)
-    assert(info.owner == "owner2")
+    assert(info.owner == Stranger)
     assert(info.lastModified == Instant.ofEpochMilli(77L))
     assert(info.metadata.contentType.contains("a/b"))
     assert(info.checksum.contains(objectChecksum))

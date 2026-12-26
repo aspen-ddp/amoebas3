@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.repack
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, QueueEntry}
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RepackEntry}
@@ -29,7 +30,6 @@ trait RepackFixtures extends AmoebaS3Suite with CleanupFixtures:
 
   protected val MiB: Int = 1 << 20
   protected val Bucket = "bucket-a"
-  protected val Owner = "AKEY"
 
   /** The preferred size of the nodes of a tree of segments: a few entries each */
   private val NodeSize = 256
@@ -58,29 +58,32 @@ trait RepackFixtures extends AmoebaS3Suite with CleanupFixtures:
     /** Uploads parts of the sizes given, of `content(sizes*)`; answers the Complete to make */
     def parts(key: String, sizes: Int*): Future[CompleteUploadRequest] =
       for
-        created <- uploads.create(CreateUploadRequest(Bucket, key, Owner))
+        created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner))
         sent <- partsOf(sizes*).zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
           case (done, (bytes, i)) =>
             for
               acc <- done
-              part <- uploads.uploadPart(UploadPartRequest(Bucket, key, created.uploadId, i + 1, bytes.length,
-                ByteStream(bytes), Future.successful(digestsOf(bytes))))
+              part <- uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, key, created.uploadId, i + 1,
+                bytes.length, ByteStream(bytes), Future.successful(digestsOf(bytes))))
             yield acc :+ CompletedPart(part.partNumber, part.etag)
       yield
-        CompleteUploadRequest(Bucket, key, created.uploadId, sent)
+        CompleteUploadRequest(Authorize.Always, Bucket, key, created.uploadId, sent)
 
     /** A multipart object at `key` of parts of the sizes given, of `content(sizes*)` */
     def upload(key: String, sizes: Int*): Future[ObjectInfo] = parts(key, sizes*).flatMap(uploads.complete)
 
-    def delete(key: String): Future[Unit] = store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+    def delete(key: String): Future[Unit] =
+      store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
 
     def copy(from: String, to: String): Future[Unit] =
-      store.copy(CopyObjectRequest(Bucket, to, CopySource(Bucket, from), Owner, None, _ => Right(()), None))
+      store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, to, CopySource(Bucket, from), Owner,
+        None, _ => Right(()), None))
         .map(_ => ())
 
     /** The bytes of the object at `key`, as a GET serves them */
     def bytes(key: String): Future[Array[Byte]] =
-      store.get(GetObjectRequest(Bucket, key)).flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
+      store.get(GetObjectRequest(Authorize.Always, Bucket, key))
+        .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
 
     def rootOf(key: String): Future[KeyValueObjectPointer] =
       for

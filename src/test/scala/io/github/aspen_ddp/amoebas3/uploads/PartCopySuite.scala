@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
@@ -31,7 +32,6 @@ import scala.util.Random
 class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val Segment = 8192
   private val Segments = 6
 
@@ -66,12 +66,12 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
   private case class Fixture(gateway: Gateway, buckets: BucketRegistry, backend: Backend, upload: UploadInfo):
 
     def put(key: String, bytes: Array[Byte]): Future[ObjectInfo] =
-      backend.putObject(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      backend.putObject(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
         Future.successful(digests(bytes)), Owner))
 
     def part(number: Int, bytes: Array[Byte]): Future[PartInfo] =
-      backend.uploadPart(UploadPartRequest(Bucket, "dst", upload.uploadId, number, bytes.length, ByteStream(bytes),
-        Future.successful(digests(bytes))))
+      backend.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "dst", upload.uploadId, number, bytes.length,
+        ByteStream(bytes), Future.successful(digests(bytes))))
 
     /** Copies all of `src` to part `number`, running `during` in the middle, which must have run by the end */
     def copyPart(number: Int)(during: => Future[Unit]): Future[PartInfo] =
@@ -79,14 +79,15 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
       backend.duringCopy = () =>
         ran.incrementAndGet()
         during
-      backend.uploadPartCopy(UploadPartCopyRequest(Bucket, "dst", upload.uploadId, number, CopySource(Bucket, "src")))
+      backend.uploadPartCopy(UploadPartCopyRequest(Authorize.Always, Authorize.Always, Bucket, "dst", upload.uploadId,
+        number, CopySource(Bucket, "src")))
         .andThen(_ => backend.duringCopy = () => Future.unit)
         .transform: outcome =>
           ran.get shouldBe 1
           outcome
 
     def parts: Future[Vector[PartInfo]] =
-      backend.listParts(ListPartsRequest(Bucket, "dst", upload.uploadId)).map(_.parts)
+      backend.listParts(ListPartsRequest(Authorize.Always, Bucket, "dst", upload.uploadId)).map(_.parts)
 
     def sourceSegments: Future[List[ObjectPointer]] =
       for
@@ -142,7 +143,7 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
       backend = new Backend(started, buckets)
-      upload <- backend.createMultipartUpload(CreateUploadRequest(Bucket, "dst", Owner))
+      upload <- backend.createMultipartUpload(CreateUploadRequest(Authorize.Always, Bucket, "dst", Owner))
       f = Fixture(started, buckets, backend, upload)
       _ <- f.put("src", source)
     yield
@@ -154,9 +155,9 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup(old)
         copied <- f.copyPart(1)(f.put("src", bytesOf(3 * Segment, 2)).map(_ => ()))
-        info <- f.backend.completeMultipartUpload(CompleteUploadRequest(Bucket, "dst", f.upload.uploadId,
-          Vector(CompletedPart(1, copied.etag))))
-        data <- f.backend.getObject(GetObjectRequest(Bucket, "dst"))
+        info <- f.backend.completeMultipartUpload(CompleteUploadRequest(Authorize.Always, Bucket, "dst",
+          f.upload.uploadId, Vector(CompletedPart(1, copied.etag))))
+        data <- f.backend.getObject(GetObjectRequest(Authorize.Always, Bucket, "dst"))
         read <- ByteStream.readAll(data.body, 1 << 20)
       yield
         copied.etag shouldBe digests(old).md5Hex
@@ -190,7 +191,7 @@ class PartCopySuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup(bytesOf(Segments * Segment, 1))
         failure <- f.copyPart(1):
-          f.backend.abortMultipartUpload(AbortUploadRequest(Bucket, "dst", f.upload.uploadId))
+          f.backend.abortMultipartUpload(AbortUploadRequest(Authorize.Always, Bucket, "dst", f.upload.uploadId))
         .failed
         result <- f.leavesNothing()
       yield

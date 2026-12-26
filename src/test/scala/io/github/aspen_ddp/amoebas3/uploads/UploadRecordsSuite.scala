@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.objects.PartTables
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
@@ -49,13 +51,20 @@ class UploadRecordsSuite extends AnyFunSuite:
 
   test("a live upload record round-trips to its UploadInfo"):
     val id = UploadKeys.newUploadId()
-    val info = UploadInfo("k/1", UploadKeys.render(id), Instant.ofEpochMilli(1234L), "owner",
+    val info = UploadInfo("k/1", UploadKeys.render(id), Instant.ofEpochMilli(1234L), Owner,
       ObjectMetadata(contentType = Some("x/y"), user = Vector("a" -> "1")), Some(ChecksumAlgorithm.SHA256),
       Some(ChecksumType.Composite))
     val parsed = UploadRecords.parse(UploadRecords.live(info).toByteArray)
     assert(UploadRecords.info("k/1", id, parsed.getLive) == info)
     val plain = info.copy(checksumAlgorithm = None, checksumType = None)
     assert(UploadRecords.info("k/1", id, UploadRecords.live(plain).getLive) == plain)
+
+  test("a live upload record's malformed owner reads as unknown"):
+    val id = UploadKeys.newUploadId()
+    val live = UploadRecords.live(UploadInfo("k", UploadKeys.render(id), Instant.EPOCH, Owner)).getLive
+    for size <- Seq(0, 31, 33) do
+      val info = UploadRecords.info("k", id, live.withOwner(ByteString.copyFrom(Array.fill[Byte](size)(1))))
+      assert(info.owner == AccountIds.Unknown)
 
   test("an ended record, a part record and bad bytes"):
     val end = UUID.randomUUID()

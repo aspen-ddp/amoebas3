@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries, Liveness, StampFixtures}
@@ -9,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.uploads.{HeldCommitUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   GetObjectRequest, HeadObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -29,7 +30,6 @@ import scala.util.Random
 class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Above the inline limit, so an object of several is a tree of segments */
   private val Segment = 4096 + 1
   /** A few entries to a node of a tree of segments */
@@ -106,7 +106,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
     Future.successful(BodyDigests(bytes.length, md5(bytes), None))
 
   private def putRequest(key: String, bytes: Array[Byte], body: ByteStream): PutObjectRequest =
-    PutObjectRequest(Bucket, key, bytes.length, body, digests(bytes), Owner)
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, body, digests(bytes), Owner)
 
   /** A body serving two segments, then waiting for `gate`; `reading` completes once it waits */
   private class PausingStream(bytes: Array[Byte]) extends ByteStream:
@@ -134,7 +134,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
   private val TestOver = new IOException("the test is over")
 
   private def readAll(f: Fixture, key: String): Future[Array[Byte]] =
-    f.store.get(GetObjectRequest(Bucket, key)).flatMap(d => ByteStream.readAll(d.body, 16 << 20))
+    f.store.get(GetObjectRequest(Authorize.Always, Bucket, key)).flatMap(d => ByteStream.readAll(d.body, 16 << 20))
 
   /** Waits (real time, up to `limit`) until `cond` holds */
   private def eventually(what: String, limit: FiniteDuration)(cond: => Future[Boolean]): Future[Unit] =
@@ -227,9 +227,9 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup()
         uploads = new Uploads(f.gateway, f.buckets, f.store)
-        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-        part = uploads.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, 1, bytes.length, body,
-          digests(bytes)))
+        created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+        part = uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", created.uploadId, 1, bytes.length,
+          body, digests(bytes)))
         _ <- body.reading.future
         _ <- waitForTransactionsToComplete()
         (key, rootObject) <- f.live
@@ -254,10 +254,10 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         uploads = new HeldCommitUploads(f.gateway, f.buckets, f.store, () =>
           atCommit.trySuccess(())
           gate.future)
-        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-        part <- uploads.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, 1, bytes.length,
+        created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+        part <- uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", created.uploadId, 1, bytes.length,
           ByteStream(bytes), digests(bytes)))
-        complete = uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+        complete = uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", created.uploadId,
           Vector(CompletedPart(1, part.etag))))
         _ <- atCommit.future
         _ <- waitForTransactionsToComplete()
@@ -309,7 +309,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         retired <- new InFlightSweep(f.gateway, () => Set.empty).sweepOnce()
         _ = body.gate.success(())
         err <- put.failed
-        missing <- f.store.head(HeadObjectRequest(Bucket, "k")).failed
+        missing <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "k")).failed
         entry <- f.inFlightAt(key)
         _ = f.now = System.currentTimeMillis()
         _ <- f.drainer().drainOnce()
@@ -445,7 +445,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
         sweptFirst <- blind(f.gateway).sweepOnce()
         _ = firstGate.success(())
         firstErr <- first.failed
-        firstEntry <- f.store.head(HeadObjectRequest(Bucket, "first")).failed
+        firstEntry <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "first")).failed
         entries <- f.inFlight
         // Released as the sweep runs: exactly one of them commits
         (atSecond, secondGate) = held(f)

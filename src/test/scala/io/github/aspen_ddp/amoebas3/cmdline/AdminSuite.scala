@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
@@ -111,7 +112,7 @@ class AdminSuite extends AmoebaS3Suite:
     for
       service <- newService()
       buckets = new BucketRegistry(service)
-      _ <- buckets.create("good", "AKEY")
+      _ <- buckets.create("good", Owner)
       _ <- client.transact: tx =>
         given Transaction = tx
         tx.replaySafe("test: writes a fixed value under a key nothing else writes")

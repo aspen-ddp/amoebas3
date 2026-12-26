@@ -1,10 +1,19 @@
 package io.github.aspen_ddp.amoebas3.credentials
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
+import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.auth.Credentials
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
 import com.github.benmanes.caffeine.cache.Ticker
+import com.google.protobuf.ByteString
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -36,27 +45,49 @@ class AccessKeysSuite extends AmoebaS3Suite:
     for
       (keys, _) <- keysAndProvider()
       _ <- Future.traverse(ids.zipWithIndex): (id, i) =>
-        client.after(i.millis).flatMap(_ => keys.add(id, "s3cret"))
+        client.after(i.millis).flatMap(_ => keys.add(Owner, id, "s3cret"))
       listed <- keys.list()
     yield
-      listed shouldBe ids.map(_ -> true)
+      listed shouldBe ids.map(KeySummary(_, Owner, enabled = true))
 
   atest("add then lookup returns the credentials"):
     for
       (keys, provider) <- keysAndProvider()
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       found <- provider.lookup("AKEY")
       record <- keys.get("AKEY")
     yield
-      found shouldBe Some(Credentials("AKEY", "s3cret"))
+      found shouldBe Some(Credentials("AKEY", "s3cret", Owner))
       record.map(_.secret) shouldBe Some("s3cret")
       record.map(_.disabled) shouldBe Some(false)
+
+  atest("a key whose account id is malformed or unknown does not authenticate, and is listed as of no known account"):
+    audited: _ =>
+      val damaged = Seq(0, 31, 32, 33).map(size => s"KEY$size" -> ByteString.copyFrom(new Array[Byte](size)))
+      for
+        service <- newService()
+        keys = new AccessKeys(service)
+        provider = new AspenCredentialProvider(keys, Ttl)
+        _ <- keys.add(Owner, "AKEY", "s3cret")
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: writes fixed values under keys nothing else writes")
+          service.tree(ServiceTree.AccessKeys, settled = false).prepareUpdates(damaged.toList.map: (id, account) =>
+            TKVLInsert(Key(id.getBytes(UTF_8)), Value(AccessKeyRecord("s3cret", accountId = account).toByteArray)), Nil)
+        found <- Future.traverse(damaged)((id, _) => provider.lookup(id))
+        sound <- provider.lookup("AKEY")
+        listed <- keys.list()
+      yield
+        found shouldBe Seq.fill(damaged.size)(None)
+        sound shouldBe Some(Credentials("AKEY", "s3cret", Owner))
+        listed shouldBe KeySummary("AKEY", Owner, enabled = true) ::
+          damaged.toList.map((id, _) => KeySummary(id, AccountIds.Unknown, enabled = true))
 
   atest("add of an existing id fails AccessKeyExists"):
     for
       (keys, _) <- keysAndProvider()
-      _ <- keys.add("AKEY", "one")
-      err <- recoverToExceptionIf[AccessKeyExists](keys.add("AKEY", "two"))
+      _ <- keys.add(Owner, "AKEY", "one")
+      err <- recoverToExceptionIf[AccessKeyExists](keys.add(Owner, "AKEY", "two"))
       record <- keys.get("AKEY")
     yield
       err.id shouldBe "AKEY"
@@ -66,7 +97,7 @@ class AccessKeysSuite extends AmoebaS3Suite:
     val clock = new ManualTicker
     for
       (keys, provider) <- keysAndProvider(clock)
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       before <- provider.lookup("AKEY")
       _ <- keys.setEnabled("AKEY", false)
       cached <- provider.lookup("AKEY")
@@ -75,7 +106,7 @@ class AccessKeysSuite extends AmoebaS3Suite:
       _ <- keys.setEnabled("AKEY", true)
       enabled <- provider.lookup("AKEY")
     yield
-      before shouldBe Some(Credentials("AKEY", "s3cret"))
+      before shouldBe Some(Credentials("AKEY", "s3cret", Owner))
       cached shouldBe before
       disabled shouldBe None
       // A miss is not cached: enabled again, the key works at once
@@ -85,7 +116,7 @@ class AccessKeysSuite extends AmoebaS3Suite:
     val clock = new ManualTicker
     for
       (keys, provider) <- keysAndProvider(clock)
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       before <- provider.lookup("AKEY")
       _ <- keys.remove("AKEY")
       cached <- provider.lookup("AKEY")
@@ -94,39 +125,39 @@ class AccessKeysSuite extends AmoebaS3Suite:
       record <- keys.get("AKEY")
       err <- recoverToExceptionIf[NoSuchAccessKey](keys.remove("AKEY"))
       err2 <- recoverToExceptionIf[NoSuchAccessKey](keys.setEnabled("AKEY", false))
-      _ <- keys.add("AKEY", "new")
+      _ <- keys.add(Owner, "AKEY", "new")
       again <- provider.lookup("AKEY")
     yield
-      before shouldBe Some(Credentials("AKEY", "s3cret"))
+      before shouldBe Some(Credentials("AKEY", "s3cret", Owner))
       cached shouldBe before
       found shouldBe None
       record shouldBe None
       err.id shouldBe "AKEY"
       err2.id shouldBe "AKEY"
-      again shouldBe Some(Credentials("AKEY", "new"))
+      again shouldBe Some(Credentials("AKEY", "new", Owner))
 
   atest("a missing key is not cached: added later, it works at once"):
     for
       (keys, provider) <- keysAndProvider()
       missing <- provider.lookup("AKEY")
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       found <- provider.lookup("AKEY")
     yield
       missing shouldBe None
-      found shouldBe Some(Credentials("AKEY", "s3cret"))
+      found shouldBe Some(Credentials("AKEY", "s3cret", Owner))
 
   atest("a non-ASCII key id round-trips"):
     for
       (keys, provider) <- keysAndProvider()
-      _ <- keys.add("ÄKEY", "s3cret")
+      _ <- keys.add(Owner, "ÄKEY", "s3cret")
       found <- provider.lookup("ÄKEY")
     yield
-      found shouldBe Some(Credentials("ÄKEY", "s3cret"))
+      found shouldBe Some(Credentials("ÄKEY", "s3cret", Owner))
 
   atest("create returns a 20-character id and 40-character secret that look up"):
     for
       (keys, provider) <- keysAndProvider()
-      created <- keys.create()
+      created <- keys.create(Owner)
       found <- provider.lookup(created.accessKeyId)
     yield
       created.accessKeyId should fullyMatch regex "[A-Z0-9]{20}"
@@ -137,29 +168,30 @@ class AccessKeysSuite extends AmoebaS3Suite:
     audited: audit =>
       for
         (keys, _) <- keysAndProvider()
-        _ <- keys.add("AKEY", "s3cret")
+        _ <- keys.add(Owner, "AKEY", "s3cret")
         _ <- keys.setEnabled("AKEY", false)
         _ <- keys.setEnabled("AKEY", true)
         _ <- keys.remove("AKEY")
-        _ <- keys.create()
+        _ <- keys.create(Owner)
       yield
         audit.built should not be empty
 
   atest("a retry after an unknown outcome recognises its own add"):
     for
       (keys, _) <- keysAndProvider()
-      _ <- keys.add("AKEY", "s3cret")
-      same <- keys.recognisedAdd("AKEY", "s3cret")
-      other <- keys.recognisedAdd("AKEY", "other")
-      absent <- keys.recognisedAdd("NOKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
+      same <- keys.recognisedAdd(Owner, "AKEY", "s3cret")
+      other <- keys.recognisedAdd(Owner, "AKEY", "other")
+      otherAccount <- keys.recognisedAdd(Stranger, "AKEY", "s3cret")
+      absent <- keys.recognisedAdd(Owner, "NOKEY", "s3cret")
     yield
-      (same, other, absent) shouldBe (true, false, false)
+      (same, other, otherAccount, absent) shouldBe (true, false, false, false)
 
   atest("an add reported TransactionOutcomeUnknown recognises its own commit"):
     for
       (keys, _) <- keysAndProvider()
       _ <- nextCommitReportedUnknown()
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       record <- keys.get("AKEY")
     yield
       net.pendingUnknownCommits shouldBe 0
@@ -168,7 +200,7 @@ class AccessKeysSuite extends AmoebaS3Suite:
   atest("a setEnabled reported TransactionOutcomeUnknown recognises its own commit"):
     for
       (keys, _) <- keysAndProvider()
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       _ <- nextCommitReportedUnknown()
       _ <- keys.setEnabled("AKEY", false)
       record <- keys.get("AKEY")
@@ -179,7 +211,7 @@ class AccessKeysSuite extends AmoebaS3Suite:
   atest("a remove reported TransactionOutcomeUnknown recognises its own commit"):
     for
       (keys, _) <- keysAndProvider()
-      _ <- keys.add("AKEY", "s3cret")
+      _ <- keys.add(Owner, "AKEY", "s3cret")
       _ <- nextCommitReportedUnknown()
       _ <- keys.remove("AKEY")
       record <- keys.get("AKEY")
@@ -187,15 +219,16 @@ class AccessKeysSuite extends AmoebaS3Suite:
       net.pendingUnknownCommits shouldBe 0
       record shouldBe None
 
-  atest("list returns ids and enabled state in id order"):
+  atest("list returns ids, accounts and enabled state in id order"):
     for
       (keys, _) <- keysAndProvider()
       empty <- keys.list()
-      _ <- keys.add("BKEY", "b")
-      _ <- keys.add("AKEY", "a")
-      _ <- keys.add("CKEY", "c")
+      _ <- keys.add(Stranger, "BKEY", "b")
+      _ <- keys.add(Owner, "AKEY", "a")
+      _ <- keys.add(Owner, "CKEY", "c")
       _ <- keys.setEnabled("BKEY", false)
       listed <- keys.list()
     yield
       empty shouldBe Nil
-      listed shouldBe List(("AKEY", true), ("BKEY", false), ("CKEY", true))
+      listed shouldBe List(KeySummary("AKEY", Owner, enabled = true),
+        KeySummary("BKEY", Stranger, enabled = false), KeySummary("CKEY", Owner, enabled = true))

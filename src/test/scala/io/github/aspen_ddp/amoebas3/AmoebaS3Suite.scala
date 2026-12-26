@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3
 
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, PinAudit}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
@@ -76,6 +77,10 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
         case failed: Failure[A] => failed
 
 object AmoebaS3Suite:
+  /** The account that owns what a suite makes, and another one */
+  val Owner: AccountId = AccountId.hashOf("owner")
+  val Stranger: AccountId = AccountId.hashOf("stranger")
+
   /** The timers of `testTimeout`, on a daemon thread of their own: a hang of the test's threads does not stop them */
   private val timers = Executors.newSingleThreadScheduledExecutor: r =>
     val t = new Thread(r, "amoebas3-test-timeout")

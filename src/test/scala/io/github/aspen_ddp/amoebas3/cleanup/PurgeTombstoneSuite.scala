@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, DeleteObjectRequest, ListObjectsRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.Key
@@ -21,7 +22,6 @@ import scala.concurrent.Future
 class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val Delay = IndexEntries.TombstonePurgeDelay.toMillis
 
   private var gateway: Option[Gateway] = None
@@ -48,7 +48,7 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         buckets.uploadsTree(Bucket, r).foldLeft(List.empty[Key])((acc, contents) => acc ++ contents.keys)
 
     def listed: Future[List[String]] =
-      store.list(ListObjectsRequest(Bucket)).map(_.objects.map(_.key).toList)
+      store.list(ListObjectsRequest(Authorize.Always, Bucket)).map(_.objects.map(_.key).toList)
 
     /** The queue's purges of tombstones */
     def purges: Future[List[CleanupEntry.PurgeTombstone]] =
@@ -66,11 +66,11 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
   private def put(f: Fixture, key: String, bytes: Array[Byte]): Future[Unit] =
-    f.store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    f.store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
 
   private def delete(f: Fixture, key: String): Future[Unit] =
-    f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+    f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
 
   /** The queue holds only purges of tombstones after the in-flight and data cleanups are drained */
   private def drainOthers(f: Fixture): Future[Int] =
@@ -199,8 +199,8 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
     audited: _ =>
       for
         f <- setup()
-        info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        info <- f.uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId))
         before <- f.uploadsKeys
         // The remainder, which queues the purge
         _ = f.now = System.currentTimeMillis()
@@ -223,10 +223,10 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
       val bytes = Array[Byte](1, 2, 3)
       for
         f <- setup()
-        info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-        part <- f.uploads.uploadPart(UploadPartRequest(Bucket, "k", info.uploadId, 1, bytes.length,
+        info <- f.uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+        part <- f.uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", info.uploadId, 1, bytes.length,
           ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5(bytes), None))))
-        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", info.uploadId,
+        _ <- f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", info.uploadId,
           Vector(CompletedPart(1, part.etag))))
         // The remainder, which queues the purge
         _ = f.now = System.currentTimeMillis()

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.cleanup.TreeFrees
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue,
@@ -39,7 +40,6 @@ import scala.util.{Failure, Random, Success}
 class LargeObjectSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val Segment = 8192
 
   private var gateway: Option[Gateway] = None
@@ -236,7 +236,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
 
   private def putRequest(key: String, bytes: Array[Byte], body: Option[ByteStream] = None,
                          precondition: Option[WritePrecondition] = None): PutObjectRequest =
-    PutObjectRequest(Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, precondition = precondition)
 
   private def freeObjects(queue: List[(Long, CleanupEntry)]): List[(Long, KeyValueObjectPointer)] =
@@ -403,7 +403,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
         root <- f.rootOf("k")
         queuedBefore <- f.queued
         before = System.currentTimeMillis()
-        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         after = System.currentTimeMillis()
         queue <- f.queued
       yield
@@ -506,7 +506,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
 
   private def get(f: Fixture, key: String, range: Option[ByteRange] = None,
                   partNumber: Option[Int] = None): Future[ObjectData] =
-    f.store.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+    f.store.get(GetObjectRequest(Authorize.Always, Bucket, key, _ => Right(range), partNumber = partNumber))
 
   /** Reads `body` to its end; every buffer is read-only and no larger than one segment */
   private def readAll(body: ByteStream): Future[Array[Byte]] =
@@ -1141,7 +1141,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       val cancelled = StreamAborted("client cancelled")
       def digestsOf(length: Long) = Future.successful(BodyDigests(length, md5(bytes), None))
       def request(key: String, body: ByteStream, digests: Future[BodyDigests] = digestsOf(bytes.length)) =
-        PutObjectRequest(Bucket, key, bytes.length, body, digests, Owner)
+        PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, body, digests, Owner)
       val cases: List[(String, () => (ByteStream, Future[BodyDigests]), Throwable => Unit)] = List(
         // Segment 1's read fails while the start is in flight: the failure waits for the start's outcome
         ("body error during the start", () => (FailingStream(bytes, 1, broken), digestsOf(bytes.length)),
@@ -1371,7 +1371,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- nextReportedUnknown(isFailure(writeId))
-        failed <- failedPut(f, PutObjectRequest(Bucket, "k", bytes.length, FailingStream(bytes, 2, broken),
+        failed <- failedPut(f, PutObjectRequest(Authorize.Always, Bucket, "k", bytes.length,
+          FailingStream(bytes, 2, broken),
           Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner), writeId)
         _ <- cleanedUp(f, failed, writeId)
       yield

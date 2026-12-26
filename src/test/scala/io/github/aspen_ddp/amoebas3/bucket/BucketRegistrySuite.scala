@@ -1,11 +1,14 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
@@ -58,8 +61,8 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     for
       (_, buckets) <- registry()
       created <- Future.traverse(names.zipWithIndex): (name, i) =>
-        client.after(i.millis).flatMap(_ => buckets.create(name, "AKEY"))
-      listed <- buckets.list("AKEY")
+        client.after(i.millis).flatMap(_ => buckets.create(name, Owner))
+      listed <- buckets.list(Owner)
     yield
       created.map(_.name) shouldBe names
       listed.map(_.name) shouldBe names
@@ -68,33 +71,33 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     for
       (service, buckets) <- registry()
       before = System.currentTimeMillis()
-      info <- buckets.create("bucket-a", "AKEY")
+      info <- buckets.create("bucket-a", Owner)
       after = System.currentTimeMillis()
       record <- buckets.get("bucket-a")
       (state, _) <- buckets.readState(record.get)
       index <- buckets.indexTree("bucket-a", record.get).get(objectKey("k"))
     yield
       val rec = record.get
-      rec.owner shouldBe "AKEY"
+      rec.owner shouldBe AccountIds.encode(Owner)
       rec.createdMillis should (be >= before and be <= after)
       rec.creationId.size shouldBe 16
       rec.indexAllocator.toByteArray shouldBe service.indexAllocatorId.toArray
       rec.dataAllocator.toByteArray shouldBe service.dataAllocatorId.toArray
-      info shouldBe BucketInfo("bucket-a", "AKEY", Instant.ofEpochMilli(rec.createdMillis))
+      info shouldBe BucketInfo("bucket-a", Owner, Instant.ofEpochMilli(rec.createdMillis))
       state.state.isLive shouldBe true
       index shouldBe None
 
   atest("create of a taken name: same owner BucketAlreadyOwnedByYou, other owner BucketAlreadyExists"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
-      same <- recoverToExceptionIf[S3Error.BucketAlreadyOwnedByYou](buckets.create("bucket-a", "AKEY"))
-      other <- recoverToExceptionIf[S3Error.BucketAlreadyExists](buckets.create("bucket-a", "BKEY"))
+      _ <- buckets.create("bucket-a", Owner)
+      same <- recoverToExceptionIf[S3Error.BucketAlreadyOwnedByYou](buckets.create("bucket-a", Owner))
+      other <- recoverToExceptionIf[S3Error.BucketAlreadyExists](buckets.create("bucket-a", Stranger))
       record <- buckets.get("bucket-a")
     yield
       same.bucket shouldBe "bucket-a"
       other.bucket shouldBe "bucket-a"
-      record.map(_.owner) shouldBe Some("AKEY")
+      record.map(_.owner) shouldBe Some(AccountIds.encode(Owner))
 
   atest("two concurrent creates of one name: exactly one succeeds"):
     for
@@ -102,8 +105,8 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       // A second gateway's view of the same service
       second <- Service.load(client, service.name).map(new BucketRegistry(_))
       results <- Future.sequence(List(
-        buckets.create("bucket-a", "AKEY").transform(Success(_)),
-        second.create("bucket-a", "BKEY").transform(Success(_))))
+        buckets.create("bucket-a", Owner).transform(Success(_)),
+        second.create("bucket-a", Stranger).transform(Success(_))))
       record <- buckets.get("bucket-a")
     yield
       val winners = results.collect { case Success(info) => info }
@@ -111,21 +114,21 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       winners.size shouldBe 1
       losers.size shouldBe 1
       losers.head shouldBe a [S3Error.BucketAlreadyExists]
-      record.map(_.owner) shouldBe Some(winners.head.owner)
+      record.map(_.owner) shouldBe Some(AccountIds.encode(winners.head.owner))
 
   atest("list returns the owner's buckets in name order"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("charlie", "AKEY")
-      _ <- buckets.create("alpha", "AKEY")
-      _ <- buckets.create("bravo-other", "BKEY")
-      _ <- buckets.create("bravo", "AKEY")
-      a <- buckets.list("AKEY")
-      b <- buckets.list("BKEY")
-      none <- buckets.list("CKEY")
+      _ <- buckets.create("charlie", Owner)
+      _ <- buckets.create("alpha", Owner)
+      _ <- buckets.create("bravo-other", Stranger)
+      _ <- buckets.create("bravo", Owner)
+      a <- buckets.list(Owner)
+      b <- buckets.list(Stranger)
+      none <- buckets.list(AccountId.hashOf("third"))
     yield
       a.map(_.name) shouldBe Vector("alpha", "bravo", "charlie")
-      a.map(_.owner).distinct shouldBe Vector("AKEY")
+      a.map(_.owner).distinct shouldBe Vector(Owner)
       b.map(_.name) shouldBe Vector("bravo-other")
       none shouldBe empty
 
@@ -134,8 +137,8 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     val shuffled = new Random(42).shuffle(names)
     for
       (service, buckets) <- registry()
-      _ <- shuffled.foldLeft(Future.unit)((prev, name) => prev.flatMap(_ => buckets.create(name, "AKEY").map(_ => ())))
-      listed <- buckets.list("AKEY")
+      _ <- shuffled.foldLeft(Future.unit)((prev, name) => prev.flatMap(_ => buckets.create(name, Owner).map(_ => ())))
+      listed <- buckets.list(Owner)
       root <- service.tree(ServiceTree.Buckets).rootManager.getRoot()
     yield
       withClue("the registry holds more than one node: ")(root.tier should be >= 1)
@@ -144,7 +147,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("get of an unknown name is None"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       found <- buckets.get("bucket-b")
     yield
       found shouldBe None
@@ -153,7 +156,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     for
       service <- newService()
       buckets = new BucketRegistry(withReadDeadline(service, 300.millis))
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a").map(_.get)
       perRead = buckets.indexTree("bucket-a", record, deadlinePerRead = true)
       shared = buckets.indexTree("bucket-a", record)
@@ -167,7 +170,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("prepareGuardLive: a test write guarded on a live bucket commits"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       _ <- client.transact: tx =>
         given Transaction = tx
         prepareGuardedWrite(buckets, "bucket-a", "object")
@@ -179,7 +182,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("prepareGuardLive: a guarded write whose bucket starts deleting before commit aborts"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a")
       tx = client.newTransaction()
       _ <- prepareGuardedWrite(buckets, "bucket-a", "object")(using tx)
@@ -193,7 +196,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("prepareGuardLive on a deleting bucket fails OperationAborted"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a")
       _ <- setState(buckets, record.get, deleting)
       tx = client.newTransaction()
@@ -213,8 +216,8 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     audited: audit =>
       for
         (_, buckets) <- registry()
-        _ <- buckets.create("bucket-a", "AKEY")
-        _ <- buckets.create("bucket-b", "AKEY")
+        _ <- buckets.create("bucket-a", Owner)
+        _ <- buckets.create("bucket-b", Owner)
         _ <- client.transact: tx =>
           given Transaction = tx
           prepareGuardedWrite(buckets, "bucket-a", "object")
@@ -224,7 +227,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("create's recognition finds its own record by creation id"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a")
       own = Buckets.creationId(record.get)
       same <- buckets.recognisedCreate("bucket-a", own)
@@ -238,9 +241,9 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       (_, buckets) <- registry()
       _ <- waitForTransactionsToComplete()
       _ = net.reportCommitAsUnknown(_ => true)
-      created <- buckets.create("bucket-a", "AKEY")
+      created <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a")
-      listed <- buckets.list("AKEY")
+      listed <- buckets.list(Owner)
     yield
       net.pendingUnknownCommits shouldBe 0
       created shouldBe Buckets.info("bucket-a", record.get)
@@ -258,12 +261,36 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("list leaves out a record that does not parse, and lists the rest"):
     for
       (service, buckets) <- registry()
-      alpha <- buckets.create("alpha", "AKEY")
-      zulu <- buckets.create("zulu", "AKEY")
+      alpha <- buckets.create("alpha", Owner)
+      zulu <- buckets.create("zulu", Owner)
       _ <- writeRecord(service, "broken", Array[Byte](-1))
-      listed <- buckets.list("AKEY")
+      listed <- buckets.list(Owner)
     yield
       listed shouldBe Vector(alpha, zulu)
+
+  atest("a bucket with a malformed owner is nobody's: left out of listings, its name still taken"):
+    audited: _ =>
+      for
+        (service, buckets) <- registry()
+        sound <- buckets.create("sound", Owner)
+        names = Seq(0, 31, 32, 33).map(size => size -> s"owner-of-$size-bytes")
+        _ <- names.foldLeft(Future.unit): (prev, named) =>
+          val (size, name) = named
+          for
+            _ <- prev
+            _ <- buckets.create(name, Owner)
+            record <- buckets.get(name).map(_.get)
+            // Of 32 bytes: `AccountIds.Unknown` itself
+            _ <- writeRecord(service, name, record.withOwner(ByteString.copyFrom(new Array[Byte](size))).toByteArray)
+          yield ()
+        listed <- buckets.list(Owner)
+        ofNobody <- buckets.list(AccountIds.Unknown)
+        taken <- Future.traverse(names)((_, name) => buckets.create(name, Owner).failed)
+        byNobody <- Future.traverse(names)((_, name) => buckets.create(name, AccountIds.Unknown).failed)
+      yield
+        listed shouldBe Vector(sound)
+        ofNobody shouldBe empty
+        (taken ++ byNobody) shouldBe (names ++ names).map((_, name) => S3Error.BucketAlreadyExists(name))
 
   private val recordDamage: List[(String, BucketRecord => Array[Byte])] = List(
     "does not parse" -> (_ => Array[Byte](-1)),
@@ -278,14 +305,14 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     atest(s"removeDamaged removes a bucket whose record $what, and its name can be created again"):
       for
         (service, buckets) <- registry()
-        other <- buckets.create("other", "AKEY")
-        _ <- buckets.create("bucket-a", "AKEY")
+        other <- buckets.create("other", Owner)
+        _ <- buckets.create("bucket-a", Owner)
         record <- buckets.get("bucket-a").map(_.get)
         _ <- writeRecord(service, "bucket-a", damage(record))
         _ <- buckets.removeDamaged("bucket-a")
         gone <- buckets.get("bucket-a")
-        again <- buckets.create("bucket-a", "BKEY")
-        listed <- buckets.list("AKEY")
+        again <- buckets.create("bucket-a", Stranger)
+        listed <- buckets.list(Owner)
       yield
         gone shouldBe None
         again.name shouldBe "bucket-a"
@@ -295,7 +322,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     for
       (service, buckets) <- registry()
       gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a").map(_.get)
       damaged = record.withCreationId(record.creationId.concat(ByteString.copyFrom(Array[Byte](1))))
       _ <- writeRecord(service, "bucket-a", damaged.toByteArray)
@@ -309,7 +336,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       queue shouldBe empty
 
   private val usableDamage: List[(String, BucketRecord => BucketRecord)] = List(
-    "names no owner" -> (_.withOwner("")),
+    "names no owner" -> (_.withOwner(ByteString.EMPTY)),
     "has no uploads root" -> (_.withUploadsRoot(ByteString.EMPTY)),
     "has a malformed uploads root" -> (_.withUploadsRoot(ByteString.copyFrom(Array[Byte](1)))),
     "has no state object" -> (_.withStateObject(ByteString.EMPTY)),
@@ -328,7 +355,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       for
         (service, buckets) <- registry()
         gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
-        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- buckets.create("bucket-a", Owner)
         record <- buckets.get("bucket-a").map(_.get)
         _ <- write(buckets.indexTree("bucket-a", record, settled = false), live)
         written <- buckets.get("bucket-a").map(_.get)
@@ -358,7 +385,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("removeDamaged refuses a bucket whose record is intact, and a name without one"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a")
       intact <- buckets.removeDamaged("bucket-a").failed
       missing <- buckets.removeDamaged("bucket-b").failed
@@ -383,7 +410,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("whyGone: no record or another creation NoSuchBucket, deleting OperationAborted, live None"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       record <- buckets.get("bucket-a").map(_.get)
       id = Buckets.creationId(record)
       live <- buckets.whyGone("bucket-a", id)
@@ -405,8 +432,8 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
   atest("write-path index trees of one bucket share a tier cache"):
     for
       (_, buckets) <- registry()
-      _ <- buckets.create("bucket-a", "AKEY")
-      _ <- buckets.create("bucket-b", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
+      _ <- buckets.create("bucket-b", Owner)
       a <- buckets.get("bucket-a").map(_.get)
       b <- buckets.get("bucket-b").map(_.get)
     yield
@@ -421,13 +448,13 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
     for
       (_, buckets) <- registry()
       gateway <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       old <- buckets.get("bucket-a").map(_.get)
       _ <- guardedWrite(buckets, "bucket-a", "one")
       _ <- guardedWrite(buckets, "bucket-a", "two")
       oldCache = buckets.writeTierCache("bucket-a", old, RootField.BucketIndex)
       _ <- buckets.delete("bucket-a", gateway)
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       fresh <- buckets.get("bucket-a").map(_.get)
       _ <- guardedWrite(buckets, "bucket-a", "three")
       one <- buckets.indexTree("bucket-a", fresh).get(objectKey("one"))

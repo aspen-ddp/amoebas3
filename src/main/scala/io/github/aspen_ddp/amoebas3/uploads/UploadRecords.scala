@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
@@ -21,7 +22,7 @@ object UploadRecords:
   def live(info: UploadInfo): UploadRecord =
     UploadRecord(UploadRecord.Value.Live(UploadRecord.Live(
       initiatedMillis = info.initiated.toEpochMilli,
-      owner = info.owner,
+      owner = AccountIds.encode(info.owner),
       metadata = Some(IndexEntries.metadataToProto(info.metadata)),
       checksumAlgorithm = info.checksumAlgorithm.fold("")(_.name),
       checksumType = info.checksumType match
@@ -42,7 +43,7 @@ object UploadRecords:
       key = key,
       uploadId = UploadKeys.render(id),
       initiated = Instant.ofEpochMilli(live.initiatedMillis),
-      owner = live.owner,
+      owner = AccountIds.decode(live.owner, s"the owner of upload $id of $key"),
       metadata = live.metadata.fold(ObjectMetadata())(IndexEntries.metadataFromProto),
       checksumAlgorithm =
         if live.checksumAlgorithm.isEmpty then None

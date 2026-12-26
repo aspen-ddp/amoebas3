@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -35,7 +36,6 @@ class ObjectStoreSuite extends AmoebaS3Suite:
   import ObjectStore.{DeleteRecognition, PutRecognition}
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
 
   /** Every gateway the test started */
   private var gateways = List.empty[Gateway]
@@ -145,7 +145,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
   private def putRequest(key: String, bytes: Array[Byte], metadata: ObjectMetadata = ObjectMetadata(),
                          body: Option[ByteStream] = None,
                          precondition: Option[WritePrecondition] = None): PutObjectRequest =
-    PutObjectRequest(Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, body.getOrElse(ByteStream(bytes)),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, metadata, precondition)
 
   private def readAll(body: ByteStream): Future[Array[Byte]] =
@@ -164,7 +164,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
   private def getBytes(f: Fixture, key: String, range: Option[ByteRange] = None,
                        partNumber: Option[Int] = None): Future[(ObjectData, Array[Byte])] =
     for
-      data <- f.store.get(GetObjectRequest(Bucket, key, _ => Right(range), partNumber = partNumber))
+      data <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, key, _ => Right(range), partNumber = partNumber))
       bytes <- readAll(data.body)
     yield
       (data, bytes)
@@ -186,7 +186,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             for
               info <- f.store.put(putRequest(key, bytes))
               (data, read) <- getBytes(f, key)
-              head <- f.store.head(HeadObjectRequest(Bucket, key))
+              head <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, key))
               entry <- f.entry(key)
             yield
               withClue(s"$n bytes: "):
@@ -232,9 +232,11 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.store.put(putRequest("k", bytes))
         (part1, read) <- getBytes(f, "k", partNumber = Some(1))
-        part2 <- f.store.get(GetObjectRequest(Bucket, "k", partNumber = Some(2))).failed
-        outside <- f.store.get(GetObjectRequest(Bucket, "k", _ => Right(Some(ByteRange(5, 10))))).failed
-        refused <- f.store.get(GetObjectRequest(Bucket, "k", _ => Left(S3Error.PreconditionFailed("If-Match")))).failed
+        part2 <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k", partNumber = Some(2))).failed
+        outside <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k",
+          _ => Right(Some(ByteRange(5, 10))))).failed
+        refused <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k",
+          _ => Left(S3Error.PreconditionFailed("If-Match")))).failed
       yield
         part1.range shouldBe None
         read shouldBe bytes
@@ -247,7 +249,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("empty", Array.emptyByteArray))
-        err <- f.store.get(GetObjectRequest(Bucket, "empty", partNumber = Some(1))).failed
+        err <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "empty", partNumber = Some(1))).failed
       yield
         err shouldBe a [S3Error.InvalidRange]
 
@@ -301,12 +303,12 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.insert("gone", IndexEntries.tombstone(UUID.randomUUID(), System.currentTimeMillis()))
-        getAbsent <- f.store.get(GetObjectRequest(Bucket, "absent")).failed
-        headAbsent <- f.store.head(HeadObjectRequest(Bucket, "absent")).failed
-        getGone <- f.store.get(GetObjectRequest(Bucket, "gone")).failed
-        headGone <- f.store.head(HeadObjectRequest(Bucket, "gone")).failed
-        getNoBucket <- f.store.get(GetObjectRequest("no-bucket", "k")).failed
-        headNoBucket <- f.store.head(HeadObjectRequest("no-bucket", "k")).failed
+        getAbsent <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "absent")).failed
+        headAbsent <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "absent")).failed
+        getGone <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "gone")).failed
+        headGone <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "gone")).failed
+        getNoBucket <- f.store.get(GetObjectRequest(Authorize.Always, "no-bucket", "k")).failed
+        headNoBucket <- f.store.head(HeadObjectRequest(Authorize.Always, "no-bucket", "k")).failed
         putNoBucket <- f.store.put(putRequest("k", bytesOf(5)).copy(bucket = "no-bucket")).failed
       yield
         getAbsent shouldBe S3Error.NoSuchKey("absent")
@@ -321,8 +323,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
     audited: _ =>
       for
         f <- setup()
-        versioned <- f.store.get(GetObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
-        versionedHead <- f.store.head(HeadObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
+        versioned <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
+        versionedHead <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
       yield
         versioned shouldBe a [S3Error.NotImplemented]
         versionedHead shouldBe a [S3Error.NotImplemented]
@@ -702,7 +704,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             for
               _ <- if state == "absent" then Future.unit else f.store.put(putRequest(key, old)).map(_ => ())
               _ <-
-                if state == "tombstone" then f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+                if state == "tombstone" then
+                  f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
                 else Future.unit
               before <- f.stored(key)
               outcome <- store.put(putRequest(key, updated, precondition = Some(condition))).transform(Success(_))
@@ -768,7 +771,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         created <- raced(f, "created", WritePrecondition.IfNoneMatch)(f.store.put(putRequest("created", old)))
         _ <- f.store.put(putRequest("deleted", old))
-        deleted <- raced(f, "deleted", sameObject)(f.store.delete(DeleteObjectRequest(Bucket, "deleted")))
+        deleted <- raced(f, "deleted", sameObject)(
+          f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "deleted")))
         _ <- f.store.put(putRequest("replaced", old))
         replaced <- raced(f, "replaced", sameObject)(f.store.put(putRequest("replaced", bytesOf(10, 3))))
       yield
@@ -821,7 +825,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10, 1)))
         (outcome, writes, confirms) <- changedAtConfirm(f, bytes, WritePrecondition.IfNoneMatch):
-          f.store.delete(DeleteObjectRequest(Bucket, "k"))
+          f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         info <- Future.fromTry(outcome)
         (_, read) <- getBytes(f, "k")
       yield
@@ -1046,10 +1050,10 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         _ <- f.store.put(putRequest(key, bytesOf(10)))
         record <- f.record
         before = System.currentTimeMillis()
-        result <- f.store.delete(DeleteObjectRequest(Bucket, key), deleteId)
+        result <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key), deleteId)
         tombstone <- tombstoneAt(f, key)
         queue <- f.queued
-        get <- f.store.get(GetObjectRequest(Bucket, key)).failed
+        get <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, key)).failed
       yield
         result shouldBe DeleteResult()
         IndexEntries.tombstone(deleteId, tombstone.deletedMillis).getTombstone shouldBe tombstone
@@ -1071,7 +1075,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         record <- f.record
         segment <- f.entry("k").map(IndexEntries.segment(_).get)
         before = System.currentTimeMillis()
-        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         tombstone <- tombstoneAt(f, "k")
         queue <- f.queued
         freed <- f.freed
@@ -1097,7 +1101,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       before <- f.queued
       // Started a millisecond apart, so some read the queue empty just before another's first node commits
       results <- Future.traverse(keys.zipWithIndex): (k, i) =>
-        client.after(i.millis).flatMap(_ => f.store.delete(DeleteObjectRequest(Bucket, k)))
+        client.after(i.millis).flatMap(_ => f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, k)))
       queue <- f.queued
     yield
       before shouldBe empty
@@ -1110,9 +1114,9 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.insert("gone", IndexEntries.tombstone(UUID.randomUUID(), 1))
         before <- f.stored("gone")
-        absent <- f.store.delete(DeleteObjectRequest(Bucket, "absent"))
-        gone <- f.store.delete(DeleteObjectRequest(Bucket, "gone"))
-        noBucket <- f.store.delete(DeleteObjectRequest("no-bucket", "k")).failed
+        absent <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "absent"))
+        gone <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "gone"))
+        noBucket <- f.store.delete(DeleteObjectRequest(Authorize.Always, "no-bucket", "k")).failed
         after <- f.stored("gone")
         absentAfter <- f.stored("absent")
         queue <- f.queued
@@ -1129,13 +1133,13 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
-        err <- f.store.delete(DeleteObjectRequest(Bucket, "k", versionId = Some("v1"))).failed
+        err <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
         _ <- f.entry("k")
       yield
         err shouldBe a [S3Error.NotImplemented]
 
   private def deleteIf(key: String, condition: DeleteCondition): DeleteObjectRequest =
-    DeleteObjectRequest(Bucket, key, condition = Some(condition))
+    DeleteObjectRequest(Authorize.Always, Bucket, key, condition = Some(condition))
 
   atest("a conditional delete: a match deletes, a mismatch fails PreconditionFailed and writes nothing, a " +
     "missing key or a tombstone succeeds"):
@@ -1230,7 +1234,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
         _ <- nextCommitReportedUnknown()
-        result <- f.store.delete(DeleteObjectRequest(Bucket, "k"), deleteId)
+        result <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"), deleteId)
         tombstone <- tombstoneAt(f, "k")
         queue <- f.queued
       yield
@@ -1261,7 +1265,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         for
           _ <- f.store.put(putRequest(key, old))
           _ <- nextCommitReportedUnknown()
-          outcome <- store.delete(DeleteObjectRequest(Bucket, key, condition = condition)).transform(Success(_))
+          outcome <- store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, condition = condition))
+            .transform(Success(_))
         yield
           net.pendingUnknownCommits shouldBe 0
           recognitions.get shouldBe 1
@@ -1324,7 +1329,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
-        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         _ <- f.buckets.delete(Bucket, f.gateway)
         gone <- f.buckets.get(Bucket)
       yield
@@ -1336,7 +1341,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(10)))
-        results <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids))
+        results <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, ids))
         _ <- tombstoneAt(f, "k")
         queue <- f.queued
       yield
@@ -1356,7 +1361,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             case "refused" => Future.failed(S3Error.AccessDenied())
             case "broken" => Future.failed(new IllegalStateException("broken"))
             case _ => super.delete(request)
-        results <- store.deleteMany(DeleteObjectsRequest(Bucket, keys.map(ObjectIdentifier(_))))
+        results <- store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, keys.map(ObjectIdentifier(_))))
         tombstones <- Future.sequence(List("a", "b", "c").map(tombstoneAt(f, _)))
         kept <- Future.sequence(List("refused", "broken").map(f.entry))
       yield
@@ -1376,7 +1381,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- Future.traverse(List("a", "b", "c"))(key => f.store.put(putRequest(key, bytes)))
-        results <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids))
+        results <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, ids))
         _ <- tombstoneAt(f, "a")
         _ <- f.entry("b")
         _ <- tombstoneAt(f, "c")
@@ -1391,8 +1396,9 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- f.store.put(putRequest("a", bytesOf(10)))
-        err <- f.store.deleteMany(DeleteObjectsRequest(Bucket, ids)).failed
-        noBucket <- f.store.deleteMany(DeleteObjectsRequest("no-bucket", Vector(ObjectIdentifier("a")))).failed
+        err <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, ids)).failed
+        noBucket <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, "no-bucket",
+          Vector(ObjectIdentifier("a")))).failed
         _ <- f.entry("a")
       yield
         err shouldBe a [S3Error.NotImplemented]
@@ -1409,7 +1415,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
                                                     (using Transaction) =
             if writes.incrementAndGet() == 1 then Future.failed(HostEntryGone(Buckets.registryKey(name)))
             else super.indexWrite(name, record, insert)
-        result <- store.delete(DeleteObjectRequest(Bucket, "k"))
+        result <- store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         _ <- tombstoneAt(f, "k")
         queue <- f.queued
       yield
@@ -1430,9 +1436,9 @@ class ObjectStoreSuite extends AmoebaS3Suite:
                                                      segmentBytes: Int): Future[ByteBuffer] =
             reads.add((offset, length, segmentBytes))
             super.readSegment(pointer, offset, length, segmentBytes)
-        data <- store.get(GetObjectRequest(Bucket, "large", _ => Right(Some(ByteRange(1000, 1999)))))
+        data <- store.get(GetObjectRequest(Authorize.Always, Bucket, "large", _ => Right(Some(ByteRange(1000, 1999)))))
         ranged <- readAll(data.body)
-        whole <- store.get(GetObjectRequest(Bucket, "large"))
+        whole <- store.get(GetObjectRequest(Authorize.Always, Bucket, "large"))
         wholeBytes <- readAll(whole.body)
       yield
         ranged shouldBe bytes.slice(1000, 2000)
@@ -1464,7 +1470,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             acc <- done
             _ <- f.store.put(putRequest(key, small))
             _ <- f.rewrite(key, bytes)
-            _ <- f.store.get(GetObjectRequest(Bucket, key)).failed
+            _ <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, key)).failed
             refused <- f.store.put(putRequest(key, small)
               .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
             _ <- f.store.put(putRequest(key, small))
@@ -1474,13 +1480,13 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             large <- getBytes(f, key).map(_._2)
             // Leaks the segment
             _ <- f.rewrite(key, bytes)
-            _ <- f.store.delete(DeleteObjectRequest(Bucket, key))
+            _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key))
             _ <- tombstoneAt(f, key)
           yield
             acc :+ (key -> (refused.isInstanceOf[S3Error.PreconditionFailed],
               inline.toSeq == small.toSeq, large.toSeq == segment.toSeq))
         freed <- f.freed
-        list <- f.store.list(ListObjectsRequest(Bucket))
+        list <- f.store.list(ListObjectsRequest(Authorize.Always, Bucket))
       yield
         results shouldBe damages.map((key, _) => key -> (true, true, true))
         freed shouldBe empty

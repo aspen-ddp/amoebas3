@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
@@ -9,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.uploads.{RacingUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -30,7 +31,6 @@ import scala.util.Random
 class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Above the inline limit: an object of one `Segment` is one segment, of several a tree of segments */
   private val Segment = 4096 + 1
   /** A few entries to a node of a tree of segments, so 40 segments make a tree of several tiers */
@@ -82,7 +82,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
   private def put(store: ObjectStore, key: String, bytes: Array[Byte]): Future[Unit] =
-    store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
 
   private def freeData(segments: Seq[ObjectPointer]): CleanupEntry =
@@ -172,7 +172,7 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup()
         (rootObject, tree) <- segmented(f)
-        _ <- f.store.delete(DeleteObjectRequest(Bucket, "k"))
+        _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
         _ = f.now = System.currentTimeMillis() + Grace
         removed <- f.drainer().drainOnce()
         segments <- allProvenDeleted(tree.segments)
@@ -195,10 +195,10 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       for
         f <- setup()
         uploads = new Uploads(f.gateway, f.buckets, f.store)
-        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
-        part <- uploads.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, 1, bytes.length,
+        created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
+        part <- uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", created.uploadId, 1, bytes.length,
           ByteStream(bytes), Future.successful(BodyDigests(bytes.length, md5(bytes), None))))
-        _ <- uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+        _ <- uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", created.uploadId,
           Vector(CompletedPart(1, part.etag))))
         _ <- waitForTransactionsToComplete()
         rootObject <- f.rootObject("k")
@@ -224,16 +224,16 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       def race(): Future[Unit] =
         if raced.trySuccess(()) then reupload() else Future.unit
       def partRequest(id: String, bytes: Array[Byte]) =
-        UploadPartRequest(Bucket, "k", id, 1, bytes.length, ByteStream(bytes),
+        UploadPartRequest(Authorize.Always, Bucket, "k", id, 1, bytes.length, ByteStream(bytes),
           Future.successful(BodyDigests(bytes.length, md5(bytes), None)))
       for
         f <- setup()
         uploads = new RacingUploads(f.gateway, f.buckets, f.store, () => race())
-        created <- uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+        created <- uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
         part <- uploads.uploadPart(partRequest(created.uploadId, bytesOf(30 * Segment, 1)))
         _ = reupload = () => uploads.uploadPart(partRequest(created.uploadId, bytesOf(30 * Segment, 2))).map(_ => ())
         queuedBefore <- queued(f.gateway)
-        err <- uploads.complete(CompleteUploadRequest(Bucket, "k", created.uploadId,
+        err <- uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", created.uploadId,
           Vector(CompletedPart(1, part.etag)))).failed
         _ <- waitForTransactionsToComplete()
         added <- queued(f.gateway).map(_.filterNot(queuedBefore.contains))

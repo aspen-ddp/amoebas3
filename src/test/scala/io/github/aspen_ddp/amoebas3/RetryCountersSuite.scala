@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -73,8 +74,8 @@ class RetryCountersSuite extends AmoebaS3Suite:
     val before = RetryCounters.snapshot()
     def md5(bytes: Array[Byte]) = MessageDigest.getInstance("MD5").digest(bytes)
     def request(key: String, bytes: Array[Byte]) =
-      PutObjectRequest("bucket-a", key, bytes.length, ByteStream(bytes),
-        Future.successful(BodyDigests(bytes.length, md5(bytes), None)), "AKEY", ObjectMetadata())
+      PutObjectRequest(Authorize.Always, "bucket-a", key, bytes.length, ByteStream(bytes),
+        Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner, ObjectMetadata())
     def collided = RetryCounters.delta(before, RetryCounters.snapshot()).keys.exists(_._1 == "object.put")
     def round(store: ObjectStore, n: Int): Future[Unit] =
       if collided || n >= 200 then Future.unit
@@ -86,7 +87,7 @@ class RetryCountersSuite extends AmoebaS3Suite:
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
       _ = gateway = Some(started)
       buckets = new BucketRegistry(service)
-      _ <- buckets.create("bucket-a", "AKEY")
+      _ <- buckets.create("bucket-a", Owner)
       _ <- round(new ObjectStore(started, buckets), 0)
     yield
       RetryCounters.delta(before, RetryCounters.snapshot()).keys.map(_._1) should contain ("object.put")

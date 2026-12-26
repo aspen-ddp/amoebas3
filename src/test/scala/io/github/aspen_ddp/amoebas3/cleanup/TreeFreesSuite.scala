@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObje
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.PutObjectRequest
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, PutObjectRequest}
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.Root
@@ -24,7 +25,6 @@ import scala.util.Random
 class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Above the inline limit, so that each object of several segments is a tree of segments */
   private val Segment = 4096 + 1
   /** A few entries to a node of a tree of segments, so 40 segments make a tree of several tiers */
@@ -67,7 +67,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def put(store: ObjectStore, key: String, bytes: Array[Byte]): Future[Unit] =
     val md5 = MessageDigest.getInstance("MD5").digest(bytes)
-    store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5, None)), Owner)).map(_ => ())
 
   private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =

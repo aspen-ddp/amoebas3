@@ -1,10 +1,11 @@
 package io.github.aspen_ddp.amoebas3.credentials
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.FirstNodeRace
-import io.github.aspen_ddp.asyncs3.auth.Credentials
+import io.github.aspen_ddp.asyncs3.auth.{AccountId, Credentials}
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.PutRequirement
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
@@ -20,6 +21,9 @@ case class AccessKeyExists(id: String) extends Exception(s"Access key $id alread
 /** No access key has this id */
 case class NoSuchAccessKey(id: String) extends Exception(s"No access key $id")
 
+/** What a listing shows of a key: never its secret. `account` is `AccountIds.Unknown` if the record's is malformed */
+case class KeySummary(id: String, account: AccountId, enabled: Boolean)
+
 object AccessKeys:
   private val IdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
   private val SecretAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -27,6 +31,10 @@ object AccessKeys:
   val SecretLength = 40
 
   private val random = new SecureRandom()
+
+  /** The account the key `id` belongs to: `AccountIds.Unknown`, logged, if the record's is malformed */
+  private[credentials] def account(id: String, record: AccessKeyRecord): AccountId =
+    AccountIds.decode(record.accountId, s"access key $id")
 
   private def randomString(alphabet: String, length: Int): String =
     String(Array.fill(length)(alphabet.charAt(random.nextInt(alphabet.length))))
@@ -44,19 +52,26 @@ class AccessKeys(service: Service):
 
   private def keyOf(id: String): Key = Key(id.getBytes(UTF_8))
 
-  /** Adds a new key with generated credentials */
-  def create(): Future[Credentials] =
-    val credentials = Credentials(randomString(IdAlphabet, IdLength), randomString(SecretAlphabet, SecretLength))
-    add(credentials.accessKeyId, credentials.secretAccessKey).map(_ => credentials)
+  /** Adds a new key of `account`, with a generated id and secret */
+  def create(account: AccountId): Future[Credentials] = createFor(_ => account)
 
-  /** Adds an active key, failing AccessKeyExists if the id is taken.
+  /** `create` for the account `accountOf` the key's id. It goes when accounts exist: until then a key's account is made
+    * from its id
+    */
+  private[amoebas3] def createFor(accountOf: String => AccountId): Future[Credentials] =
+    val id = randomString(IdAlphabet, IdLength)
+    val credentials = Credentials(id, randomString(SecretAlphabet, SecretLength), accountOf(id))
+    add(credentials.account, id, credentials.secretAccessKey).map(_ => credentials)
+
+  /** Adds an active key of `account`, failing AccessKeyExists if the id is taken.
     *
     * Pinned by the revision of the node the insert goes into (`prepareSetPinned`), which keeps a replay from bringing
-    * back a key removed since. A retry after TransactionOutcomeUnknown accepts a record holding this call's secret as
-    * its own commit.
+    * back a key removed since. A retry after TransactionOutcomeUnknown accepts a record holding this call's account
+    * and secret as its own commit.
     */
-  def add(id: String, secret: String): Future[Unit] =
-    val record = AccessKeyRecord(secret = secret, createdMillis = System.currentTimeMillis(), disabled = false)
+  def add(account: AccountId, id: String, secret: String): Future[Unit] =
+    val record = AccessKeyRecord(secret = secret, createdMillis = System.currentTimeMillis(), disabled = false,
+      accountId = AccountIds.encode(account))
 
     def attempt(): Future[Unit] = service.client.transact: tx =>
       given Transaction = tx
@@ -69,15 +84,15 @@ class AccessKeys(service: Service):
     val onFailure = RetryCounters.counting("keys.add")(FirstNodeRace.retried(retry.onFailure))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
-        recognisedAdd(id, secret).flatMap:
+        recognisedAdd(account, id, secret).flatMap:
           case true => Future.unit
           case false => attempt()
       else
         attempt()
 
-  /** Whether the key `id` holds `secret`: the post-state of an add of them */
-  private[credentials] def recognisedAdd(id: String, secret: String): Future[Boolean] =
-    get(id).map(_.exists(_.secret == secret))
+  /** Whether the key `id` holds `secret` and is of `account`: the post-state of an add of them */
+  private[credentials] def recognisedAdd(account: AccountId, id: String, secret: String): Future[Boolean] =
+    get(id).map(_.exists(r => r.secret == secret && r.accountId == AccountIds.encode(account)))
 
   /** Enables or disables a key, failing NoSuchAccessKey if there is none. A key already in the state is left alone,
     * which is also how a retry recognises its own commit. Pinned by the record's revision as read
@@ -111,13 +126,15 @@ class AccessKeys(service: Service):
             service.tree(ServiceTree.AccessKeys, settled = false)
               .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> revision))
 
-  /** Every key's id and whether it is enabled, in id order, from a settled walk of the tree. No secret leaves it */
-  def list(): Future[List[(String, Boolean)]] =
-    val found = new ConcurrentLinkedQueue[(String, Boolean)]()
+  /** Every key, in id order, from a settled walk of the tree */
+  def list(): Future[List[KeySummary]] =
+    val found = new ConcurrentLinkedQueue[KeySummary]()
     service.tree(ServiceTree.AccessKeys, deadlinePerRead = true).foreach: (_, key, vs) =>
-      found.add((new String(key.bytes, UTF_8), !AccessKeyRecord.parseFrom(vs.value.bytes).disabled))
+      val id = new String(key.bytes, UTF_8)
+      val record = AccessKeyRecord.parseFrom(vs.value.bytes)
+      found.add(KeySummary(id, AccessKeys.account(id, record), enabled = !record.disabled))
       Future.unit
-    .map(_ => found.toArray(Array.empty[(String, Boolean)]).toList)
+    .map(_ => found.toArray(Array.empty[KeySummary]).toList)
 
   /** The key's record, from a settled read */
   def get(id: String): Future[Option[AccessKeyRecord]] =

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.IndexValue
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
@@ -10,7 +11,7 @@ import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.http.Headers
 import io.github.aspen_ddp.asyncs3.netty.NettyServer
 import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Handler}
-import io.github.aspen_ddp.asyncs3.storage.HeadBucketRequest
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, HeadBucketRequest}
 import io.github.aspen_ddp.aspen.{LaggingStores, TestNetwork}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -63,7 +64,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     for
       service <- newService()
       started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
-      credentials <- new AccessKeys(service).create()
+      credentials <- new AccessKeys(service).create(Owner)
     yield
       gateway = Some(started)
       val provider = new AspenCredentialProvider(new AccessKeys(keysThrough(service)))
@@ -168,12 +169,12 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         (port, credentials, started) <- serve(new AspenBackend(_))
         created <- send(port, "PUT", "/http-bucket", credentials)
         listed <- send(port, "GET", "/", credentials)
-        head <- new AspenBackend(started).headBucket(HeadBucketRequest("http-bucket"))
+        head <- new AspenBackend(started).headBucket(HeadBucketRequest(Authorize.Always, "http-bucket"))
       yield
         withClue(created.body())(created.statusCode() shouldBe 200)
         listed.statusCode() shouldBe 200
         listed.body() should include("<Name>http-bucket</Name>")
-        head.owner shouldBe credentials.accessKeyId
+        head.owner shouldBe Owner
 
   atest("an unknown access key is refused InvalidAccessKeyId"):
     audited: _ =>
@@ -206,7 +207,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       new AspenBackend(gateway, new BucketRegistry(withReadDeadline(gateway.service, 300.millis)))
     for
       (port, credentials, started) <- serve(slow)
-      release <- undecided(new BucketRegistry(started.service).create("held", "other").map(_ => ()))
+      release <- undecided(new BucketRegistry(started.service).create("held", Stranger).map(_ => ()))
       sent = System.nanoTime()
       head <- send(port, "HEAD", "/held", credentials)
       waitedMillis = (System.nanoTime() - sent) / 1_000_000

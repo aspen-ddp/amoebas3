@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.amoebas3.tree
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -52,8 +54,8 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
     service.indexAllocator.map: alloc =>
       val root = ByteString.copyFrom(
         Root(0, ByteArrayKeyOrdering, None, new NodeAllocator(client, List(alloc.allocatorId -> NodeSize))).encode())
-      BucketRecord(owner = "owner", creationId = ByteString.copyFrom(uuid2byte(owner)), indexRoot = root,
-        uploadsRoot = root)
+      BucketRecord(owner = AccountIds.encode(Owner), creationId = ByteString.copyFrom(uuid2byte(owner)),
+        indexRoot = root, uploadsRoot = root)
 
   /** Stores `value` under hostKey: a test write, replay safe since it leaves the same value however often it runs */
   private def putHost(service: Service, value: Array[Byte]): Future[Unit] =

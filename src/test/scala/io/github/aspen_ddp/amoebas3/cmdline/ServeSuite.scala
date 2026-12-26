@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
@@ -12,8 +13,8 @@ import io.github.aspen_ddp.amoebas3.service.NoSuchService
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, Headers}
-import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest, GetObjectRequest,
-  PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
+  GetObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -42,7 +43,6 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
   private val Host = "127.0.0.1"
   private val Region = "us-east-1"
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Above the inline limit, so an object of several is staged across transactions */
   private val Segment = 4096 + 1
   private val NodeSize = 256
@@ -171,7 +171,8 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def putRequest(key: String, bytes: Array[Byte], body: ByteStream): PutObjectRequest =
     val md5 = MessageDigest.getInstance("MD5").digest(bytes)
-    PutObjectRequest(Bucket, key, bytes.length, body, Future.successful(BodyDigests(bytes.length, md5, None)), Owner)
+    PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, body,
+      Future.successful(BodyDigests(bytes.length, md5, None)), Owner)
 
   /** How many entries of the in-flight tree of `gateway` are live (a running write's, not a tombstone) */
   private def liveEntries(gateway: Gateway): Future[Int] =
@@ -181,7 +182,7 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
   atest("serve answers requests before its background work starts"):
     for
       service <- newService()
-      credentials <- new AccessKeys(service).create()
+      credentials <- new AccessKeys(service).create(Owner)
       serving <- serve(options(1.second))
       port = serving.server.port
       made <- send(port, "PUT", s"/$Bucket", credentials)
@@ -227,16 +228,16 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)
       backend = new AspenBackend(g, buckets)
-      created <- backend.createMultipartUpload(CreateUploadRequest(Bucket, "k", Owner))
+      created <- backend.createMultipartUpload(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
       sent <- bytes.grouped(part.length).toVector.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
         case (done, (b, i)) =>
           for
             acc <- done
             digests = BodyDigests(b.length, MessageDigest.getInstance("MD5").digest(b), None)
-            p <- backend.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, i + 1, b.length, ByteStream(b),
-              Future.successful(digests)))
+            p <- backend.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", created.uploadId, i + 1, b.length,
+              ByteStream(b), Future.successful(digests)))
           yield acc :+ CompletedPart(p.partNumber, p.etag)
-      _ <- backend.completeMultipartUpload(CompleteUploadRequest(Bucket, "k", created.uploadId, sent))
+      _ <- backend.completeMultipartUpload(CompleteUploadRequest(Authorize.Always, Bucket, "k", created.uploadId, sent))
       waiting = () => g.waiting().foldLeft(0)((n, contents) => n + contents.size)
       _ <- sleep(2 * grace.toMillis + 500)
       due <- waiting()
@@ -247,7 +248,8 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       held <- buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
       root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
       info <- RootObjects.read(client, root, client.settledReader)
-      read <- backend.getObject(GetObjectRequest(Bucket, "k")).flatMap(d => ByteStream.readAll(d.body, 16 << 20))
+      read <- backend.getObject(GetObjectRequest(Authorize.Always, Bucket, "k"))
+        .flatMap(d => ByteStream.readAll(d.body, 16 << 20))
     yield
       // Waiting, though due, until the gateway settled
       early shouldBe false
@@ -282,7 +284,7 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- b.settled
       // B's drainer and sweep run now: the object stays whole
       _ <- sleep(500)
-      read <- new ObjectStore(b.gateway, buckets).get(GetObjectRequest(Bucket, "k"))
+      read <- new ObjectStore(b.gateway, buckets).get(GetObjectRequest(Authorize.Always, Bucket, "k"))
         .flatMap(d => ByteStream.readAll(d.body, 16 << 20))
     yield
       millisBetween(stampedAt, exitedAt) should be <= 1000L
@@ -319,7 +321,7 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
     val exits = Exits()
     for
       service <- newService()
-      credentials <- new AccessKeys(service).create()
+      credentials <- new AccessKeys(service).create(Owner)
       a <- serve(options(1.second))
       _ <- a.liveness
       // Killed: its stamp stops moving

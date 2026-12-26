@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
@@ -28,7 +29,6 @@ import scala.util.Random
 class UploadsSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   private val Segment = 8192
 
   private var gateway: Option[Gateway] = None
@@ -91,7 +91,7 @@ class UploadsSuite extends AmoebaS3Suite:
       Fixture(started, buckets, new Uploads(started, buckets, objects))
 
   private def createRequest(key: String, bucket: String = Bucket): CreateUploadRequest =
-    CreateUploadRequest(bucket, key, Owner)
+    CreateUploadRequest(Authorize.Always, bucket, key, Owner)
 
   private def markDeleting(f: Fixture): Future[Unit] =
     for
@@ -123,7 +123,7 @@ class UploadsSuite extends AmoebaS3Suite:
   atest("create answers a sortable id and the record holds the request's metadata and checksum settings"):
     audited: _ =>
       val metadata = ObjectMetadata(contentType = Some("text/plain"), user = Vector("a" -> "1"))
-      val request = CreateUploadRequest(Bucket, "k", Owner, metadata, Some(ChecksumAlgorithm.CRC32C),
+      val request = CreateUploadRequest(Authorize.Always, Bucket, "k", Owner, metadata, Some(ChecksumAlgorithm.CRC32C),
         Some(ChecksumType.Composite))
       for
         f <- setup()
@@ -176,7 +176,7 @@ class UploadsSuite extends AmoebaS3Suite:
         id = UploadKeys.parseId(info.uploadId).get
         queuedBefore <- f.queued
         before = System.currentTimeMillis()
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId), endId)
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId), endId)
         after = System.currentTimeMillis()
         stored <- f.uploadRecord("k", info.uploadId)
         queue <- f.queued
@@ -205,7 +205,8 @@ class UploadsSuite extends AmoebaS3Suite:
   atest("abort of an unknown id, of an id under another key, of a malformed id, and a second abort fail " +
     "NoSuchUpload"):
     audited: _ =>
-      def abort(f: Fixture, key: String, id: String) = f.uploads.abort(AbortUploadRequest(Bucket, key, id)).failed
+      def abort(f: Fixture, key: String, id: String) =
+        f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, key, id)).failed
       for
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
@@ -213,9 +214,10 @@ class UploadsSuite extends AmoebaS3Suite:
         otherKey <- abort(f, "other", info.uploadId)
         malformed <- abort(f, "k", info.uploadId.toUpperCase)
         short <- abort(f, "k", "abc")
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId))
         second <- abort(f, "k", info.uploadId)
-        missingBucket <- f.uploads.abort(AbortUploadRequest("no-such-bucket", "k", info.uploadId)).failed
+        missingBucket <- f.uploads.abort(AbortUploadRequest(Authorize.Always, "no-such-bucket", "k",
+          info.uploadId)).failed
       yield
         all(List(unknown, otherKey, malformed, short, second)) shouldBe a [S3Error.NoSuchUpload]
         missingBucket shouldBe a [S3Error.NoSuchBucket]
@@ -240,7 +242,7 @@ class UploadsSuite extends AmoebaS3Suite:
           keyRequirements(txd).exists:
             case KeyValueUpdate.KeyRevision(k, _) => k == key
             case _ => false
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId), endId)
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId), endId)
         stored <- f.uploadRecord("k", info.uploadId)
         queue <- f.queued
       yield
@@ -258,11 +260,12 @@ class UploadsSuite extends AmoebaS3Suite:
       for
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
-        fresh <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
-        aborted <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId)).failed
-        malformed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", "nope")).failed
-        missingBucket <- f.uploads.listParts(ListPartsRequest("no-such-bucket", "k", info.uploadId)).failed
+        fresh <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId))
+        aborted <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId)).failed
+        malformed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", "nope")).failed
+        missingBucket <- f.uploads.listParts(ListPartsRequest(Authorize.Always, "no-such-bucket", "k",
+          info.uploadId)).failed
       yield
         fresh shouldBe ListPartsResult(info, Vector.empty, truncated = false)
         aborted shouldBe a [S3Error.NoSuchUpload]
@@ -277,13 +280,15 @@ class UploadsSuite extends AmoebaS3Suite:
         other <- f.uploads.create(createRequest("k"))
         _ <- f.insertParts(info.uploadId, Seq(3, 1, 10000, 2))
         _ <- f.insertParts(other.uploadId, Seq(1, 4))
-        all <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
-        first <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 2))
-        rest <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(2)))
-        exact <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(2), maxParts = 2))
-        none <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 0))
-        past <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(10000)))
-        others <- f.uploads.listParts(ListPartsRequest(Bucket, "k", other.uploadId))
+        all <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
+        first <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId, maxParts = 2))
+        rest <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId, afterPart = Some(2)))
+        exact <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId, afterPart = Some(2),
+          maxParts = 2))
+        none <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId, maxParts = 0))
+        past <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId,
+          afterPart = Some(10000)))
+        others <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", other.uploadId))
       yield
         all.parts.map(_.partNumber) shouldBe Vector(1, 2, 3, 10000)
         all.truncated shouldBe false
@@ -307,9 +312,10 @@ class UploadsSuite extends AmoebaS3Suite:
         _ <- f.insertParts(info.uploadId, Seq(1))
         // A truncated varint: no protobuf message parses from it
         _ <- f.insertRaw(info.uploadId, Seq(2 -> Array[Byte](0x08, 0xFF.toByte)))
-        failure <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId)).failed
+        failure <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId)).failed
         // The record past a page is read too, to know the page is truncated
-        pastPage <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 1)).failed
+        pastPage <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId,
+          maxParts = 1)).failed
       yield
         failure shouldBe an [IllegalStateException]
         pastPage shouldBe an [IllegalStateException]
@@ -325,7 +331,7 @@ class UploadsSuite extends AmoebaS3Suite:
 
   private def partRequest(key: String, id: String, number: Int, bytes: Array[Byte], body: Option[ByteStream] = None,
                           checksum: Option[(ChecksumAlgorithm, Array[Byte])] = None): UploadPartRequest =
-    UploadPartRequest(Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
+    UploadPartRequest(Authorize.Always, Bucket, key, id, number, bytes.length, body.getOrElse(ByteStream(bytes)),
       Future.successful(BodyDigests(bytes.length, md5(bytes), checksum)))
 
   /** A body that records whether it was read or cancelled */
@@ -370,7 +376,7 @@ class UploadsSuite extends AmoebaS3Suite:
         segments <- Future.sequence(records.map(r => segmentOf(r) match
           case None => Future.successful(None)
           case Some(p) => client.read(p).map(s => Some(s.data.getByteArray.toSeq))))
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
       yield
         answered.map(_.size) shouldBe sizes.map(_.toLong)
         answered.zipWithIndex.foreach: (p, i) =>
@@ -400,7 +406,7 @@ class UploadsSuite extends AmoebaS3Suite:
         after = System.currentTimeMillis()
         current <- f.partRecord(info.uploadId, 1).map(_.get)
         queue <- f.queued
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
       yield
         current.size shouldBe 200
         current.md5.toByteArray.toSeq shouldBe md5(second).toSeq
@@ -427,7 +433,7 @@ class UploadsSuite extends AmoebaS3Suite:
         f <- setup()
         info <- f.uploads.create(createRequest("k"))
         aborted <- f.uploads.create(createRequest("k"))
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", aborted.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", aborted.uploadId))
         unknown <- failed(f, "k", UploadKeys.render(UploadKeys.newUploadId()))
         malformed <- failed(f, "k", "nope")
         ended <- failed(f, "k", aborted.uploadId)
@@ -450,7 +456,7 @@ class UploadsSuite extends AmoebaS3Suite:
         part = f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes,
           Some(PausingStream(bytes, reading, gate.future))))
         _ <- reading.future
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", info.uploadId))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", info.uploadId))
         _ = gate.success(())
         err <- part.failed
         stored <- f.partRecord(info.uploadId, 1)
@@ -469,7 +475,7 @@ class UploadsSuite extends AmoebaS3Suite:
         none <- f.uploads.uploadPart(partRequest("k", info.uploadId, 2, bytes)).failed
         right <- f.uploads.uploadPart(partRequest("k", info.uploadId, 3, bytes,
           checksum = Some(ChecksumAlgorithm.CRC32C -> Array[Byte](1, 2, 3, 4))))
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
       yield
         wrong shouldBe a [S3Error.InvalidRequest]
         none shouldBe a [S3Error.InvalidRequest]
@@ -491,7 +497,7 @@ class UploadsSuite extends AmoebaS3Suite:
             case _ => false
         part <- f.uploads.uploadPart(partRequest("k", info.uploadId, 1, bytes), writeId)
         stored <- f.partRecord(info.uploadId, 1)
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
         queue <- f.queued
       yield
         reported() shouldBe true
@@ -507,7 +513,7 @@ class UploadsSuite extends AmoebaS3Suite:
         info <- f.uploads.create(createRequest("k"))
         parts <- Future.sequence((1 to 10).map(n =>
           f.uploads.uploadPart(partRequest("k", info.uploadId, n, bytesOf(Segment, n)))))
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
       yield
         listed.parts shouldBe parts.toVector
         listed.parts.map(_.etag) shouldBe (1 to 10).map(n => hex(md5(bytesOf(Segment, n)))).toVector
@@ -519,9 +525,11 @@ class UploadsSuite extends AmoebaS3Suite:
         info <- f.uploads.create(createRequest("k"))
         parts <- Future.sequence(Seq(1, 2, 5, 7).map(n =>
           f.uploads.uploadPart(partRequest("k", info.uploadId, n, bytesOf(n, n)))))
-        first <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, maxParts = 2))
-        second <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(2), maxParts = 2))
-        middle <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId, afterPart = Some(3), maxParts = 1))
+        first <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId, maxParts = 2))
+        second <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId,
+          afterPart = Some(2), maxParts = 2))
+        middle <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId,
+          afterPart = Some(3), maxParts = 1))
       yield
         first.parts shouldBe parts.take(2).toVector
         first.truncated shouldBe true
@@ -545,7 +553,7 @@ class UploadsSuite extends AmoebaS3Suite:
         freed = queue.filterNot(queuedBefore.contains).flatMap(_._2.entry.freeData).flatMap(_.segments)
         freedBytes <- Future.sequence(freed.map(b => client.read(DataObjectPointer(b.toByteArray))
           .map(_.data.getByteArray.toSeq)))
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
       yield
         answered.map(_.size) shouldBe Vector(100L, 200L)
         val kept = ids.indexOf(byte2uuid(stored.writeId.toByteArray))
@@ -599,7 +607,7 @@ class UploadsSuite extends AmoebaS3Suite:
         contents <- Future.sequence(records.map(r => client.settledReader.read(rootObjectOf(r)).map(_.contents)))
         stored <- Future.sequence(records.map(r => treeBytes(rootObjectOf(r))))
         entries <- Future.sequence(writeIds.map(inFlight(f, _)))
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
         queue <- f.queued
       yield
         answered.map(_.size) shouldBe sizes.map(_.toLong)
@@ -695,7 +703,7 @@ class UploadsSuite extends AmoebaS3Suite:
       for
         f <- setup()
         _ <- endedMidBody(f, id => completeDirectly(f, "k", id))
-        last <- endedMidBody(f, id => f.uploads.abort(AbortUploadRequest(Bucket, "k", id)))
+        last <- endedMidBody(f, id => f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id)))
       yield
         last
 
@@ -741,7 +749,7 @@ class UploadsSuite extends AmoebaS3Suite:
         stored <- f.partRecord(info.uploadId, 1).map(_.get)
         data <- treeBytes(rootObjectOf(stored))
         entry <- inFlight(f, writeId)
-        listed <- f.uploads.listParts(ListPartsRequest(Bucket, "k", info.uploadId))
+        listed <- f.uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, "k", info.uploadId))
         queue <- f.queued
       yield
         reported() shouldBe true

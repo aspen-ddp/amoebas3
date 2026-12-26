@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.bench
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.gateway.{GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.asyncs3.storage.{ListObjectsRequest, ListUploadsRequest}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, ListObjectsRequest, ListUploadsRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.util.UUID
@@ -30,7 +30,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
 
   /** The keys of `bucket`, read through `v`'s gateways */
   private def keysOf(v: BenchVariant): Future[Vector[String]] =
-    v.gateways.backend(0).listObjects(ListObjectsRequest(v.bucket)).map(_.objects.map(_.key))
+    v.gateways.backend(0).listObjects(ListObjectsRequest(Authorize.Always, v.bucket)).map(_.objects.map(_.key))
 
   private val settings = BenchSettings(concurrency = List(2), warmup = 100.millis, duration = 500.millis, repeat = 1)
 
@@ -98,7 +98,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- newService(ServiceName)
         _ <- v.setup(2)
         keys <- Future.sequence((0 until 10).map(i => v.op(i % 2)))
-        uploads <- v.gateways.backend(0).listMultipartUploads(ListUploadsRequest(v.bucket))
+        uploads <- v.gateways.backend(0).listMultipartUploads(ListUploadsRequest(Authorize.Always, v.bucket))
       yield
         keys.sum shouldBe 10
         uploads.uploads.size should be >= 3

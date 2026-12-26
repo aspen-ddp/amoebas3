@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import com.google.protobuf.InvalidProtocolBufferException
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.tree.RootField
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
@@ -49,9 +51,13 @@ object Buckets:
 
   def stateObject(record: BucketRecord): KeyValueObjectPointer = KeyValueObjectPointer(record.stateObject.toByteArray)
 
+  /** The account that owns the bucket `name`: `AccountIds.Unknown`, logged, if the record's is malformed */
+  def owner(name: String, record: BucketRecord): AccountId =
+    AccountIds.decode(record.owner, s"bucket $name's owner")
+
   /** What S3 reports of the bucket `name` */
   def info(name: String, record: BucketRecord): BucketInfo =
-    BucketInfo(name, record.owner, Instant.ofEpochMilli(record.createdMillis))
+    BucketInfo(name, owner(name, record), Instant.ofEpochMilli(record.createdMillis))
 
   /** Whether the registry's value `value` no longer leads to the bucket's objects: it does not parse, or lacks a
     * creation id or an index root that can be decoded. (A value of no bytes parses, as a record with nothing in it.)

@@ -19,6 +19,8 @@ import scala.concurrent.{ExecutionContext, Future}
   */
 class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
     extends StorageBackend:
+  // NOT SAFE TO SERVE STRANGERS YET: no operation calls its request's `authorize`, so any valid key may do anything in
+  // every bucket
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
 
   private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry) =

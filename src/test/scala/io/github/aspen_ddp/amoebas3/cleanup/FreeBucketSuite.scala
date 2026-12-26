@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -8,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTre
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -23,7 +24,6 @@ import scala.util.Random
 class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Segments of 1 MiB, so a part of a few MiB is a tree of several segments */
   private val MiB = 1 << 20
   /** Above the inline limit: a part or object of this size is one segment */
@@ -73,22 +73,22 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
   private def md5(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("MD5").digest(bytes)
 
   private def put(f: Fixture, key: String, bytes: Array[Byte]): Future[Unit] =
-    f.store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+    f.store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
       Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
 
   private def delete(f: Fixture, key: String): Future[Unit] =
-    f.store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ())
+    f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
 
   /** A new upload of `key` with parts of the sizes given, part n of seed n; its id and the parts' etags */
   private def uploaded(f: Fixture, key: String, sizes: Seq[Int]): Future[(String, Vector[CompletedPart])] =
     for
-      info <- f.uploads.create(CreateUploadRequest(Bucket, key, Owner))
+      info <- f.uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner))
       parts <- sizes.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])): (done, si) =>
         val (size, i) = si
         val b = bytesOf(size, i + 1)
         done.flatMap: acc =>
-          f.uploads.uploadPart(UploadPartRequest(Bucket, key, info.uploadId, i + 1, b.length, ByteStream(b),
-            Future.successful(BodyDigests(b.length, md5(b), None))))
+          f.uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, key, info.uploadId, i + 1, b.length,
+            ByteStream(b), Future.successful(BodyDigests(b.length, md5(b), None))))
             .map(p => acc :+ CompletedPart(p.partNumber, p.etag))
     yield
       (info.uploadId, parts)
@@ -142,7 +142,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup()
         (_, _) <- uploaded(f, "live", Seq(2 * MiB + 1, Small))
         (aborted, _) <- uploaded(f, "aborted", Seq(Small, 3 * MiB + 5))
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "aborted", aborted))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "aborted", aborted))
         _ <- put(f, "one", bytesOf(Small, 10))
         _ <- put(f, "two", bytesOf(2 * MiB + 7, 11))
         _ <- delete(f, "one")
@@ -189,7 +189,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         partData <- Future.traverse((1 to 2).toList): n =>
           f.buckets.uploadsTree(Bucket, record).get(UploadKeys.partKey(UploadKeys.parseId(id).get, n))
             .flatMap(held => partObjects(UploadRecords.parsePart(held.get.value.bytes)))
-        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", id, parts))
+        _ <- f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", id, parts))
         objectData <- objectOf(f, "k")
         _ <- delete(f, "k")
         _ <- f.buckets.delete(Bucket, f.gateway)

@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -9,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, GetObjectRequest, PartInfo, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
@@ -25,7 +26,6 @@ import scala.util.Random
 class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
   /** Segments of 1 MiB, so a part of `Multipart.MinPartSize` (5 MiB) is a tree of several segments */
   private val MiB = 1 << 20
   /** Above the inline limit: a part of this size is one segment */
@@ -106,12 +106,12 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
   private def uploaded(f: Fixture, sizes: Seq[Int]): Future[(String, Vector[PartInfo], Vector[Array[Byte]])] =
     val bytes = sizes.zipWithIndex.map((size, i) => bytesOf(size, i + 1)).toVector
     for
-      info <- f.uploads.create(CreateUploadRequest(Bucket, "k", Owner))
+      info <- f.uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner))
       parts <- bytes.zipWithIndex.foldLeft(Future.successful(Vector.empty[PartInfo])): (done, bi) =>
         val (b, i) = bi
         done.flatMap: acc =>
-          f.uploads.uploadPart(UploadPartRequest(Bucket, "k", info.uploadId, i + 1, b.length, ByteStream(b),
-            Future.successful(BodyDigests(b.length, md5(b), None)))).map(acc :+ _)
+          f.uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, "k", info.uploadId, i + 1, b.length,
+            ByteStream(b), Future.successful(BodyDigests(b.length, md5(b), None)))).map(acc :+ _)
     yield
       (info.uploadId, parts, bytes)
 
@@ -132,7 +132,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup(MiB)
         (id, parts, bytes) <- uploaded(f, sizes)
         objects <- partObjects(f, id, 4)
-        _ <- f.uploads.complete(CompleteUploadRequest(Bucket, "k", id,
+        _ <- f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", id,
           Vector(parts(0), parts(3)).map(p => CompletedPart(p.partNumber, p.etag))))
         remainders <- f.remainders
         _ <- waitForTransactionsToComplete()
@@ -143,7 +143,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
           objects(0).nodes ++ objects(0).root
         freed <- allProvenDeleted(whole)
         kept <- allProvenDeleted(objects(0).segments ++ objects(3).segments)
-        data <- f.store.get(GetObjectRequest(Bucket, "k", _ => Right(None)))
+        data <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k", _ => Right(None)))
         read <- ByteStream.readAll(data.body, 16 << 20)
         queue <- f.remainders
       yield
@@ -166,7 +166,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup(MiB)
         (id, _, _) <- uploaded(f, Seq(2 * MiB + 1, Small, 0))
         objects <- partObjects(f, id, 3)
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", id))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
         _ <- waitForTransactionsToComplete()
         _ = f.now = System.currentTimeMillis() + Later
         _ <- f.drainer().drainOnce()
@@ -183,10 +183,10 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
 
   for (what, end) <- List(
     "a completed" -> ((f: Fixture, id: String, parts: Vector[PartInfo]) =>
-      f.uploads.complete(CompleteUploadRequest(Bucket, "k", id,
+      f.uploads.complete(CompleteUploadRequest(Authorize.Always, Bucket, "k", id,
         parts.take(1).map(p => CompletedPart(p.partNumber, p.etag)))).map(_ => ())),
     "an aborted" -> ((f: Fixture, id: String, _: Vector[PartInfo]) =>
-      f.uploads.abort(AbortUploadRequest(Bucket, "k", id))))
+      f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))))
   do
     atest(s"$what upload: its tombstone is purged only after its part records are gone"):
       audited: _ =>
@@ -242,7 +242,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup(Small)
         (id, _, _) <- uploaded(f, Seq.fill(70)(Small))
         objects <- partObjects(f, id, 70)
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", id))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
         _ <- waitForTransactionsToComplete()
         _ = f.now = System.currentTimeMillis() + Later
         _ <- f.drainer().drainOnce()
@@ -264,7 +264,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         // Part 1 a tree of segments, whose free runs again on the next pass
         (id, _, _) <- uploaded(f, (10 * Small) +: Seq.fill(70)(Small))
         objects <- partObjects(f, id, 71)
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", id))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
         _ <- waitForTransactionsToComplete()
         // The remainder is due at once; the upload record's purge is not
         _ = f.now = System.currentTimeMillis()
@@ -295,7 +295,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup(Small)
         (id, _, _) <- uploaded(f, Seq(Small))
         objects <- partObjects(f, id, 1)
-        _ <- f.uploads.abort(AbortUploadRequest(Bucket, "k", id))
+        _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, "k", id))
         _ <- f.buckets.delete(Bucket, f.gateway)
         gone <- f.buckets.get(Bucket)
         // The remainder is due; the bucket's FreeBucket is not

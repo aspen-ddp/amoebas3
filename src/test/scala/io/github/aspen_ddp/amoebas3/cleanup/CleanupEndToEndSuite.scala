@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, PartRecord}
@@ -9,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
+import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateBucketRequest, CreateUploadRequest, DeleteBucketRequest, DeleteObjectRequest, GetObjectRequest,
   PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -28,7 +29,6 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private val Kept = "bucket-a"
   private val Dropped = "bucket-b"
-  private val Owner = "AKEY"
   private val MiB = 1 << 20
   /** The backend's segments: 8 MiB */
   private val Segment = IndexEntries.MaxSegmentSize
@@ -63,11 +63,12 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
       allocated = allocated ++ pointers
 
     def put(bucket: String, key: String, bytes: Array[Byte]): Future[Unit] =
-      backend.putObject(PutObjectRequest(bucket, key, bytes.length, ByteStream(bytes),
+      backend.putObject(PutObjectRequest(Authorize.Always, bucket, key, bytes.length, ByteStream(bytes),
         Future.successful(BodyDigests(bytes.length, md5(bytes), None)), Owner)).map(_ => ())
 
     def get(key: String): Future[Array[Byte]] =
-      backend.getObject(GetObjectRequest(Kept, key)).flatMap(d => ByteStream.readAll(d.body, 16 << 20))
+      backend.getObject(GetObjectRequest(Authorize.Always, Kept, key))
+        .flatMap(d => ByteStream.readAll(d.body, 16 << 20))
 
     /** The objects the index entry of `key` holds now (none if absent or inline) */
     def objectsOf(bucket: String, key: String): Future[List[ObjectPointer]] =
@@ -88,7 +89,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
     def delete(bucket: String, key: String): Future[Unit] =
       objectsOf(bucket, key).flatMap: objects =>
         saw(objects)
-        backend.deleteObject(DeleteObjectRequest(bucket, key)).map(_ => ())
+        backend.deleteObject(DeleteObjectRequest(Authorize.Always, bucket, key)).map(_ => ())
 
     /** A new upload of `key` with parts of the sizes given, part n of seed `seed + n`; records each part's objects.
       * Its id, the parts' etags and their bytes
@@ -96,14 +97,14 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
     def uploaded(bucket: String, key: String, sizes: Seq[Int], seed: Int)
         : Future[(String, Vector[CompletedPart], Array[Byte])] =
       for
-        info <- backend.createMultipartUpload(CreateUploadRequest(bucket, key, Owner))
+        info <- backend.createMultipartUpload(CreateUploadRequest(Authorize.Always, bucket, key, Owner))
         parts <- sizes.zipWithIndex.foldLeft(Future.successful(Vector.empty[(CompletedPart, Array[Byte])])):
           (done, si) =>
             val (size, i) = si
             val b = bytesOf(size, seed + i + 1)
             done.flatMap: acc =>
-              backend.uploadPart(UploadPartRequest(bucket, key, info.uploadId, i + 1, b.length, ByteStream(b),
-                Future.successful(BodyDigests(b.length, md5(b), None))))
+              backend.uploadPart(UploadPartRequest(Authorize.Always, bucket, key, info.uploadId, i + 1, b.length,
+                ByteStream(b), Future.successful(BodyDigests(b.length, md5(b), None))))
                 .map(p => acc :+ (CompletedPart(p.partNumber, p.etag), b))
         record <- buckets.get(bucket).map(_.get)
         data <- Future.traverse((1 to sizes.size).toList): n =>
@@ -176,9 +177,10 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.delete(Kept, "gone-multi")
         // A completed upload whose first part is not a whole number of segments, and an aborted one
         (completedId, completedParts, mpBytes) <- f.uploaded(Kept, "mp", Seq(5 * MiB + 1, MiB + 3), 10)
-        _ <- f.backend.completeMultipartUpload(CompleteUploadRequest(Kept, "mp", completedId, completedParts))
+        _ <- f.backend.completeMultipartUpload(CompleteUploadRequest(Authorize.Always, Kept, "mp", completedId,
+          completedParts))
         (abortedId, _, _) <- f.uploaded(Kept, "ab", Seq(Small, MiB + 11), 20)
-        _ <- f.backend.abortMultipartUpload(AbortUploadRequest(Kept, "ab", abortedId))
+        _ <- f.backend.abortMultipartUpload(AbortUploadRequest(Authorize.Always, Kept, "ab", abortedId))
         // A second bucket filled, emptied, and deleted with an upload left in it
         _ <- f.put(Dropped, "x", bytesOf(Small, 30))
         _ <- f.put(Dropped, "y", bytesOf(30, 31))
@@ -188,7 +190,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.delete(Dropped, "y")
         _ <- f.delete(Dropped, "z")
         dropped <- f.buckets.get(Dropped).map(_.get)
-        _ <- f.backend.deleteBucket(DeleteBucketRequest(Dropped))
+        _ <- f.backend.deleteBucket(DeleteBucketRequest(Authorize.Always, Dropped))
         frees <- queued(f.gateway).map(_.collect:
           case (_, CleanupEntry(CleanupEntry.Entry.FreeBucket(b), _)) => b)
         index <- walk(client, Root(client, frees.head.indexRoot.toByteArray))

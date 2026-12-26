@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -20,7 +21,6 @@ import scala.concurrent.Future
 class ObjectListingSuite extends AmoebaS3Suite:
 
   private val Bucket = "bucket-a"
-  private val Owner = "AKEY"
 
   private var gateway: Option[Gateway] = None
 
@@ -41,7 +41,7 @@ class ObjectListingSuite extends AmoebaS3Suite:
 
     def put(key: String, size: Int = 1): Future[ObjectInfo] =
       val bytes = Array.fill[Byte](size)(7)
-      store.put(PutObjectRequest(Bucket, key, bytes.length, ByteStream(bytes),
+      store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
         Future.successful(BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner))
 
     def putAll(keys: Seq[String], size: Int = 1): Future[Unit] =
@@ -49,11 +49,11 @@ class ObjectListingSuite extends AmoebaS3Suite:
 
     def deleteAll(keys: Seq[String]): Future[Unit] =
       keys.foldLeft(Future.unit): (prev, key) =>
-        prev.flatMap(_ => store.delete(DeleteObjectRequest(Bucket, key)).map(_ => ()))
+        prev.flatMap(_ => store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ()))
 
     def list(prefix: String = "", delimiter: Option[String] = None, after: Option[String] = None,
              maxKeys: Int = 1000): Future[ListObjectsResult] =
-      store.list(ListObjectsRequest(Bucket, prefix, delimiter, after, maxKeys))
+      store.list(ListObjectsRequest(Authorize.Always, Bucket, prefix, delimiter, after, maxKeys))
 
     /** Writes raw `bytes` at `key`, as a test only may: unguarded, under DoesNotExist alone */
     def insertRaw(key: String, bytes: Array[Byte]): Future[Unit] =
@@ -109,7 +109,8 @@ class ObjectListingSuite extends AmoebaS3Suite:
       _ <- f.put("inline", 100)
       _ <- f.put("segment", segmentSize)
       all <- f.list()
-      heads <- Future.sequence(Seq("inline", "segment").map(k => f.store.head(HeadObjectRequest(Bucket, k))))
+      heads <- Future.sequence(Seq("inline", "segment").map(k =>
+        f.store.head(HeadObjectRequest(Authorize.Always, Bucket, k))))
     yield
       all.objects shouldBe heads.toVector
 
@@ -118,7 +119,7 @@ class ObjectListingSuite extends AmoebaS3Suite:
       f <- setup()
       _ <- f.put("a")
       empty <- f.list(maxKeys = 0)
-      missing <- f.store.list(ListObjectsRequest("no-such-bucket")).failed
+      missing <- f.store.list(ListObjectsRequest(Authorize.Always, "no-such-bucket")).failed
     yield
       empty shouldBe ListObjectsResult(Vector.empty, Vector.empty, false, None)
       f.store.walkCount shouldBe 0

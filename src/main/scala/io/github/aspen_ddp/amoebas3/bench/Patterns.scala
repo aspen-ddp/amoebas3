@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.bench
 
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.*
@@ -128,7 +129,8 @@ object Patterns:
   val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "large-puts")
 
   /** The owner of the bench's buckets and objects */
-  val Owner = "amoebas3-bench"
+  // A stand-in, which goes when accounts exist
+  val Owner: AccountId = AccountId.hashOf("amoebas3-bench")
 
   /** The writers of delete-objects' prefill */
   val PrefillWriters = 64
@@ -231,7 +233,8 @@ object Patterns:
   private def put(ctx: PointContext, writer: Int, key: String, payload: Payload)
                  (using ExecutionContext): Future[Long] =
     ctx.backend(writer)
-      .putObject(PutObjectRequest(ctx.bucket, key, payload.length, payload.body(), payload.digests, Owner))
+      .putObject(PutObjectRequest(Authorize.Always, ctx.bucket, key, payload.length, payload.body(), payload.digests,
+        Owner))
       .map(_ => 1L)
 
   /** `PrefillWriters` writers PUT `n` objects of `payload` at random keys; the keys, in the order written */
@@ -253,7 +256,8 @@ object Patterns:
   private def deleteAll(ctx: PointContext, keys: Seq[String])(using ExecutionContext): Future[Unit] =
     keys.grouped(1000).foldLeft(Future.unit): (prior, batch) =>
       prior.flatMap: _ =>
-        ctx.backend(0).deleteObjects(DeleteObjectsRequest(ctx.bucket, batch.map(ObjectIdentifier(_)).toVector))
+        ctx.backend(0).deleteObjects(DeleteObjectsRequest(_ => Authorize.Always, ctx.bucket,
+          batch.map(ObjectIdentifier(_)).toVector))
           .flatMap: results =>
             results.collectFirst { case (id, Left(err)) => (id, err) } match
               case Some((id, err)) => Future.failed(new IllegalStateException(s"DeleteObjects refused ${id.key}: $err"))
@@ -269,7 +273,8 @@ object Patterns:
     if batch.isEmpty then
       Future.successful(0L)
     else
-      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(ctx.bucket, batch.map(ObjectIdentifier(_))))
+      ctx.backend(writer).deleteObjects(DeleteObjectsRequest(_ => Authorize.Always, ctx.bucket,
+        batch.map(ObjectIdentifier(_))))
         .flatMap: results =>
           results.collectFirst { case (id, Left(err)) => (id, err) } match
             case Some((id, err)) => Future.failed(new IllegalStateException(s"DeleteObjects refused ${id.key}: $err"))
@@ -279,7 +284,8 @@ object Patterns:
                        (using ExecutionContext): Future[Long] =
     Option(keys.poll()) match
       case None => Future.successful(0L)
-      case Some(key) => ctx.backend(writer).deleteObject(DeleteObjectRequest(ctx.bucket, key)).map(_ => 1L)
+      case Some(key) => ctx.backend(writer).deleteObject(DeleteObjectRequest(Authorize.Always, ctx.bucket, key))
+        .map(_ => 1L)
 
   /** UploadPart of `payload` into the upload `of(writer)` gives; `finish` aborts every upload of `all` */
   private def uploadWorkload(ctx: PointContext, payload: Payload, all: List[RollingUpload],
@@ -287,7 +293,7 @@ object Patterns:
     new Workload:
       def op(writer: Int): Future[Long] =
         of(writer).nextPart().flatMap: (uploadId, part) =>
-          ctx.backend(writer).uploadPart(UploadPartRequest(ctx.bucket, of(writer).key, uploadId, part,
+          ctx.backend(writer).uploadPart(UploadPartRequest(Authorize.Always, ctx.bucket, of(writer).key, uploadId, part,
             payload.length, payload.body(), payload.digests)).map(_ => 1L)
       override def finish(): Future[Unit] =
         Future.traverse(all)(_.abortAll()).map(_ => ())
@@ -302,7 +308,8 @@ object Patterns:
     @volatile private var current: Future[Upload] = Future.never
 
     private def create(): Future[Upload] =
-      ctx.backend(0).createMultipartUpload(CreateUploadRequest(ctx.bucket, key, Owner)).map(u => Upload(u.uploadId))
+      ctx.backend(0).createMultipartUpload(CreateUploadRequest(Authorize.Always, ctx.bucket, key, Owner))
+        .map(u => Upload(u.uploadId))
 
     /** Replaces `seen` with a new upload, unless another caller already did */
     private def roll(seen: Future[Upload]): Unit = synchronized:
@@ -332,6 +339,7 @@ object Patterns:
     def abortAll(): Future[Unit] =
       Future.traverse(created.asScala.toList): f =>
         f.transformWith:
-          case Success(u) => ctx.backend(0).abortMultipartUpload(AbortUploadRequest(ctx.bucket, key, u.id))
+          case Success(u) => ctx.backend(0).abortMultipartUpload(AbortUploadRequest(Authorize.Always, ctx.bucket, key,
+            u.id))
           case Failure(_) => Future.unit
       .map(_ => ())

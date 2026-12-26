@@ -1,11 +1,13 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, FirstNodeRace, HostEntryGone, PerReadSettledReader,
   RootField}
+import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
@@ -54,15 +56,21 @@ class BucketRegistry(service: Service):
   /** Thrown by a create attempt that found the name taken: the caller then reads whose it is */
   private case class NameTaken() extends Exception
 
+  /** Whether `account` owns the bucket `name`. Nobody owns one whose owner is malformed */
+  private def isOwnedBy(name: String, record: BucketRecord, account: AccountId): Boolean =
+    val owner = Buckets.owner(name, record)
+    owner != AccountIds.Unknown && owner == account
+
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its record, with two
     * empty trees whose nodes will come from the service's index allocator, under the name. Fails
-    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has.
+    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has,
+    * or the owner on record is malformed.
     *
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
     * (`prepareSetPinned`): bucket creates are rare. A retry after TransactionOutcomeUnknown accepts the record
     * holding this call's creation id as its own commit.
     */
-  def create(name: String, owner: String): Future[BucketInfo] =
+  def create(name: String, owner: AccountId): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
     def attempt(): Future[BucketInfo] = client.transact: tx =>
@@ -75,7 +83,7 @@ class BucketRegistry(service: Service):
         state <- allocator.allocateKeyValueObject(
           Map(StateKey -> Value(BucketState().withLive(BucketState.Live()).toByteArray)))
         record = BucketRecord(
-          owner = owner,
+          owner = AccountIds.encode(owner),
           createdMillis = System.currentTimeMillis(),
           creationId = ByteString.copyFrom(uuid2byte(creationId)),
           indexAllocator = ByteString.copyFrom(service.indexAllocatorId.toArray),
@@ -103,7 +111,7 @@ class BucketRegistry(service: Service):
       case NameTaken() =>
         get(name).flatMap:
           case Some(record) if Buckets.creationId(record) == creationId => Future.successful(info(name, record))
-          case Some(record) if record.owner == owner => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
+          case Some(record) if isOwnedBy(name, record, owner) => Future.failed(S3Error.BucketAlreadyOwnedByYou(name))
           case Some(_) => Future.failed(S3Error.BucketAlreadyExists(name))
           // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
           // another request to create the name and a DeleteBucket to finish in between
@@ -203,16 +211,18 @@ class BucketRegistry(service: Service):
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
       _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
 
-  /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse, whose
-    * owner is therefore unknown, is logged and left out: it must not fail the listing of every owner
+  /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse, or
+    * whose owner is malformed, belongs to nobody known: it is logged and left out, and must not fail the listing of
+    * every owner
     */
-  def list(owner: String): Future[Vector[BucketInfo]] =
+  def list(owner: AccountId): Future[Vector[BucketInfo]] =
     val owned = ArrayBuffer.empty[BucketInfo]
     service.tree(ServiceTree.Buckets).foreach: (_, key, vs) =>
       Try(BucketRecord.parseFrom(vs.value.bytes)) match
         case Success(record) =>
-          if record.owner == owner then
-            owned += info(new String(key.bytes, UTF_8), record)
+          val name = new String(key.bytes, UTF_8)
+          if isOwnedBy(name, record, owner) then
+            owned += info(name, record)
         case Failure(err) =>
           scribe.error(s"The record of bucket ${new String(key.bytes, UTF_8)} is damaged, and left out of listings " +
             s"(bucket-delete-damaged removes it): $err")
