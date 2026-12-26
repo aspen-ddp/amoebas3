@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish, Frees, Que
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, OtherProcess}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, TreeSlot}
+import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.*
@@ -14,6 +15,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.Root
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard, TransactionDescription}
 
+import com.google.protobuf.ByteString
 import org.scalatest.Assertion
 
 import java.nio.ByteBuffer
@@ -808,3 +810,107 @@ class RepackSuite extends RepackFixtures:
         count shouldBe 1
         kept should contain only false
         freesOf(audit, root) shouldBe 1
+
+  atest("a FreeReplacedTree for an object not switched frees nothing, and stays queued"):
+    audited: _ =>
+      for
+        f <- setup(SmallSegment)
+        _ <- f.upload("k", Small*)
+        root <- f.rootOf("k")
+        // So that only the entry in question is left to handle
+        _ <- f.drain()
+        _ <- f.gateway.service.client.transact: tx =>
+          tx.replaySafe("test: queued once")
+          val free = CleanupEntry.FreeReplacedTree(ByteString.copyFrom(root.toArray))
+          f.gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeReplacedTree(free)), f.now)(using tx)
+        objects <- objectsOf(root)
+        q <- replacedEntry(f)
+        failure <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q)).failed
+        _ <- f.pass()
+        still <- replacedEntry(f)
+        gone <- freed(objects)
+        info <- f.rootInfo("k")
+        _ <- reads(f, "k", Small)
+      yield
+        failure shouldBe an [IllegalStateException]
+        still.key shouldBe q.key
+        gone should contain only false
+        info.count shouldBe 2
+        info.live shouldBe TreeSlot.First
+
+  /** How many part records the bucket of `f` holds */
+  private def partRecords(f: RepackFixture): Future[Int] =
+    for
+      record <- f.buckets.get(Bucket).map(_.get)
+      count <- f.buckets.uploadsTree(Bucket, record).foldLeft(0): (n, contents) =>
+        n + contents.keys.count(UploadKeys.isPartKey)
+    yield count
+
+  /** Fails unless the two part records of the object rewritten are left though its old tree is freed: handles its
+    * `FreeReplacedTree` alone, so the upload's remainder stays queued. Answers what the new tree takes, with the root
+    * object
+    */
+  private def freedBeforeRemainder(f: RepackFixture, root: KeyValueObjectPointer): Future[List[ObjectPointer]] =
+    for
+      old <- treeIn(root, TreeSlot.First)
+      made <- treeIn(root, TreeSlot.Second)
+      q <- replacedEntry(f)
+      _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q))
+      gone <- freed(old.segments ++ old.nodes)
+      left <- partRecords(f)
+      remainders <- queued(f.gateway).map(_.count(_._2.entry.isFreeUploadRemainder))
+    yield
+      old.segments should not be empty
+      gone should contain only true
+      left shouldBe 2
+      remainders shouldBe 1
+      root :: made.segments ++ made.nodes
+
+  for (parts, segment, sizes) <- Seq(
+    ("one-segment parts", 8 * MiB, Seq(5 * MiB, 3 * MiB)), ("parts that are trees", 2 * MiB, Seq(5 * MiB, 5 * MiB)))
+  do
+    atest(s"the upload's remainder freed after the replaced tree leaves the new one whole: $parts"):
+      audited: _ =>
+        for
+          f <- setup(segment)
+          _ <- f.upload("k", sizes*)
+          root <- f.rootOf("k")
+          _ <- rewrite(f)
+          live <- freedBeforeRemainder(f, root)
+          _ <- drainAll(f)
+          left <- partRecords(f)
+          gone <- freed(live)
+          info <- f.rootInfo("k")
+          _ <- reads(f, "k", sizes)
+        yield
+          left shouldBe 0
+          gone should contain only false
+          info.count shouldBe 1
+
+    atest(s"the bucket deleted after the replaced tree was freed, its part records left, leaves a copy whole: $parts"):
+      audited: _ =>
+        val Other = "bucket-b"
+        for
+          f <- setup(segment)
+          _ <- f.buckets.create(Other, Owner)
+          _ <- f.upload("k", sizes*)
+          root <- f.rootOf("k")
+          _ <- f.store.copy(
+            CopyObjectRequest(Other, "copy", CopySource(Bucket, "k"), Owner, None, _ => Right(()), None))
+          _ <- rewrite(f)
+          live <- freedBeforeRemainder(f, root)
+          _ <- f.delete("k")
+          left <- partRecords(f)
+          _ <- f.buckets.delete(Bucket, f.gateway)
+          deleted <- f.buckets.get(Bucket)
+          _ <- drainAll(f)
+          gone <- freed(live)
+          info <- rootInfoOf(root)
+          read <- f.store.get(GetObjectRequest(Other, "copy"))
+            .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
+        yield
+          left shouldBe 2
+          deleted shouldBe None
+          gone should contain only false
+          info.count shouldBe 1
+          read.sameElements(content(sizes*)) shouldBe true

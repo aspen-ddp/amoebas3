@@ -885,18 +885,20 @@ class LargeObjectSuite extends AmoebaS3Suite:
   atest("a download whose root object cannot be read after a failure fails with the original failure"):
     audited: _ =>
       val asked = new AtomicInteger(0)
+      val unreadable = new Exception("test: the root object cannot be read")
       for
         f <- setup()
         _ <- f.store.put(putRequest("k", bytesOf(RewrittenSize)))
         _ <- f.loseSegment("k", 0)
         body <- firstSlotStream(f, "k", RewrittenSize): () =>
           asked.incrementAndGet()
-          throw new Exception("test: the root object cannot be read")
+          throw unreadable
         failure <- body.read().failed
         again <- body.read().failed
       yield
         failure shouldBe a [InvalidObject]
         again should be theSameInstanceAs failure
+        failure.getSuppressed.toList shouldBe List(unreadable)
         asked.get shouldBe 1
 
   // Retries and failure

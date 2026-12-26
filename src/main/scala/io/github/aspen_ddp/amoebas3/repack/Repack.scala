@@ -16,7 +16,7 @@ import com.google.protobuf.ByteString
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
-import scala.util.control.NonFatal
+import scala.util.control.{NoStackTrace, NonFatal}
 
 private[amoebas3] object Repack:
   /** How a rewrite ended */
@@ -29,6 +29,7 @@ private[amoebas3] object Repack:
 
   /** The waiting list entry is no longer as the rewrite read it */
   private case object Cancelled extends Exception("The rewrite's entry has left the waiting list")
+    with NoStackTrace
 
   /** At or above every segment key, as an offset is below 2^63 */
   private val HighestKey = Key(Array.fill[Byte](8)(-1))

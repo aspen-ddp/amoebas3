@@ -74,14 +74,15 @@ private[objects] object SegmentStream:
   * the first and last cut to the range.
   *
   * Reads one segment ahead: when a segment is handed out the next one's lookup and read are issued, so at most two
-  * segments are buffered. Where the layout needs a segment's lookup to find the next segment, the next lookup follows
-  * it. A segment missing from the tree, or of another size than the layout gives it, is an `IllegalStateException`.
+  * segments are buffered; just after a change of trees (below) the read-ahead dropped may still be in flight beside the
+  * new ones. Where the layout needs a segment's lookup to find the next segment, the next lookup follows it. A segment
+  * missing from the tree, or of another size than the layout gives it, is an `IllegalStateException`.
   *
   * The object's data may be rewritten into another tree, and the one in use freed. So when the lookup or the read of
   * the segment to hand out fails, `moved` is asked, once for each such failure: a layout it answers is where the
   * stream goes on, at the first byte not yet handed out, wherever in a segment that falls. With `None`, or if `moved`
-  * itself fails, the original failure fails `read()`, and every `read()` after. `moved` must not answer the layout in
-  * use again, which would be tried without end.
+  * itself fails (its error is then suppressed in the original one), the original failure fails `read()`, and every
+  * `read()` after. `moved` must not answer the layout in use again, which would be tried without end.
   *
   * A `read()` issued before the previous one completed fails `IllegalStateException`, without ending the stream; one
   * pending at `cancel()` fails `StreamAborted`. Once cancelled, no further lookup or segment read is issued, and
@@ -151,7 +152,12 @@ private[objects] final class SegmentStream(store: ObjectStore, initial: SegmentS
             next = failed.at
             pending = Vector.empty
             handOutNext(result)
-      case _ => complete(result, Failure(err))
+      case Success(None) => complete(result, Failure(err))
+      case Failure(asking) =>
+        // An exception cannot suppress itself
+        if asking ne err then
+          err.addSuppressed(asking)
+        complete(result, Failure(err))
 
   /** The part in the range of the segment after the last one fetched (None past the range), advancing `next`. Never
     * throws: `read()` hands out its failure. Called under the lock

@@ -8,14 +8,18 @@ import io.github.aspen_ddp.aspen.common.objects.KeyAlreadyExists
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** The retry of a write whose keys only its request writes (the staging of a large PUT, an upload's transactions) */
+/** The retry of a write whose keys only its request writes (the staging of a large PUT, an upload's transactions), or
+  * whose every writer writes the same content there (repack: two processes may rewrite one object)
+  */
 private[amoebas3] object WriteRetries:
   /** `attempt` until it succeeds, under `client`'s retry strategy. Aborts try again; so do the failures of a write that
     * found its key or tree changed since its read, a collision creating a tree's first node, and a live bucket's tree
     * found gone (StaleWritePath, a stale read), as an abort would. After TransactionOutcomeUnknown or KeyAlreadyExists
-    * (which may be the attempt's own insert, replayed: its keys have this one writer), `recognise` comes first: the
-    * result of the attempt that committed, or `None` if it did not, and `attempt` runs again. Anything else, a failure
-    * of `recognise` included, ends the request
+    * (which may be the attempt's own insert, replayed), `recognise` comes first: the result of the write that
+    * committed, or `None` if none did, and `attempt` runs again. Where the keys have one writer, that write is an
+    * attempt of this call. Where they have several, as a repack step's offset in the new tree or its switch, it may be
+    * another process's: `recognise` must accept either's, so either's must do for the caller, and what this call's own
+    * attempt allocated must not matter. Anything else, a failure of `recognise` included, ends the request
     */
   def retried[T](client: AspenClient, site: String)(recognise: () => Future[Option[T]])
                 (attempt: () => Future[T]): Future[T] =

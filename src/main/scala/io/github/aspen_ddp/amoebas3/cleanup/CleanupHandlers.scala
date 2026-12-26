@@ -165,15 +165,18 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
 
   /** `FreeReplacedTree`: a rewrite of the data switched to the second slot, and the entry holds a reference of its own.
     * By a settled read of the root object:
-    *  - a count above 1: the tree in the first slot is freed with its segments, then one transaction lowers the count
-    *    by one, under the count key's revision as first read, and ends the entry. The slot's key stays, as an emptied
-    *    tree. The old tree is no longer live, so freeing it again, after an interruption, frees nothing in use
+    *  - a count above 1, but the first slot live: `IllegalStateException`, nothing freed. No switch queued the entry
+    *  - any other count above 1: the tree in the first slot is freed with its segments, then one transaction lowers the
+    *    count by one, under the count key's revision as first read, and ends the entry. The slot's key stays, as an
+    *    emptied tree. The old tree is no longer live, so freeing it again, after an interruption, frees nothing in use
     *  - otherwise (a count of 1, or the root object proven deleted) as `freeObject`: the entry holds the last reference
     *
     * Only queued, never handled inside another handler (`Nested`), as no index entry leads to one
     */
   private def freeReplacedTree(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
     readIfLeft(rootObject).flatMap:
+      case Some(root) if root.count > 1 && root.live != TreeSlot.Second =>
+        throw new IllegalStateException(s"Root object ${rootObject.id} has no replaced tree to free: its first is live")
       case Some(root) if root.count > 1 =>
         for
           _ <- freeTree(rootObject, segments = true)
