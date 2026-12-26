@@ -219,7 +219,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       waitedMillis should be >= 300L
       later.statusCode() shouldBe 200
 
-  atest("CopyObject over SigV4: the copy, a source gone, and a part copy still NotImplemented"):
+  atest("CopyObject and UploadPartCopy over SigV4: the copy, a part of it, a source gone, and no such upload"):
     audited: _ =>
       val source = Seq("x-amz-copy-source" -> "/http-bucket/source")
       for
@@ -230,8 +230,13 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         _ <- send(port, "DELETE", "/http-bucket/source", credentials)
         read <- sendBytes(port, "GET", "/http-bucket/copy", credentials)
         gone <- sendBytes(port, "PUT", "/http-bucket/other", credentials, extra = source)
-        part <- sendBytes(port, "PUT", "/http-bucket/copy", credentials, extra = source,
-          query = "partNumber=1&uploadId=u")
+        created <- send(port, "POST", "/http-bucket/parts", credentials, query = "uploads")
+        id = "<UploadId>(.*)</UploadId>".r.findFirstMatchIn(created.body()).map(_.group(1))
+          .getOrElse(fail(created.body()))
+        part <- sendBytes(port, "PUT", "/http-bucket/parts", credentials, query = s"partNumber=1&uploadId=$id",
+          extra = Seq("x-amz-copy-source" -> "/http-bucket/copy", "x-amz-copy-source-range" -> "bytes=0-2"))
+        noUpload <- sendBytes(port, "PUT", "/http-bucket/parts", credentials, query = "partNumber=1&uploadId=u",
+          extra = source)
       yield
         val body = new String(copy.body(), UTF_8)
         withClue(body)(copy.statusCode() shouldBe 200)
@@ -239,8 +244,13 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         new String(read.body(), UTF_8) shouldBe "content"
         gone.statusCode() shouldBe 404
         new String(gone.body(), UTF_8) should include("<Code>NoSuchKey</Code>")
-        part.statusCode() shouldBe 501
-        new String(part.body(), UTF_8) should include("<Code>NotImplemented</Code>")
+        val copied = new String(part.body(), UTF_8)
+        withClue(copied)(part.statusCode() shouldBe 200)
+        copied should include("<CopyPartResult")
+        copied should include(MessageDigest.getInstance("MD5").digest("con".getBytes(UTF_8))
+          .map(b => f"${b & 0xFF}%02x").mkString)
+        noUpload.statusCode() shouldBe 404
+        new String(noUpload.body(), UTF_8) should include("<Code>NoSuchUpload</Code>")
 
   atest("ListObjectsV2 and V1 with a delimiter over SigV4"):
     audited: _ =>

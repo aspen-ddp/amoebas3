@@ -6,18 +6,19 @@ import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.storage.StorageBackend
 import io.github.aspen_ddp.asyncs3.testkit.{BucketConformance, CopyConformance, ListingConformance,
-  MultipartConformance, ObjectConformance}
+  MultipartConformance, ObjectConformance, PartCopyConformance}
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-/** The library's bucket, object, listing, multipart and copy conformance tests against AspenBackend, on a fresh Aspen
+/** The library's bucket, object, listing, multipart, copy and part copy conformance tests against AspenBackend, on a fresh Aspen
   * system, service and gateway per test, every transaction audited for its pin
   */
 class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with ObjectConformance
-  with ListingConformance with MultipartConformance with CopyConformance with CleanupFixtures:
+  with ListingConformance with MultipartConformance with CopyConformance with PartCopyConformance
+  with CleanupFixtures:
   private var gateway: Option[Gateway] = None
   private var drainer: Option[CleanupDrainer] = None
   /** The drainer's clock: past every due time, and moved on past the backoff of an entry skipped */

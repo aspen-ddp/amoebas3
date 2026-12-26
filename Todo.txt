@@ -20,14 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-3. UploadPartCopy
-   L: UploadPartCopy with `x-amz-copy-source-range` and the source conditions; its XML result
-   A: read the source, whole or a range, and stage it as an uploaded part (Staging)
-   Bytes are copied: a part is only a piece of the new object, so sharing it would be partial sharing
-   To settle in the design: keeping the source readable for a copy that outlasts the free's grace period; keeping the
-   client's connection alive during a long copy
-   Test: a multipart copy by the AWS CLI
-
 4. Repack of multipart objects (A6b, left out of Phase 1)
    A: a durable task, enrolled by a Complete whose parts do not line up with segments, rewrites the object into full
       segments (A1's design, "Repack")

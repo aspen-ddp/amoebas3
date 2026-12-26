@@ -12,17 +12,21 @@ import scala.concurrent.{ExecutionContext, Future}
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, CopyObject, GET, HEAD,
   * DELETE and DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart,
-  * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. Futures run on the
+  * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the
+  * library's own, over `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and
+  * a source whose data is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the
   * client's context
   */
-class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry) extends StorageBackend:
+class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
+    extends StorageBackend:
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
+
+  private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry) =
+    this(gateway, buckets, new ObjectStore(gateway, buckets))
 
   def this(gateway: Gateway) = this(gateway, new BucketRegistry(gateway.service))
 
   private given ExecutionContext = gateway.service.client.clientContext
-
-  private val objects = new ObjectStore(gateway, buckets)
 
   private val uploads = new Uploads(gateway, buckets, objects)
 
