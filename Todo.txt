@@ -23,17 +23,28 @@ Rules for every item
 7. Bucket settings and CORS
    L: Get, Put and DeleteBucketCors; preflight OPTIONS requests, answered without authentication; CORS headers on
       ordinary responses, errors included
-   A: one place for a bucket's settings, which lifecycle (10) also uses
+   A: one place for a bucket's settings, which lifecycle (11) also uses
    To settle in the design: where settings live, so that changing them does not collide with PUTs and reading them does
    not add a settled read to every request
 
-8. Object tagging and GetObjectAttributes
+8. Public read access (not in the outline)
+   L: requests without a signature, which are served only where a bucket allows everyone to read, and are refused
+      everywhere else; the s3-tests that need public-read buckets (CORS's among them) where the design accepts that ACL
+   A: public read recorded with the bucket's grants, judged by the same check
+   To settle in the design:
+   - What public means. On S3 a bucket's `public-read` ACL lets anyone list it, and reading an object takes an ACL of
+     the object's own or a bucket policy. Grants here are for whole buckets, so taking that ACL to mean "anyone may
+     read everything" would expose more than the client asked for
+   - How it is turned on: an administrator's command, the ACLs, or a small subset of bucket policies
+   - What an anonymous request may do, for every operation, and whether an administrator can forbid public buckets
+
+9. Object tagging and GetObjectAttributes
    L: `x-amz-tagging` on PUT, CreateMultipartUpload and CopyObject (with the tagging directive); Get, Put and
       DeleteObjectTagging; the tag count on GET and HEAD; GetObjectAttributes, with its parts listing
    A: tags in the index entry, so each copy has its own; changing them leaves data, ETag and last-modified alone
    The other half of this bullet of the outline, the full set of checksum algorithms, is already in L
 
-9. Take-over of dead gateways (from Backlog.txt, which has the background)
+10. Take-over of dead gateways (from Backlog.txt, which has the background)
    A: live gateways notice, by its liveness stamp, that a gateway is gone, and adopt its cleanup queue, in-flight tree,
       durable tasks and waiting list (the objects it was to rewrite into full segments: the repack design)
    To settle in the design:
@@ -42,7 +53,7 @@ Rules for every item
    - A gateway that comes back after being taken over
    Test: kill a gateway with uploads, deletes and a bucket deletion in progress; another one finishes the cleanup
 
-10. Lifecycle rules (needs 7, 8 and 9)
+11. Lifecycle rules (needs 7, 9 and 10)
    L: Get, Put and DeleteBucketLifecycleConfiguration; the expiration header on GET, HEAD and PUT. Transitions between
       storage classes are refused
    A: a periodic durable task applying expiration (by age or date, filtered by prefix, tags and size) and
@@ -53,12 +64,12 @@ Rules for every item
    - Pacing, so that a large expiry does not starve requests or flood the cleanup queue
    - A way for tests to make days pass quickly
 
-11. Application validation
+12. Application validation
    Local smoke scripts, run through scripts/smoke.sh, for DuckDB, PyArrow, Spark `s3a`, an Iceberg or Delta writer,
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
-12. Faster batch deletes (not in the outline; may move earlier once measured)
+13. Faster batch deletes (not in the outline; may move earlier once measured)
    DeleteObjects deletes up to 16 objects at once (`ObjectStore.DeleteConcurrency`), one transaction each. Neighbouring
    keys share an index node, so the transactions collide, and wait or retry. Seen on three local hosts with fsync on, in
    s3-tests' cleanup (batches of 128 keys): about 1,000 deletes took 9 to 10 minutes, roughly 0.6 s each, no faster
