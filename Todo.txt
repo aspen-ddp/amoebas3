@@ -20,14 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-6. Presigned URLs and virtual-hosted addressing
-   L: SigV4 in the query string (expiry, signed headers, unsigned payload); the bucket taken from the Host header under
-      configured base domains, with path-style still working
-   A presigned URL may carry `x-amz-expected-bucket-owner` in its query: it must be honoured there as the header is
-   (`Authorization.expectedOwners` reads only the header)
-   A: a base-domain option for `serve`
-   Test: presigned GET and PUT from boto3; a local Docker registry storing its layers in amoebas3
-
 7. Bucket settings and CORS
    L: Get, Put and DeleteBucketCors; preflight OPTIONS requests, answered without authentication; CORS headers on
       ordinary responses, errors included

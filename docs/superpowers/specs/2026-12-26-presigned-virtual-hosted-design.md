@@ -1,6 +1,6 @@
 # Presigned URLs and virtual-hosted addressing
 
-Date: 2026-12-26. Status: proposed. It is item 6 of Phase 2 (`Todo.txt`).
+Date: 2026-12-26. Status: implemented. It is item 6 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "My call" marks what the user did not decide.
 
@@ -90,7 +90,8 @@ headers.
   The wildcard is meant whole, for every operation (my call): `-mode`, `-algorithm`, `-type` and Complete's object
   checksum too. The same report says AWS ignores the mode and the algorithm in the query, though without showing the
   output; the type and Complete's checksum follow by analogy. The cost: a GET that asks for the checksum gets none, an
-  upload or copy keeps the default one, and Complete does not check the object's. The README says so
+  upload gets the default CRC64NVME, a copy keeps its source's checksum, and Complete does not check the object's. The
+  README says so
 - Values are decoded once, `+` as a space, to byte strings, as header values are (not to Unicode, or non-ASCII metadata
   would be decoded twice). `x-amz-copy-source` then still has its own encoding, as in a header
 - A value with a control character other than a tab is `InvalidArgument`: metadata is sent back as response headers, and

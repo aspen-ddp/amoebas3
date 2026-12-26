@@ -30,7 +30,11 @@ Work in progress. Implemented so far:
   On three real host processes with 1g host heaps, the s3-tests of the library's Phase 2 list and the boto3 smoke test
   pass, with fsync on (the smoke test's access key added by hand, about two minutes after the cluster started) and with
   it disabled. With fsync on, on the slow hard disk used, three Phase 1 s3-tests that each create about 1,000 objects
-  exceed the runner's 120 s limit; their bodies pass with a longer one
+  exceed the runner's 120 s limit in some runs; their bodies pass with a longer one
+- SigV4 presigned URLs and virtual-hosted addressing (see below). Validated on three real host processes with the
+  boto3 smoke test (presigned PUT and GET, path-style and virtual-hosted), a Docker registry (`docker-registry` 2.8)
+  keeping its layers in amoebas3 and redirecting downloads to presigned URLs (`scripts/smoke.sh registry`), and the
+  s3-tests of the library's Phase 1 and Phase 2 lists, all of which passed in that run, with fsync on
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -124,6 +128,29 @@ shows them by its id, which `revoke` takes.
 If a command that changes something says that its outcome is not known, or that the change may have been made, look at
 the list it names before trying again. A key that `key-create` may have made is of no use, as its secret was not shown:
 if `key-list` shows it, remove it.
+
+### Presigned URLs and virtual-hosted addressing
+
+A key holder can sign a URL that lets someone without keys make one request until it expires, at most 7 days later.
+Nothing needs configuring on the gateway. Only Signature Version 4 is accepted: boto3 signs URLs with SigV2 unless
+given `Config(signature_version="s3v4")`. A URL grants what its key's account may do at the time it is used. Those of
+a disabled or removed key stop working within `--credential-cache-ttl` (10 s by default).
+
+Buckets can always be addressed by path (`s3.example.com/bucket/key`). To take them from the hostname too
+(`bucket.s3.example.com/key`), give `serve` the domain, once for each:
+
+```
+./amoebas3 serve my-service gw-1 --port 9000 --base-domain s3.example.com
+```
+
+- DNS needs a wildcard record for `*.s3.example.com`, and TLS, which is a proxy's job, a wildcard certificate. That
+  certificate covers one label, so use path-style over TLS for buckets with dots in their names
+- A proxy in front must pass `Host` on unchanged, for presigned URLs too: it is signed, and may name the bucket
+- Give the endpoint's own name. With only `--base-domain example.com`, the host `s3.example.com` is not the endpoint
+  but the bucket `s3`. If both domains are wanted, give both
+
+async-s3-server's README has the details: what a presigned URL covers, how headers moved into its query count (checksum
+parameters are ignored), and how hostnames are matched.
 
 ### Repack
 
