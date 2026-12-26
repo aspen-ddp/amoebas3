@@ -15,6 +15,7 @@ large copies, and s3fs renames files over 512 MiB with it.
 - UploadPartCopy of a whole object or a range, up to 5 GiB, within a bucket or between buckets
 - A part made this way is an ordinary part: Complete, Abort, ListParts and cleanup do not know the difference
 - A long copy does not lose its client to a read timeout
+- `aws s3 cp`, `mv` and `sync` between buckets work for large objects, with the AWS CLI's versions 1 and 2
 - A part never holds bytes of two versions of its source, or fewer bytes than asked for
 
 ## Non-goals
@@ -22,7 +23,7 @@ large copies, and s3fs renames files over 512 MiB with it.
 - Sharing segments between objects: the bytes are copied. A part is a piece of a new object, so sharing it would be
   partial sharing, which `Todo.txt` rules out
 - Keep-alive for CompleteMultipartUpload, though it could use the same mechanism (a line in L's `Backlog.txt`)
-- Permission to read the source (5), versions, encryption
+- Permission to read the source (5), versions, encryption, and tags (8) beyond the empty answer below
 - Keeping all the parts of one copy on one version of the source: that is the client's job, with
   `x-amz-copy-source-if-match`, as on S3
 
@@ -47,7 +48,7 @@ large copies, and s3fs renames files over 512 MiB with it.
   source with `getObject` and stores it with `uploadPart`. The in-memory backend and A both get it with no storage code
   of their own, and a part copied is stored exactly as a part uploaded. A backend may override it
 - In A, over `SegmentStream` and `Staging` directly: the same reads and writes, written twice (A and the in-memory
-  backend), saving one small settled read per part
+  backend), saving the read of the upload's record that the default does first
 
 ## Behaviour
 
@@ -77,6 +78,14 @@ large copies, and s3fs renames files over 512 MiB with it.
   as UploadPart would report it
 - An existing part of the number is replaced only when the copy commits; a failed copy leaves it
 
+### GetObjectTagging, answered empty
+
+Before a copy in parts, AWS CLI 2 asks for the source's tags (`SetTagsSubscriber`, unless run with `--copy-props none`
+or `metadata-directive`), and the copy fails if that request does. So `GET /bucket/key?tagging` answers an empty
+`TagSet` for an object that exists, `NoSuchKey` or `NoSuchBucket` otherwise. That is true: no object can have tags yet,
+as every request that would set them is refused. Setting and deleting tags stay `NotImplemented`, and item 8 replaces
+this answer.
+
 ### Keep-alive
 
 - Until 10 s have passed since the request reached the handler, nothing is sent. A copy that ends by then, well or not,
@@ -97,16 +106,20 @@ for such errors and retry.
   Either[S3Error, Option[ByteRange]])`, and `uploadPartCopy(request): Future[PartInfo]`. `select` is as
   `GetObjectRequest`'s: it sees the info of exactly what is copied, from one snapshot
 - Its default:
-  1. `listParts` with `maxParts = 1`, for the upload's `UploadInfo`: `NoSuchUpload` before the source is read, and the
-     checksum algorithm
+  1. `listParts` with `maxParts = 0`, for the upload's `UploadInfo`: `NoSuchUpload` before the source is read, and the
+     checksum algorithm. With 0 no part record is read, so a damaged one does not stop the copy. `ListPartsRequest`'s
+     contract gains that 0 is allowed and answers the upload alone, and conformance tests it
   2. `getObject` of the source with `select`. The length is the range's, or the object's size
-  3. `uploadPart` with that length, the object's bytes through a `DigestStream`, and its digests. `uploadPart` cancels
-     the body when it fails, by its contract, which ends the read of the source
+  3. `uploadPart` with that length, the object's bytes through a `DigestStream`, and its digests. The stream computes
+     the upload's algorithm with `defaulted = false`, or CRC64NVME with `defaulted = true` if it has none:
+     `Multipart.partChecksum` refuses a defaulted checksum in an upload with an algorithm. `uploadPart` cancels the body
+     when it fails, by its contract, which ends the read of the source
+- `Router`: `GET` of an object with `?tagging` is `GetObjectTagging`, which a `headObject` answers
 - A handler beside `CopyOperation` parses the headers, sharing `parseSource` and the refusals, and builds `select` from
   the conditions (`Preconditions.checkCopySource`), the range and the 5 GiB limit
-- **`KeepAliveResponse`** (new): given the `Future` of an XML response, the times and a timer, it answers as "Keep-alive"
-  says. The timer is a function `FiniteDuration => Future[Unit]`, by default over one daemon scheduler thread, so `core`
-  gains no dependency. Its stream's `read()` does not block
+- **`KeepAliveResponse`** (new): given the `Future` of an XML response, the times and a timer, it answers as
+  "Keep-alive" says. The timer is a function `FiniteDuration => Future[Unit]`, by default over one daemon scheduler
+  thread, so `core` gains no dependency. Its stream's `read()` does not block
 - A failure inside a `200` is mapped, logged and given its request id as `S3Handler` does for any other. That code is
   shared, not repeated
 
@@ -123,21 +136,23 @@ Memory per copy is at most four segments (32 MiB): two read ahead from the sourc
 
 ## Testing
 
-- **L, unit**: routing; each row of the table; the range parser; `KeepAliveResponse` with a manual timer: quick success
-  and failure keep their status, a slow success and a slow failure parse as one XML document, spaces arrive on time,
-  cancel stops them. Over Netty: a client sees the spaces while the copy is still running
-- **L, conformance** (both backends): whole and ranged copies of inline, one-segment, large and multipart sources, across
-  a segment boundary; within and between buckets; 0 bytes; each error; the checksum with and without an algorithm on the
-  upload; replacing a part; an upload mixing copied and uploaded parts, completed and read back; the source deleted
-  afterwards leaves the object readable
-- **A**: the source overwritten during a copy still gives the old bytes; its data freed during a copy fails it, keeps the
-  part there was, and leaves nothing behind once cleanup has run; pins audited as elsewhere
+- **L, unit**: routing; GetObjectTagging of an object, and of a missing one; each row of the table; the range parser;
+  `KeepAliveResponse` with a manual timer: quick success and failure keep their status, a slow success and a slow
+  failure parse as one XML document, spaces arrive on time, cancel stops them. Over Netty: a client sees the spaces
+  while the copy is still running
+- **L, conformance** (both backends): whole and ranged copies of inline, one-segment, large and multipart sources,
+  across a segment boundary; within and between buckets; 0 bytes; each error; the checksum with and without an algorithm
+  on the upload; replacing a part; an upload mixing copied and uploaded parts, completed and read back; the source
+  deleted afterwards leaves the object readable
+- **A**: the source overwritten during a copy still gives the old bytes; its data freed during a copy fails it, keeps
+  the part there was, and leaves nothing behind once cleanup has run; pins audited as elsewhere
 - **s3-tests**, on L's Phase 2 pass list: `test_multipart_copy_small`, `_invalid_range`, `_improper_range`,
   `_without_range`, `_special_names`, `_multiple_sizes`. The versioned and bucket policy ones stay out.
   `test_upload_part_copy_percent_encoded_key`, on the Phase 1 list while the operation is refused, must still pass
 - **Smoke scripts**, on the three hosts: `aws s3 cp` between buckets of a 20 MiB object (the CLI copies over 8 MiB in
   parts), boto3's managed `copy`, and s3fs renaming a file with `singlepart_copy_limit` and `multipart_copy_size`
-  lowered, so that a 12 MiB file is enough
+  lowered, so that a 12 MiB file is enough. The script takes an installed `aws` first, else version 1 through `uvx`. As
+  that may never be version 2, the large copy is also run once by hand with version 2, and the result reported
 
 ## Documentation
 
