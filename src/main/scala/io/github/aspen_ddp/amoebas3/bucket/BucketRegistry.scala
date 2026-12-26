@@ -134,7 +134,8 @@ class BucketRegistry(service: Service):
           readState(record).flatMap: (state, revision) =>
             state.state match
               // A damaged state must not keep the bucket from being deleted: marked over, at its revision. If another
-              // deletion's mark was damaged, both tasks run, and the record's revision lets one remove it
+              // deletion's mark was damaged, both tasks run: one that finds neither its own mark nor a damaged state
+              // leaves the bucket alone (`BucketDeletionTask`), and the record's revision lets only one remove it
               case _ if state.state.isLive || Buckets.isDamaged(state) =>
                 val tx = client.newTransaction()
                 given Transaction = tx

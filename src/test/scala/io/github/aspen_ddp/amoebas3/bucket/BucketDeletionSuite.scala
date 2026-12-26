@@ -229,11 +229,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           again <- buckets.delete("bucket-a", gateway).failed
           (after, _) <- buckets.readState(record)
           _ = gateway.beforeScanPage = _ => Future.unit
-          held <- buckets.indexTree("bucket-a", record).get(objectKey("object"))
-          _ <- client.transact: tx =>
-            given Transaction = tx
-            buckets.indexTree("bucket-a", record, settled = false)
-              .prepareUpdates(Nil, Nil, deletesAtRevision = List(objectKey("object") -> held.get.revision))
+          _ <- removeObject(buckets)
           _ <- damageState(buckets, bytes)
           _ <- buckets.delete("bucket-a", gateway)
           gone <- buckets.get("bucket-a")
@@ -243,6 +239,86 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           again shouldBe S3Error.BucketNotEmpty("bucket-a")
           after.state.isLive shouldBe true
           gone shouldBe None
+
+  /** The index entry at "object" of the bucket removed */
+  private def removeObject(buckets: BucketRegistry): Future[Unit] =
+    for
+      record <- buckets.get("bucket-a").map(_.get)
+      held <- buckets.indexTree("bucket-a", record).get(objectKey("object"))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        buckets.indexTree("bucket-a", record, settled = false)
+          .prepareUpdates(Nil, Nil, deletesAtRevision = List(objectKey("object") -> held.get.revision))
+    yield ()
+
+  atest("a deletion whose damaged mark another marked over leaves the bucket, live again, alone"):
+    audited: _ =>
+      val reached = Promise[Unit]()
+      val release = Promise[Unit]()
+      for
+        (first, buckets) <- setup()
+        second <- Gateway.start(client, config())
+        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+        // The first deletion waits before its scan
+        _ = first.beforeScanPage = _ =>
+          reached.trySuccess(())
+          release.future
+        overtaken = buckets.delete("bucket-a", first).transform(Success(_))
+        _ <- reached.future
+        _ <- damageState(buckets, Array[Byte](-1, -1))
+        refused <- buckets.delete("bucket-a", second).failed
+        _ <- removeObject(buckets)
+        // It now finds the bucket empty
+        _ = release.success(())
+        outcome <- overtaken
+        record <- buckets.get("bucket-a")
+        _ <- guardedWrite(buckets, "bucket-a", "another", entry)
+        queue <- queued(first)
+        _ = second.stop()
+      yield
+        refused shouldBe S3Error.BucketNotEmpty("bucket-a")
+        outcome.failed.get shouldBe a [S3Error.OperationAborted]
+        record should not be None
+        first.recentlyDeleted("bucket-a") shouldBe false
+        queue shouldBe empty
+
+  atest("a deletion resumed on a bucket that another made live again leaves it alone"):
+    audited: _ =>
+      val cfg = config()
+      val requestId = UUID.randomUUID()
+      val reached = Promise[Unit]()
+      val interrupt = Promise[Unit]()
+      for
+        (first, buckets) <- setup(cfg)
+        second <- Gateway.start(client, config())
+        _ <- buckets.create("bucket-a", "AKEY")
+        _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+        _ = first.beforeScanPage = _ =>
+          reached.trySuccess(())
+          interrupt.future
+        deleted = buckets.delete("bucket-a", first, requestId).transform(Success(_))
+        _ <- reached.future
+        _ = first.stop()
+        _ = interrupt.failure(new Exception("test: the process ended"))
+        _ <- deleted
+        _ <- damageState(buckets, Array[Byte](-1, -1))
+        _ <- buckets.delete("bucket-a", second).failed
+        _ <- removeObject(buckets)
+        resumed <- Gateway.start(client, cfg)
+        completes = Promise[Unit]()
+        _ = resumed.beforeDeletionCompletes = _ => completes.future
+        _ <- eventually("the deletion is resumed")(Future.successful(resumed.deletionRunning(requestId).isDefined))
+        running = resumed.deletionRunning(requestId).get
+        _ = completes.success(())
+        outcome <- running
+        record <- buckets.get("bucket-a")
+        _ <- guardedWrite(buckets, "bucket-a", "another", entry)
+        _ = second.stop()
+        _ = resumed.stop()
+      yield
+        outcome.get shouldBe a [S3Error.OperationAborted]
+        record should not be None
 
   atest("a mark of a task not running here answers OperationAborted"):
     for

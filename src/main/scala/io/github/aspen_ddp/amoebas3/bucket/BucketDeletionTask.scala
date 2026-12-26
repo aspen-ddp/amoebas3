@@ -11,6 +11,7 @@ import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import io.github.aspen_ddp.aspen.common.network.Codec
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, SteppedDurableTask,
   TaskExecutor}
@@ -41,10 +42,11 @@ import scala.util.{Success, Try}
   *     the step again. A record that does not parse never keeps the bucket: a damaged upload record counts as a
   *     completed one whose object took every part, and a damaged part record is deleted, what it named leaked. Nor
   *     does data that cannot be freed: this step reads none of it
-  *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
-  *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
-  *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due `freeBucketDelay`
-  *     from now
+  *  1. finish (nothing, if the bucket no longer carries this task's mark, which every step that decides checks: see
+  *     `mayProceed`): an entry found -> the state key back to live, under its `KeyRevision`, and the result
+  *     BucketNotEmpty; none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming
+  *     the record's trees and state object as that revision holds them, queued in the gateway's cleanup queue, due
+  *     `freeBucketDelay` from now
   *
   * Hosts load the type with the rest of `StaticTypeRegistry` but never run it: only a gateway's executor enrolls it
   */
@@ -83,6 +85,8 @@ object BucketDeletionTask extends DurableTaskFactory:
   private val Gone = "gone"
   private val Empty = "empty"
   private val NotEmpty = "not-empty"
+  /** The bucket no longer carries this task's mark: it is live again, or another request's to delete */
+  private val Overtaken = "overtaken"
 
   def createTask(client: AspenClient,
                  pointer: DurableTaskPointer,
@@ -155,10 +159,20 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
   private def isTombstone(vs: ValueState): Boolean =
     Try(IndexValue.parseFrom(vs.value.bytes)).toOption.exists(_.value.isTombstone)
 
+  /** Whether this task may go on deleting a bucket whose state is `bucketState`: it holds the task's mark, or is
+    * damaged. A mark that was damaged may have been marked over by another request, whose task may have made the bucket
+    * live again, and in use, since: then this task must leave it alone
+    */
+  private def mayProceed(state: State, bucketState: BucketState): Boolean =
+    bucketState == deleting(byte2uuid(state(RequestKey))) || Buckets.isDamaged(bucketState)
+
   private def inspect(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     ownRecord(state).flatMap:
       case None => Future.successful(Gone)
-      case Some((record, _)) => holdsObject(name(state), record).map(found => if found then NotEmpty else Empty)
+      case Some((record, _)) =>
+        buckets.readState(record).flatMap: (bucketState, _) =>
+          if !mayProceed(state, bucketState) then Future.successful(Overtaken)
+          else holdsObject(name(state), record).map(found => if found then NotEmpty else Empty)
     .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
 
   /** Whether the bucket's index holds an entry that is not a tombstone, from a scan in pages of `ScanPage` keys. Each
@@ -219,11 +233,12 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
 
   private def finish(tx: Transaction, state: State, stepRevision: ObjectRevision): Future[State] =
     given Transaction = tx
-    val done = new String(state(OutcomeKey), UTF_8) match
-      case NotEmpty => restoreLive(state)
-      case Empty => remove(state)
-      case _ => Future.unit
-    done.map(_ => state)
+    new String(state(OutcomeKey), UTF_8) match
+      case NotEmpty => restoreLive(state).map(_ => state)
+      case Empty =>
+        remove(state).map: mayRemove =>
+          if mayRemove then state else state + (OutcomeKey -> Overtaken.getBytes(UTF_8))
+      case _ => Future.successful(state)
 
   /** The state key back to live, if it still holds this task's mark, or holds a damaged state */
   private def restoreLive(state: State)(using Transaction): Future[Unit] =
@@ -231,10 +246,13 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
       case None => Future.unit
       case Some((record, _)) =>
         buckets.readState(record).map: (bucketState, revision) =>
-          if bucketState == deleting(byte2uuid(state(RequestKey))) || Buckets.isDamaged(bucketState) then
+          if mayProceed(state, bucketState) then
             Buckets.prepareSetState(record, BucketState().withLive(BucketState.Live()), revision)
 
-  /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing.
+  /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing. The
+    * state is guarded at the revision read, so the bucket goes only while it is still this task's to delete
+    * (`mayProceed`); otherwise this stages nothing and answers false. The record's revision would not tell: a bucket
+    * made live again, and written to, may keep its record as it was.
     *
     * The name is remembered as deleted here, before the commit: a retry that finds no record then answers success
     * however soon after the commit it reads, before this client hears of the commit or the task completes. Early is
@@ -243,22 +261,34 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     * reported TransactionOutcomeUnknown) committed. A transaction that does not commit leaves the record, and the step
     * runs again until one does
     */
-  private def remove(state: State)(using Transaction): Future[Unit] =
+  private def remove(state: State)(using tx: Transaction): Future[Boolean] =
     ownRecord(state).flatMap:
-      case None => Future.unit
+      case None => Future.successful(true)
       case Some((record, revision)) =>
-        val free = CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject)
-        for
-          _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
-            deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))
-          _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)),
-            System.currentTimeMillis() + freeBucketDelay(gateway).toMillis)
-        yield
-          gateway.rememberDeleted(bucketName)
+        buckets.readState(record).flatMap: (bucketState, stateRevision) =>
+          if mayProceed(state, bucketState) then
+            tx.guardKeys(Buckets.stateObject(record), None,
+              List(SharedKeyGuard.Item.Present(Buckets.StateKey, stateRevision)))
+            prepareRemoval(state, record, revision).map(_ => true)
+          else
+            Future.successful(false)
+
+  /** Stages `remove`'s writes */
+  private def prepareRemoval(state: State, record: BucketRecord, revision: ObjectRevision)
+                            (using Transaction): Future[Unit] =
+    val free = CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject)
+    for
+      _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
+        deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))
+      _ <- gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)),
+        System.currentTimeMillis() + freeBucketDelay(gateway).toMillis)
+    yield
+      gateway.rememberDeleted(bucketName)
 
   override def resultFromState(state: State): Option[AnyRef] =
     state.get(OutcomeKey).map(new String(_, UTF_8)) match
       case Some(NotEmpty) => Some(S3Error.BucketNotEmpty(name(state)))
+      case Some(Overtaken) => Some(S3Error.OperationAborted())
       case _ => None
 
   val steps: Array[(Transaction, State, ObjectRevision) => Future[State]] = Array(inspect, settleUploads, finish)

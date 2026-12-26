@@ -599,8 +599,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
             ListPartsResult(info, parts.take(r.maxParts), truncated = parts.size > r.maxParts)
 
   /** ListMultipartUploads: a settled read of the bucket record, then a settled walk of the uploads tree's upload
-    * records, each node read with its own deadline (`UploadListing`). Fails NoSuchBucket, and IllegalStateException
-    * for an upload record that does not parse
+    * records, each node read with its own deadline (`UploadListing`, which leaves out a damaged record).
+    * Fails NoSuchBucket
     */
   def listUploads(r: ListUploadsRequest): Future[ListUploadsResult] =
     withBucket(r.bucket): record =>
