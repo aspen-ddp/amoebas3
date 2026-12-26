@@ -189,19 +189,38 @@ class AccountsSuite extends AmoebaS3Suite, AccountFixtures:
         found shouldBe zoe
         count shouldBe 2
 
-  atest("a create that fails Unknown without committing is made again, and takes no other's account for its own"):
+  atest("a create that committed, reported Unknown, does not bring back the account removed since"):
     audited: _ =>
       for
         (service, accounts) <- bare()
-        zoe <- new UnsentAccounts(service).create("zoe")
-        found <- accounts.find("zoe")
+        _ <- waitForTransactionsToComplete()
+        retried = new SeamAccounts(service, atRead = {
+          case 1 => accounts.find("zoe").flatMap(zoe => new AccountRemoval(service).run(zoe.id))
+        })
+        _ = net.reportCommitAsUnknown(_ => true)
+        err <- retried.create("zoe").failed
+        count <- entries(service)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        retried.prepares.get shouldBe 1
+        err shouldBe CreateOutcomeUnknown("zoe")
+        err.getMessage should (include("zoe") and include("account-list"))
+        count shouldBe 0
+
+  atest("a create that fails Unknown and finds no account of its id is not made again, nor takes another's"):
+    audited: _ =>
+      for
+        (service, accounts) <- bare()
+        unsent = new UnsentAccounts(service)
+        none <- unsent.create("zoe").failed
         lost <- new UnsentAccounts(service, beforeFailure = () => accounts.create("amy")).create("amy").failed
         amy <- accounts.find("amy")
         listed <- accounts.list()
       yield
-        found shouldBe zoe
-        lost shouldBe AccountExists("amy")
-        listed shouldBe List(amy, zoe)
+        unsent.prepares.get shouldBe 1
+        none shouldBe CreateOutcomeUnknown("zoe")
+        lost shouldBe CreateOutcomeUnknown("amy")
+        listed shouldBe List(amy)
 
   atest("a rename reported Unknown after it committed recognises its own commit"):
     audited: _ =>

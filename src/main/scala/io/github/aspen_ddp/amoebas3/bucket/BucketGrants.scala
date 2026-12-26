@@ -4,9 +4,10 @@ import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.accounts.{AccountIds, Accounts}
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, Permission}
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{ObjectRevision, Value}
 
@@ -66,41 +67,30 @@ class BucketGrants(service: Service):
     * the other wrote. A bucket recreated under the name while this runs is another one, and is not changed:
     * NoBucketRecord.
     *
-    * Once an attempt ended TransactionOutcomeUnknown, every later one is judged by what it reads: the rights as wanted
-    * are success; the record still at the revision that attempt required, that it has not committed, and trying again
-    * is safe, as both require that revision and only one can commit; anything else is GrantOutcomeUnknown, as writing
-    * again could undo a change made after this one. A root split alone can cause it
+    * Once an attempt ended TransactionOutcomeUnknown, a later one goes by the rule of `RevisionRetry`: the rights as
+    * wanted are success, and a record changed since is GrantOutcomeUnknown. A root split alone can cause it
     *
     * Grants whose account id is malformed give nothing, and nobody could revoke them: a change drops them
     */
   def set(bucket: String, account: AccountId, rights: Set[Permission]): Future[Unit] =
-    // The revision of the record that the latest attempt requires
-    @volatile var required: Option[ObjectRevision] = None
-    // What an attempt that ended TransactionOutcomeUnknown required. Never cleared: the attempt may commit as long as
-    // the record is at this revision, and later attempts, which are made only then, require the same
-    @volatile var uncertain: Option[ObjectRevision] = None
+    val retry = new RevisionRetry
     // The creation id of the bucket the first attempt found
     @volatile var incarnation: Option[ByteString] = None
 
-    def onFailure(err: Throwable): Future[Unit] =
-      if err.isInstanceOf[TransactionOutcomeUnknown] then
-        uncertain = required
-      StopRetrying.unlessCollision(err)
-
     client.retryStrategy.retryUntilSuccessful(
-        RetryCounters.counting("bucket.grant")(Accounts.retried(onFailure))):
+        RetryCounters.counting("bucket.grant")(Accounts.retried(retry.onFailure))):
       read(bucket).flatMap:
         case Some((record, revision)) if incarnation.forall(_ == record.creationId) =>
           incarnation = Some(record.creationId)
           val access = Buckets.access(bucket, record)
           if access.owner == account then
             Future.failed(GrantToOwner(bucket))
-          else if uncertain.isDefined && access.grants.getOrElse(account, Set.empty) == rights then
+          else if retry.mayHaveCommitted && access.grants.getOrElse(account, Set.empty) == rights then
             Future.unit
-          else if uncertain.exists(_ != revision) then
+          else if retry.isOvertaken(revision) then
             Future.failed(GrantOutcomeUnknown(bucket))
           else
-            required = Some(revision)
+            retry.requiring(revision)
             rewrite(bucket, record, revision, account, rights)
         case _ =>
           Future.failed(NoBucketRecord(bucket))

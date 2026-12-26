@@ -4,8 +4,10 @@ import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.accounts.{AccountIds, Accounts}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
+import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.auth.{AccountId, Credentials}
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.PutRequirement
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
@@ -20,6 +22,13 @@ case class AccessKeyExists(id: String) extends Exception(s"Access key $id alread
 
 /** No access key has this id */
 case class NoSuchAccessKey(id: String) extends Exception(s"No access key $id")
+
+/** The change ended TransactionOutcomeUnknown, and what is found now does not tell whether it was made: the key was
+  * changed since, or is absent after an add
+  */
+case class KeyOutcomeUnknown(id: String)
+  extends Exception(s"It is not known whether access key $id was changed as asked: the outcome of the change is " +
+    "unknown, and what is found now does not tell. Check the key with key-list")
 
 /** What a listing shows of a key: never its secret. `account` is `AccountIds.Unknown` if the record's is malformed */
 case class KeySummary(id: String, account: AccountId, enabled: Boolean)
@@ -65,8 +74,12 @@ class AccessKeys(service: Service, accounts: Accounts):
     * (`Accounts.prepareGuardLive`), so that a removal finds every key of it.
     *
     * Pinned by the revision of the node the insert goes into (`prepareSetPinned`), which keeps a replay from bringing
-    * back a key removed since. A retry after TransactionOutcomeUnknown accepts a record holding this call's account
-    * and secret as its own commit.
+    * back a key removed since.
+    *
+    * After TransactionOutcomeUnknown a record holding this call's account and secret is its own commit. If there is no
+    * key, nothing is tried again, and the call fails KeyOutcomeUnknown: the attempt may have committed and the key been
+    * removed since, which leaves no trace, or it may still commit. The node's revision cannot rule that out: another
+    * attempt would read the node anew, and require the revision it then has
     */
   def add(account: AccountId, id: String, secret: String): Future[Unit] =
     val record = AccessKeyRecord(secret = secret, createdMillis = System.currentTimeMillis(), disabled = false,
@@ -80,54 +93,68 @@ class AccessKeys(service: Service, accounts: Accounts):
           .prepareSetPinned(keyOf(id), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:
             case _: KeyAlreadyExists => throw AccessKeyExists(id)
+        _ <- prepared()
       yield ()
 
     val retry = StopRetrying.collisionRetry()
     val onFailure = RetryCounters.counting("keys.add")(Accounts.retried(retry.onFailure))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
       if retry.mayHaveCommitted then
-        recognisedAdd(account, id, secret).flatMap:
-          case true => Future.unit
-          case false => attempt()
+        get(id).flatMap:
+          case Some(r) if r.secret == secret && r.accountId == record.accountId => Future.unit
+          case Some(_) => Future.failed(AccessKeyExists(id))
+          case None => Future.failed(KeyOutcomeUnknown(id))
       else
         attempt()
 
-  /** Whether the key `id` holds `secret` and is of `account`: the post-state of an add of them */
-  private[credentials] def recognisedAdd(account: AccountId, id: String, secret: String): Future[Boolean] =
-    get(id).map(_.exists(r => r.secret == secret && r.accountId == AccountIds.encode(account)))
-
   /** Enables or disables a key, failing NoSuchAccessKey if there is none. A key already in the state is left alone,
-    * which is also how a retry recognises its own commit. Pinned by the record's revision as read
+    * which is also how a retry recognises its own commit. Pinned by the record's revision as read. Once an attempt
+    * ended TransactionOutcomeUnknown, a later one goes by the rule of `RevisionRetry`: another state in a record
+    * changed since is KeyOutcomeUnknown
     */
   def setEnabled(id: String, enabled: Boolean): Future[Unit] =
-    val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.update")(retry.onFailure)):
+    val retry = new RevisionRetry
+    val onFailure = RetryCounters.counting("keys.update")(Accounts.retried(retry.onFailure))
+    service.client.retryStrategy.retryUntilSuccessful(onFailure):
       readForWrite(id).flatMap:
         case None => Future.failed(NoSuchAccessKey(id))
         case Some((record, revision)) =>
           if record.disabled == !enabled then
             Future.unit
+          else if retry.isOvertaken(revision) then
+            Future.failed(KeyOutcomeUnknown(id))
           else
+            retry.requiring(revision)
             service.client.transact: tx =>
               given Transaction = tx
-              service.tree(ServiceTree.AccessKeys, settled = false).set(keyOf(id),
-                Value(record.copy(disabled = !enabled).toByteArray), PutRequirement.AtRevision(revision))
+              for
+                _ <- service.tree(ServiceTree.AccessKeys, settled = false).set(keyOf(id),
+                  Value(record.copy(disabled = !enabled).toByteArray), PutRequirement.AtRevision(revision))
+                _ <- prepared()
+              yield ()
 
   /** Removes a key, failing NoSuchAccessKey if there is none, except in a retry after TransactionOutcomeUnknown, where
-    * an absent key is this call's own commit. A record that does not parse is removed too. Pinned by the record's
-    * revision as read
+    * an absent key is this call's own commit, and one changed since KeyOutcomeUnknown (`RevisionRetry`): it may be
+    * another key, added after that commit. A record that does not parse is removed too. Pinned by the record's revision
+    * as read
     */
   def remove(id: String): Future[Unit] =
-    val retry = StopRetrying.collisionRetry()
-    service.client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("keys.remove")(retry.onFailure)):
-      service.tree(ServiceTree.AccessKeys).get(keyOf(id)).flatMap:
-        case None =>
-          if retry.mayHaveCommitted then Future.unit else Future.failed(NoSuchAccessKey(id))
+    val retry = new RevisionRetry
+    val onFailure = RetryCounters.counting("keys.remove")(Accounts.retried(retry.onFailure))
+    service.client.retryStrategy.retryUntilSuccessful(onFailure):
+      read(id).flatMap:
+        case None if retry.mayHaveCommitted => Future.unit
+        case None => Future.failed(NoSuchAccessKey(id))
+        case Some(vs) if retry.isOvertaken(vs.revision) => Future.failed(KeyOutcomeUnknown(id))
         case Some(vs) =>
+          retry.requiring(vs.revision)
           service.client.transact: tx =>
             given Transaction = tx
-            service.tree(ServiceTree.AccessKeys, settled = false)
-              .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> vs.revision))
+            for
+              _ <- service.tree(ServiceTree.AccessKeys, settled = false)
+                .prepareUpdates(Nil, Nil, deletesAtRevision = List(keyOf(id) -> vs.revision))
+              _ <- prepared()
+            yield ()
 
   /** Removes every key of `account`, for its removal. `guard` is staged in each transaction, and ends the removal with
     * its failure, unless `Accounts.retried` tries that again. A key that is gone, or is another account's by now, is
@@ -167,12 +194,19 @@ class AccessKeys(service: Service, accounts: Accounts):
 
   /** The key's record, from a settled read */
   def get(id: String): Future[Option[AccessKeyRecord]] =
-    service.tree(ServiceTree.AccessKeys).get(keyOf(id)).map(_.map(vs => AccessKeyRecord.parseFrom(vs.value.bytes)))
+    read(id).map(_.map(vs => AccessKeyRecord.parseFrom(vs.value.bytes)))
+
+  /** Called when a change of one key is prepared, before its transaction commits: a seam for tests */
+  private[credentials] def prepared(): Future[Unit] = Future.unit
+
+  /** The key's entry, from a settled read. A seam: tests run code before it */
+  private[credentials] def read(id: String): Future[Option[ValueState]] =
+    service.tree(ServiceTree.AccessKeys).get(keyOf(id))
 
   /** The record and its revision, from a settled read: the writer decides on it even where it writes nothing (a key
     * already in the wanted state, an absent one), and no requirement would catch a stale read there. The revision
     * pins the write that follows
     */
   private def readForWrite(id: String): Future[Option[(AccessKeyRecord, ObjectRevision)]] =
-    service.tree(ServiceTree.AccessKeys).get(keyOf(id)).map:
+    read(id).map:
       _.map(vs => (AccessKeyRecord.parseFrom(vs.value.bytes), vs.revision))

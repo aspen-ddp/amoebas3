@@ -3,9 +3,9 @@ package io.github.aspen_ddp.amoebas3.accounts
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.AccountRecord
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
-import io.github.aspen_ddp.amoebas3.tree.FirstNodeRace
+import io.github.aspen_ddp.amoebas3.tree.{FirstNodeRace, RevisionRetry}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
@@ -38,12 +38,19 @@ case class AccountBeingRemoved(name: String)
 case class AccountOwnsBuckets(name: String, buckets: Vector[String])
   extends Exception(s"Account $name owns buckets: ${buckets.mkString(", ")}")
 
+/** The creation ended TransactionOutcomeUnknown, and there is no account of its id: it was not made, or the account was
+  * removed since
+  */
+case class CreateOutcomeUnknown(name: String)
+  extends Exception(s"It is not known whether account $name was created: the outcome of the change is unknown, and " +
+    "the account is not there now. Check for it with account-list")
+
 /** The rename ended TransactionOutcomeUnknown, and the account's record was changed since: it may have been made, and
   * the account then renamed by another
   */
 case class RenameOutcomeUnknown(id: AccountId)
-  extends Exception(s"It is not known whether account $id was renamed as asked: the outcome of the change is unknown, " +
-    "and the account was changed meanwhile. Check its name with account-list")
+  extends Exception(s"It is not known whether account $id was renamed as asked: the outcome of the change is " +
+    "unknown, and the account was changed meanwhile. Check its name with account-list")
 
 object Accounts:
   // The two kinds of entries of the accounts tree, by the first byte of their keys
@@ -91,15 +98,20 @@ class Accounts(service: Service):
   /** The accounts tree for a transaction's writes */
   private[accounts] def writeTree: TieredKeyValueList = service.tree(ServiceTree.Accounts, settled = false)
 
-  /** Creates the account `name` with a new id. Fails BadAccountName or AccountExists */
+  /** Creates the account `name` with a new id. Fails BadAccountName, AccountExists or
+    * CreateOutcomeUnknown
+    */
   def create(name: String): Future[Account] = create(name, AccountId.random())
 
   /** `create` with the id `id`, which no account may have had.
     *
     * Neither insert is a pin, and the two may share a node, so `prepareSetPinned` cannot make them. The transaction is
     * pinned by the service's root object: it rewrites the tree's root there when it makes the tree's first node, and
-    * otherwise bumps the object's version. This serializes creates. A retry after TransactionOutcomeUnknown accepts a
-    * record under this call's id as its own commit
+    * otherwise bumps the object's version. This serializes creates.
+    *
+    * After TransactionOutcomeUnknown a record under this call's id is its own commit. Without one nothing is tried
+    * again, and the call fails CreateOutcomeUnknown: the attempt may have committed and the account been removed since,
+    * and an id that was removed must never come back
     */
   private[amoebas3] def create(name: String, id: AccountId): Future[Account] =
     val account = Account(id, name, System.currentTimeMillis(), removing = false)
@@ -119,7 +131,6 @@ class Accounts(service: Service):
       .recoverWith:
         case _: KeyAlreadyExists =>
           read(id).flatMap:
-            case Some(_) if retry.mayHaveCommitted => Future.unit
             case Some(_) => Future.failed(AccountExists(name))
             case None => nameHeld(name, id)
 
@@ -128,7 +139,7 @@ class Accounts(service: Service):
         if retry.mayHaveCommitted then
           read(id).flatMap:
             case Some(_) => Future.unit
-            case None => attempt()
+            case None => Future.failed(CreateOutcomeUnknown(name))
         else
           attempt()
     .map(_ => account)
@@ -161,33 +172,20 @@ class Accounts(service: Service):
     * AccountExists, AccountBeingRemoved or RenameOutcomeUnknown.
     *
     * Pinned by the record's revision as read. An account that has the name already is left alone, which is also how a
-    * retry recognises its own commit.
-    *
-    * Once an attempt ended TransactionOutcomeUnknown, a later one that finds another name tries again only while the
-    * record is at the revision that attempt required: it has not committed then, and only one of the two can. Anything
-    * else is RenameOutcomeUnknown, as writing again could undo a rename made after this one
+    * retry recognises its own commit. Once an attempt ended TransactionOutcomeUnknown, a later one goes by the rule of
+    * `RevisionRetry`: another name in a record changed since is RenameOutcomeUnknown
     */
   def rename(id: AccountId, newName: String): Future[Unit] =
-    // The revision of the record that the latest attempt requires
-    @volatile var required: Option[ObjectRevision] = None
-    // What an attempt that ended TransactionOutcomeUnknown required. Never cleared: the attempt may commit as long as
-    // the record is at this revision, and later attempts, which are made only then, require the same
-    @volatile var uncertain: Option[ObjectRevision] = None
-
-    def onFailure(err: Throwable): Future[Unit] =
-      if err.isInstanceOf[TransactionOutcomeUnknown] then
-        uncertain = required
-      StopRetrying.unlessCollision(err)
-
+    val retry = new RevisionRetry
     validate(newName).flatMap: _ =>
-      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("accounts.rename")(retried(onFailure))):
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("accounts.rename")(retried(retry.onFailure))):
         read(id).flatMap:
           case None => Future.failed(NoSuchAccount(id.toString))
           case Some((record, _)) if record.name == newName => Future.unit
-          case Some((_, revision)) if uncertain.exists(_ != revision) => Future.failed(RenameOutcomeUnknown(id))
+          case Some((_, revision)) if retry.isOvertaken(revision) => Future.failed(RenameOutcomeUnknown(id))
           case Some((record, _)) if record.removing => Future.failed(AccountBeingRemoved(record.name))
           case Some((record, revision)) =>
-            required = Some(revision)
+            retry.requiring(revision)
             for
               old <- nameEntry(id, record)
               _ <- transact:
