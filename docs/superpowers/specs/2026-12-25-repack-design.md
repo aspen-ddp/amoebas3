@@ -4,8 +4,8 @@ Date: 2026-12-25. Status: design, awaiting approval. Item 4 of Phase 2 (`Todo.tx
 this repository; async-s3-server does not change.
 
 "Rooted" means an object whose data is a tree of segments in a root object. A tree is "uniform" when every segment but
-the last holds exactly `segmentSize` bytes (8 MiB as a rule). A "slot" is what one segment takes on each store of an FSIF
-pool, however few bytes the segment holds.
+the last holds exactly `segmentSize` bytes (8 MiB as a rule). A "slot" is what one segment takes on each store of an
+FSIF pool, however few bytes the segment holds.
 
 ## Intent
 
@@ -36,8 +36,8 @@ rewrites such an object into full segments in the background, to get that space 
 
 ## Constraints
 
-- Aspen's transaction rules, as in A1: a pin (or a `replaySafe` argument) in every transaction, one update per object per
-  transaction, every allocated object's pointer stored by the transaction that allocates it
+- Aspen's transaction rules, as in A1: a pin (or a `replaySafe` argument) in every transaction, one update per object
+  per transaction, every allocated object's pointer stored by the transaction that allocates it
 - `Todo.txt`'s rules. **Bytes are copied**: moving them is the purpose
 - No existing data: formats change in place
 
@@ -51,8 +51,8 @@ rewrites such an object into full segments in the background, to get that space 
 
 **Where the new tree goes.** The user chose the first.
 
-- **Chosen: a second slot in the same root object**, whose layout says which tree is live. One small transaction switches
-  every copy at once, no index entry changes, and a download in progress stays on the old tree
+- **Chosen: a second slot in the same root object**, whose layout says which tree is live. One small transaction
+  switches every copy at once, no index entry changes, and a download in progress stays on the old tree
 - A separate root object whose tree root then moves into the shared one: node splits still pending against the old
   place would miss the move (why A4 keeps a tree's root where it was created)
 - Replacing segments inside the live tree: needs the least spare space, but old and new boundaries rarely meet, so an
@@ -61,8 +61,8 @@ rewrites such an object into full segments in the background, to get that space 
 
 **How rewrites wait and run.** The user chose the first. It changes `Todo.txt`, which asks for a durable task.
 
-- **Chosen: a waiting list per gateway and a loop that works through it.** The new tree records how far a rewrite got, so
-  nothing else has to
+- **Chosen: a waiting list per gateway and a loop that works through it.** The new tree records how far a rewrite got,
+  so nothing else has to
 - Entries in the cleanup queue: the drainer reads it from its oldest entry, 64 at a time, and would walk past every
   waiting rewrite on every read
 - A durable task per object, enrolled by Complete: each waiting object needs a task object, which Aspen allocates one at
@@ -84,9 +84,13 @@ which turns repack off: for operators whose data pool has no fixed slots, where 
 ## Formats
 
 - **Root object**: a second tree key, beside the first. `RootLayout` gains which of the two is live. It starts as the
-  first, and only the switch below changes it. An object is rewritten at most once, so the second slot never needs reusing
-- **Gateway state object**: a third tree, the waiting list, keyed as the cleanup queue is (due time, then a random
-  UUID), created empty with the others when the gateway is registered
+  first, and only the switch below changes it. An object is rewritten at most once, so the second slot is never reused
+- **Root object, the rewrite key**: present from a qualifying Complete's commit until the switch. Names the waiting list
+  and the key of the object's entry in it, so that any gateway can cancel the rewrite
+- **Waiting list**: a tree keyed as the cleanup queue is (due time, then a random UUID), in a KV object of its own that
+  the gateway's state object names, allocated when the gateway is registered. It cannot be rooted in the state object
+  beside the cleanup queue: a tree's first insert updates the object holding its root, and Complete inserts into both.
+  With both trees empty, that is two updates of one object, which Aspen refuses
 - **Waiting list entry**: the root object's pointer, the object's size, and the ids of the bucket's index and data
   allocators as Complete had them. The root object holds none of these, and the bucket may be deleted while a copy
   elsewhere lives on
@@ -100,45 +104,53 @@ The rewrite holds one reference of its own in the root object's count, so nothin
   Until Complete commits this has no effect: an abandoned assembly is freed by `FreeTree`, which ignores the count
 - Complete's commit adds the waiting list entry, due after the gateway's `dataGracePeriod` (15 minutes by default). From
   then on the entry holds the reference. The delay means that objects deleted soon after upload are never rewritten
-- The switch hands the reference to the `FreeReplacedTree` entry it queues, which drops it once the old tree is freed
-- A count of 1, read while an entry holds a reference, means that the reference is its own: no index entry names the
-  object, and none can again (CopyObject's design). The rewrite then stops: one transaction removes the waiting list
-  entry and queues `FreeObject`, due at once, which takes over the reference. It is not too early for a reader: every
-  other reference was dropped only after its own grace period
+- The switch removes the rewrite key and hands the reference to the `FreeReplacedTree` entry it queues, which drops it
+  once the old tree is freed
+
+**Deleting an object cancels its rewrite.** When `FreeObject` finds the count 2 and the rewrite key present, the two
+references left are its own and the rewrite's: no index entry names the object, and none can again (CopyObject's
+design). One transaction then lowers the count to 1 under its revision, removes the rewrite key, removes the waiting
+list entry under its revision, and replaces the `FreeObject` entry with one due at once, which frees everything. So a
+deleted object's space is freed when it is today, however many rewrites wait and even if the gateway that was to rewrite
+it is gone. Without this, its data would be held until the loop came to its entry.
+
+The waiting list may be another gateway's. That is safe because every write a rewrite makes requires its entry
+unchanged.
 
 Copies made at any time need nothing special: they raise the count and share the root object.
 
-An object deleted before its rewrite starts still counts 2 until its `FreeObject` falls due, so it may be partly
-rewritten for nothing. Accepted: it takes a delete within a grace period of the rewrite, and costs only work.
+An object deleted less than a grace period before its rewrite starts may be partly rewritten for nothing, until its
+`FreeObject` falls due and cancels it. Accepted: it costs only work.
 
 ## The loop
 
-One per gateway, started with its other background work, after the settle period. It takes due entries in key order,
-at most `repackParallelism` at a time, and looks again when a rewrite ends, when the next entry falls due, or after
-`cleanupPollInterval`. An entry whose rewrite fails is left in place and skipped with the drainer's backoff (5 s doubling
-to 5 min), without holding up the entries after it. Sharing code with the drainer is up to the builder.
+One per gateway, started with its other background work, after the settle period. It takes due entries in key order, at
+most `repackParallelism` at a time, and looks again when a rewrite ends, when the next entry falls due, or after
+`cleanupPollInterval`. An entry whose rewrite fails is left in place and skipped with the drainer's backoff (5 s
+doubling to 5 min), without holding up the entries after it. Sharing code with the drainer is up to the builder.
 
 A rewrite, for one entry:
 
-1. **Look.** A settled read of the root object. Proven deleted: the entry is removed. A count of 1: stop, as above. A
-   count above 1: go on. The count is read again before each new segment, so a rewrite of a deleted object ends early
+1. **Look.** Settled reads of the entry and the root object. The entry gone: the rewrite was cancelled or finished
+   elsewhere, and this one ends, which is no failure. The same goes for any later step that fails because the entry is
+   gone
 2. **Find the place to go on from.** The second slot absent: offset 0. Otherwise the offset after its highest key. Only
    the last segment is short, so every key is a multiple of the segment size
 3. **Copy**, one transaction per new segment. The bytes come from the old tree, through the stream that serves
    downloads, from that offset on. The transaction allocates the segment and puts its pointer in the new tree, which the
    first one also creates in the second slot. Each requires its offset absent, and guards the waiting list entry at its
-   revision, so a process whose entry was finished elsewhere writes nothing. The last segment goes through
-   `FinalSegmentAllocator`
+   revision, so nothing is written once the entry is gone. The last segment goes through `FinalSegmentAllocator`
 4. **Switch**, one transaction: the layout rewritten under its revision (the pin) to name the second slot, uniform; the
-   waiting list entry deleted under its revision; `FreeReplacedTree` queued, due after `dataGracePeriod`
+   rewrite key removed; the waiting list entry deleted under its revision; `FreeReplacedTree` queued, due after
+   `dataGracePeriod`
 
 The pin of a copying step is the tree node's revision. The first step has none, but is replay safe: the slot it requires
 absent is never removed while the root object exists. After an unknown outcome a step is recognised by its offset in the
 new tree, and the switch by the layout.
 
-ETag, checksums, last-modified, part table and count are untouched by the switch. A segment that cannot be read, or is
-of another length than the tree says, fails the rewrite, and the object stays as it was. Content is not checked against
-the stored checksums, as downloads do not check it either.
+ETag, checksums, last-modified, the part table and the count are untouched by the switch. A segment that cannot be read,
+or is of another length than the tree says, fails the rewrite, and the object stays as it was. Content is not checked
+against the stored checksums, as downloads do not check it either.
 
 Memory: each rewrite holds at most the segment being written and the two its source stream buffers, about 24 MiB.
 Space: the old and new data exist together until the old tree is freed, a grace period after the switch.
@@ -150,8 +162,8 @@ Space: the old and new data exist together until the old tree is freed, a grace 
   handled exactly as `FreeObject` handles it, its check that the entry is still queued included
 - The old slot's key stays, as an empty tree: what Aspen's tree deletion leaves. Removing it could trip a node split
   still pending on it, and it costs each GET only some hundred bytes
-- **`FreeObject`**, on the last reference, frees the trees in both slots, whichever is live. An empty or absent one is
-  nothing to free. This covers a rewrite that stopped halfway
+- **`FreeObject`** cancels a rewrite as above. On the last reference it frees the trees in both slots, whichever is
+  live. An empty or absent one is nothing to free. This covers a rewrite that stopped halfway
 - `FreeTree`, `FreeUploadRemainder` and bucket deletion do not change. The parts' segments stay marked as taken, and
   belong to the old tree until `FreeReplacedTree` frees them
 
@@ -180,15 +192,20 @@ On the in-memory network, checking the bytes, the count and which Aspen objects 
 
 - what qualifies: part sizes on both sides of the threshold, uniform parts, a non-uniform tree that saves no slot, 0 and
   100 percent
-- an object rewritten: whole, range and `partNumber` GETs, HEAD and listing equal before and after; the tree uniform; one
-  whose data ends up in a single segment; a last segment exactly full
+- an object rewritten: whole, range and `partNumber` GETs, HEAD and listing equal before and after; the tree uniform;
+  one whose data ends up in a single segment; a last segment exactly full
 - copies made before, during and after a rewrite; all deleted in each order
 - the object deleted or overwritten while waiting, during the copy, just before the switch, and between the switch and
   `FreeReplacedTree`; its bucket deleted too, with and without a copy in another bucket
-- a crash after each step, and each unknown outcome, having committed and not: the restarted gateway goes on where it was
+- a crash after each step, and each unknown outcome, having committed and not: the restarted gateway goes on where it
+  was
 - two processes rewriting one entry at once: one result, and nothing left over
 - a download begun before the switch and still reading after the old tree is freed: every byte once
-- an unreadable segment: the object stays readable elsewhere, other rewrites go on, and deleting it frees the rest
+- an unreadable segment: the object stays readable outside that segment, other rewrites go on, and deleting it cancels
+  the rewrite
+- a new gateway whose first write is a qualifying Complete
+- an object deleted while many others wait before it: freed after its grace period, also by another gateway than the one
+  that was to rewrite it, and with that one stopped
 - many entries waiting: never more than the limit run, and cleanup is not held up
 - an abandoned assembly with the count 2 is freed
 - `PinAudit` stays clean
@@ -200,7 +217,7 @@ fewer slots. How long the rewrite took is recorded here.
 ## Order of work
 
 1. Formats, both slots in `FreeObject`, and the stream that changes trees. Clients see no change
-2. The waiting list, Complete's part, the loop and `FreeReplacedTree`
+2. The waiting list, Complete's part, the loop, `FreeReplacedTree` and cancelling
 3. Settings, `describe`, validation on real hosts
 4. Remove item 4 from `Todo.txt`, and add the waiting list to what item 9 adopts; amend A1's "Repack"; update
    `CLAUDE.md` and `README.md` (the settings, and when to turn repack off)
