@@ -2,8 +2,8 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, StagingState,
-  UploadRecord}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, RepackEntry,
+  StagingState, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, SameAllocator, StagedRoot,
   Staging, StagingTarget, WriteRetries}
@@ -33,8 +33,10 @@ object Uploads:
     case Empty
     /** One part of one segment: the part's own segment */
     case OneSegment(segment: DataObjectPointer)
-    /** A tree of the listed parts' segments, built by an assembly in `rootObject` */
-    case Assembled(rootObject: KeyValueObjectPointer)
+    /** A tree of the listed parts' segments, built by an assembly in `rootObject`. With `repack`, the object is to be
+      * rewritten into full segments, and the root object already counts the rewrite's reference
+      */
+    case Assembled(rootObject: KeyValueObjectPointer, repack: Boolean)
 
   /** What Complete read of the upload `id` in the bucket `record` describes: its info, its record's revision, every
     * part record with its revision, and the library's `Completion` of the request
@@ -170,10 +172,10 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       // The first attempt of the commit relies on its requirements; a later one checks what they require first
       @volatile var retry = false
       val assembly = Assembly(this, gateway, name, r.key, read.record, offsets.zip(listed), UUID.randomUUID(), read.id)
-      assembly.run: (rootObject, now) =>
+      assembly.run: (rootObject, repack, now) =>
         val current = if retry then unchanged(r, read) else Future.unit
         retry = true
-        current.flatMap(_ => prepare(read, Layout.Assembled(rootObject), now))
+        current.flatMap(_ => prepare(read, Layout.Assembled(rootObject, repack), now))
 
     def attempt(): Future[ObjectInfo] =
       attempted = None
@@ -289,14 +291,16 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *    the revision read
     *  - for an assembled object, its part table (`allocatePartTable`), which the caller names in the root object. Any
     *    other object has one part, whose checksum its entry holds
+    *  - for an assembled object to be rewritten, its entry in the waiting list (`enrollRewrite`), which the caller
+    *    names in the root object
     *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
     *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
     *    DoesNotExist (the upload record's pin makes the transaction safe to replay). The request's precondition false
     *    there aborts the transaction with ConditionFailed
     *
-    * Answers the object's info, the part table and the cleanups for the caller's one `prepareQueueAll`: the
-    * `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the tombstone's purge,
-    * and the replaced entry's data (due after the gateway's `dataGracePeriod`)
+    * Answers the object's info, the part table, the rewrite and the cleanups for the caller's one
+    * `prepareQueueAll`: the `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the
+    * tombstone's purge, and the replaced entry's data (due after the gateway's `dataGracePeriod`)
     */
   private[uploads] def commitComplete(r: CompleteUploadRequest, live: BucketRecord, read: CompleteRead, endId: UUID,
                                       writeId: UUID, layout: Layout, now: Long)
@@ -311,12 +315,15 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val data = layout match
       case Layout.Empty => IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)
       case Layout.OneSegment(segment) => IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
-      case Layout.Assembled(rootObject) =>
+      case Layout.Assembled(rootObject, _) =>
         IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray))
     for
       _ <- uploadsWrite(name, live, List(ended), listed)
       table <- layout match
-        case Layout.Assembled(_) => allocatePartTable(live, c.parts).map(Some(_))
+        case Layout.Assembled(_, _) => allocatePartTable(live, c.parts).map(Some(_))
+        case _ => Future.successful(None)
+      rewrite <- layout match
+        case Layout.Assembled(rootObject, true) => enrollRewrite(live, rootObject, c.size, now).map(Some(_))
         case _ => Future.successful(None)
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data)
       held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray), r.precondition)
@@ -325,7 +332,19 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       val cleanups =
         (UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now) ::
           replaced.map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
-      StagedRoot.Staged(IndexEntries.info(r.key, entry), cleanups, table)
+      StagedRoot.Staged(IndexEntries.info(r.key, entry), cleanups, table, rewrite)
+
+  /** Stages the entry of the object of `size` bytes in `rootObject`, made in the bucket `record` describes, into the
+    * gateway's waiting list, due after its `dataGracePeriod`. Answers the list's object and the entry's key, for the
+    * root object to name. The insert's `DoesNotExist` is no pin
+    */
+  private def enrollRewrite(record: BucketRecord, rootObject: KeyValueObjectPointer, size: Long, now: Long)
+                           (using Transaction): Future[(KeyValueObjectPointer, Key)] =
+    val key = Gateway.newKeyDue(now + gateway.config.dataGracePeriod.toMillis)
+    val entry = RepackEntry(ByteString.copyFrom(rootObject.toArray), size, record.indexAllocator, record.dataAllocator)
+    gateway.waiting(settled = false)
+      .prepareUpdates(List(TKVLInsert(key, Value(entry.toByteArray), requireDoesNotExist = true)), Nil)
+      .map(_ => (gateway.waitingList, key))
 
   /** Allocates the part table of `parts` in the bucket `record` describes: from its index allocator, or from its data
     * allocator if the table is larger than the index allocator's `maxObjectSize`

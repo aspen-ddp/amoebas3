@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
@@ -108,6 +108,29 @@ class GatewaySuite extends AmoebaS3Suite:
       executorAfter shouldBe executorBefore
       queued shouldBe 1
       gateways shouldBe 1
+
+  atest("a restarted gateway has the waiting list it registered with, empty at first"):
+    val cfg = config()
+    val key = Gateway.newKeyDue(1000)
+    for
+      _ <- newService()
+      first <- Gateway.start(client, cfg)
+      atFirst <- entries(first.waiting())
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: an entry under a fresh random key")
+        first.waiting(settled = false).prepareUpdates(List(TKVLInsert(key, Value(Array[Byte](1)))), Nil)
+      _ = first.stop()
+      second <- Gateway.start(client, cfg)
+      waiting <- second.waiting(deadlinePerRead = true).get(key)
+      queued <- entries(second.cleanupQueue())
+      other <- Gateway.start(client, config())
+    yield
+      atFirst shouldBe 0
+      second.waitingList shouldBe first.waitingList
+      waiting.map(_.value.bytes.toList) shouldBe Some(List[Byte](1))
+      queued shouldBe 0
+      other.waitingList should not be first.waitingList
 
   atest("two gateways of one service have separate state"):
     for

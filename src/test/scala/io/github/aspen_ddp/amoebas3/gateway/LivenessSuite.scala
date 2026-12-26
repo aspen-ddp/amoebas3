@@ -50,7 +50,7 @@ class LivenessSuite extends AmoebaS3Suite:
   /** Another process's view of `gateway`, stamping every `interval`. Stopped by `stopAll` only (see there) */
   private def sibling(gateway: Gateway, interval: FiniteDuration): Gateway =
     val s = new Gateway(gateway.service, gateway.config.copy(stampInterval = interval), gateway.stateObject,
-      gateway.executor, Ticker.systemTicker())
+      gateway.waitingList, gateway.executor, Ticker.systemTicker())
     gateways.add(s)
     s
 

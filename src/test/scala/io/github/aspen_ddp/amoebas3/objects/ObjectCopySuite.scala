@@ -181,7 +181,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
     RootObjects.read(client, root, client.settledReader).map(_.count)
 
   private def startGateway(): Future[Gateway] =
-    Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID())).map: started =>
+    Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID(), repackMinSavings = 100)).map: started =>
       gateways = started :: gateways
       started
 

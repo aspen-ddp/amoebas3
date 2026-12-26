@@ -22,4 +22,4 @@ object OtherProcess:
       executorObject = KeyValueObjectPointer(state.contents(Gateway.ExecutorKey).value.bytes)
       executor <- SimpleTaskExecutor(client, running.executor.taskStateAllocator, executorObject, resume = false)
     yield
-      new Gateway(running.service, config, running.stateObject, executor, Ticker.systemTicker())
+      new Gateway(running.service, config, running.stateObject, running.waitingList, executor, Ticker.systemTicker())

@@ -116,7 +116,7 @@ class CleanupEndToEndSuite extends AmoebaS3Suite with CleanupFixtures:
   private def setup(): Future[Fixture] =
     for
       service <- newService()
-      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID(), repackMinSavings = 100))
       _ = gateway = Some(started)
       f = Fixture(started, new BucketRegistry(service))
       _ <- f.backend.createBucket(CreateBucketRequest(Kept, Owner))

@@ -74,7 +74,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
   private def setup(segment: Int): Future[Fixture] =
     for
       service <- newService()
-      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID(), repackMinSavings = 100))
       _ = gateway = Some(started)
       buckets = new BucketRegistry(service)
       _ <- buckets.create(Bucket, Owner)

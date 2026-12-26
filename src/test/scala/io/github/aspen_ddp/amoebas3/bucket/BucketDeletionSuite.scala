@@ -41,7 +41,9 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
   private val tombstone = Value(IndexValue().withTombstone(IndexValue.Tombstone(deletedMillis = 1)).toByteArray)
   private val entry = Value(IndexValue().withEntry(IndexValue.ObjectEntry()).toByteArray)
 
-  private def config(id: UUID = UUID.randomUUID()): GatewayConfig = GatewayConfig("s3-test", id)
+  /** No rewrites: the tests set the counts of root objects themselves */
+  private def config(id: UUID = UUID.randomUUID()): GatewayConfig =
+    GatewayConfig("s3-test", id, repackMinSavings = 100)
 
   /** A new service, a gateway of it and its bucket registry */
   private def setup(cfg: GatewayConfig = config(), ticker: Ticker = Ticker.systemTicker())

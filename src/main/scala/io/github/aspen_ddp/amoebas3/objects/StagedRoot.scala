@@ -1,12 +1,12 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, InFlightEntry, StagingState}
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, InFlightEntry, RootRewrite, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.tree.PerReadSettledReader
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, NodeAllocator, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, KeyValueObjectPointer,
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer,
   ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -29,10 +29,12 @@ object StagedRoot:
     extends Exception(s"Staged write $writeId was retired by the in-flight sweep before its commit")
 
   /** What the caller of `commit` staged into its transaction: the `result` the commit answers, the `cleanups` it
-    * queues, each with its due time, and the `partTable` a multipart object's root object is to name
+    * queues, each with its due time, the `partTable` a multipart object's root object is to name, and the `rewrite` it
+    * is to name: the waiting list's object, and the key of the entry the caller staged there
     */
   final case class Staged[T](result: T, cleanups: List[(CleanupEntry, Long)],
-                             partTable: Option[DataObjectPointer] = None)
+                             partTable: Option[DataObjectPointer] = None,
+                             rewrite: Option[(KeyValueObjectPointer, Key)] = None)
 
 /** What a tree built across transactions in a root object of its own (`RootObjects`) shares, whether it stores
   * segments (`Staging`: a large PUT or part) or names segments other records own (a multipart upload's assembly):
@@ -94,9 +96,9 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
   /** The commit: settled reads of the revisions it requires (the Staging key's and the in-flight entry's), then one
     * transaction, retried as `WriteRetries` says, holding `stage`'s writes (given the commit's time; it answers what
     * it staged, `Staged`), the root object's only write (the Staging key deleted under its revision, the pin, and the
-    * part table's pointer, if `stage` answered one, inserted under DoesNotExist), the in-flight entry replaced by a
-    * committed tombstone under its revision, and one `prepareQueueAll` of the tombstone's purge and `stage`'s
-    * cleanups.
+    * part table's pointer and the rewrite, if `stage` answered them, inserted under DoesNotExist), the
+    * in-flight entry replaced by a committed tombstone under its revision, and one `prepareQueueAll` of the
+    * tombstone's purge and `stage`'s cleanups.
     *
     * Recognised by the Staging key gone, answering what the attempt that committed staged. A recognition read that
     * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up. Each attempt
@@ -127,12 +129,13 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
         given Transaction = tx
         val now = System.currentTimeMillis()
         for
-          Staged(result, cleanups, partTable) <- stage(now)
-          table = partTable.toList
+          Staged(result, cleanups, partTable, rewrite) <- stage(now)
+          inserts = partTable.map(p => Insert(RootObjects.PartTableKey, p.toArray)).toList :::
+            rewrite.map((list, key) => Insert(RootObjects.RewriteKey, RootRewrite(
+              ByteString.copyFrom(list.toArray), ByteString.copyFrom(key.bytes)).toByteArray)).toList
           _ = tx.update(rootObject, None, None,
-            KeyRevision(RootObjects.StagingKey, stagingRevision) ::
-              table.map(_ => DoesNotExist(RootObjects.PartTableKey)),
-            Delete(RootObjects.StagingKey) :: table.map(p => Insert(RootObjects.PartTableKey, p.toArray)))
+            KeyRevision(RootObjects.StagingKey, stagingRevision) :: inserts.map(i => DoesNotExist(i.key)),
+            Delete(RootObjects.StagingKey) :: inserts)
           tombstone = Value(InFlightEntries.tombstone(now, committed = true).toByteArray)
           finished = TKVLInsert(inFlightKey, tombstone, requiredRevision = Some(inFlightRevision))
           _ <- gateway.inFlight(settled = false).prepareUpdates(List(finished), Nil)

@@ -105,6 +105,18 @@ message RootRewrite {
   bytes key = 2;
 }
 
+// An entry of a gateway's waiting list: an object whose data waits to be rewritten into full segments. Its key is that
+// of a cleanup queue's entry: the due time, then a random UUID
+message RepackEntry {
+  // The encoded KeyValueObjectPointer of the object's root object
+  bytes root_object = 1;
+  // The object's size
+  int64 size = 2;
+  // The ObjectAllocatorIds of the bucket whose Complete made the object
+  bytes index_allocator = 3;
+  bytes data_allocator = 4;
+}
+
 // What a root object holds under its staging key while its upload is in progress
 message StagingState {
   string bucket = 1;

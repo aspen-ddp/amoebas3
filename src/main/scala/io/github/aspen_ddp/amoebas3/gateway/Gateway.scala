@@ -2,10 +2,11 @@ package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.repack.WaitingList
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{FirstNodeRace, PerReadSettledReader}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
   TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer,
@@ -30,7 +31,7 @@ case class GatewayStateMismatch(id: UUID, stateObject: KeyValueObjectPointer)
 
 /** The gateway's state object lacks the keys every state object holds */
 case class GatewayStateMalformed(id: UUID, stateObject: KeyValueObjectPointer)
-  extends Exception(s"The state object ${stateObject.id} of gateway $id lacks its id or executor")
+  extends Exception(s"The state object ${stateObject.id} of gateway $id lacks its id, executor or waiting list")
 
 /** The gateway is already started: in this process, or by another process registering it at the same time. Two
   * processes must never run one gateway: their executors would run on one executor object
@@ -55,6 +56,12 @@ object Gateway:
   private val InFlightKey = Key(4)
   /** The gateway's liveness stamp, a `GatewayStamp` (`Liveness`) */
   private[amoebas3] val StampKey = Key(5)
+  /** The pointer of the object holding the gateway's waiting list (`WaitingList`) */
+  private val WaitingListKey = Key(6)
+
+  /** What a state object names: the executor object and the waiting list's object */
+  private final case class State(stateObject: KeyValueObjectPointer, executorObject: KeyValueObjectPointer,
+                                 waitingList: KeyValueObjectPointer)
 
   /** The gateways started in this process, by id: task factories find their gateway here */
   private val started = TrieMap.empty[UUID, Gateway]
@@ -69,6 +76,12 @@ object Gateway:
     if key.bytes.length < 8 then
       throw new IllegalStateException(s"A cleanup queue key has ${key.bytes.length} bytes, fewer than 8")
     ByteBuffer.wrap(key.bytes).getLong
+
+  /** A new key of a cleanup queue or a waiting list, due at `dueMillis`: the due time, 8 bytes big-endian, then a
+    * random UUID
+    */
+  private[amoebas3] def newKeyDue(dueMillis: Long): Key =
+    Key(ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array())
 
   /** The gateway started in this process with this id */
   def lookup(id: UUID): Option[Gateway] = started.get(id)
@@ -102,10 +115,10 @@ object Gateway:
         for
           service <- Service.load(client, config.serviceName, config.readDeadline)
           allocator <- service.indexAllocator
-          (stateObject, executorObject) <- registerOrLoad(service, allocator, id, config.gatewayName)
-          executor <- SimpleTaskExecutor(client, allocator, executorObject, resume = false)
+          state <- registerOrLoad(service, allocator, id, config.gatewayName)
+          executor <- SimpleTaskExecutor(client, allocator, state.executorObject, resume = false)
         yield
-          val gateway = new Gateway(service, config, stateObject, executor, ticker)
+          val gateway = new Gateway(service, config, state.stateObject, state.waitingList, executor, ticker)
           started.put(id, gateway)
           if resume then
             executor.resumeTasks()
@@ -153,14 +166,14 @@ object Gateway:
       Future.unit
     .map(_ => found.toArray(Array.empty[(UUID, KeyValueObjectPointer)]).toList)
 
-  /** The gateway's state object and executor object, registering the gateway first if the registry does not hold
+  /** The gateway's state object and what it names, registering the gateway first if the registry does not hold
     * it. Each attempt looks the id up with a settled read, so a retry after TransactionOutcomeUnknown finds a
     * registration that committed, and loads it as its own: the registry holding the id with a state object naming it
     */
   private def registerOrLoad(service: Service,
                              allocator: ObjectAllocator,
                              id: UUID,
-                             name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
+                             name: Option[String]): Future[State] =
     given ExecutionContext = service.client.clientContext
     val onFailure = RetryCounters.counting("gateway.register")(FirstNodeRace.retried(StopRetrying.unlessCollision))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
@@ -170,24 +183,27 @@ object Gateway:
 
   private def registryKey(id: UUID): Key = Key(uuid2byte(id))
 
-  /** Reads the registered state object (settled), which must name the gateway and its executor object */
+  /** Reads the registered state object (settled), which must name the gateway, its executor object and its waiting
+    * list
+    */
   private def load(service: Service,
                    id: UUID,
-                   stateObject: KeyValueObjectPointer): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
+                   stateObject: KeyValueObjectPointer): Future[State] =
     given ExecutionContext = service.client.clientContext
     service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject).map: kvos =>
-      (kvos.contents.get(IdKey), kvos.contents.get(ExecutorKey)) match
-        case (Some(owner), Some(executor)) =>
+      (kvos.contents.get(IdKey), kvos.contents.get(ExecutorKey), kvos.contents.get(WaitingListKey)) match
+        case (Some(owner), Some(executor), Some(waitingList)) =>
           if byte2uuid(owner.value.bytes) != id then
             throw GatewayStateMismatch(id, stateObject)
-          (stateObject, KeyValueObjectPointer(executor.value.bytes))
+          State(stateObject, KeyValueObjectPointer(executor.value.bytes),
+            KeyValueObjectPointer(waitingList.value.bytes))
         case _ => throw GatewayStateMalformed(id, stateObject)
 
-  /** Registers the gateway in one transaction: allocates its executor object (empty) and its state object, holding
-    * its id, the executor object's pointer and the roots of its empty cleanup queue and in-flight tree, and inserts
-    * id -> state object into the gateway registry. With `name`, also registers name -> id in the service's namespace
-    * of gateway names (`GatewayNames.namespace`); a name found taken fails GatewayNameTaken: the caller's lookup of it
-    * found it free, so another process registered it meanwhile.
+  /** Registers the gateway in one transaction: allocates its executor object (empty), the object of its waiting list
+    * (an empty tree) and its state object, holding its id, the pointers of those two and the roots of its empty
+    * cleanup queue and in-flight tree, and inserts id -> state object into the gateway registry. With `name`, also
+    * registers name -> id in the service's namespace of gateway names (`GatewayNames.namespace`); a name found taken
+    * fails GatewayNameTaken: the caller's lookup of it found it free, so another process registered it meanwhile.
     *
     * Pinned by that insert, which requires the revision of the registry node it goes into (`prepareSetPinned`). An
     * insert finding the id taken fails GatewayAlreadyStarted: the settled read before it found the id free, so another
@@ -198,7 +214,7 @@ object Gateway:
   private def register(service: Service,
                        allocator: ObjectAllocator,
                        id: UUID,
-                       name: Option[String]): Future[(KeyValueObjectPointer, KeyValueObjectPointer)] =
+                       name: Option[String]): Future[State] =
     val client = service.client
     given ExecutionContext = client.clientContext
     client.transact: tx =>
@@ -218,9 +234,12 @@ object Gateway:
         executorObject <- allocator.allocateKeyValueObject(Map())
         queue <- emptyTree(CleanupQueueKey)
         inFlight <- emptyTree(InFlightKey)
+        waiting <- emptyTree(WaitingList.RootKey)
+        waitingList <- allocator.allocateKeyValueObject(Map(waiting))
         stateObject <- allocator.allocateKeyValueObject(Map(
           IdKey -> Value(uuid2byte(id)),
           ExecutorKey -> Value(executorObject.toArray),
+          WaitingListKey -> Value(waitingList.toArray),
           queue,
           inFlight))
         _ <- service.tree(ServiceTree.Gateways, settled = false)
@@ -228,17 +247,19 @@ object Gateway:
           .recover:
             case _: KeyAlreadyExists => throw GatewayAlreadyStarted(id)
       yield
-        (stateObject, executorObject)
+        State(stateObject, executorObject, waitingList)
 
-/** A started gateway of a service: its state object, which holds its cleanup queue and in-flight tree, and the task
-  * executor on the executor object it names. In process only, it tracks the bucket deletions it runs and remembers
-  * the buckets they removed, for `deletedBucketMemory`.
+/** A started gateway of a service: its state object, which holds its cleanup queue and in-flight tree, the object of
+  * its waiting list, which the state object names, and the task executor on the executor object it names. In process
+  * only, it tracks the bucket deletions it runs and remembers the buckets they removed, for `deletedBucketMemory`.
   *
-  * Each call of `cleanupQueue` and `inFlight` builds the tree: a settled tree's read deadline starts when it is built
+  * Each call of `cleanupQueue`, `inFlight` and `waiting` builds the tree: a settled tree's read deadline starts
+  * when it is built
   */
 final class Gateway private[gateway] (val service: Service,
                                       val config: GatewayConfig,
                                       val stateObject: KeyValueObjectPointer,
+                                      val waitingList: KeyValueObjectPointer,
                                       val executor: SimpleTaskExecutor,
                                       ticker: Ticker):
   import Gateway.*
@@ -403,6 +424,13 @@ final class Gateway private[gateway] (val service: Service,
   def inFlight(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
     tree(InFlightKey, settled, deadlinePerRead)
 
+  /** The waiting list: the objects whose data waits to be rewritten, keyed as the cleanup queue is -> RepackEntry. In
+    * an object of its own (`WaitingList`). With `deadlinePerRead`, a settled tree reads through a
+    * `PerReadSettledReader` (for walks)
+    */
+  def waiting(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
+    WaitingList.tree(service.client, waitingList, reader(settled, deadlinePerRead))
+
   /** Queues `entry`, due at `dueMillis`, under a new random key. The insert's `DoesNotExist` is no pin: the caller's
     * transaction must hold one
     */
@@ -418,17 +446,20 @@ final class Gateway private[gateway] (val service: Service,
   /** The inserts of `prepareQueueAll`, for a caller whose own `prepareUpdates` of the queue has more to change */
   private[amoebas3] def queueInserts(entries: List[(CleanupEntry, Long)]): List[TKVLInsert] =
     entries.map: (entry, dueMillis) =>
-      val key = ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array()
-      TKVLInsert(Key(key), Value(entry.toByteArray), requireDoesNotExist = true)
+      TKVLInsert(newKeyDue(dueMillis), Value(entry.toByteArray), requireDoesNotExist = true)
 
-  /** A tree whose root `KVObjectRootManager` keeps under `key` of the state object. A settled one reads through
+  /** A tree whose root `KVObjectRootManager` keeps under `key` of the state object, read through `reader` */
+  private def tree(key: Key, settled: Boolean, deadlinePerRead: Boolean): TieredKeyValueList =
+    val client = service.client
+    new TieredKeyValueList(client,
+      new KVObjectRootManager(client, key, stateObject, TierCache.default(), reader(settled, deadlinePerRead)))
+
+  /** What a tree of the gateway reads with; `None`: the client. A settled one reads through
     * `settledReaderBy(readDeadline.fromNow)`, or with `deadlinePerRead` a `PerReadSettledReader`, each read waiting
     * up to `readDeadline`; write paths take `settled = false`, as their requirements catch a stale read
     */
-  private def tree(key: Key, settled: Boolean, deadlinePerRead: Boolean = false): TieredKeyValueList =
+  private def reader(settled: Boolean, deadlinePerRead: Boolean): Option[ObjectReader] =
     val client = service.client
-    val readWith =
-      if !settled then None
-      else if deadlinePerRead then Some(new PerReadSettledReader(client, service.readDeadline))
-      else Some(client.settledReaderBy(service.readDeadline.fromNow))
-    new TieredKeyValueList(client, new KVObjectRootManager(client, key, stateObject, TierCache.default(), readWith))
+    if !settled then None
+    else if deadlinePerRead then Some(new PerReadSettledReader(client, service.readDeadline))
+    else Some(client.settledReaderBy(service.readDeadline.fromNow))

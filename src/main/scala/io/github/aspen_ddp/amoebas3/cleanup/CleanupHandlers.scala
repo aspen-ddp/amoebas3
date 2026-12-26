@@ -4,12 +4,13 @@ import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects, TreeSlot}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Rewrite, RootInfo, RootObjects, TreeSlot}
+import io.github.aspen_ddp.amoebas3.repack.WaitingList
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, Root, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -116,9 +117,12 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   /** `FreeObject`: one reference to the root object is gone. By a settled read of it:
     *  - proven deleted: the entry is ended alone, as the trees were freed before the root object, the part table with
     *    it
-    *  - a count above 1: one transaction lowers it by one, under the count key's revision, and ends the entry, so the
-    *    reference is dropped exactly once. With `Nested` nothing makes it once (the caller may run again), so the
-    *    count is left, which may leak the data but never frees data in use, and logged as an error
+    *  - a count of 2 with a rewrite of the data waiting or running: the two references are this entry's and the
+    *    rewrite's, so no index entry names the object, and none can again. The rewrite is cancelled
+    *    (`cancelRewrite`), and a `FreeObject` due at once takes this entry's place. With `Nested`, as below
+    *  - any other count above 1: one transaction lowers it by one, under the count key's revision, and ends the
+    *    entry, so the reference is dropped exactly once. With `Nested` nothing makes it once (the caller may run
+    *    again), so the count is left, which may leak the data but never frees data in use, and logged as an error
     *  - a count of 1: the trees of both slots, whichever is live, are freed with their segments (the second only if
     *    its key exists), then one transaction frees the root object and the part table, and ends the entry. The count
     *    stays 1 meanwhile, so an interrupted free runs again. First the entry is looked for (`stillQueued`)
@@ -131,9 +135,11 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       .flatMap:
         case None => last(finish)(Future.successful(0))
         case Some(root) if root.count > 1 =>
-          finish match
-            case _: Finish.Remove => last(finish)(lowerCount(rootObject, root))
-            case Finish.Nested =>
+          (finish, root.rewrite) match
+            case (Finish.Remove(q, queue), Some(rewrite)) if root.count == 2 =>
+              cancelRewrite(rootObject, root, rewrite, q, queue)
+            case (_: Finish.Remove, _) => last(finish)(lowerCount(rootObject, root))
+            case (Finish.Nested, _) =>
               scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
                 s"the count ${root.count}: it is left as it is, and its data kept")
               Future.unit
@@ -160,6 +166,29 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   private def lowerCount(rootObject: KeyValueObjectPointer, root: RootInfo)(using Transaction): Future[Int] =
     RootObjects.prepareChangeCount(rootObject, root, -1)
     Future.successful(1)
+
+  /** Cancels the rewrite `rewrite` of `rootObject`, read as `root` with the count 2, for the `FreeObject` entry `q`.
+    * One transaction lowers the count to 1 and removes the rewrite key (`RootObjects.prepareCancelRewrite`), deletes
+    * the waiting list entry, of whichever gateway, under its revision, and replaces `q` by a `FreeObject` due now,
+    * which finds the count 1 and frees everything (`queue` is queued too). Every write a rewrite makes requires its
+    * entry unchanged, so none commits after this one.
+    *
+    * It also requires `q`'s revision: if `q` was handled since this handler's caller read it, one of the two
+    * references counted is a live object's, and the transaction must not commit. A waiting list entry found absent
+    * was removed, with the rewrite key, after the root object was read: `KeyNotAtRevision`, to be handled again
+    */
+  private def cancelRewrite(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite, q: QueueEntry,
+                            queue: List[(CleanupEntry, Long)]): Future[Unit] =
+    val settled = client.settledReaderBy(gateway.service.readDeadline.fromNow)
+    WaitingList.tree(client, rewrite.waitingList, Some(settled)).get(rewrite.key).flatMap:
+      case None => Future.failed(KeyNotAtRevision(rewrite.key, rewrite.revision))
+      case Some(entry) =>
+        val free = CleanupEntry(CleanupEntry.Entry.FreeObject(
+          CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray))))
+        last(Finish.Remove(q, (free -> System.currentTimeMillis()) :: queue)):
+          RootObjects.prepareCancelRewrite(rootObject, root, rewrite)
+          WaitingList.tree(client, rewrite.waitingList, None)
+            .prepareUpdates(Nil, Nil, deletesAtRevision = List(rewrite.key -> entry.revision)).map(_ => 2)
 
   /** Whether the entry `finish` ends is still in the queue, by a settled read (always, for `Nested`). Asked after a
     * count was read as 1: an entry still there has not dropped its reference, so that 1 is its own. One gone was

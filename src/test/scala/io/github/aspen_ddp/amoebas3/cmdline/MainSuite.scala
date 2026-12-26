@@ -22,7 +22,7 @@ class MainSuite extends AnyFunSuite with Matchers:
     (o.serviceName, o.gatewayName, o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe
       (("svc", "gw-1", "127.0.0.1", 9100, "eu-1", Some("https://s3.example.com"), true))
     o.gateway(GatewayConfig("svc", UUID.randomUUID())) should matchPattern:
-      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2)
+      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 10, 2)
         if d3 == 3.seconds && d4 == 4.seconds && d5 == 5.minutes && d6 == 6.seconds && d7 == 7.minutes &&
           d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds =>
 

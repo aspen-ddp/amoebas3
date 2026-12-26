@@ -5,8 +5,8 @@ import io.github.aspen_ddp.amoebas3.codec.{RootCount, RootLayout, RootRewrite, S
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, KVObjectRootManager, NodeAllocator, Root, TierCache,
   TreeKind}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectRevision,
-  Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Insert, Key, KeyValueObjectPointer,
+  ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 
 import java.nio.ByteBuffer
@@ -112,6 +112,15 @@ object RootObjects:
   def prepareChangeCount(rootObject: KeyValueObjectPointer, root: RootInfo, delta: Int)(using tx: Transaction): Unit =
     tx.update(rootObject, None, None, List(KeyRevision(CountKey, root.countRevision)),
       List(Insert(CountKey, RootCount(root.count + delta).toByteArray)))
+
+  /** Stages the end of the rewrite `rewrite` of `rootObject`, read as `root`, without having run: the count lowered by
+    * the reference it held, and the rewrite key deleted, each under its revision as read (pins)
+    */
+  def prepareCancelRewrite(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite)
+                          (using tx: Transaction): Unit =
+    tx.update(rootObject, None, None,
+      List(KeyRevision(CountKey, root.countRevision), KeyRevision(RewriteKey, rewrite.revision)),
+      List(Insert(CountKey, RootCount(root.count - 1).toByteArray), Delete(RewriteKey)))
 
   /** A segment's place in the tree: its byte offset, 8 bytes big-endian, so keys sort as offsets do */
   def offsetKey(offset: Long): Key =

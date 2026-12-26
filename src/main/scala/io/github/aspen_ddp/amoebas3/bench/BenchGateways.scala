@@ -119,6 +119,7 @@ object BenchGateways:
     gateway.cleanupQueue().foldLeft(0L): (n, contents) =>
       n + contents.valuesIterator.count(vs => freesData(CleanupEntry.parseFrom(vs.value.bytes)))
 
+  /** The gateways' configuration. They rewrite no object: a benchmark measures its own requests only */
   def config(serviceName: String, id: UUID): GatewayConfig =
     GatewayConfig(serviceName, id, stampInterval = 2.seconds, dataGracePeriod = 5.seconds,
-      cleanupPollInterval = 1.second)
+      cleanupPollInterval = 1.second, repackMinSavings = 100)

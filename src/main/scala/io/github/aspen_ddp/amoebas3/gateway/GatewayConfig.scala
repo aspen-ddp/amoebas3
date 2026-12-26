@@ -27,6 +27,10 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   * @param gatewayName the gateway's name, registered (`GatewayNames`) on its first start, which resolved it to
   *                    `gatewayId`. A later start does not touch the name. None for a gateway known by id only
   * @param stampInterval how often the gateway writes its liveness stamp
+  * @param repackMinSavings the least share of a completed multipart object's slots, in whole percent (0 to 100), that
+  *                         a rewrite into full segments must save for the object to be rewritten (`Repacks.qualifies`).
+  *                         100 turns rewriting off
+  * @param repackParallelism how many objects the gateway rewrites at once
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
@@ -40,4 +44,6 @@ final case class GatewayConfig(serviceName: String,
                                cleanupPollInterval: FiniteDuration = 5.seconds,
                                inFlightSweepInterval: FiniteDuration = 1.minute,
                                gatewayName: Option[String] = None,
-                               stampInterval: FiniteDuration = 5.seconds)
+                               stampInterval: FiniteDuration = 5.seconds,
+                               repackMinSavings: Int = 10,
+                               repackParallelism: Int = 2)
