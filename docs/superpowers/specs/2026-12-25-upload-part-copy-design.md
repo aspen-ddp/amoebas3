@@ -1,6 +1,6 @@
 # UploadPartCopy
 
-Date: 2026-12-25. Status: awaiting approval. It is item 3 of Phase 2 (`Todo.txt`).
+Date: 2026-12-25. Status: approved. It is item 3 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository.
 
