@@ -11,8 +11,9 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.Root
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -276,3 +277,40 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         sharedFreed should contain only false
         info.count shouldBe 2
         stateFreed shouldBe true
+
+  atest("damaged part records and index entries are passed over: the rest of the deleted bucket is freed"):
+    audited: _ =>
+      val damaged = Value(Array[Byte](-1, -1))
+      for
+        f <- setup()
+        (id, _) <- uploaded(f, "live", Seq(Small, 2 * MiB + 1, Small))
+        record <- f.record
+        uploadsTree = f.buckets.uploadsTree(Bucket, record)
+        partKey = UploadKeys.partKey(UploadKeys.parseId(id).get, 1)
+        held <- uploadsTree.get(partKey).map(_.get)
+        lost <- partObjects(UploadRecords.parsePart(held.value.bytes))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          f.buckets.uploadsTree(Bucket, record, settled = false).prepareUpdates(
+            List(TKVLInsert(partKey, damaged, requiredRevision = Some(held.revision))), Nil)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: an insert of a key never deleted")
+          f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(
+            List(TKVLInsert(IndexEntries.indexKey("damaged"), damaged)), Nil)
+        data <- Future.traverse(List(2, 3)): n =>
+          uploadsTree.get(UploadKeys.partKey(UploadKeys.parseId(id).get, n))
+            .flatMap(part => partObjects(UploadRecords.parsePart(part.get.value.bytes)))
+        current <- f.record
+        // A damaged index entry counts as an object, so this bucket's FreeBucket is made here
+        free = CleanupEntry.FreeBucket(current.indexRoot, current.uploadsRoot, current.stateObject)
+        (index, uploads) <- trees(free)
+        _ <- new CleanupHandlers(f.gateway, f.buckets)
+          .handle(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)), Finish.Nested)
+        freed <- allProvenDeleted(data.flatten ++ index.nodes ++ uploads.nodes :+ Buckets.stateObject(record))
+        kept <- allProvenDeleted(lost)
+      yield
+        index.nodes should not be empty
+        freed should contain only true
+        // What a damaged record names is not known: it is leaked
+        kept shouldBe List(false)

@@ -78,31 +78,32 @@ object UploadRecords:
   def walkParts(tree: TieredKeyValueList, id: UUID, first: Int)
                (enough: Int => Boolean): Future[Vector[(Int, PartRecord, ObjectRevision)]] =
     given ExecutionContext = tree.client.clientContext
+    walkPartsTried(tree, id, first)(enough).map(_.map((n, part, revision) => (n, part.get, revision)))
+
+  /** `walkParts` for a cleanup, which goes on past a damaged record: one that does not parse is a `Failure` */
+  def walkPartsTried(tree: TieredKeyValueList, id: UUID, first: Int)
+                    (enough: Int => Boolean): Future[Vector[(Int, Try[PartRecord], ObjectRevision)]] =
+    given ExecutionContext = tree.client.clientContext
     val end = UploadKeys.partsEnd(id)
-    val found = ArrayBuffer.empty[(Int, PartRecord, ObjectRevision)]
+    val found = ArrayBuffer.empty[(Int, Try[PartRecord], ObjectRevision)]
     @volatile var past = false
-    // The walk logs and skips a callback's failure, so the callback keeps it for after the walk
-    @volatile var unreadable: Option[Throwable] = None
 
     def visit(key: Key, vs: ValueState): Future[Unit] =
       if ByteArrayKeyOrdering.compare(key, end) >= 0 then
         past = true
       else
-        Try(parsePart(vs.value.bytes)) match
-          case Success(part) => found += ((UploadKeys.partNumberOf(key), part, vs.revision))
-          case Failure(err) => unreadable = Some(err)
+        found += ((UploadKeys.partNumberOf(key), Try(parsePart(vs.value.bytes)), vs.revision))
       Future.unit
 
     tree.foreachFrom(UploadKeys.partKey(id, first), (_, key, vs) => visit(key, vs),
-      () => past || unreadable.isDefined || enough(found.size))
-    .map: _ =>
-      unreadable.foreach(err => throw err)
-      found.toVector
+      () => past || enough(found.size))
+    .map(_ => found.toVector)
 
   /** The completed uploads among the upload records in `tree`, from the first after `after` (from the first of all
     * without it), stopping once `limit` upload records were seen (or a few more: the rest of a node). Of each, its id
     * and the parts whose segments its object took. With them, the last key seen, to go on after, unless every record
-    * was seen. Fails IllegalStateException for an upload record that does not parse
+    * was seen. An upload record that does not parse is logged and counts as completed, its object having taken every
+    * part: it may have, and a segment kept for nothing is only leaked, where one freed may be a live object's
     */
   def completedUploads(tree: TieredKeyValueList, after: Option[Key], limit: Int)
       : Future[(Vector[(UUID, Set[Int])], Option[Key])] =
@@ -111,8 +112,6 @@ object UploadRecords:
     @volatile var seen = 0
     @volatile var last = after
     @volatile var past = false
-    // As in `walkParts`: the walk logs and skips a callback's failure
-    @volatile var unreadable: Option[Throwable] = None
 
     def visit(key: Key, vs: ValueState): Future[Unit] =
       if ByteArrayKeyOrdering.compare(key, UploadKeys.UploadsEnd) >= 0 then
@@ -123,13 +122,16 @@ object UploadRecords:
         Try(parse(vs.value.bytes).value.ended.filter(_.completed)
           .map(e => (UploadKeys.uploadKeyParts(key)._2, takenParts(e.taken)))) match
           case Success(completed) => found ++= completed
-          case Failure(err) => unreadable = Some(err)
+          case Failure(err) =>
+            val (objectKey, id) = UploadKeys.uploadKeyParts(key)
+            scribe.error(s"The record of upload $id of $objectKey, in a bucket being deleted, is damaged: its parts' " +
+              "segments are left, and leaked if no object took them", err)
+            found += ((id, (1 to Uploads.MaxPartNumber).toSet))
       Future.unit
 
     tree.foreachFrom(after.getOrElse(Key(UploadKeys.keyPrefix(Array.emptyByteArray))), (_, key, vs) => visit(key, vs),
-      () => past || unreadable.isDefined || seen >= limit)
+      () => past || seen >= limit)
     .map: _ =>
-      unreadable.foreach(err => throw err)
       (found.toVector, if past || seen < limit then None else last)
 
   def partInfo(number: Int, p: PartRecord): PartInfo =

@@ -833,39 +833,50 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         taken shouldBe List(false)
         untaken shouldBe List(true)
 
-  atest("an upload record that does not parse keeps the bucket: what its parts hold is not known"):
+  /** Runs every cleanup of the gateway, everything due, and yields the entries left in its queue */
+  private def leftAfterDraining(gateway: Gateway, buckets: BucketRegistry): Future[Int] =
+    val later = System.currentTimeMillis() + 1.day.toMillis
     for
-      (gateway, buckets) <- setup(config().copy(deleteBucketWait = 1.second))
-      _ <- buckets.create("bucket-a", "AKEY")
-      record <- buckets.get("bucket-a").map(_.get)
-      _ <- client.transact: tx =>
-        given Transaction = tx
-        tx.replaySafe("test: an insert of a key never deleted")
-        buckets.uploadsTree("bucket-a", record, settled = false).prepareUpdates(
-          List(TKVLInsert(UploadKeys.uploadKey("k", UploadKeys.newUploadId()), Value(Array[Byte](-1, -1)))), Nil)
-      err <- buckets.delete("bucket-a", gateway).failed
-      still <- buckets.get("bucket-a")
+      _ <- waitForTransactionsToComplete()
+      _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
       queue <- queued(gateway)
-      _ = gateway.stop()
-    yield
-      err shouldBe a [S3Error.ServiceUnavailable]
-      still should not be None
-      queue shouldBe empty
+    yield queue.size
 
-  atest("a damaged part record of a completed upload keeps the bucket, and nothing of the upload is freed"):
-    for
-      (gateway, buckets) <- setup(config().copy(deleteBucketWait = 1.second))
-      _ <- buckets.create("bucket-a", "AKEY")
-      upload <- mixedUpload(gateway, buckets, "k")
-      // The last part's: those before it parse
-      _ <- rewritePart(buckets, upload.id, 4)(_ => Value(Array[Byte](-1, -1)))
-      err <- buckets.delete("bucket-a", gateway).failed
-      still <- buckets.get("bucket-a")
-      queue <- queued(gateway)
-      freed <- allProvenDeleted(upload.taken ++ upload.untaken)
-      _ = gateway.stop()
-    yield
-      err shouldBe a [S3Error.ServiceUnavailable]
-      still should not be None
-      queue.filter(_._2.entry.isFreeBucket) shouldBe empty
-      freed should contain only false
+  atest("a damaged record of a completed upload does not keep the bucket: every segment of its parts is kept, as the " +
+    "object may have taken it"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        upload <- mixedUpload(gateway, buckets, "k")
+        key = UploadKeys.uploadKey("k", upload.id)
+        held <- buckets.uploadsTree("bucket-a", record).get(key).map(_.get)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          buckets.uploadsTree("bucket-a", record, settled = false).prepareUpdates(
+            List(TKVLInsert(key, Value(Array[Byte](-1, -1)), requiredRevision = Some(held.revision))), Nil)
+        _ <- buckets.delete("bucket-a", gateway)
+        gone <- buckets.get("bucket-a")
+        parts <- partKeys(gateway)
+        left <- leftAfterDraining(gateway, buckets)
+        taken <- allProvenDeleted(upload.taken)
+      yield
+        gone shouldBe None
+        parts shouldBe empty
+        left shouldBe 0
+        taken should contain only false
+
+  atest("a damaged part record of a completed upload does not keep the bucket: it is dropped, and the other parts are " +
+    "settled"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        upload <- mixedUpload(gateway, buckets, "k")
+        // Part 4 is one segment, which the object took
+        _ <- rewritePart(buckets, upload.id, 4)(_ => Value(Array[Byte](-1, -1)))
+        _ <- buckets.delete("bucket-a", gateway)
+        _ <- settledThenDrained(gateway, buckets, upload)
+      yield
+        succeed

@@ -37,8 +37,9 @@ import scala.util.{Success, Try}
   *     does, which may not have run and may run meanwhile. An object's tree names its parts' own segments, and a copy
   *     in another bucket shares the tree, so FreeBucket, which frees every part record's segments, must find none of
   *     a completed upload. The mark came first, so no Complete can commit any more. This step's own transaction writes
-  *     only the step key. A failure, as when a remainder deletes the same records, runs the step again; a record that
-  *     does not parse fails it each time, and the bucket stays, being deleted: what its parts hold is not known
+  *     only the step key. A failure, as when a remainder deletes the same records, runs the step again. A record
+  *     that does not parse never keeps the bucket: a damaged upload record counts as a completed one whose object took
+  *     every part, and a damaged part record is deleted, what it named leaked
   *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
   *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
   *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due `freeBucketDelay`

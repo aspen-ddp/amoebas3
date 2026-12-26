@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 /** An entry of a gateway's cleanup queue as read: its key (whose first 8 bytes are its due time, `due`), the key's
   * revision, under which only it may be deleted, and its value
@@ -226,23 +226,28 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * except that a root object of a count above 1 is left as it is (`freeObject`); then one transaction frees the state
     * object and ends the entry. The trees' nodes go as they are walked, each read settled: a stale node could show an
     * entry already removed, whose data others may hold. Each step reruns after an interruption: a tree whose nodes are
-    * deleted reads as empty, and an object proven deleted is skipped. A value that does not parse fails its callback
-    * and so the step (`TreeFrees.freeRecordedTree`), which the drainer skips with backoff: the entry is never finished
-    * past it, so the data it names is not lost to a damaged value
+    * deleted reads as empty, and an object proven deleted is skipped. A part record or index entry that does not parse
+    * is logged and passed over: the data it names is not known, so it is leaked, and the rest of the bucket freed
     */
   private def freeBucket(b: CleanupEntry.FreeBucket, finish: Finish): Future[Unit] =
     val uploadsRoot = decoded("uploads root", b.uploadsRoot)(bytes => { Root(client, bytes); bytes })
     val indexRoot = decoded("index root", b.indexRoot)(bytes => { Root(client, bytes); bytes })
     val stateObject = decoded("state object", b.stateObject)(KeyValueObjectPointer(_))
     def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =
-      if UploadKeys.isPartKey(key) then freePart(UploadRecords.parsePart(vs.value.bytes), taken = false)
+      if UploadKeys.isPartKey(key) then
+        val part = Try(UploadRecords.parsePart(vs.value.bytes))
+        freePart(knownFrees(s"Part ${UploadKeys.partNumberOf(key)} of an upload in a deleted bucket", part,
+          taken = false))
       else Future.unit
     def freeIndexEntry(key: Key, vs: ValueState): Future[Unit] =
-      IndexEntries.parse(vs.value.bytes).value.entry match
-        case Some(entry) =>
+      Try(IndexEntries.parse(vs.value.bytes).value.entry) match
+        case Success(Some(entry)) =>
           IndexEntries.dataCleanup(entry).foldLeft(Future.unit): (done, cleanup) =>
             done.flatMap(_ => handle(cleanup, Finish.Nested))
-        case None => Future.unit
+        case Success(None) => Future.unit
+        case Failure(err) =>
+          scribe.error("An index entry in a deleted bucket is damaged: any data it names is leaked", err)
+          Future.unit
     for
       _ <- freeRecordedTree(uploadsRoot, freeUploadsEntry)
       _ <- freeRecordedTree(indexRoot, freeIndexEntry)
@@ -276,16 +281,16 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * part's tree is freed (its nodes, and its segments unless its part is in `taken`), then one transaction deletes
     * the batch's records under their revisions as read, frees their own objects (a segment part's segment unless
     * taken; a tree part's root object) and, for the last batch, ends the entry (`finish`). A walk gone stale fails a
-    * record's delete, failing the call. A part record that does not parse fails it as `IllegalStateException`. The
-    * rule for each part is `Uploads.partDataCleanup`'s, but for the segments of the parts in `taken`, which the
-    * completed object took
+    * record's delete, failing the call. A part record that does not parse is deleted, its data leaked (`knownFrees`):
+    * the bucket's deletion must not wait for a repair. The rule for each part is `Uploads.partDataCleanup`'s, but for
+    * the segments of the parts in `taken`, which the completed object took
     */
   def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish,
                 walk: TieredKeyValueList): Future[Unit] =
-    UploadRecords.walkParts(walk, uploadId, 1)(_ > PartsBatch).flatMap: found =>
+    UploadRecords.walkPartsTried(walk, uploadId, 1)(_ > PartsBatch).flatMap: found =>
       val batch = found.take(PartsBatch)
       val isLast = found.size <= PartsBatch
-      val frees = batch.map((n, part, _) => partFrees(part, taken(n)))
+      val frees = batch.map((n, part, _) => knownFrees(s"Part $n of upload $uploadId", part, taken(n)))
       val trees = frees.flatMap(_._1)
       val own = frees.flatMap(_._2)
       val freedTrees = trees.foldLeft(Future.unit):
@@ -318,9 +323,20 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         (Some((root, !taken)), Some(root))
       case PartRecord.Data.Empty => (None, None)
 
-  /** Frees a part record's data (`partFrees`) in transactions of its own, leaving the record */
-  private def freePart(part: PartRecord, taken: Boolean): Future[Unit] =
-    val (tree, own) = partFrees(part, taken)
+  /** `partFrees` of a part record as parsed. Of a damaged one (it does not parse, or a pointer in it does not) nothing:
+    * what it names is not known, so it is leaked, which is logged as an error naming `what`
+    */
+  private def knownFrees(what: String, part: Try[PartRecord], taken: Boolean)
+      : (Option[(KeyValueObjectPointer, Boolean)], Option[ObjectPointer]) =
+    part.flatMap(p => Try(partFrees(p, taken))) match
+      case Success(frees) => frees
+      case Failure(err) =>
+        scribe.error(s"$what: its record is damaged, and any data it names is leaked", err)
+        (None, None)
+
+  /** Frees a part record's data, as `partFrees` answered it, in transactions of its own, leaving the record */
+  private def freePart(frees: (Option[(KeyValueObjectPointer, Boolean)], Option[ObjectPointer])): Future[Unit] =
+    val (tree, own) = frees
     for
       _ <- tree.fold(Future.unit)((root, segments) => freeTree(root, segments))
       _ <- Frees.free(client, own.toList)
