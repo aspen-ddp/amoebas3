@@ -2,16 +2,18 @@ package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings}
 import io.github.aspen_ddp.amoebas3.codec.IndexValue
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.http.Headers
 import io.github.aspen_ddp.asyncs3.netty.NettyServer
 import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Handler}
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, HeadBucketRequest}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, CorsConfiguration, CorsRule, HeadBucketRequest,
+  PutBucketCorsRequest}
 import io.github.aspen_ddp.aspen.{LaggingStores, TestNetwork}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -24,6 +26,7 @@ import java.security.MessageDigest
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
 import scala.jdk.FutureConverters.*
@@ -425,3 +428,122 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         second.body().toSeq shouldBe parts(1).toSeq
         got.statusCode() shouldBe 200
         got.body().toSeq shouldBe whole.toSeq
+
+  // CORS
+
+  private val Page = "https://page.example"
+  private val AllowOrigin = "Access-Control-Allow-Origin"
+
+  private def rules(origins: String*): Array[Byte] =
+    val listed = origins.map(origin => s"<AllowedOrigin>$origin</AllowedOrigin>").mkString
+    s"<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod>$listed</CORSRule></CORSConfiguration>"
+      .getBytes(UTF_8)
+
+  /** A browser's question whether a page of `Page` may GET `path` */
+  private def preflight(port: Int, path: String): Future[HttpResponse[String]] =
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path"))
+      .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+      .header("Origin", Page)
+      .header("Access-Control-Request-Method", "GET")
+      .build()
+    // A test sends a signed request first, which makes the client
+    http.get.sendAsync(request, HttpResponse.BodyHandlers.ofString()).asScala
+
+  private def allowedOrigin(response: HttpResponse[?]): Option[String] =
+    val value = response.headers().firstValue(AllowOrigin)
+    Option.when(value.isPresent)(value.get)
+
+  /** The settled reads that a backend's requests make of bucket records and of settings objects */
+  private class Reads:
+    val records = new AtomicInteger
+    val settings = new AtomicInteger
+
+    def backend(gateway: Gateway): AspenBackend =
+      val buckets = new BucketRegistry(gateway.service):
+        override private[amoebas3] def recordRead(name: String): Unit = records.incrementAndGet()
+      val counted = new BucketSettings(gateway.service, buckets):
+        override private[amoebas3] def settingsRead(bucket: String): Unit = settings.incrementAndGet()
+      new AspenBackend(gateway, buckets, new ObjectStore(gateway, buckets), counted)
+
+    /** What `f` answers, and the reads it made of records and of settings */
+    def of[T](f: => Future[T]): Future[(T, (Int, Int))] =
+      records.set(0)
+      settings.set(0)
+      f.map(_ -> (records.get, settings.get))
+
+  /** `/shared/key`, in a bucket whose rules allow `Page`, and the reads made by a GET of it with the headers `extra` */
+  private def readsOfGet(extra: (String, String)*): Future[(HttpResponse[Array[Byte]], (Int, Int))] =
+    val reads = new Reads
+    for
+      (port, credentials, _) <- serve(reads.backend)
+      _ <- send(port, "PUT", "/shared", credentials)
+      put <- send(port, "PUT", "/shared", credentials, rules(Page), query = "cors")
+      _ = withClue(put.body())(put.statusCode() shouldBe 200)
+      _ <- send(port, "PUT", "/shared/key", credentials, "content".getBytes(UTF_8))
+      (got, counts) <- reads.of(sendBytes(port, "GET", "/shared/key", credentials, extra = extra))
+    yield
+      new String(got.body(), UTF_8) shouldBe "content"
+      (got, counts)
+
+  atest("a request without an Origin reads no more than before"):
+    audited: _ =>
+      for (got, counts) <- readsOfGet()
+      yield
+        counts shouldBe (1, 0)
+        allowedOrigin(got) shouldBe None
+
+  atest("one with an Origin reads two more"):
+    audited: _ =>
+      for (got, counts) <- readsOfGet("origin" -> Page)
+      yield
+        counts shouldBe (2, 1)
+        allowedOrigin(got) shouldBe Some(Page)
+
+  atest("a change counts at once"):
+    audited: _ =>
+      def rounds(port: Int, credentials: Credentials, left: Int, seen: Vector[(Int, Int, Int, Int)])
+          : Future[Vector[(Int, Int, Int, Int)]] =
+        if left == 0 then
+          Future.successful(seen)
+        else
+          for
+            put <- send(port, "PUT", "/shared", credentials, rules(Page), query = "cors")
+            allowed <- preflight(port, "/shared/key")
+            deleted <- send(port, "DELETE", "/shared", credentials, query = "cors")
+            refused <- preflight(port, "/shared/key")
+            all <- rounds(port, credentials, left - 1,
+              seen :+ (put.statusCode(), allowed.statusCode(), deleted.statusCode(), refused.statusCode()))
+          yield all
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- send(port, "PUT", "/shared", credentials)
+        seen <- rounds(port, credentials, 20, Vector.empty)
+      yield
+        seen shouldBe Vector.fill(20)((200, 200, 204, 403))
+
+  // A change whose outcome no store has decided holds the setting's lock: the lookup of the rules waits for it until
+  // its deadline passes, which costs the request its CORS headers and nothing else
+  atest("a lookup of rules that waits out its deadline leaves out the headers, and fails a preflight"):
+    def slow(gateway: Gateway): AspenBackend =
+      new AspenBackend(gateway, new BucketRegistry(withReadDeadline(gateway.service, 300.millis)),
+        new ObjectStore(gateway, new BucketRegistry(gateway.service)),
+        new BucketSettings(withReadDeadline(gateway.service, 300.millis), new BucketRegistry(gateway.service)))
+    val configuration = CorsConfiguration(Vector(CorsRule(Vector("GET"), Vector(Page))))
+    for
+      (port, credentials, started) <- serve(slow)
+      _ <- send(port, "PUT", "/shared", credentials)
+      _ <- send(port, "PUT", "/shared/key", credentials, "content".getBytes(UTF_8))
+      _ <- waitForTransactionsToComplete()
+      release <- undecided(new AspenBackend(started)
+        .putBucketCors(PutBucketCorsRequest(Authorize.Always, "shared", configuration)))
+      got <- sendBytes(port, "GET", "/shared/key", credentials, extra = Seq("origin" -> Page))
+      asked <- preflight(port, "/shared/key")
+      _ = release()
+      _ <- waitForTransactionsToComplete()
+      later <- sendBytes(port, "GET", "/shared/key", credentials, extra = Seq("origin" -> Page))
+    yield
+      got.statusCode() shouldBe 200
+      new String(got.body(), UTF_8) shouldBe "content"
+      allowedOrigin(got) shouldBe None
+      asked.statusCode() shouldBe 503
+      allowedOrigin(later) shouldBe Some(Page)

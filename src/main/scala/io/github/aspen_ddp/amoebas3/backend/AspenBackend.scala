@@ -1,28 +1,35 @@
 package io.github.aspen_ddp.amoebas3.backend
 
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSetting, BucketSettings, Buckets,
+  CorsRecords}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 
+import com.google.protobuf.InvalidProtocolBufferException
+
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
-  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; PUT, CopyObject, GET, HEAD,
-  * DELETE and DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart,
-  * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the
-  * library's own, over `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and
-  * a source whose data is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the
-  * client's context.
+  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are kept
+  * by BucketSettings, and read anew for every request that needs them; PUT, CopyObject, GET, HEAD, DELETE and
+  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
+  * AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over
+  * `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and a source whose data
+  * is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
   * record it starts with, before anything else of the bucket is read or its body is
   */
-class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
+class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore,
+                                      settings: BucketSettings)
     extends StorageBackend:
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
+
+  private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore) =
+    this(gateway, buckets, objects, new BucketSettings(gateway.service, buckets))
 
   private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry) =
     this(gateway, buckets, new ObjectStore(gateway, buckets))
@@ -49,6 +56,25 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   def listBuckets(request: ListBucketsRequest): Future[Vector[BucketInfo]] =
     answer(buckets.list(request.owner))
+
+  /** Rules that do not parse fail it, logged, until a put or a delete writes over them */
+  override def getBucketCors(request: GetBucketCorsRequest)
+                            (using ExecutionContext): Future[Option[CorsConfiguration]] =
+    answer:
+      settings.read(request.bucket, new AccessCheck(request.authorize), BucketSetting.Cors).map: bytes =>
+        try CorsRecords.decode(bytes)
+        catch case err: InvalidProtocolBufferException =>
+          scribe.error(s"The setting ${BucketSetting.Cors} of bucket ${request.bucket} is damaged: $err")
+          throw err
+
+  override def putBucketCors(request: PutBucketCorsRequest): Future[Unit] =
+    answer:
+      settings.write(request.bucket, new AccessCheck(request.authorize), BucketSetting.Cors,
+        CorsRecords.encode(request.configuration))
+
+  override def deleteBucketCors(request: DeleteBucketCorsRequest): Future[Unit] =
+    answer:
+      settings.write(request.bucket, new AccessCheck(request.authorize), BucketSetting.Cors, Array.emptyByteArray)
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 
