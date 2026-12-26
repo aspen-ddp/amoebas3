@@ -37,8 +37,8 @@ made public. The route is the one AWS recommends, a bucket policy. ACLs, the old
 
 - **Chosen: bucket policy, a small subset.** AWS's current advice, a first slice of Phase 3's policies, judged from the
   bucket's record. The s3-tests that set public ACLs, CORS's among them, keep failing
-- ACLs only: passes most of those tests, but every object needs a stored ACL and reads must be judged after the
-  object's entry is found. It builds what AWS advises against
+- ACLs only: passes most of those tests, but every object needs a stored ACL and reads must be judged after the object's
+  entry is found. It builds what AWS advises against
 - Both, with Object Ownership: full parity, about two projects' work
 
 **Who can stop it.** The user chose the second.
@@ -49,8 +49,8 @@ made public. The route is the one AWS recommends, a bucket policy. ACLs, the old
 
 **Where the policy is kept.** My call.
 
-- **Chosen: its rules in the bucket's record, its text in the bucket's settings object.** Every request reads the
-  record anyway, so judging costs nothing. The text, up to 20 KB, must be answered byte for byte and does not fit there
+- **Chosen: its rules in the bucket's record, its text in the bucket's settings object.** Every request reads the record
+  anyway, so judging costs nothing. The text, up to 20 KB, must be answered byte for byte and does not fit there
 - All in the settings object: a second settled read for every request of someone who is not the owner
 
 ## Policies
@@ -81,9 +81,9 @@ JSON of at most 20 KB (AWS's limit): an object with `Statement` (an object or an
 | `Resource` | one or an array of `arn:aws:s3:::bucket` and `arn:aws:s3:::bucket/keys`, of this bucket |
 | `Condition` | optional, only if the sole action is `s3:ListBucket`: `{"StringLike": {"s3:prefix": pattern or patterns}}` |
 
-`keys` and the patterns are literal text, with at most one `*`, at the end. `s3:GetObject` applies to the resources
-with keys, the other two to the bucket itself. A resource that no action of its statement applies to gives nothing, as
-on AWS (clients list both forms for one action). An action that no resource of its statement applies to is an error.
+`keys` and the patterns are literal text, with at most one `*`, at the end. `s3:GetObject` applies to the resources with
+keys, the other two to the bucket itself. A resource that no action of its statement applies to gives nothing, as on AWS
+(clients list both forms for one action). An action that no resource of its statement applies to is an error.
 
 Everything else is refused, and the policy stays as it was:
 
@@ -113,8 +113,8 @@ A listing's prefix `photos/2026` matches the pattern `photos/*`; `photo` does no
 ### A missing key
 
 As on AWS and Ceph, a reader who gets `NoSuchKey` learns something only a listing should tell. So for GetObject,
-HeadObject and a copy's source, a missing key is `NoSuchKey` only if the caller may list the bucket with that key as
-the prefix, else `AccessDenied`. This is for signed callers too. A `read` grant includes listing and an owner may do
+HeadObject and a copy's source, a missing key is `NoSuchKey` only if the caller may list the bucket with that key as the
+prefix, else `AccessDenied`. This is for signed callers too. A `read` grant includes listing and an owner may do
 everything, so nothing changes for them.
 
 The rule is L's, judged on the same access (`BucketAccess`) as the request itself. The backend must therefore answer
@@ -151,9 +151,9 @@ incarnation it has passed.
   recognises a presigned URL. A bad or incomplete signature stays the error it is today, public bucket or not
 - **Served, if the policy allows**: GetObject, HeadObject, ListObjects (both), HeadBucket, GetBucketLocation. Ranges,
   conditions and `partNumber` work as for others
-- **Every other operation is `AccessDenied`** before any storage is read and with the body unread (my call; AWS and
-  Ceph look for the bucket first, and answer `NoSuchBucket`). It is a list of what is allowed, so that an operation
-  added later is refused until someone decides
+- **Every other operation is `AccessDenied`** before any storage is read and with the body unread (my call; AWS and Ceph
+  look for the bucket first, and answer `NoSuchBucket`). It is a list of what is allowed, so that an operation added
+  later is refused until someone decides
 - `response-*` overrides on an unsigned request: `400` `InvalidRequest`, as AWS documents and Ceph does
 - A private bucket: `AccessDenied`. A missing one: `NoSuchBucket`, as on AWS and as s3-tests expect. Bucket names can so
   be probed without a key; a CORS preflight still tells nothing
@@ -204,8 +204,8 @@ of the bucket's record, which is what finding out takes.
   blocked; each allowed request on a public bucket, and refused on another; a policy gone with its bucket; public reads
   that stop at the next request after a delete or `RestrictPublicBuckets`; a public source copied by another account
 - **A**: a policy change against a grant, a root split, a change of the block and a deletion, each kept or refused as
-  above; an unknown outcome; damage; the largest policy that fits; a change seen at once by another gateway; an
-  unsigned GET makes no more settled reads than a signed one
+  above; an unknown outcome; damage; the largest policy that fits; a change seen at once by another gateway; an unsigned
+  GET makes no more settled reads than a signed one
 - **s3-tests**: Ceph's buckets start unblocked, and its policy tests rely on that. The runner's plugin lifts the block
   on the buckets that `get_new_bucket` makes (my call); conformance covers the blocked default. Expected on the Phase 2
   list: `test_bucket_policy`, `test_bucketv2_policy`, `test_set_get_del_bucket_policy`, `test_get_bucket_policy_status`,
@@ -214,8 +214,7 @@ of the bucket's record, which is what finding out takes.
   `test_block_public_policy`, `test_block_public_restrict_public_buckets`, and any other that passes for the right
   reason
 - **Smoke, on three hosts**: with boto3, a bucket opened, read with plain `curl`, and closed again; with `mc`,
-  `anonymous
-  set download` on a bucket and on a prefix, refused while blocked and working after, then `set private`
+  `anonymous set download` on a bucket and on a prefix, refused while blocked and working after, then `set private`
 
 ## Order of work
 
