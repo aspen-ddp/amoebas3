@@ -20,19 +20,11 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-5. Users and bucket permissions
-   L: the authenticated identity becomes a user, not an access key id; an authorization check for every operation;
-      ACL calls answered with a canned "private" (GET) and accepted only when they ask for that (PUT)
-   A: users in the service, each with one or more access keys; `owner` of buckets, objects and uploads is a user;
-      per-bucket read and write grants; amoebas3 commands to manage users and grants
-   To settle in the design:
-   - What a grant can say (read, write, both; whether an owner can grant, or only the administrator)
-   - A copy needs read permission on its source and write permission on its target
-   - How quickly a gateway notices a revoked grant or a disabled key
-
 6. Presigned URLs and virtual-hosted addressing
    L: SigV4 in the query string (expiry, signed headers, unsigned payload); the bucket taken from the Host header under
       configured base domains, with path-style still working
+   A presigned URL may carry `x-amz-expected-bucket-owner` in its query: it must be honoured there as the header is
+   (`Authorization.expectedOwners` reads only the header)
    A: a base-domain option for `serve`
    Test: presigned GET and PUT from boto3; a local Docker registry storing its layers in amoebas3
 

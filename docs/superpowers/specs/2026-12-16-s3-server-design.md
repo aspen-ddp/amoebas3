@@ -110,8 +110,9 @@ Data flow: client -> Netty adapter -> `HttpRequest` -> core (route, authenticate
 - `HttpRequest` / `HttpResponse` / `S3Handler`: `handle(req: HttpRequest): Future[HttpResponse]`. One handler per
   server instance, built from a config, a `CredentialProvider` and a `StorageBackend`
 - `CredentialProvider`: `lookup(accessKeyId): Future[Option[Credentials]]`. The Aspen backend keeps keys in an Aspen
-  tree (outline Phase 1); the library provides a static in-memory one. Phase 1 authorization: any valid key has full
-  access to every bucket; the bucket's creator is recorded as owner for Phase 2's per-bucket permissions
+  tree (outline Phase 1); the library provides a static in-memory one. A key belongs to an account, and every operation
+  is checked against the bucket's owner and grants (`2026-12-26-accounts-bucket-permissions-design.md`). In Phase 1 any
+  valid key had full access to every bucket
 - `StorageBackend`: bucket ops, object put/get/head/delete, list V1/V2, batch delete, multipart create/upload
   part/complete/abort/list parts/list uploads. Request bodies arrive as `ByteStream` with the declared length; the
   backend returns the stored object's metadata. `getObject` takes an optional resolved byte range and returns

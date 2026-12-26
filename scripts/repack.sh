@@ -40,6 +40,8 @@ up=$(AMOEBAS3_SERVE_ARGS="--data-grace-period ${grace}s" \
   "$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY")
 endpoint=$(sed -n 's/^S3_ENDPOINT=//p' <<< "$up")
 
+# A profile named in the environment would be looked for in the empty files, and fail the client
+unset AWS_PROFILE AWS_DEFAULT_PROFILE
 status=0
 AWS_ACCESS_KEY_ID="$SMOKE_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SMOKE_SECRET_KEY" \
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \

@@ -8,7 +8,9 @@
 #                                                 (metadata, and FSIF object data), the service "validation"
 #                                                 and, for each --key, an account named after the key id with
 #                                                 that key, start gateway "validation";
-#                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout
+#                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout.
+#                                                 An ID must be a valid account name: 1 to 64 letters, digits, ".",
+#                                                 "_" and "-", and not of the form of an account id (64 hex digits)
 #   scripts/cluster.sh status                     which processes run, and the endpoint
 #   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
 #
@@ -222,6 +224,12 @@ keep_logs() {
   log "kept the last run's logs in $prev"
 }
 
+# Whether an account may be named $1, as each --key's account is named after the key id (Accounts.validate)
+valid_account_name() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9._-]{1,64}$ && ! $1 =~ ^[0-9a-f]{64}$ ]]
+}
+
 up_done=0
 up_cleanup() {
   if (( up_done == 0 )); then
@@ -241,7 +249,9 @@ cmd_up() {
         ;;
       --key)
         (( $# >= 2 )) || die "--key needs ID:SECRET"
-        [[ $2 == ?*:?* ]] || die "--key needs ID:SECRET, not $2"
+        [[ $2 == ?*:?* ]] || die "--key needs ID:SECRET"
+        valid_account_name "${2%%:*}" || die "--key: the id \"${2%%:*}\" cannot be an account's name: 1 to 64" \
+          "letters, digits, '.', '_' and '-', and not of the form of an account id"
         keys+=("$2")
         shift 2
         ;;

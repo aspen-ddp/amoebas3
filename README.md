@@ -8,8 +8,11 @@ authentication, on Aspen. It is written in Scala 3.
 
 Work in progress. Implemented so far:
 
-- Named services in Aspen, each with its access keys (the credentials SigV4 authenticates against), its gateways
-  and its buckets
+- Named services in Aspen, each with its accounts, their access keys (the credentials SigV4 authenticates against), its
+  gateways and its buckets
+- Accounts and permissions: accounts own buckets, and every operation is checked. Only its owner has access to a bucket,
+  until an administrator grants another account read, write or both (see Accounts and permissions below). Validated on
+  three real host processes with `scripts/accounts.sh` and the s3-tests of the library's Phase 2 list
 - Buckets, objects of any size (PUT, GET with ranges, HEAD, DELETE, DeleteObjects, ListObjects V1 and V2) and
   multipart uploads, validated with ceph's s3-tests and client smoke tests on real Aspen hosts (below)
 - CopyObject of objects up to 5 GiB, within a bucket or between buckets. An object over 8 MiB, or of several parts, is
@@ -29,7 +32,8 @@ Work in progress. Implemented so far:
   it disabled. With fsync on, on the slow hard disk used, three Phase 1 s3-tests that each create about 1,000 objects
   exceed the runner's 120 s limit; their bodies pass with a longer one
 
-The `amoebas3` program creates services, manages access keys and serves a gateway: see Running below.
+The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
+below.
 
 ## Building
 
@@ -58,13 +62,6 @@ of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-li
 in it, whose registry record is so damaged that its objects cannot be reached, or that it has no owner; it refuses any
 other bucket.
 
-Only its owner has access to a bucket, until another account is granted some:
-`grant <service> <bucket> <account> read|write|read-write` sets what the account may do there, in place of what it could
-do before (write does not include read), `revoke <service> <bucket> <account>` takes it back, and
-`grant-list <service> <bucket>` shows the owner and each grant. A change holds for every request that starts after it,
-on every gateway. A bucket takes up to 100 grants. The grants of a removed account stay, and give nothing: `grant-list`
-shows them by its id, which `revoke` takes.
-
 A gateway is named on its first `serve`, which registers the name; later starts load it.
 
 A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
@@ -80,6 +77,37 @@ crashed process's stamp stays still through the watch.
 its stamp replaced, exits within one of its intervals. The new process's background work still waits for the settle
 period, and the in-flight sweep retires entries only under its own stamp, so the overlap does no harm: at worst a
 large write running while both processes are up fails with a 503, losing no data, and its client tries again.
+
+### Accounts and permissions
+
+An access key acts for its account. Every account may create buckets, and owns those it creates. Only its owner has
+access to a bucket, until an administrator grants another account some:
+
+```
+./amoebas3 grant my-service photos bob read          # or write, or read-write
+./amoebas3 grant-list my-service photos              # the owner, then each grant
+./amoebas3 revoke my-service photos bob
+```
+
+`grant` sets what the account may do in the bucket, in place of what it could do before. A grant holds for the whole
+bucket:
+
+- `read`: GET and HEAD of objects, and listing them
+- `write`: PUT, multipart uploads and DELETE. It does not include read. The conditions of a write or a delete need no
+  other right, so an account that may only write can still test an object's ETag, size and date with them
+- a copy needs read where its source is and write where its target is
+- either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
+- deleting the bucket, and the ACL calls, stay the owner's alone
+
+Anything else is answered `403 AccessDenied`. The bucket's owner has every right on every object in it, whoever wrote
+it; having written an object gives no right to it. There are no users within accounts, no policies, no public access and
+no ACLs: a request that asks for a public or shared ACL is refused.
+
+A change of a grant holds for every request that starts after it, on every gateway; one that is under way finishes. A
+key disabled or removed works for up to `--credential-cache-ttl` (10 s by default) more. `grant` and `revoke` refuse the
+bucket's owner. A bucket takes up to 100 grants. The grants of a removed account stay, and give nothing: `grant-list`
+shows them by its id, which `revoke` takes. If `grant`, `revoke` or `account-rename` says that its outcome is not known,
+look at `grant-list` or `account-list` before trying again.
 
 ### Repack
 
@@ -123,13 +151,15 @@ machine; they need an Aspen checkout at `../aspen` (`ASPEN_DIR`) and async-s3-se
 (`ASYNC_S3_DIR`), whose s3-tests runner, pass lists and client smoke scripts they use.
 
 ```
-scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF data pools, service and gateway;
+scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF data pools, service and gateway, an
+                                              # account named after each key id, which must be a valid account name;
                                               # prints S3_ENDPOINT=...; --segment-count N sets the FSIF pool's
                                               # slots per store (default 65536: one segment each)
 scripts/cluster.sh status
 scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
 scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
+scripts/accounts.sh                           # two accounts, and grants between them (needs uv)
 scripts/repack.sh                             # an object rewritten into full segments while it is read (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
