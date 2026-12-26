@@ -76,6 +76,17 @@ Rules for every item
    - Each object keeps its own result and its own condition: one that fails must not fail the others
    - Recognising what was committed after an unknown outcome
 
+14. Public ACLs, for full parity with AWS and Ceph on public reads (needs 8; not in the outline)
+   L: `public-read` on buckets (anyone may list) and on objects (anyone may read that object), by header and by
+      PutBucketAcl and PutObjectAcl; GetAcl answers what is set; the Object Ownership setting of a bucket, which turns
+      its ACLs on or off; the s3-tests that set public ACLs, CORS's among them
+   A: an ACL in each index entry, so each copy has its own; Object Ownership is a setting of the bucket
+   To settle in the design:
+   - Whether ACLs are off in a new bucket, as on AWS, or on, as in Ceph and as the s3-tests expect
+   - Reads are then judged after the object's entry is found, where today the bucket's record decides before it: a
+     refused caller must still not learn whether a key exists (403, unless it may list the bucket)
+   - The other canned ACLs (`public-read-write`, `authenticated-read`) and grants to single accounts
+
 
 Not in Phase 2
 --------------
