@@ -225,13 +225,13 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
       case _ => Future.unit
     done.map(_ => state)
 
-  /** The state key back to live, if it still holds this task's mark */
+  /** The state key back to live, if it still holds this task's mark, or holds a damaged state */
   private def restoreLive(state: State)(using Transaction): Future[Unit] =
     ownRecord(state).flatMap:
       case None => Future.unit
       case Some((record, _)) =>
         buckets.readState(record).map: (bucketState, revision) =>
-          if bucketState == deleting(byte2uuid(state(RequestKey))) then
+          if bucketState == deleting(byte2uuid(state(RequestKey))) || Buckets.isDamaged(bucketState) then
             Buckets.prepareSetState(record, BucketState().withLive(BucketState.Live()), revision)
 
   /** The registry key deleted at the revision read, and the bucket's trees and state object queued for freeing.

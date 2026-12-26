@@ -361,12 +361,16 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         (Some((root, !taken)), Some(root))
       case PartRecord.Data.Empty => (None, None)
 
-  /** `partFrees` of a part record as parsed. Of a damaged one (it does not parse, or a pointer in it does not) nothing:
-    * what it names is not known, so it is leaked, which is logged as an error naming `what`
+  /** `partFrees` of a part record as parsed. Of a damaged one (it, or a pointer in it, does not parse, or its data is
+    * missing) nothing: what it names is not known, so it is leaked, which is logged as an error naming `what`
     */
   private def knownFrees(what: String, part: Try[PartRecord], taken: Boolean)
       : (Option[(KeyValueObjectPointer, Boolean)], Option[ObjectPointer]) =
-    part.flatMap(p => Try(partFrees(p, taken))) match
+    def checked(p: PartRecord) =
+      if p.data.isEmpty && (p.size > 0 || p.md5.isEmpty) then
+        throw new IllegalStateException("A part record names no data")
+      partFrees(p, taken)
+    part.flatMap(p => Try(checked(p))) match
       case Success(frees) => frees
       case Failure(err) =>
         scribe.error(s"$what: its record is damaged, and any data it names is leaked", err)
@@ -379,12 +383,6 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       _ <- tree.fold(Future.unit)((root, segments) => freeTree(root, segments))
       _ <- Frees.free(client, own.toList)
     yield ()
-
-  /** `freeParts` walking `tree` itself. With `Finish.Remove`, finding no records left ends the entry without a
-    * write, so `tree` must then be settled
-    */
-  def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish): Future[Unit] =
-    freeParts(tree, uploadId, taken, finish, tree)
 
   /** `work` in the bucket `name`, if it is live and of the creation `creationId`, as a settled read of its record
     * finds it. Otherwise the entry is ended alone: the bucket's own cleanup frees what it held. A tree found gone

@@ -170,7 +170,7 @@ class UploadListingSuite extends AmoebaS3Suite:
         pairs(rest) shouldBe ordered(infos.filter(_.key == "z"))
         rest.commonPrefixes shouldBe empty
 
-  atest("an upload record that does not parse fails the listing"):
+  atest("an upload record that does not parse is left out of the listing"):
     for
       f <- setup()
       _ <- f.create(Seq("a", "c"))
@@ -180,6 +180,6 @@ class UploadListingSuite extends AmoebaS3Suite:
         tx.replaySafe("test: an insert of a key absent until now")
         f.buckets.uploadsTree(Bucket, record, settled = false).prepareUpdates(
           List(TKVLInsert(UploadKeys.uploadKey("b", UploadKeys.newUploadId()), Value(Array[Byte](1)))), Nil)
-      err <- f.list().failed
+      r <- f.list()
     yield
-      err shouldBe an[IllegalStateException]
+      pairs(r).map(_._1) shouldBe Vector("a", "c")

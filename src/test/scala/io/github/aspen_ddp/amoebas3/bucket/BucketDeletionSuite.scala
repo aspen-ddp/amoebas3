@@ -195,6 +195,55 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         err shouldBe S3Error.BucketNotEmpty("bucket-a")
         state.state.isLive shouldBe true
 
+  /** The bucket's state written over with `bytes` */
+  private def damageState(buckets: BucketRegistry, bytes: Array[Byte]): Future[Unit] =
+    for
+      record <- buckets.get("bucket-a").map(_.get)
+      (_, revision) <- buckets.readState(record)
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.update(Buckets.stateObject(record), None, None, List(KeyValueUpdate.KeyRevision(Buckets.StateKey, revision)),
+          List(Insert(Buckets.StateKey, bytes)))
+        Future.unit
+    yield ()
+
+  private val damagedStates = List(
+    "does not parse" -> Array[Byte](-1, -1),
+    "is empty" -> Array.emptyByteArray,
+    "names a malformed request" ->
+      BucketState().withDeleting(BucketState.Deleting(ByteString.copyFrom(Array[Byte](1)))).toByteArray)
+
+  for (what, bytes) <- damagedStates do
+    atest(s"a bucket whose state $what is deleted, or refused and live again while it holds an object"):
+      audited: _ =>
+        for
+          (gateway, buckets) <- setup()
+          _ <- buckets.create("bucket-a", "AKEY")
+          _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+          _ <- damageState(buckets, bytes)
+          refused <- buckets.delete("bucket-a", gateway).failed
+          record <- buckets.get("bucket-a").map(_.get)
+          (state, _) <- buckets.readState(record)
+          // Damaged again, now after the task's mark
+          _ = gateway.beforeScanPage = _ => damageState(buckets, bytes)
+          again <- buckets.delete("bucket-a", gateway).failed
+          (after, _) <- buckets.readState(record)
+          _ = gateway.beforeScanPage = _ => Future.unit
+          held <- buckets.indexTree("bucket-a", record).get(objectKey("object"))
+          _ <- client.transact: tx =>
+            given Transaction = tx
+            buckets.indexTree("bucket-a", record, settled = false)
+              .prepareUpdates(Nil, Nil, deletesAtRevision = List(objectKey("object") -> held.get.revision))
+          _ <- damageState(buckets, bytes)
+          _ <- buckets.delete("bucket-a", gateway)
+          gone <- buckets.get("bucket-a")
+        yield
+          refused shouldBe S3Error.BucketNotEmpty("bucket-a")
+          state.state.isLive shouldBe true
+          again shouldBe S3Error.BucketNotEmpty("bucket-a")
+          after.state.isLive shouldBe true
+          gone shouldBe None
+
   atest("a mark of a task not running here answers OperationAborted"):
     for
       (gateway, buckets) <- setup()
@@ -871,11 +920,14 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         parts <- partKeys(gateway)
         left <- leftAfterDraining(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
+        untaken <- allProvenDeleted(upload.untaken)
       yield
         gone shouldBe None
         parts shouldBe empty
         left shouldBe 0
         taken should contain only false
+        // The parts' trees are freed, the segments of those not taken kept
+        untaken should contain allOf (true, false)
 
   atest("a damaged part record of a completed upload does not keep the bucket: it is dropped, and the other parts are " +
     "settled"):
@@ -891,7 +943,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         succeed
 
-  atest("a completed upload's part whose tree is damaged, or whose data cannot be read, does not keep the bucket"):
+  atest("a completed upload's part whose tree is damaged does not keep the bucket: the other parts' data is freed"):
     audited: _ =>
       for
         (gateway, buckets) <- setup()
@@ -916,10 +968,12 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- drainedNow(gateway, buckets)
         queue <- queued(gateway)
         taken <- allProvenDeleted(upload.taken)
+        untaken <- allProvenDeleted(upload.untaken)
       yield
         gone shouldBe None
         parts shouldBe empty
         taken should contain only false
+        untaken should contain allOf (true, false)
         // Its own cleanup alone stays, skipped with backoff
         queue.flatMap(_._2.entry.freeObject).map(o => KeyValueObjectPointer(o.rootObject.toByteArray).id) should
           contain (root.id)

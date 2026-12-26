@@ -133,7 +133,9 @@ class BucketRegistry(service: Service):
         case Some(record) =>
           readState(record).flatMap: (state, revision) =>
             state.state match
-              case BucketState.State.Live(_) =>
+              // A damaged state must not keep the bucket from being deleted: marked over, at its revision. If another
+              // deletion's mark was damaged, both tasks run, and the record's revision lets one remove it
+              case _ if state.state.isLive || Buckets.isDamaged(state) =>
                 val tx = client.newTransaction()
                 given Transaction = tx
                 prepareSetState(record, BucketDeletionTask.deleting(requestId), revision)
@@ -168,8 +170,8 @@ class BucketRegistry(service: Service):
                     if gateway.recentlyDeleted(name) then Future.successful(Future.successful(None))
                     else if !reread then mark(reread = true)
                     else Future.failed(S3Error.OperationAborted())
-              case BucketState.State.Empty =>
-                Future.failed(new IllegalStateException(s"The state object of bucket $name holds no state"))
+              case _ =>
+                Future.failed(new IllegalStateException(s"The state of bucket $name is of no known kind"))
 
     client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.delete")(StopRetrying.unlessCollision)):
       mark(reread = false).flatMap(completion => gateway.within(completion, gateway.config.deleteBucketWait))
@@ -220,7 +222,8 @@ class BucketRegistry(service: Service):
       case Some(record) if Buckets.creationId(record) == creationId =>
         readState(record).map: (state, _) =>
           if state.state.isDeleting then Some(S3Error.OperationAborted())
-          else None
+          else if state.state.isLive then None
+          else throw new IllegalStateException(s"The state object of bucket $name holds no state")
       case _ => Future.successful(Some(S3Error.NoSuchBucket(name)))
 
   /** `write` into the trees of the bucket `name` that `record` describes, a tree found gone (HostEntryGone)
@@ -268,11 +271,13 @@ class BucketRegistry(service: Service):
       new EntryRootManager(client, host, registryKey(name), field, creationId(record),
         if settled then TierCache.default() else writeTierCache(name, record, field), readWith))
 
-  /** The bucket's state and the state key's revision, from a settled read */
+  /** The bucket's state and the state key's revision, from a settled read. A value that does not parse is a state
+    * without a case (`Buckets.isDamaged`)
+    */
   def readState(record: BucketRecord): Future[(BucketState, ObjectRevision)] =
     client.settledReaderBy(service.readDeadline.fromNow).read(stateObject(record)).map: kvos =>
       val vs = kvos.contents(StateKey)
-      (BucketState.parseFrom(vs.value.bytes), vs.revision)
+      (Buckets.parseState(record, vs.value.bytes), vs.revision)
 
   /** Holds the bucket live until `tx` commits: a shared guard on its state key at the revision read (settled), so
     * concurrent content writes do not collide, and a DeleteBucket marking the bucket before the commit aborts `tx`.

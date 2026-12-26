@@ -27,3 +27,9 @@ ServeSuite "a write of the first process survives a forced start of the second" 
   every 300 ms and exits if no stamp commits for 600 ms. A stall that long before it settles leaves the test waiting
   for a settling that never comes. Make the test fail at once when that gateway exits first, or give it a longer
   interval.
+
+FreeBucket stalls on a part whose data cannot be read
+  It frees the data of a deleted bucket's uploads never completed itself, so one part whose tree is damaged, or whose
+  data cannot be read, fails the entry each time, and the rest of the bucket's trees and its state object are never
+  freed. The bucket is gone for its clients: only space leaks.
+  Possible fix: queue each part's free as BucketDeletionTask does (CleanupHandlers.queueParts), then free the tree.

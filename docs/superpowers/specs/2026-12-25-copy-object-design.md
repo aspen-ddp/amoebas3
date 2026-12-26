@@ -167,7 +167,11 @@ A record that does not parse never stops a deletion, as nobody should have to re
 record counts as a completed upload whose object took every part: its part records go, their segments are left. A
 damaged part record is deleted, or passed over by `FreeBucket`, and what it named is left. What is left leaks if no
 object holds it; each case is logged as an error. Data that is damaged or cannot be read does not stop a deletion
-either, as the deletion only queues its free: that queue entry alone keeps failing, skipped with backoff.
+either, as the deletion only queues its free: that queue entry alone keeps failing, skipped with backoff. (Such data of
+an upload never completed fails its bucket's whole `FreeBucket` entry: the bucket is gone, but its space leaks.)
+
+A damaged bucket state does not stop one: DeleteBucket marks the bucket over it, and a deletion refused as
+BucketNotEmpty leaves it live. Until then content writes fail. A damaged upload record is left out of listings.
 
 A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
 usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it
