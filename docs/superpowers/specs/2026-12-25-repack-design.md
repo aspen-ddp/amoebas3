@@ -1,6 +1,6 @@
 # Repack of multipart objects
 
-Date: 2026-12-25. Status: design, awaiting approval. Item 4 of Phase 2 (`Todo.txt`), A6b in A1's terms. All work is in
+Date: 2026-12-25. Status: approved. Item 4 of Phase 2 (`Todo.txt`), A6b in A1's terms. All work is in
 this repository; async-s3-server does not change.
 
 "Rooted" means an object whose data is a tree of segments in a root object. A tree is "uniform" when every segment but
