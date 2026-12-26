@@ -64,8 +64,8 @@ of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-li
 in it, whose registry record is so damaged that its objects cannot be reached, or that it has no owner; it refuses any
 other bucket.
 
-A service created before there were accounts cannot be used any more: every command on it says so, and it must be
-created anew.
+A service created before there were accounts cannot be used any more: every command on it says so, and a new
+one must be created, under another name.
 
 A gateway is named on its first `serve`, which registers the name; later starts load it.
 
