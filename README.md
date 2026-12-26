@@ -137,14 +137,15 @@ given `Config(signature_version="s3v4")`. A URL grants what its key's account ma
 a disabled or removed key stop working within `--credential-cache-ttl` (10 s by default).
 
 Buckets can always be addressed by path (`s3.example.com/bucket/key`). To take them from the hostname too
-(`bucket.s3.example.com/key`), give `serve` the domain, once for each:
+(`bucket.s3.example.com/key`), give `serve` each such domain with `--base-domain`, which may be repeated:
 
 ```
 ./amoebas3 serve my-service gw-1 --port 9000 --base-domain s3.example.com
 ```
 
-- DNS needs a wildcard record for `*.s3.example.com`, and TLS, which is a proxy's job, a wildcard certificate. That
-  certificate covers one label, so use path-style over TLS for buckets with dots in their names
+- DNS needs records for both `s3.example.com` and the wildcard `*.s3.example.com`, and the certificate for TLS, which is
+  a proxy's job, must name both: the wildcard does not cover `s3.example.com` itself, which path-style requests and SDK
+  endpoints use. In a certificate it covers one label, so use path-style over TLS for buckets with dots in their names
 - A proxy in front must pass `Host` on unchanged, for presigned URLs too: it is signed, and may name the bucket
 - Give the endpoint's own name. With only `--base-domain example.com`, the host `s3.example.com` is not the endpoint
   but the bucket `s3`. If both domains are wanted, give both

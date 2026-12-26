@@ -77,10 +77,11 @@ keys and smoke scripts.
   and the key, and gateway `validation`, which also takes a bucket from the hostname under `localhost`
   (`--base-domain localhost`), and prints `S3_ENDPOINT=http://127.0.0.1:<port>`. It first copies the last run's logs and
   heap dumps (not its storage) to `target/cluster.prev`; hosts dump their heap on OutOfMemoryError, and
-  `AMOEBAS3_HOST_HEAP` sets their `-Xmx` (default 2g) and `AMOEBAS3_HOST_CACHE_MB` their object cache (default a quarter of the heap, as Aspen's own default);
-  `AMOEBAS3_SERVE_ARGS` adds options to the gateway's `serve` (e.g. `--data-grace-period 20s`). `status` shows what
-  runs; `down` kills the gateway and the hosts, keeping their directories and logs. The cluster can stay up for manual
-  poking with `./amoebas3 ... --config target/cluster/aspen-client-config.yaml`
+  `AMOEBAS3_HOST_HEAP` sets their `-Xmx` (default 2g) and `AMOEBAS3_HOST_CACHE_MB` their object cache (default a
+  quarter of the heap, as Aspen's own default); `AMOEBAS3_SERVE_ARGS` adds options to the gateway's `serve` (e.g.
+  `--data-grace-period 20s`). `status` shows what runs; `down` kills the gateway and the hosts, keeping their
+  directories and logs. The cluster can stay up for manual poking with
+  `./amoebas3 ... --config target/cluster/aspen-client-config.yaml`
 - `scripts/bench.sh [bench args]` brings up such a cluster, runs `./amoebas3 bench <args> --service validation` against
   it (output also in `target/bench/bench.log`, the command's files under its `--out`) and takes it down on exit
 - `scripts/s3-tests.sh [pytest args]` runs ceph's s3-tests through async-s3-server's `scripts/s3-tests/run.sh` against

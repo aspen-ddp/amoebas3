@@ -5,7 +5,7 @@
 # the cluster down on exit however it ends. Exits with the smoke script's status (77: skipped, its client is missing).
 #
 #   scripts/smoke.sh rclone        # aws-cli, boto3, mc, mountpoint-s3, rclone, registry, restic,
-#                                # s3fs: what the library has
+#                                    s3fs: what the library has
 #
 # Environment: ASYNC_S3_DIR (default ../async-s3-server), and those of scripts/cluster.sh.
 set -euo pipefail
