@@ -77,6 +77,10 @@ Freeing a tree may leak what lies right of an unfinished split (Aspen)
   replaced, a deleted object's trees and those of abandoned uploads all go through it.
   The fix belongs in Aspen: check the link in the transaction that deletes the head, and go on if there is one.
 
+key-add accepts key ids with whitespace
+  key-list prints an id, an account and a state on each line, separated by spaces, so such an id makes its line
+  ambiguous. Possible fix: refuse whitespace and control characters in key-add.
+
 gateway-list fails whole if one gateway's state object is damaged
   Gateway.describe reads every gateway of the service, and one that fails fails them all, so the sound ones are not
   shown either. Better: a line for each gateway, with its error in place of its numbers.

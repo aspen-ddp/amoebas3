@@ -51,16 +51,21 @@ lists the commands, `./amoebas3 <command> --help` their options.
 ./amoebas3 account-create my-service alice           # an account: it owns buckets, and access keys belong to it
 ./amoebas3 key-create my-service alice               # prints a generated access key id and secret
 ./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
-./amoebas3 gateway-list my-service                   # name, id, age of the stamp, cleanup queue length,
-                                                     # objects waiting to be rewritten (repack)
+./amoebas3 gateway-list my-service                   # in another terminal: name, id, age of the stamp,
+                                                     # cleanup queue length, objects waiting to be rewritten
+                                                     # (repack)
 ```
 
 `account-list`, `account-rename` and `account-remove` manage a service's accounts. A command takes an account by name or
-by id. `account-remove` removes the account's keys with it, and refuses an account that owns buckets. `key-add` (a key
+by id. `account-remove` removes the account's keys with it, and refuses an account that owns buckets. How long
+it takes grows with the service's buckets and keys. If it is interrupted, run it again. `key-add` (a key
 of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys;
 `service-list` lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything
 in it, whose registry record is so damaged that its objects cannot be reached, or that it has no owner; it refuses any
 other bucket.
+
+A service created before there were accounts cannot be used any more: every command on it says so, and it must be
+created anew.
 
 A gateway is named on its first `serve`, which registers the name; later starts load it.
 
@@ -84,15 +89,22 @@ An access key acts for its account. Every account may create buckets, and owns t
 access to a bucket, until an administrator grants another account some:
 
 ```
+export AWS_ACCESS_KEY_ID=<alice's key id> AWS_SECRET_ACCESS_KEY=<alice's secret>
+aws --endpoint-url http://localhost:9000 --region us-east-1 s3 mb s3://photos    # alice creates, and owns, the bucket
+
+./amoebas3 account-create my-service bob             # the account to share it with
+./amoebas3 key-create my-service bob
 ./amoebas3 grant my-service photos bob read          # or write, or read-write
 ./amoebas3 grant-list my-service photos              # the owner, then each grant
 ./amoebas3 revoke my-service photos bob
 ```
 
+The bucket is created over S3, with any client, while the gateway of the steps above runs.
+
 `grant` sets what the account may do in the bucket, in place of what it could do before. A grant holds for the whole
 bucket:
 
-- `read`: GET and HEAD of objects, and listing them
+- `read`: GET and HEAD of objects, listing them, and HeadBucket
 - `write`: PUT, multipart uploads and DELETE. It does not include read. The conditions of a write or a delete need no
   other right, so an account that may only write can still test an object's ETag, size and date with them
 - a copy needs read where its source is and write where its target is
@@ -106,8 +118,11 @@ no ACLs: a request that asks for a public or shared ACL is refused.
 A change of a grant holds for every request that starts after it, on every gateway; one that is under way finishes. A
 key disabled or removed works for up to `--credential-cache-ttl` (10 s by default) more. `grant` and `revoke` refuse the
 bucket's owner. A bucket takes up to 100 grants. The grants of a removed account stay, and give nothing: `grant-list`
-shows them by its id, which `revoke` takes. If `grant`, `revoke` or `account-rename` says that its outcome is not known,
-look at `grant-list` or `account-list` before trying again.
+shows them by its id, which `revoke` takes.
+
+If a command that changes something says that its outcome is not known, or that the change may have been made, look at
+the list it names before trying again. A key that `key-create` may have made is of no use, as its secret was not shown:
+if `key-list` shows it, remove it.
 
 ### Repack
 

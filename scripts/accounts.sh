@@ -7,7 +7,8 @@
 # Exits 0 only if
 # - without a grant every call of the second account on the bucket is refused, and changes nothing
 # - "grant ... read" allows GET, HEAD and listing, and refuses every write
-# - "grant ... write" allows PUT, a multipart upload and DELETE, and refuses GET and listing
+# - "grant ... write" allows PUT, a multipart upload, its abort, a copy into the bucket and DELETE, and refuses GET,
+#   listing and copies from the bucket
 # - "grant ... read-write" allows copies from the bucket and into it, by CopyObject and UploadPartCopy
 # - "revoke" refuses the very next GET
 # - "account-remove" of the first account is refused while it owns the bucket, and leaves it working; once the bucket is
@@ -144,6 +145,8 @@ open_upload = {"Bucket": BUCKET, "Key": "open"}
 open_upload["UploadId"] = first.create_multipart_upload(**open_upload)["UploadId"]
 part = {"PartNumber": 1, "ETag": first.upload_part(**open_upload, PartNumber=1, Body=small)["ETag"]}
 second.put_object(Bucket=OTHERS, Key="mine", Body=small)
+own_upload = {"Bucket": OTHERS, "Key": "own-upload"}
+own_upload["UploadId"] = second.create_multipart_upload(**own_upload)["UploadId"]
 at = {"Bucket": BUCKET, "Key": "small"}
 source, mine = {"Bucket": BUCKET, "Key": "small"}, {"Bucket": OTHERS, "Key": "mine"}
 
@@ -155,6 +158,7 @@ reads = {
     "ListObjects": lambda: second.list_objects(Bucket=BUCKET),
     "ListObjectsV2": lambda: second.list_objects_v2(Bucket=BUCKET),
     "CopyObject from it": lambda: second.copy_object(Bucket=OTHERS, Key="taken", CopySource=source),
+    "UploadPartCopy from it": lambda: second.upload_part_copy(**own_upload, PartNumber=1, CopySource=source),
 }
 either = {
     "ListMultipartUploads": lambda: second.list_multipart_uploads(Bucket=BUCKET),
@@ -166,7 +170,7 @@ writes = {
     "CopyObject into it": lambda: second.copy_object(**at, CopySource=mine),
     "CreateMultipartUpload": lambda: second.create_multipart_upload(**at),
     "UploadPart": lambda: second.upload_part(**open_upload, PartNumber=1, Body=b"theirs"),
-    "UploadPartCopy": lambda: second.upload_part_copy(**open_upload, PartNumber=1, CopySource=mine),
+    "UploadPartCopy into it": lambda: second.upload_part_copy(**open_upload, PartNumber=1, CopySource=mine),
     "ListParts": lambda: second.list_parts(**open_upload),
     "CompleteMultipartUpload": lambda: second.complete_multipart_upload(
         **open_upload, MultipartUpload={"Parts": [part]}),
@@ -188,7 +192,8 @@ def check_unchanged(when):
           f"{when}, a refused call changed the bucket's objects")
     check([(p["PartNumber"], p["ETag"]) for p in first.list_parts(**open_upload)["Parts"]] == [(1, part["ETag"])],
           f"{when}, a refused call changed the upload in progress")
-    check(keys(second, OTHERS) == ["mine"], f"{when}, a refused copy wrote its target")
+    check(keys(second, OTHERS) == ["mine"] and not second.list_parts(**own_upload).get("Parts"),
+          f"{when}, a refused copy wrote its target")
 
 
 refused("without a grant", reads | either | writes | owners)
@@ -200,7 +205,7 @@ admin("grant", BUCKET, SECOND, "read")
 check(content(second, BUCKET, "small") == small and content(second, BUCKET, "large") == large, "GET has other content")
 check(keys(second, BUCKET) == ["large", "small"], "the listing is not the bucket's")
 for name, call in (reads | either).items():
-    if name != "CopyObject from it":
+    if not name.endswith("from it"):
         check(error_of(call) is None, f"granted read, {name} answered {error_of(call)}")
 refused("granted read", writes | owners)
 check_unchanged("granted read")
@@ -214,7 +219,17 @@ check(content(first, BUCKET, "put") == small and content(first, BUCKET, "uploade
       "the bucket's owner does not read what the second account wrote")
 refused("granted write", reads | owners | {
     "GetObject of its own object": lambda: second.get_object(Bucket=BUCKET, Key="put")})
+aborted = {"Bucket": BUCKET, "Key": "aborted"}
+aborted["UploadId"] = second.create_multipart_upload(**aborted)["UploadId"]
+second.upload_part(**aborted, PartNumber=1, Body=small)
+second.abort_multipart_upload(**aborted)
+check([u["Key"] for u in second.list_multipart_uploads(Bucket=BUCKET)["Uploads"]] == ["open"],
+      "the upload the second account aborted is still there")
+second.copy_object(Bucket=BUCKET, Key="copied", CopySource=mine)
+check(content(first, BUCKET, "copied") == small, "the second account's copy into the bucket has other content")
+say("granted write: put, uploaded, aborted an upload and copied into the bucket")
 second.delete_object(Bucket=BUCKET, Key="put")
+second.delete_object(Bucket=BUCKET, Key="copied")
 delete_objects(second, BUCKET, "uploaded")
 check_unchanged("granted write")
 

@@ -232,11 +232,17 @@ After an attempt whose outcome is unknown the record is read again:
 - **Create**: both entries inserted, each required absent. Neither insert is a pin, and the pinned insert of the other
   registries takes one key only, so the transaction is pinned by the service's root object: it rewrites the tree's root
   there if it makes the tree's first node, and otherwise bumps the object's version at the revision read. Creates of
-  accounts are thus serialized. After an unknown outcome, a record under this call's id means success
+  accounts are thus serialized. After an unknown outcome, a record under this call's id means success. Without one the
+  call fails, saying to check `account-list`: the account may have been made and removed since, and a removed id must
+  not come back
 - **Rename**: the record rewritten at its revision, the pin, the old name's entry deleted, the new one inserted. After
   an unknown outcome it goes by the rule of a grant change: the wanted name is success, an unchanged record is tried
   again, and anything else fails, saying to check `account-list`, as another rename may have followed
-- **Add a key**: also guards the account's record as live
+- **Add a key**: also guards the account's record as live. After an unknown outcome, a key of this call's account and
+  secret means success, and any other key under the id that the id is taken. No key at all fails the call, saying to
+  check `key-list`: the key may have been added and removed since
+- **Enable, disable or remove a key**: after an unknown outcome by the rule of a grant change, saying to check
+  `key-list`. For a removal no key is success, and a changed one may be another key, added since
 - **Create a bucket**: also guards the owner's record as live (one settled read more; creates are rare). An owner that
   is missing or being removed is `AccessDenied`
 - **Remove**: refused while the account owns a bucket. Checking and removing must not let a bucket slip in between, so:
@@ -274,6 +280,11 @@ amoebas3 grant-list      <service> <bucket>             # the owner first
 - `bench` creates an account of its own if the service has none by its name, for its buckets
 - `scripts/cluster.sh --key ID:SECRET` creates an account for each key, named after the key id, which must therefore be
   a valid account name
+
+- `account-remove` is waited for without limit, as it reads the whole bucket registry and key tree and deletes keys one
+  by one. The other commands that change something get 2 minutes, those that only read 30 s. A change not answered in
+  time says that it may have been made, and which list to check
+- A service without an accounts tree, made before this change, is refused by every command, and by `serve`
 
 ## Testing
 
