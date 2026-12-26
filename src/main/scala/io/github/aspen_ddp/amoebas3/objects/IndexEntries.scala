@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.{HexFormat, UUID}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 /** The format of the values in a bucket's object index, and its conversions to what S3 reports */
 object IndexEntries:
@@ -106,6 +107,35 @@ object IndexEntries:
     if value.value.isEmpty then
       throw new IllegalStateException("An index value has no case set")
     value
+
+  /** What a damaged index value counts as where a write replaces it, a delete removes it or a listing meets it: an
+    * empty object of no known time. Its ETag is one no content has, its write id one no request has
+    */
+  private val Damaged: IndexValue =
+    val zeros = ByteString.copyFrom(new Array[Byte](16))
+    IndexValue().withEntry(IndexValue.ObjectEntry(md5 = zeros, writeId = zeros,
+      data = IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)))
+
+  /** `parse` for what must not be stopped by a damaged value: the writes and deletes that replace the one at `key`, and
+    * listings, so that a client can always find it, delete it and so empty its bucket. A value `parse` refuses, or an
+    * object entry holding a part that cannot be read (its data, write id or checksum), is logged and counts as
+    * `Damaged`. What it named is then not known, so replacing it leaks its data. Reads of the object use `parse`
+    */
+  def parseOrDamaged(key: String, bytes: Array[Byte]): IndexValue =
+    try
+      val value = parse(bytes)
+      value.value.entry.foreach: entry =>
+        info(key, entry)
+        writeId(entry)
+        segment(entry)
+        rootObject(entry)
+        if entry.data.isEmpty then
+          throw new IllegalStateException("An object entry has no data case set")
+      value
+    catch case NonFatal(err) =>
+      scribe.error(s"The index entry of $key is damaged and counts as an empty object. Deleting or overwriting it " +
+        s"leaks any data it named: $err")
+      Damaged
 
   def writeId(entry: IndexValue.ObjectEntry): UUID = byte2uuid(entry.writeId.toByteArray)
 

@@ -154,9 +154,9 @@ So a bucket is never removed while it holds part records of a completed upload:
   `FreeUploadRemainder`, due `TombstonePurgeDelay` after its handling began, no longer by Complete or Abort. The
   remainder entry carries what the purge needs
 - `BucketDeletionTask` gains a step between finding the bucket empty and removing its record: for each completed
-  `Ended` record in the uploads tree, it deletes the upload's part records and frees what the object did not take, with
-  the remainder's own code (`CleanupHandlers.freeParts`). The bucket is marked deleting, so no Complete can commit and
-  the set is final
+  `Ended` record in the uploads tree, it deletes the upload's part records and, in the same transactions, queues the
+  free of what the object did not take (`CleanupHandlers.queueParts`). The bucket is marked deleting, so no Complete can
+  commit and the set is final
 
 The step needs nothing from the gateway that ran the Complete, so a dead one does not block the deletion. Both may work
 on one upload at once: records are deleted under their revisions, and either may run again. It normally finds nothing,
@@ -166,7 +166,12 @@ took.
 A record that does not parse never stops a deletion, as nobody should have to repair one by hand. A damaged upload
 record counts as a completed upload whose object took every part: its part records go, their segments are left. A
 damaged part record is deleted, or passed over by `FreeBucket`, and what it named is left. What is left leaks if no
-object holds it; each case is logged as an error.
+object holds it; each case is logged as an error. Data that is damaged or cannot be read does not stop a deletion
+either, as the deletion only queues its free: that queue entry alone keeps failing, skipped with backoff.
+
+A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
+usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it
+fail.
 
 ### Why freed data is never revived or shared too late
 

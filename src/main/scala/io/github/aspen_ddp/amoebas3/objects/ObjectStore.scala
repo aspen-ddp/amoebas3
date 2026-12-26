@@ -169,8 +169,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         held <- stageEntry(name, live, request.key, Value(IndexValue().withEntry(entry).toByteArray),
           request.precondition)
       yield
-        val replaced = held.map(vs => IndexEntries.parse(vs.value.bytes))
-        val freed = dataCleanupOf(replaced).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
+        val freed = dataCleanupOf(request.key, held).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
         StagedRoot.Staged(IndexEntries.info(request.key, entry), freed)
 
   /** The transaction of `put` and its retry */
@@ -192,16 +191,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                 if held.isEmpty then
                   tx.replaySafe("tombstones: a key is absent only after its replay window closed")
                 staged(record, held.map(_.revision))
-              _ <- prepareFreeReplaced(held)
+              _ <- prepareFreeReplaced(request.key, held)
               _ <- putPrepared()
             yield
               IndexEntries.info(request.key, entry)
 
-  /** Queues the data of the entry `held`, which the transaction replaces, to be freed after the gateway's
+  /** Queues the data of the entry `held` at `key`, which the transaction replaces, to be freed after the gateway's
     * `dataGracePeriod`; nothing for an absent key, a tombstone or inline data
     */
-  private[objects] def prepareFreeReplaced(held: Option[ValueState])(using Transaction): Future[Unit] =
-    dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes))) match
+  private[objects] def prepareFreeReplaced(key: String, held: Option[ValueState])(using Transaction): Future[Unit] =
+    dataCleanupOf(key, held) match
       case Nil => Future.unit
       case cleanups =>
         val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
@@ -315,11 +314,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
         judge(key, held, precondition).foreach(failed => throw failed)
 
-  /** The failure of `precondition` on `held`, what a settled read found at `key`: no object if absent or a tombstone */
+  /** The failure of `precondition` on `held`, what a settled read found at `key`: no object if absent or a tombstone,
+    * an empty one if damaged
+    */
   private def judge(key: String, held: Option[ValueState],
                     precondition: Option[WritePrecondition]): Option[ConditionFailed] =
     precondition.flatMap: condition =>
-      val existing = held.flatMap(vs => IndexEntries.parse(vs.value.bytes).value.entry).map(IndexEntries.info(key, _))
+      val existing = held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry)
+        .map(IndexEntries.info(key, _))
       condition.check(key, existing).left.toOption.map(ConditionFailed(_))
 
   /** Stages `insert` into the index of the bucket `record` describes, yielding what the leaf it read held at its key.
@@ -384,7 +386,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
                                      required: Option[ObjectRevision]): Future[PutRecognition] =
     buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
-      held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+      held.map(vs => (IndexEntries.parseOrDamaged(key, vs.value.bytes).value, vs.revision)) match
         case Some((IndexValue.Value.Entry(entry), _)) if IndexEntries.writeId(entry) == writeId =>
           PutRecognition.Committed(IndexEntries.info(key, entry))
         case found if found.map(_._2) == required => PutRecognition.NotCommitted
@@ -395,7 +397,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** Deletes the object, its tombstone marked with `deleteId`. Fails NotImplemented for a version, NoSuchBucket, and
     * as `DeleteCondition.check` for a condition false on the object, which writes nothing. An absent key or a tombstone
-    * is success whatever the condition, with no write.
+    * is success whatever the condition, with no write. A damaged entry is deleted as an empty object would be, leaking
+    * what it named (`IndexEntries.parseOrDamaged`): otherwise nothing could empty its bucket.
     *
     * An object entry is replaced by a tombstone in one transaction, requiring the key's revision as read (settled; a
     * pin), which queues the tombstone's purge (due after `IndexEntries.TombstonePurgeDelay`) and the free data of a
@@ -424,7 +427,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           case Some(record) =>
             val deleted = buckets.answeringGone(name, record):
               buckets.indexTree(name, record).get(key).flatMap: held =>
-                held.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+                held.map(vs => (IndexEntries.parseOrDamaged(request.key, vs.value.bytes).value, vs.revision)) match
                   case Some((IndexValue.Value.Entry(entry), revision)) =>
                     request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
                       case Some(Left(err)) => Future.failed(err)
@@ -488,7 +491,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                                         required: ObjectRevision): Future[DeleteRecognition] =
     buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map:
       case Some(vs) if vs.revision == required => DeleteRecognition.NotCommitted
-      case Some(vs) if IndexEntries.parse(vs.value.bytes).value.isEntry => DeleteRecognition.Replaced
+      case Some(vs) if IndexEntries.parseOrDamaged(key, vs.value.bytes).value.isEntry => DeleteRecognition.Replaced
       case _ => DeleteRecognition.Gone
 
   /** Deletes each object `request` names, as `delete` under the identifier's condition, at most `DeleteConcurrency` at
@@ -582,7 +585,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** A page of the bucket's listing (the library's `ListObjectsRequest` contract), from settled reads of the record
     * and of the index tree, each node read with its own deadline (a page may read many); tombstones read as absent.
-    * Fails NoSuchBucket, and IllegalStateException for an index value that does not parse
+    * A damaged entry is listed as an empty object. Fails NoSuchBucket
     */
   def list(request: ListObjectsRequest): Future[ListObjectsResult] =
     buckets.get(request.bucket).flatMap:
@@ -703,6 +706,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     yield
       IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
 
-  private[amoebas3] def dataCleanupOf(value: Option[IndexValue]): List[CleanupEntry] = value.map(_.value) match
-    case Some(IndexValue.Value.Entry(entry)) => IndexEntries.dataCleanup(entry)
-    case _ => Nil
+  /** The cleanups of the data of `held`, what a write replaces at `key`; none for a damaged entry, whose data leaks */
+  private[amoebas3] def dataCleanupOf(key: String, held: Option[ValueState]): List[CleanupEntry] =
+    held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry).toList
+      .flatMap(IndexEntries.dataCleanup)

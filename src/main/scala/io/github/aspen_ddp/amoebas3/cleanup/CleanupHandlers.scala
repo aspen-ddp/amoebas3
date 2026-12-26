@@ -281,8 +281,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * part's tree is freed (its nodes, and its segments unless its part is in `taken`), then one transaction deletes
     * the batch's records under their revisions as read, frees their own objects (a segment part's segment unless
     * taken; a tree part's root object) and, for the last batch, ends the entry (`finish`). A walk gone stale fails a
-    * record's delete, failing the call. A part record that does not parse is deleted, its data leaked (`knownFrees`):
-    * the bucket's deletion must not wait for a repair. The rule for each part is `Uploads.partDataCleanup`'s, but for
+    * record's delete, failing the call. A part record that does not parse is deleted, its data leaked (`knownFrees`).
+    * The rule for each part is `Uploads.partDataCleanup`'s, but for
     * the segments of the parts in `taken`, which the completed object took
     */
   def freeParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], finish: Finish,
@@ -308,6 +308,44 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           yield freed + batch.size
         _ <- if isLast then Future.unit else freeParts(tree, uploadId, taken, finish, walk)
       yield ()
+
+  /** Deletes the part records of the upload `uploadId` from `tree`, walked through the settled `walk`, for a deletion
+    * of their bucket: what they hold is queued, due at once, by the transactions that delete them (`PartsBatch` records
+    * each, under their revisions as read), so it is freed once, by the drainer, whatever becomes of the caller. Unlike
+    * `freeParts` this reads none of the data, so data that is damaged or cannot be read never holds up the bucket: its
+    * queue entry is skipped with backoff. Which data goes is `freeParts`'s rule
+    */
+  def queueParts(tree: TieredKeyValueList, uploadId: UUID, taken: Set[Int], walk: TieredKeyValueList): Future[Unit] =
+    UploadRecords.walkPartsTried(walk, uploadId, 1)(_ > PartsBatch).flatMap: found =>
+      val batch = found.take(PartsBatch)
+      if batch.isEmpty then
+        Future.unit
+      else
+        val now = System.currentTimeMillis()
+        val cleanups = batch.toList.flatMap: (n, part, _) =>
+          partCleanup(knownFrees(s"Part $n of upload $uploadId", part, taken(n)))
+        val deletes = batch.toList.map((n, _, revision) => UploadKeys.partKey(uploadId, n) -> revision)
+        for
+          _ <- last(Finish.Nested):
+            for
+              _ <- tree.prepareUpdates(Nil, Nil, deletesAtRevision = deletes)
+              _ <- if cleanups.isEmpty then Future.unit else gateway.prepareQueueAll(cleanups.map(_ -> now))
+            yield batch.size
+          _ <- if found.size <= PartsBatch then Future.unit else queueParts(tree, uploadId, taken, walk)
+        yield ()
+
+  /** The cleanup that does what `frees` (of `partFrees`) says */
+  private def partCleanup(frees: (Option[(KeyValueObjectPointer, Boolean)], Option[ObjectPointer]))
+      : Option[CleanupEntry] =
+    frees match
+      case (Some((root, true)), _) =>
+        Some(CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(ByteString.copyFrom(root.toArray)))))
+      case (Some((root, false)), _) =>
+        Some(CleanupEntry(CleanupEntry.Entry.FreeTree(CleanupEntry.FreeTree(ByteString.copyFrom(root.toArray)))))
+      case (None, Some(segment)) =>
+        Some(CleanupEntry(CleanupEntry.Entry.FreeData(
+          CleanupEntry.FreeData(Seq(ByteString.copyFrom(segment.toArray))))))
+      case (None, None) => None
 
   /** What freeing a part record's data takes, its segments kept if `taken` (the completed object took them): a tree
     * part's tree, with whether its segments go, to free first; then the record's own object (a segment part's segment

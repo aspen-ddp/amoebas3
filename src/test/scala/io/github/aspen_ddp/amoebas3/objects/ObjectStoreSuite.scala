@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -16,6 +16,7 @@ import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{TransactionDescription, TransactionId}
 
+import com.google.protobuf.ByteString
 import org.scalatest.Assertion
 import org.scalatest.Inspectors.forAll
 
@@ -71,6 +72,18 @@ class ObjectStoreSuite extends AmoebaS3Suite:
       queued.map(_.collect:
         case (due, CleanupEntry(CleanupEntry.Entry.FreeData(fd), _)) =>
           (due, fd.segments.map(b => DataObjectPointer(b.toByteArray))))
+
+    /** Writes over the entry at `key`, which must exist */
+    def rewrite(key: String, bytes: Array[Byte]): Future[Unit] =
+      val indexKey = IndexEntries.indexKey(key)
+      for
+        r <- record
+        held <- buckets.indexTree(Bucket, r).get(indexKey).map(_.get)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          buckets.indexTree(Bucket, r, settled = false)
+            .prepareUpdates(List(TKVLInsert(indexKey, Value(bytes), requiredRevision = Some(held.revision))), Nil)
+      yield ()
 
     /** Writes `value` at `key`, as a test only may: unguarded, under DoesNotExist alone */
     def insert(key: String, value: IndexValue): Future[Unit] =
@@ -1425,3 +1438,50 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         ranged shouldBe bytes.slice(1000, 2000)
         wholeBytes shouldBe bytes
         reads.toArray.toList shouldBe List((1000, 1000, segmentSize), (0, segmentSize, segmentSize))
+
+  atest("a damaged entry is deleted and overwritten like an object, its data left; a read of it fails"):
+    audited: _ =>
+      val small = bytesOf(10)
+      val segment = bytesOf(4096 + 1)
+      def entryWith(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry): Array[Byte] =
+        IndexValue().withEntry(change(IndexValue.ObjectEntry(
+          size = 1,
+          md5 = ByteString.copyFrom(new Array[Byte](16)),
+          writeId = ByteString.copyFrom(new Array[Byte](16)),
+          data = IndexValue.ObjectEntry.Data.Inline(ByteString.copyFrom(Array[Byte](1)))))).toByteArray
+      val damages = List(
+        "garbage" -> Array[Byte](-1, -1),
+        "nothing" -> Array.emptyByteArray,
+        "no data" -> entryWith(_.copy(data = IndexValue.ObjectEntry.Data.Empty)),
+        "bad pointer" -> entryWith(_.withSegment(ByteString.copyFrom(Array[Byte](1)))),
+        "bad root pointer" -> entryWith(_.withRootObject(ByteString.copyFrom(Array[Byte](1)))),
+        "unknown checksum" -> entryWith(_.withChecksum(PbChecksum(algorithm = "none"))))
+      for
+        f <- setup()
+        results <- damages.foldLeft(Future.successful(List.empty[(String, Any)])): (done, damage) =>
+          val (key, bytes) = damage
+          for
+            acc <- done
+            _ <- f.store.put(putRequest(key, small))
+            _ <- f.rewrite(key, bytes)
+            _ <- f.store.get(GetObjectRequest(Bucket, key)).failed
+            refused <- f.store.put(putRequest(key, small)
+              .copy(precondition = Some(WritePrecondition.IfNoneMatch))).failed
+            _ <- f.store.put(putRequest(key, small))
+            inline <- getBytes(f, key).map(_._2)
+            _ <- f.rewrite(key, bytes)
+            _ <- f.store.put(putRequest(key, segment))
+            large <- getBytes(f, key).map(_._2)
+            // Leaks the segment
+            _ <- f.rewrite(key, bytes)
+            _ <- f.store.delete(DeleteObjectRequest(Bucket, key))
+            _ <- tombstoneAt(f, key)
+          yield
+            acc :+ (key -> (refused.isInstanceOf[S3Error.PreconditionFailed],
+              inline.toSeq == small.toSeq, large.toSeq == segment.toSeq))
+        freed <- f.freed
+        list <- f.store.list(ListObjectsRequest(Bucket))
+      yield
+        results shouldBe damages.map((key, _) => key -> (true, true, true))
+        freed shouldBe empty
+        list.objects shouldBe empty

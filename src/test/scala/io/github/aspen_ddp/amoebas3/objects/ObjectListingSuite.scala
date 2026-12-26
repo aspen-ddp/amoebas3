@@ -124,14 +124,18 @@ class ObjectListingSuite extends AmoebaS3Suite:
       f.store.walkCount shouldBe 0
       missing shouldBe a[S3Error.NoSuchBucket]
 
-  atest("an index value that does not parse fails the listing"):
+  atest("a damaged index value is listed as an empty object, so that a client emptying the bucket deletes it"):
     for
       f <- setup()
       _ <- f.putAll(Seq("a", "c"))
       _ <- f.insertRaw("bad", Array.emptyByteArray)
-      err <- f.list().failed
+      r <- f.list()
+      _ <- f.deleteAll(keys(r))
+      after <- f.list()
     yield
-      err shouldBe an[IllegalStateException]
+      keys(r) shouldBe Vector("a", "bad", "c")
+      r.objects.map(_.size) shouldBe Vector(1, 0, 1)
+      keys(after) shouldBe empty
 
   // Inline objects of 4096 bytes: a 16 KiB index node holds about three, so 30 of them span about ten nodes
   private val Big = 4096

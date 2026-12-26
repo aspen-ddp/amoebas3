@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -14,7 +14,8 @@ import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
+  Value}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
   TransactionVote, TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
@@ -622,8 +623,8 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     yield
       uploads.entries.map(_._1).filter(UploadKeys.isPartKey)
 
-  /** The bucket is gone, its FreeBucket not run: no part record is left in its uploads tree, `uploads`' taken segments
-    * exist and the rest is freed. Then every cleanup runs, and the taken segments still exist
+  /** The bucket is gone, its FreeBucket not run: no part record is left in its uploads tree, and `uploads`' taken
+    * segments exist. Then every cleanup runs: the taken segments still exist, and the rest is freed
     */
   private def settledThenDrained(gateway: Gateway, buckets: BucketRegistry, uploads: Completed*): Future[Unit] =
     val taken = uploads.flatMap(_.taken)
@@ -632,11 +633,11 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       gone <- buckets.get("bucket-a")
       left <- partKeys(gateway)
       takenFreed <- allProvenDeleted(taken)
-      untakenFreed <- allProvenDeleted(uploads.flatMap(_.untaken))
       _ <- waitForTransactionsToComplete()
       _ <- CleanupDrainer.create(gateway, buckets, () => later).drainOnce()
       queue <- queued(gateway)
       takenAfter <- allProvenDeleted(taken)
+      untakenFreed <- allProvenDeleted(uploads.flatMap(_.untaken))
     yield
       gone shouldBe None
       left shouldBe empty
@@ -665,12 +666,21 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
         _ <- buckets.delete("bucket-a", gateway)
         left <- partKeys(gateway)
+        _ <- drainedNow(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
         untaken <- allProvenDeleted(upload.untaken)
       yield
         left shouldBe empty
         taken shouldBe List(false)
         untaken shouldBe List(true)
+
+  /** Runs the cleanups due now: those of a settled upload's parts are, the object's own and FreeBucket are not */
+  private def drainedNow(gateway: Gateway, buckets: BucketRegistry): Future[Unit] =
+    val now = System.currentTimeMillis()
+    for
+      _ <- waitForTransactionsToComplete()
+      _ <- CleanupDrainer.create(gateway, buckets, () => now).drainOnce()
+    yield ()
 
   atest("the settling of completed uploads, failing part way, is run again and finishes"):
     audited: _ =>
@@ -705,8 +715,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       case u: KeyValueUpdate => u.deletesKeys && u.requirements.exists(_.key == UploadKeys.partKey(id, 1))
       case _ => false
 
-  atest("the settling of an upload, failing after its parts' trees are freed and before their records are deleted, " +
-    "is finished by the task's own retry"):
+  atest("the settling of an upload, its transaction aborted, is finished by the task's own retry"):
     audited: _ =>
       val reached = Promise[Unit]()
       val prepares = ArrayBuffer.empty[TxMessage]
@@ -725,7 +734,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
           case _ => false
         deleted = buckets.delete("bucket-a", gateway)
         _ <- bounded("the deletion of the part records", 30.seconds)(reached.future)
-        // The trees are gone but for their root objects, which go with the records
+        // Queued with the records' deletion, so not at all yet
         freed <- allProvenDeleted(upload.untaken)
         // Another revision of a record, so that the transaction aborts
         _ <- rewritePart(buckets, upload.id, 1)(identity)
@@ -736,7 +745,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         runs.get shouldBe 2
         prepares.map(_.transactionId).distinct.size shouldBe 1
-        freed should contain allOf (true, false)
+        freed should contain only false
 
   atest("the settling of completed uploads is resumed by a restarted gateway"):
     audited: _ =>
@@ -826,6 +835,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         upload <- completedAndDeleted(gateway, buckets, "k", Seq(Small, Small + 1), Set(1))
         _ <- buckets.delete("bucket-a", gateway)
         left <- partKeys(gateway)
+        _ <- drainedNow(gateway, buckets)
         taken <- allProvenDeleted(upload.taken)
         untaken <- allProvenDeleted(upload.untaken)
       yield
@@ -880,3 +890,36 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- settledThenDrained(gateway, buckets, upload)
       yield
         succeed
+
+  atest("a completed upload's part whose tree is damaged, or whose data cannot be read, does not keep the bucket"):
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        upload <- mixedUpload(gateway, buckets, "k")
+        // Part 3, which the object did not take, is a tree
+        held <- buckets.uploadsTree("bucket-a", record).get(UploadKeys.partKey(upload.id, 3)).map(_.get)
+        root = UploadRecords.parsePart(held.value.bytes).data match
+          case PartRecord.Data.Tree(bytes) => KeyValueObjectPointer(bytes.toByteArray)
+          case other => fail(s"not a tree: $other")
+        host <- client.read(root)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.update(root, None, None,
+            List(KeyValueUpdate.KeyRevision(RootObjects.TreeKey, host.contents(RootObjects.TreeKey).revision)),
+            List(Insert(RootObjects.TreeKey, Array[Byte](-1, -1))))
+          Future.unit
+        _ <- buckets.delete("bucket-a", gateway)
+        gone <- buckets.get("bucket-a")
+        parts <- partKeys(gateway)
+        _ <- drainedNow(gateway, buckets)
+        queue <- queued(gateway)
+        taken <- allProvenDeleted(upload.taken)
+      yield
+        gone shouldBe None
+        parts shouldBe empty
+        taken should contain only false
+        // Its own cleanup alone stays, skipped with backoff
+        queue.flatMap(_._2.entry.freeObject).map(o => KeyValueObjectPointer(o.rootObject.toByteArray).id) should
+          contain (root.id)

@@ -321,7 +321,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data)
       held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray), r.precondition)
     yield
-      val replaced = objects.dataCleanupOf(held.map(vs => IndexEntries.parse(vs.value.bytes)))
+      val replaced = objects.dataCleanupOf(r.key, held)
       val cleanups =
         (UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now) ::
           replaced.map(_ -> (now + gateway.config.dataGracePeriod.toMillis))

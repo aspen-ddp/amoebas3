@@ -93,7 +93,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
               if held.isEmpty then
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
               Future.unit
-          _ <- if ontoItself then Future.unit else store.prepareFreeReplaced(held)
+          _ <- if ontoItself then Future.unit else store.prepareFreeReplaced(request.key, held)
           _ <- store.copyPrepared()
         yield
           IndexEntries.info(request.key, entry)

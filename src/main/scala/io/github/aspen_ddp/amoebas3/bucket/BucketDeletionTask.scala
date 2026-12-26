@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
-import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish}
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupHandlers
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNotStarted}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
@@ -32,14 +32,15 @@ import scala.util.{Success, Try}
   *  1. inspect: a settled read of the record. Absent or of another creation id, the deletion already finished.
   *     Otherwise a settled scan of the index tree for an entry that is not a tombstone. The mark came first, so every
   *     content write either committed before it, and the scan sees it, or fails on the state key (the bucket guard)
-  *  1. settle uploads: no entry found -> for every completed upload whose tombstone is left, its part records deleted
-  *     and what its object did not take freed (`CleanupHandlers.freeParts`), as the upload's `FreeUploadRemainder`
-  *     does, which may not have run and may run meanwhile. An object's tree names its parts' own segments, and a copy
-  *     in another bucket shares the tree, so FreeBucket, which frees every part record's segments, must find none of
-  *     a completed upload. The mark came first, so no Complete can commit any more. This step's own transaction writes
-  *     only the step key. A failure, as when a remainder deletes the same records, runs the step again. A record
-  *     that does not parse never keeps the bucket: a damaged upload record counts as a completed one whose object took
-  *     every part, and a damaged part record is deleted, what it named leaked
+  *  1. settle uploads: no entry found -> for every completed upload whose tombstone is left, its part records
+  *     deleted and the free of what its object did not take queued (`CleanupHandlers.queueParts`), as the upload's
+  *     `FreeUploadRemainder` frees it, which may not have run and may run meanwhile. An object's tree names its parts'
+  *     own segments, and a copy in another bucket shares the tree, so FreeBucket, which frees every part record's
+  *     segments, must find none of a completed upload. The mark came first, so no Complete can commit any more. This
+  *     step's own transaction writes only the step key. A failure, as when a remainder deletes the same records, runs
+  *     the step again. A record that does not parse never keeps the bucket: a damaged upload record counts as a
+  *     completed one whose object took every part, and a damaged part record is deleted, what it named leaked. Nor
+  *     does data that cannot be freed: this step reads none of it
   *  1. finish: an entry found -> the state key back to live, under its `KeyRevision`, and the result BucketNotEmpty;
   *     none -> the registry key deleted at the revision read (settled) and a FreeBucket entry, naming the record's
   *     trees and state object as that revision holds them, queued in the gateway's cleanup queue, due `freeBucketDelay`
@@ -199,7 +200,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     done.map(_ => state)
 
   /** Settles the completed uploads whose records come after `after`, a page of `ScanPage` upload records at a time, in
-    * transactions of their own (`CleanupHandlers.freeParts`). Each upload waits for the gateway's
+    * transactions of their own (`CleanupHandlers.queueParts`). Each upload waits for the gateway's
     * `beforeSettlingUpload` (a test seam)
     */
   private def settleCompleted(name: String, record: BucketRecord, after: Option[Key]): Future[Unit] =
@@ -210,7 +211,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           for
             _ <- done
             _ <- gateway.beforeSettlingUpload(name)
-            _ <- handlers.freeParts(buckets.uploadsTree(name, record, settled = false), id, taken, Finish.Nested,
+            _ <- handlers.queueParts(buckets.uploadsTree(name, record, settled = false), id, taken,
               walk = settledTree())
           yield ()
       settled.flatMap: _ =>
