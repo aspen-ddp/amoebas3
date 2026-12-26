@@ -271,6 +271,8 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
               List(SharedKeyGuard.Item.Present(Buckets.StateKey, stateRevision)))
             prepareRemoval(state, record, revision).map(_ => true)
           else
+            // An attempt of this step that aborted may have remembered it
+            gateway.forgetDeleted(bucketName)
             Future.successful(false)
 
   /** Stages `remove`'s writes */

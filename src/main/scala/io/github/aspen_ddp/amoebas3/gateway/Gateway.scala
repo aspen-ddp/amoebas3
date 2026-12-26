@@ -356,6 +356,9 @@ final class Gateway private[gateway] (val service: Service,
     if unanswered.getIfPresent(name).isDefined then
       unanswered.put(name, ())
 
+  /** Forgets `rememberDeleted(name)`: the deletion did not remove the bucket after all */
+  private[amoebas3] def forgetDeleted(name: String): Unit = deleted.invalidate(name)
+
   /** Remembers that a DeleteBucket of `name` was answered ServiceUnavailable while its deletion ran on */
   private[amoebas3] def rememberUnanswered(name: String): Unit = unanswered.put(name, ())
 

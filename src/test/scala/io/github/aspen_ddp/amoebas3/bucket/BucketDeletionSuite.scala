@@ -283,6 +283,39 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         first.recentlyDeleted("bucket-a") shouldBe false
         queue shouldBe empty
 
+  atest("a bucket made live again while its removal is being committed is not removed, nor remembered as deleted"):
+    audited: _ =>
+      val reached = Promise[Unit]()
+      val prepares = ArrayBuffer.empty[TxMessage]
+      def removes(txd: TransactionDescription): Boolean = txd.requirements.exists:
+        case u: KeyValueUpdate => u.deletesKeys && u.requirements.exists(_.key == Buckets.registryKey("bucket-a"))
+        case _ => false
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        // The removal waits at the network
+        _ = net.dropTxMessage =
+          case m: TxPrepare if removes(m.txd) =>
+            prepares.synchronized(prepares += m)
+            reached.trySuccess(())
+            true
+          case _ => false
+        deleted = buckets.delete("bucket-a", gateway).transform(Success(_))
+        _ <- bounded("the removal", 30.seconds)(reached.future)
+        _ <- damageState(buckets, BucketState().withLive(BucketState.Live()).toByteArray)
+        _ = net.dropTxMessage = _ => false
+        _ = prepares.synchronized(prepares.toList).foreach(net.deliverTransactionMessage)
+        outcome <- deleted
+        still <- buckets.get("bucket-a")
+        _ <- guardedWrite(buckets, "bucket-a", "object", entry)
+        queue <- queued(gateway)
+      yield
+        outcome.failed.get shouldBe a [S3Error.OperationAborted]
+        still shouldBe Some(record)
+        gateway.recentlyDeleted("bucket-a") shouldBe false
+        queue shouldBe empty
+
   atest("a deletion resumed on a bucket that another made live again leaves it alone"):
     audited: _ =>
       val cfg = config()
@@ -305,9 +338,10 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- damageState(buckets, Array[Byte](-1, -1))
         _ <- buckets.delete("bucket-a", second).failed
         _ <- removeObject(buckets)
-        resumed <- Gateway.start(client, cfg)
+        resumed <- Gateway.start(client, cfg, resume = false)
         completes = Promise[Unit]()
         _ = resumed.beforeDeletionCompletes = _ => completes.future
+        _ = resumed.executor.resumeTasks()
         _ <- eventually("the deletion is resumed")(Future.successful(resumed.deletionRunning(requestId).isDefined))
         running = resumed.deletionRunning(requestId).get
         _ = completes.success(())

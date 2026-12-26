@@ -171,9 +171,9 @@ either, as the deletion only queues its free: that queue entry alone keeps faili
 an upload never completed fails its bucket's whole `FreeBucket` entry: the bucket is gone, but its space leaks.)
 
 A damaged bucket state does not stop one: DeleteBucket marks the bucket over it, and a deletion refused as
-BucketNotEmpty leaves it live. A deletion whose own damaged mark was marked over like that stops (OperationAborted)
-unless the bucket still carries its mark or a damaged state, so it never removes a bucket in use again. Until then
-content writes fail. A damaged upload record is left out of listings.
+BucketNotEmpty leaves it live; until then content writes fail. A deletion whose own damaged mark was marked over like
+that stops (OperationAborted) unless the bucket still carries its mark or a damaged state, so it never removes a bucket
+in use again. A damaged upload record is left out of listings.
 
 A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
 usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it
