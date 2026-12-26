@@ -101,11 +101,21 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         s"How many due entries each read of the cleanup queue takes. Default: ${d.cleanupBatch}"):
         (g, x) => g.copy(cleanupBatch = x),
       durationOption("cleanup-poll-interval",
-        s"The longest wait between passes over the cleanup queue. Default: ${d.cleanupPollInterval}"):
+        s"The longest wait between passes over the cleanup queue, or looks at the waiting rewrites. " +
+          s"Default: ${d.cleanupPollInterval}"):
         (g, x) => g.copy(cleanupPollInterval = x),
       durationOption("in-flight-sweep-interval",
         s"How often in-flight entries are swept for abandoned writes. Default: ${d.inFlightSweepInterval}"):
         (g, x) => g.copy(inFlightSweepInterval = x),
+      opt[Int]("repack-min-savings").valueName("<percent>").
+        text("The least share of a multipart object's slots, in percent, that rewriting it into full segments must " +
+          "save for the gateway to do so. 100 turns repack off: for data pools without fixed slots, where it gains " +
+          s"almost nothing. Default: ${d.repackMinSavings}").
+        validate(x => if x >= 0 && x <= 100 then success
+                      else failure("--repack-min-savings must be between 0 and 100")).
+        action((x, c) => c.copy(gateway = c.gateway.andThen(_.copy(repackMinSavings = x)))),
+      countOption("repack-parallelism", s"How many objects are rewritten at once. Default: ${d.repackParallelism}"):
+        (g, x) => g.copy(repackParallelism = x),
 
       serviceArg(p),
       arg[String]("<gateway-name>").
@@ -202,7 +212,8 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.removeKey(_, c.service, c.keyId))),
     Command("key-list", "Lists the access keys of a service", serviceArgs,
       c => admin(c)(Admin.listKeys(_, c.service))),
-    Command("gateway-list", "Lists the gateways of a service, with their stamps and queues", serviceArgs,
+    Command("gateway-list", "Lists the gateways of a service, with their stamps, queues and waiting rewrites",
+      serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),
     Command("bucket-delete-damaged",
       "Permanently removes a bucket whose registry record is so damaged that its objects cannot be reached",

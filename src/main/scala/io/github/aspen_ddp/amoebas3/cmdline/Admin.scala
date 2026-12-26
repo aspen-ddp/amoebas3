@@ -69,7 +69,7 @@ object Admin:
       lines(found.map((id, enabled) => s"$id ${if enabled then "enabled" else "disabled"}"))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
-    * `never`, and the length of its cleanup queue. None of them need run in this process
+    * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process
     */
   def listGateways(client: AspenClient, service: String, clock: () => Long = () => System.currentTimeMillis())
   : Future[String] =
@@ -80,7 +80,7 @@ object Admin:
     yield
       lines(summaries.map: g =>
         val age = g.stampAgeMillis.fold("never")(millis => s"${millis / 1000}s")
-        s"${g.name.getOrElse("-")} ${g.id} $age ${g.queueLength}")
+        s"${g.name.getOrElse("-")} ${g.id} $age ${g.queueLength} ${g.waitingRewrites}")
 
   /** Removes the bucket `bucket`, whose registry record is so damaged that its objects cannot be reached, with
     * everything in it. Fails for any other bucket

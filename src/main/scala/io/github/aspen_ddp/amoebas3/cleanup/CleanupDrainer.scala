@@ -200,7 +200,7 @@ final class CleanupDrainer private (gateway: Gateway,
       case Failure(_: HandlerOverdue) =>
         RetryCounters.count("drain.step", RetryCounters.Kind.Other)
         givenUp.set(true)
-        scribe.warn(s"Cleanup entry ${keyText(q.key)} of gateway ${gateway.id} is still being handled after " +
+        scribe.warn(s"Cleanup entry ${q.keyText} of gateway ${gateway.id} is still being handled after " +
           s"$handlerLimit: the pass goes on, and the entry is not taken again until its handler ends")
         Success(false)
       case Failure(err) =>
@@ -226,12 +226,10 @@ final class CleanupDrainer private (gateway: Gateway,
     val now = clock()
     val delay = backoffs.get(q.key).map((_, d) => (d * 2).min(MaxBackoff)).getOrElse(FirstBackoff)
     backoffs.put(q.key, (now + delay.toMillis, delay))
-    val message = s"Cleanup entry ${keyText(q.key)} of gateway ${gateway.id} skipped for $delay: $err"
+    val message = s"Cleanup entry ${q.keyText} of gateway ${gateway.id} skipped for $delay: $err"
     err match
       case _: IllegalStateException | _: CleanupHandlers.OtherGateway => scribe.error(message, err)
       case _ => scribe.warn(message, err)
-
-  private def keyText(key: Key): String = key.bytes.map(b => f"${b & 0xFF}%02x").mkString
 
   /** Runs passes until stopped, each followed by a wait until the earliest due time seen, the earliest next attempt
     * of a skipped entry, or `cleanupPollInterval`, whichever comes first; and in-flight sweeps, the first at once,

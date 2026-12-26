@@ -1,17 +1,19 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, GatewayRunning, InFlightEntries,
   Liveness, OtherProcess}
-import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.service.NoSuchService
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, Headers}
-import io.github.aspen_ddp.asyncs3.storage.{GetObjectRequest, PutObjectRequest}
+import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart, CreateUploadRequest, GetObjectRequest,
+  PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -212,6 +214,47 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
     yield
       early shouldBe false
       before.size shouldBe 1
+
+  atest("a served gateway rewrites an object uploaded in 5 MiB parts, once it has settled"):
+    val part = bytesOf(5 << 20)
+    val bytes = part ++ part ++ part.take(1000)
+    val grace = 1.second
+    val o = options(2.seconds, cleanupPoll = 100.millis)
+    for
+      service <- newService()
+      serving <- serve(o.copy(gateway = o.gateway.andThen(_.copy(dataGracePeriod = grace))))
+      g = serving.gateway
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+      backend = new AspenBackend(g, buckets)
+      created <- backend.createMultipartUpload(CreateUploadRequest(Bucket, "k", Owner))
+      sent <- bytes.grouped(part.length).toVector.zipWithIndex.foldLeft(Future.successful(Vector.empty[CompletedPart])):
+        case (done, (b, i)) =>
+          for
+            acc <- done
+            digests = BodyDigests(b.length, MessageDigest.getInstance("MD5").digest(b), None)
+            p <- backend.uploadPart(UploadPartRequest(Bucket, "k", created.uploadId, i + 1, b.length, ByteStream(b),
+              Future.successful(digests)))
+          yield acc :+ CompletedPart(p.partNumber, p.etag)
+      _ <- backend.completeMultipartUpload(CompleteUploadRequest(Bucket, "k", created.uploadId, sent))
+      waiting = () => g.waiting().foldLeft(0)((n, contents) => n + contents.size)
+      _ <- sleep(grace.toMillis + 500)
+      due <- waiting()
+      early = serving.settled.isCompleted
+      _ <- serving.settled
+      _ <- eventually("the object rewritten", 20.seconds)(waiting().map(_ == 0))
+      record <- buckets.get(Bucket).map(_.get)
+      held <- buckets.indexTree(Bucket, record).get(IndexEntries.indexKey("k"))
+      root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
+      info <- RootObjects.read(client, root, client.settledReader)
+      read <- backend.getObject(GetObjectRequest(Bucket, "k")).flatMap(d => ByteStream.readAll(d.body, 16 << 20))
+    yield
+      // Waiting, though due, until the gateway settled
+      early shouldBe false
+      due shouldBe 1
+      info.live shouldBe TreeSlot.Second
+      info.uniform shouldBe true
+      java.util.Arrays.equals(read, bytes) shouldBe true
 
   atest("a write of the first process survives a forced start of the second"):
     val aExits = Exits()

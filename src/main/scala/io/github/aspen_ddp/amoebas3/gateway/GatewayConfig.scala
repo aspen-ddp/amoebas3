@@ -22,7 +22,8 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   *                            DeleteBucket it answered ServiceUnavailable
   * @param cleanupParallelism how many cleanup queue entries the gateway's drainer handles at once
   * @param cleanupBatch how many due entries the drainer takes from each read of the cleanup queue
-  * @param cleanupPollInterval how long the drainer waits, at most, between passes over the cleanup queue
+  * @param cleanupPollInterval how long the drainer waits, at most, between passes over the cleanup queue, and the
+  *                            repacker between looks at the waiting list
   * @param inFlightSweepInterval how often the gateway's in-flight entries are swept for abandoned writes
   * @param gatewayName the gateway's name, registered (`GatewayNames`) on its first start, which resolved it to
   *                    `gatewayId`. A later start does not touch the name. None for a gateway known by id only

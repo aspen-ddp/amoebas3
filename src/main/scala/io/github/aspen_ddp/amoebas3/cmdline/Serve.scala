@@ -6,6 +6,8 @@ import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNameTaken, GatewayNames, GatewayRunning,
   Liveness}
+import io.github.aspen_ddp.amoebas3.objects.ObjectStore
+import io.github.aspen_ddp.amoebas3.repack.Repacker
 import io.github.aspen_ddp.asyncs3.netty.{NettyServer, NettyServerConfig}
 import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Handler}
 import io.github.aspen_ddp.aspen.client.AspenClient
@@ -31,7 +33,7 @@ final case class ServeOptions(serviceName: String,
 
 /** A started `serve`: its gateway and listener. `liveness` completes when this process's first stamp commits, and
   * fails GatewayRunning (once `exit` was called) when another process runs the gateway. `settled` completes once the
-  * settle period is over and the gateway's tasks and cleanup drainer have started
+  * settle period is over and the gateway's tasks, cleanup drainer and repacker have started
   */
 final class Serving(val gateway: Gateway,
                     val server: NettyServer,
@@ -41,20 +43,23 @@ final class Serving(val gateway: Gateway,
 object Serve:
   /** Starts `serve`: resolves the gateway's name, starts the gateway, binds its S3 listener and prints
     * `listening on host:port` (the bound port) to `out`. Then, in the background, its `Liveness` takes the stamp
-    * (watching it first, unless `options.force`) and, after the settle period, starts the gateway's tasks and its
-    * cleanup drainer (whose loop runs the in-flight sweep): the only background work, which could harm another
-    * process running the gateway, starts only there. `exit` is how the process ends when it must stop (`halt` in
-    * production). A failure before the listener binds fails the future, the gateway, if started, stopped: nothing was
-    * stamped, and no background work ran. Once it listens, a stamp that cannot be taken (other than a refusal, which
-    * exits itself) or background work that fails to start calls `exit` too
+    * (watching it first, unless `options.force`) and, after the settle period, starts the gateway's tasks, its cleanup
+    * drainer (whose loop runs the in-flight sweep) and its repacker: the only background work, which could harm
+    * another process running the gateway, starts only there. `exit` is how the process ends when it must stop (`halt`
+    * in production). A failure before the listener binds fails the future, the gateway, if started, stopped: nothing
+    * was stamped, and no background work ran. Once it listens, a stamp that cannot be taken (other than a refusal,
+    * which exits itself) or background work that fails to start calls `exit` too
     */
   def start(client: AspenClient, options: ServeOptions, out: PrintStream, exit: String => Unit): Future[Serving] =
     start(client, options, out, exit, config => Gateway.start(client, config, resume = false))
 
-  /** The gateway's background work: its tasks and its cleanup drainer, whose loop runs the in-flight sweep */
+  /** The gateway's background work: its tasks, its cleanup drainer, whose loop runs the in-flight sweep, and its
+    * repacker
+    */
   private def startBackground(gateway: Gateway, buckets: BucketRegistry): Unit =
     gateway.executor.resumeTasks()
     CleanupDrainer.start(gateway, buckets)
+    Repacker.start(gateway, new ObjectStore(gateway, buckets))
 
   /** `start`, the gateway started by `startGateway` (a test seam: another process's start of a gateway) and its
     * background work by `background`
@@ -109,7 +114,7 @@ object Serve:
       case _: GatewayRunning =>
       case err => exit(s"Gateway ${gateway.id} could not take its liveness stamp, so it exits: $err")
     settled.failed.foreach: err =>
-      exit(s"Gateway ${gateway.id} could not start its background work (tasks, cleanup), so it exits: $err")
+      exit(s"Gateway ${gateway.id} could not start its background work (tasks, cleanup, repack), so it exits: $err")
 
   /** Ends the process at once (crash-only), `message` logged as an error first: the `exit` of `start` in production */
   val halt: String => Unit = message =>

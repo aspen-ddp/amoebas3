@@ -4,6 +4,7 @@ import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
 
@@ -17,12 +18,13 @@ class MainSuite extends AnyFunSuite with Matchers:
       "https://s3.example.com", "--force", "--stamp-interval", "2s", "--read-deadline", "3s",
       "--credential-cache-ttl", "4s", "--data-grace-period", "5 minutes", "--delete-bucket-wait", "6s",
       "--deleted-bucket-memory", "7 minutes", "--cleanup-parallelism", "8", "--cleanup-batch", "9",
-      "--cleanup-poll-interval", "500ms", "--in-flight-sweep-interval", "2 minutes", "svc", "gw-1").get
+      "--cleanup-poll-interval", "500ms", "--in-flight-sweep-interval", "2 minutes",
+      "--repack-min-savings", "25", "--repack-parallelism", "3", "svc", "gw-1").get
     val o = c.serveOptions
     (o.serviceName, o.gatewayName, o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe
       (("svc", "gw-1", "127.0.0.1", 9100, "eu-1", Some("https://s3.example.com"), true))
     o.gateway(GatewayConfig("svc", UUID.randomUUID())) should matchPattern:
-      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 10, 2)
+      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 25, 3)
         if d3 == 3.seconds && d4 == 4.seconds && d5 == 5.minutes && d6 == 6.seconds && d7 == 7.minutes &&
           d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds =>
 
@@ -41,6 +43,22 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("serve", "--cleanup-poll-interval", "soon", "svc", "gw") shouldBe None
     parse("serve", "--cleanup-batch", "0", "svc", "gw") shouldBe None
     parse("serve", "svc") shouldBe None
+
+  test("--repack-min-savings is a whole percent from 0 to 100, and --repack-parallelism positive"):
+    def config(args: String*): Option[GatewayConfig] =
+      parse("serve" +: args :+ "svc" :+ "gw"*).map(_.serveOptions.gateway(GatewayConfig("svc", UUID.randomUUID())))
+    for refused <- List("101", "-1", "x", "10.5") do
+      config("--repack-min-savings", refused) shouldBe None
+    for taken <- List(0, 100) do
+      config("--repack-min-savings", taken.toString).map(_.repackMinSavings) shouldBe Some(taken)
+    for refused <- List("0", "-1", "x") do
+      config("--repack-parallelism", refused) shouldBe None
+
+  test("a percent out of range is refused with a message that names the option and its range"):
+    val err = new ByteArrayOutputStream()
+    Console.withErr(err):
+      parse("serve", "--repack-min-savings", "101", "svc", "gw") shouldBe None
+    err.toString should include("--repack-min-savings must be between 0 and 100")
 
   test("key-add takes service, id and secret"):
     val c = parse("key-add", "svc", "AKID", "s3cret").get

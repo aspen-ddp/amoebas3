@@ -127,7 +127,8 @@ class AdminSuite extends AmoebaS3Suite:
       intact.getMessage should include("good")
       still should not be None
 
-  atest("listGateways shows a named gateway's name, id, stamp age and queue length, and '-' for an unnamed one"):
+  atest("listGateways shows a named gateway's name, id, stamp age, queue length and waiting rewrites, " +
+    "and '-' for an unnamed one"):
     for
       service <- newService()
       empty <- Admin.listGateways(client, ServiceName)
@@ -142,6 +143,11 @@ class AdminSuite extends AmoebaS3Suite:
         named.prepareQueueAll(List(
           InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L,
           InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: waiting rewrites that are only counted")
+        named.waiting(settled = false).prepareUpdates(
+          List.fill(3)(TKVLInsert(Gateway.newKeyDue(0L), Value(Array[Byte](1)))), Nil)
       listed <- Admin.listGateways(client, ServiceName, () => System.currentTimeMillis() + 60000)
       summaries <- Gateway.describe(service, () => System.currentTimeMillis() + 60000)
     yield
@@ -150,10 +156,11 @@ class AdminSuite extends AmoebaS3Suite:
       empty shouldBe ""
       val lines = listed.linesIterator.toList
       lines.size shouldBe 2
-      lines should contain(s"- $unnamedId never 0")
-      lines.count(_.matches(s"gw-a $namedId \\d+s 2")) shouldBe 1
+      lines should contain(s"- $unnamedId never 0 0")
+      lines.count(_.matches(s"gw-a $namedId \\d+s 2 3")) shouldBe 1
       val byId = summaries.map(s => s.id -> s).toMap
       byId(namedId).name shouldBe Some("gw-a")
       byId(namedId).stampAgeMillis.get should be >= 60000L
+      byId(namedId).waitingRewrites shouldBe 3
       byId(unnamedId).name shouldBe None
       byId(unnamedId).stampAgeMillis shouldBe None

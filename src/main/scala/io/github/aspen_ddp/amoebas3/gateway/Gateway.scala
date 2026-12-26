@@ -44,9 +44,11 @@ case class GatewayAlreadyStarted(id: UUID) extends Exception(s"Gateway $id is al
 case class GatewayNotStarted(id: UUID) extends Exception(s"Gateway $id is not started in this process")
 
 /** One gateway of a service as `Gateway.describe` reports it: its registered name, if any, its id, the age of its
-  * liveness stamp by the caller's clock (none: it never stamped) and the number of entries in its cleanup queue
+  * liveness stamp by the caller's clock (none: it never stamped), the number of entries in its cleanup queue and the
+  * number of objects in its waiting list, whose data waits to be rewritten
   */
-case class GatewaySummary(name: Option[String], id: UUID, stampAgeMillis: Option[Long], queueLength: Long)
+case class GatewaySummary(name: Option[String], id: UUID, stampAgeMillis: Option[Long], queueLength: Long,
+                          waitingRewrites: Long)
 
 object Gateway:
   // The state object's fixed keys
@@ -130,25 +132,26 @@ object Gateway:
         outcome
 
   /** Every gateway in the registry of `service`, in id order, with its name from `GatewayNames.list`, the age of its
-    * stamp by `clock` (never negative) and the length of its cleanup queue, which is walked whole. Read only: no
-    * gateway is started, and none need be running in this process
+    * stamp by `clock` (never negative) and the lengths of its cleanup queue and its waiting list, which are walked
+    * whole. Read only: no gateway is started, and none need be running in this process
     */
   def describe(service: Service, clock: () => Long): Future[List[GatewaySummary]] =
     given ExecutionContext = service.client.clientContext
     val client = service.client
+    val reader = Some(new PerReadSettledReader(client, service.readDeadline))
 
-    def queueLength(stateObject: KeyValueObjectPointer): Future[Long] =
-      val queue = new TieredKeyValueList(client, new KVObjectRootManager(client, CleanupQueueKey, stateObject,
-        TierCache.default(), Some(new PerReadSettledReader(client, service.readDeadline))))
-      var count = 0L
-      queue.foreach((_, _, _) => { count += 1; Future.unit }).map(_ => count)
+    def length(tree: TieredKeyValueList): Future[Long] =
+      tree.foldLeft(0L)((count, contents) => count + contents.size)
 
     def summarize(names: Map[UUID, String])(id: UUID, stateObject: KeyValueObjectPointer): Future[GatewaySummary] =
       for
         stamp <- Liveness.read(service, stateObject)
-        length <- queueLength(stateObject)
+        state <- load(service, id, stateObject)
+        queued <- length(new TieredKeyValueList(client,
+          new KVObjectRootManager(client, CleanupQueueKey, stateObject, TierCache.default(), reader)))
+        waiting <- length(WaitingList.tree(client, state.waitingList, reader))
       yield
-        GatewaySummary(names.get(id), id, stamp.map(s => math.max(0L, clock() - s._1.writtenMillis)), length)
+        GatewaySummary(names.get(id), id, stamp.map(s => math.max(0L, clock() - s._1.writtenMillis)), queued, waiting)
 
     for
       names <- GatewayNames.list(service).map(_.map((name, id) => id -> name).toMap)

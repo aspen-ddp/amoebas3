@@ -22,7 +22,9 @@ import scala.util.{Failure, Success, Try}
 /** An entry of a gateway's cleanup queue, or of its waiting list, as read: its key (whose first 8 bytes are its due
   * time, `due`), the key's revision, under which only it may be deleted, and its value
   */
-final case class QueueEntry(key: Key, revision: ObjectRevision, due: Long, bytes: Array[Byte])
+final case class QueueEntry(key: Key, revision: ObjectRevision, due: Long, bytes: Array[Byte]):
+  /** The key in hexadecimal, for logs */
+  def keyText: String = key.bytes.map(b => f"${b & 0xFF}%02x").mkString
 
 /** How a handler's last transaction ends its entry */
 enum Finish:
