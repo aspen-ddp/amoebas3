@@ -51,7 +51,7 @@ class EnrollSuite extends RepackFixtures:
       named.map(_.value.bytes.toSeq) shouldBe Some(waiting.head._2.toByteArray.toSeq)
       Gateway.dueOf(rewrite.key) shouldBe waiting.head._1
 
-  atest("a qualifying Complete counts 2, names its entry in the root object and lists it, due after the grace period"):
+  atest("a qualifying Complete counts 2, names its entry in the root object and lists it, due two grace periods on"):
     audited: _ =>
       for
         f <- setup()
@@ -64,7 +64,7 @@ class EnrollSuite extends RepackFixtures:
         (due, entry) <- f.waitingEntries.map(_.head)
         read <- f.bytes("k")
       yield
-        due should (be >= before + f.grace and be <= after + f.grace)
+        due should (be >= before + 2 * f.grace and be <= after + 2 * f.grace)
         entry.size shouldBe 20L * MiB
         entry.indexAllocator shouldBe record.indexAllocator
         entry.dataAllocator shouldBe record.dataAllocator
@@ -181,6 +181,41 @@ class EnrollSuite extends RepackFixtures:
         freedBefore should contain only false
         // The root object, 8 segments, the nodes and the part table
         objects.size should be > 10
+        waiting shouldBe empty
+        queue shouldBe empty
+        freedAfter should contain only true
+        freesOf(audit, root) shouldBe 1
+
+  atest("an object deleted just under a grace period after its upload is freed before its rewrite falls due"):
+    audited: audit =>
+      for
+        f <- setup()
+        request <- f.parts("k", Wasting*)
+        completing = System.currentTimeMillis()
+        _ <- f.uploads.complete(request)
+        root <- f.rootOf("k")
+        objects <- objectsOf(root)
+        _ <- f.delete("k")
+        // The deletion's entry as a DELETE 1 ms short of a grace period after the Complete began queues it
+        due = completing + f.grace - 1 + f.grace
+        q <- queueEntryOf(f, root)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          f.gateway.cleanupQueue(settled = false)
+            .prepareUpdates(f.gateway.queueInserts(List(freeObject(root) -> due)), Nil,
+              deletesAtRevision = List(q.key -> q.revision))
+        rewriteDue <- f.waitingEntries.map(_.head._1)
+        _ = f.now = due
+        rewritten <- Repacker.create(f.gateway, f.store, () => f.now).runDue()
+        info <- rootInfoOf(root)
+        _ <- f.drain()
+        waiting <- f.waitingEntries
+        queue <- f.freeObjects
+        freedAfter <- freed(objects)
+      yield
+        rewriteDue should be > due
+        rewritten shouldBe 0
+        info.hasSecond shouldBe false
         waiting shouldBe empty
         queue shouldBe empty
         freedAfter should contain only true

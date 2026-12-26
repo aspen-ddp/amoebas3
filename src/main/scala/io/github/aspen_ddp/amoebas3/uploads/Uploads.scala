@@ -335,12 +335,14 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       StagedRoot.Staged(IndexEntries.info(r.key, entry), cleanups, table, rewrite)
 
   /** Stages the entry of the object of `size` bytes in `rootObject`, made in the bucket `record` describes, into the
-    * gateway's waiting list, due after its `dataGracePeriod`. Answers the list's object and the entry's key, for the
-    * root object to name. The insert's `DoesNotExist` is no pin
+    * gateway's waiting list, due two of its `dataGracePeriod`s after `now`. Answers the list's object and the entry's
+    * key, for the root object to name. The insert's `DoesNotExist` is no pin
     */
   private def enrollRewrite(record: BucketRecord, rootObject: KeyValueObjectPointer, size: Long, now: Long)
                            (using Transaction): Future[(KeyValueObjectPointer, Key)] =
-    val key = Gateway.newKeyDue(now + gateway.config.dataGracePeriod.toMillis)
+    // Two, as an object's FreeObject, which cancels the rewrite, falls due one after its delete or overwrite: that of
+    // an object gone within one of its upload thus comes before the rewrite
+    val key = Gateway.newKeyDue(now + 2 * gateway.config.dataGracePeriod.toMillis)
     val entry = RepackEntry(ByteString.copyFrom(rootObject.toArray), size, record.indexAllocator, record.dataAllocator)
     gateway.waiting(settled = false)
       .prepareUpdates(List(TKVLInsert(key, Value(entry.toByteArray), requireDoesNotExist = true)), Nil)

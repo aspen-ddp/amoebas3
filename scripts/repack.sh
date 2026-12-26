@@ -51,6 +51,7 @@ import time
 from datetime import datetime
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 endpoint, cluster_dir, amoebas3, grace = sys.argv[1:4] + [int(sys.argv[4])]
@@ -63,6 +64,9 @@ KEYS = ["object", "copy"]
 PATIENCE = 300
 
 s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1")
+# Of the reads: without retries, which would hide a failed one
+reading = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                       config=Config(retries={"total_max_attempts": 1}))
 
 
 def say(message):
@@ -90,10 +94,10 @@ def waiting_rewrites():
     """The last column of gateway-list, which has one line: this cluster has one gateway."""
     config = os.path.join(cluster_dir, "aspen-client-config.yaml")
     listed = subprocess.run([amoebas3, "gateway-list", "--config", config, "validation"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, check=True).stdout
-    line = next((line for line in listed.splitlines() if line.startswith("validation ")), None)
-    check(line, f"gateway-list does not show the gateway: {listed!r}")
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    check(listed.returncode == 0, f"gateway-list exited {listed.returncode}: {listed.stdout}{listed.stderr}")
+    line = next((line for line in listed.stdout.splitlines() if line.startswith("validation ")), None)
+    check(line, f"gateway-list does not show the gateway: {listed.stdout}{listed.stderr}")
     say(f"gateway-list: {line}")
     return int(line.split()[-1])
 
@@ -107,7 +111,8 @@ parts = [
                                                  Body=content[n * PART:(n + 1) * PART])["ETag"]}
     for n in range(PARTS)
 ]
-# The entry falls due a grace period after a moment within this call
+# The entry falls due two grace periods after a moment within this call
+wait = 2 * grace
 sent = time.time()
 s3.complete_multipart_upload(Bucket=BUCKET, Key="object", UploadId=upload, MultipartUpload={"Parts": parts})
 answered = time.time()
@@ -127,7 +132,7 @@ def read_on(key):
         start = time.time()
         try:
             digest = hashlib.sha256()
-            for chunk in s3.get_object(Bucket=BUCKET, Key=key)["Body"].iter_chunks(MIB):
+            for chunk in reading.get_object(Bucket=BUCKET, Key=key)["Body"].iter_chunks(MIB):
                 digest.update(chunk)
             if digest.hexdigest() != expected:
                 failures.append(f"{key}, read from {datetime.fromtimestamp(start)} on, has other content")
@@ -153,7 +158,7 @@ for reader in readers:
     reader.start()
 check(waiting_rewrites() == 1, "gateway-list does not count the waiting rewrite")
 
-rewritten, line = wait_logged(r"Rewrote root object (\S+): (\d+) segments into (\d+)", answered + grace + PATIENCE)
+rewritten, line = wait_logged(r"Rewrote root object (\S+): (\d+) segments into (\d+)", answered + wait + PATIENCE)
 check(line.group(2, 3) == ("40", "25"), f"not 40 segments into 25: {line.group()}")
 freed, _ = wait_logged(rf"Freed the tree replaced in root object {re.escape(line.group(1))}",
                        rewritten + grace + PATIENCE)
@@ -165,8 +170,8 @@ check(not failures, "; ".join(failures))
 check(waiting_rewrites() == 0, "gateway-list still counts a waiting rewrite")
 
 phases = {
-    "before the rewrite": lambda start, end: end < sent + grace,
-    "during the rewrite": lambda start, end: start < rewritten and end > answered + grace,
+    "before the rewrite": lambda start, end: end < sent + wait,
+    "during the rewrite": lambda start, end: start < rewritten and end > answered + wait,
     "after the switch": lambda start, end: start > rewritten and end < freed,
     "once the old tree was freed": lambda start, end: start > freed,
 }
@@ -188,7 +193,7 @@ for key in KEYS:
 say("both objects deleted: reads answer 404")
 
 # The due time is known to within the Complete's own duration
-say(f"the rewrite was over {rewritten - answered - grace:.1f} to {rewritten - sent - grace:.1f} s after its due time")
+say(f"the rewrite was over {rewritten - answered - wait:.1f} to {rewritten - sent - wait:.1f} s after its due time")
 print("PASS repack")
 PYTHON
 exit $status

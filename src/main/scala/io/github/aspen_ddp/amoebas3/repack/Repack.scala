@@ -110,10 +110,11 @@ private[amoebas3] class Repack(gateway: Gateway, store: ObjectStore):
     for
       from <- resumeOffset(work, root)
       _ <- copy(entry, work, root, from)
-      before <- replacedSegments(work)
+      before <- segmentsIn(work, TreeSlot.First)
+      after <- segmentsIn(work, TreeSlot.Second)
       _ <- switch(entry, work, root, held)
     yield
-      Outcome.Rewritten(before, ((work.size + root.segmentSize - 1) / root.segmentSize).toInt)
+      Outcome.Rewritten(before, after)
 
   /** Whether `entry` is in the waiting list as it was read, by a settled read */
   private def isListed(entry: QueueEntry): Future[Boolean] =
@@ -221,9 +222,9 @@ private[amoebas3] class Repack(gateway: Gateway, store: ObjectStore):
       tx.update(work.rootObject, None, None, List(DoesNotExist(RootObjects.SecondTreeKey)),
         List(Insert(RootObjects.SecondTreeKey, tree.encode())))
 
-  /** How many segments the tree to be replaced has, by a settled walk, each read with its own deadline */
-  private def replacedSegments(work: Work): Future[Int] =
-    RootObjects.tree(client, work.rootObject, Some(PerReadSettledReader(client, gateway.service.readDeadline)))
+  /** How many segments the tree in `slot` has, by a settled walk, each read with its own deadline */
+  private def segmentsIn(work: Work, slot: TreeSlot): Future[Int] =
+    RootObjects.tree(client, work.rootObject, Some(PerReadSettledReader(client, gateway.service.readDeadline)), slot)
       .foldLeft(0)((n, segments) => n + segments.size)
 
   /** The switch, `root` and `rewrite` being the root object and its rewrite key as read at the start: only the switch

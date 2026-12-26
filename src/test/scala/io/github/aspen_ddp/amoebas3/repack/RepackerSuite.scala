@@ -143,7 +143,7 @@ class RepackerSuite extends RepackFixtures:
         _ <- f.upload("k", Small*)
         root <- f.rootOf("k")
         List(bad) <- enlist(f, List(0L), Array[Byte](-1))
-        _ = f.now = System.currentTimeMillis() + f.grace
+        _ = f.now = System.currentTimeMillis() + 2 * f.grace
         r = Repacker.create(f.gateway, f.store, () => f.now)
         (ended, lines) <- logged(scribe.Level.Info)(r.runDue())
         again <- r.runDue()
@@ -210,7 +210,7 @@ class RepackerSuite extends RepackFixtures:
       for
         f <- setup(SmallSegment, _.copy(cleanupPollInterval = 100.millis))
         _ <- f.upload("k", Small*)
-        due = () => System.currentTimeMillis() + f.grace
+        due = () => System.currentTimeMillis() + 2 * f.grace
         // As a process killed before it sends the second segment
         killed = new Repack(f.gateway, f.store):
           override private[repack] def stepPrepared(offset: Long): Future[Unit] =

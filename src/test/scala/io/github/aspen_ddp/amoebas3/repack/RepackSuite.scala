@@ -175,6 +175,9 @@ class RepackSuite extends RepackFixtures:
           seen <- view(f, key, ranges, sizes.size)
           outcome <- rewrite(f)
           _ <- isRewritten(f, key, size)
+          root <- f.rootOf(key)
+          walkedBefore <- treeIn(root, TreeSlot.First).map(_.segments.size)
+          walkedAfter <- treeIn(root, TreeSlot.Second).map(_.segments.size)
           seenAfter <- view(f, key, ranges, sizes.size)
           _ <- reads(f, key, sizes)
           _ <- drainAll(f)
@@ -182,6 +185,7 @@ class RepackSuite extends RepackFixtures:
         yield
           val after = ((size + f.segment - 1) / f.segment).toInt
           outcome shouldBe Repack.Outcome.Rewritten(before, after)
+          outcome shouldBe Repack.Outcome.Rewritten(walkedBefore, walkedAfter)
           steps(audit) - built shouldBe after
           seenAfter shouldBe seen
           seenLast shouldBe seen

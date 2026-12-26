@@ -238,7 +238,7 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
           yield acc :+ CompletedPart(p.partNumber, p.etag)
       _ <- backend.completeMultipartUpload(CompleteUploadRequest(Bucket, "k", created.uploadId, sent))
       waiting = () => g.waiting().foldLeft(0)((n, contents) => n + contents.size)
-      _ <- sleep(grace.toMillis + 500)
+      _ <- sleep(2 * grace.toMillis + 500)
       due <- waiting()
       early = serving.settled.isCompleted
       _ <- serving.settled

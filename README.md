@@ -74,9 +74,10 @@ large write running while both processes are up fails with a 503, losing no data
 A multipart object is made of its parts' own segments, so parts that are not a multiple of the segment size (8 MiB as a
 rule) leave partly filled ones, and each takes a whole slot on an FSIF pool: 5 MiB parts (rclone's default) and 10 MiB
 parts (s3fs's) waste 37.5% of an object's slots. The gateway that completes such an upload rewrites the object into full
-segments in the background, once for all its copies, `--data-grace-period` (15 minutes by default) after the upload.
-Clients see no change: ETag, checksums, part numbers and last-modified stay, and downloads in progress go on. An object
-deleted before then is not rewritten. Two options of `serve`:
+segments in the background, once for all its copies, twice `--data-grace-period` (so 30 minutes by default) after the
+upload. Clients see no change: ETag, checksums, part numbers and last-modified stay, and downloads in progress go on. An
+object deleted or overwritten within one `--data-grace-period` of its upload, and not copied, is freed before its
+rewrite is due. Two options of `serve`:
 
 - `--repack-min-savings <percent>` (default 10): the least share of an object's slots that a rewrite must save. It is
   judged when the upload completes, so a change affects later uploads only. Set it to 100, which turns repack off, if

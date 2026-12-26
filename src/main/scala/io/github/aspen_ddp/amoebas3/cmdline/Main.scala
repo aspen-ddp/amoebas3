@@ -109,8 +109,8 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         (g, x) => g.copy(inFlightSweepInterval = x),
       opt[Int]("repack-min-savings").valueName("<percent>").
         text("The least share of a multipart object's slots, in percent, that rewriting it into full segments must " +
-          "save for the gateway to do so. 100 turns repack off: for data pools without fixed slots, where it gains " +
-          s"almost nothing. Default: ${d.repackMinSavings}").
+          "save for the gateway to do so, two data grace periods after the upload. 100 turns repack off: for data " +
+          s"pools without fixed slots, where it gains almost nothing. Default: ${d.repackMinSavings}").
         validate(x => if x >= 0 && x <= 100 then success
                       else failure("--repack-min-savings must be between 0 and 100")).
         action((x, c) => c.copy(gateway = c.gateway.andThen(_.copy(repackMinSavings = x)))),

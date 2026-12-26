@@ -102,8 +102,11 @@ The rewrite holds one reference of its own in the root object's count, so nothin
 
 - The root object of a qualifying object is allocated with the count 2: one for the index entry, one for the rewrite.
   Until Complete commits this has no effect: an abandoned assembly is freed by `FreeTree`, which ignores the count
-- Complete's commit adds the waiting list entry, due after the gateway's `dataGracePeriod` (15 minutes by default). From
-  then on the entry holds the reference. The delay means that objects deleted soon after upload are never rewritten
+- Complete's commit adds the waiting list entry, due two of the gateway's `dataGracePeriod`s later (30 minutes by
+  default). From then on the entry holds the reference. An object deleted or overwritten within one grace period of its
+  upload, and not copied, is thus never rewritten: its `FreeObject` falls due first, and cancels the rewrite (below).
+  *Amended 2026-12-26: this was one grace period, but a `FreeObject` falls due a grace period after the delete, so
+  always after such a rewrite*
 - The switch removes the rewrite key and hands the reference to the `FreeReplacedTree` entry it queues, which drops it
   once the old tree is freed
 
@@ -119,8 +122,8 @@ unchanged.
 
 Copies made at any time need nothing special: they raise the count and share the root object.
 
-An object deleted less than a grace period before its rewrite starts may be partly rewritten for nothing, until its
-`FreeObject` falls due and cancels it. Accepted: it costs only work.
+An object deleted later than a grace period after its upload may still be rewritten for nothing, partly or whole, until
+its `FreeObject` falls due. Accepted: it costs only work, and space until then. *Amended 2026-12-26, with the due time.*
 
 ## The loop
 
@@ -215,10 +218,10 @@ grace period, an object uploaded in 5 MiB parts reads back the same before, duri
 fewer slots. How long the rewrite took is recorded here.
 
 Measured by `scripts/repack.sh` on 2026-12-26, with three hosts and the gateway on one machine (Intel Core i9-12900K, 24
-threads, 62 GiB of memory, Samsung 990 PRO NVMe SSD, ext4): an object of 200 MiB in 5 MiB parts went from 40
-segments to 25, and its rewrite was over 7.2 to 7.5 s after falling due, the wait for the loop's next look included,
-while two clients read the object and a copy of it without a pause. The slots are counted by the segments of each tree,
-as the gateway logs them.
+threads, 62 GiB of memory, Samsung 990 PRO NVMe SSD, ext4): an object of 200 MiB in 5 MiB parts went from 40 segments
+to 25, and its rewrite was over 6.0 to 6.2 s after falling due, the wait for the loop's next look included, while two
+clients read the object and a copy of it without a pause. The rewrite counts the segments of both trees by walking them
+before the switch, and the gateway logs the counts; the slots taken in the stores were not measured.
 
 ## Order of work
 
