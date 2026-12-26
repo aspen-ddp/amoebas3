@@ -3,9 +3,9 @@ package io.github.aspen_ddp.amoebas3.cleanup
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RootLayout}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -13,7 +13,11 @@ import io.github.aspen_ddp.asyncs3.storage.{CompleteUploadRequest, CompletedPart
   GetObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TreeKind}
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectPointer,
+  Value}
 import io.github.aspen_ddp.aspen.common.transaction.RefcountUpdate
 
 import java.security.MessageDigest
@@ -305,8 +309,8 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         f <- setup()
         _ <- f.queue()
         failing = new CleanupHandlers(f.gateway, f.buckets):
-          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean) =
-            super.freeTree(rootObject, segments).flatMap(_ => interruptedAt(trees))
+          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean, slot: TreeSlot) =
+            super.freeTree(rootObject, segments, slot).flatMap(_ => interruptedAt(trees))
           override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] =
             super.prepareFinish(finish).flatMap(_ => interruptedAt(finishes))
         drainer = f.drainer(failing)
@@ -330,6 +334,115 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         trees.get shouldBe 3
         finishes.get shouldBe 2
         freed should contain only true
+        queue shouldBe empty
+
+  /** Fills the second slot of `f`'s root object with a tree of segments of its own, of several nodes, and names
+    * `live` in the layout. Answers the second tree's segments and nodes
+    */
+  private def fillSecondSlot(f: Fixture, live: TreeSlot = TreeSlot.First): Future[List[ObjectPointer]] =
+    def allocate(allocator: PoolObjectAllocator): Future[Value] =
+      client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a segment nothing names yet")
+        allocator.allocateDataObject(DataBuffer(new Array[Byte](Segment))).map(p => Value(p.toArray))
+    for
+      pool <- client.getStoragePool(radicle.poolId)
+      allocator = new PoolObjectAllocator(client, pool)
+      first <- allocate(allocator)
+      root <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a node nothing names yet")
+        Root.create(client, ByteArrayKeyOrdering, RootObjects.nodeAllocator(client, allocator, NodeSize),
+          Map(RootObjects.offsetKey(0) -> first), TreeKind.DataObjects)
+      _ <- setKey(client, f.root, RootObjects.SecondTreeKey, Some(root.encode()))
+      _ <- (1 until 30).foldLeft(Future.unit): (done, i) =>
+        for
+          _ <- done
+          segment <- allocate(allocator)
+          _ <- client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("test: a key written if absent")
+            RootObjects.tree(client, f.root, None, TreeSlot.Second)
+              .set(RootObjects.offsetKey(i.toLong * Segment), segment, requireDoesNotExist = true)
+          _ <- waitForTransactionsToComplete()
+        yield ()
+      _ <- setKey(client, f.root, RootObjects.LayoutKey,
+        Some(RootLayout(Segment, uniform = true, second = live == TreeSlot.Second).toByteArray))
+      state <- client.settledReader.read(f.root)
+      tree <- walk(client, Root(client, state.contents(RootObjects.SecondTreeKey).value.bytes))
+    yield
+      tree.segments.size shouldBe 30
+      tree.nodes.size should be > 1
+      tree.segments ++ tree.nodes
+
+  private def allProvenDeleted(pointers: List[ObjectPointer]): Future[List[Boolean]] =
+    Future.traverse(pointers)(provenDeleted(client, _))
+
+  for live <- TreeSlot.values do
+    atest(s"the last reference frees the segments and nodes of both slots, the $live being live"):
+      audited: _ =>
+        for
+          f <- setup()
+          second <- fillSecondSlot(f, live)
+          _ <- f.queue()
+          removed <- f.drainer().drainOnce()
+          freed <- f.freed
+          freedSecond <- allProvenDeleted(second)
+          queue <- queued(f.gateway)
+        yield
+          removed shouldBe 1
+          freed should contain only true
+          freedSecond should contain only true
+          queue shouldBe empty
+
+  atest("the last reference to an object whose first slot is an emptied tree frees the second and the root object"):
+    audited: _ =>
+      for
+        f <- setup()
+        second <- fillSecondSlot(f, TreeSlot.Second)
+        _ <- TreeFrees.freeSegmentTree(client, f.root, segments = true)
+        _ <- f.queue()
+        removed <- f.drainer().drainOnce()
+        freed <- f.freed
+        freedSecond <- allProvenDeleted(second)
+        queue <- queued(f.gateway)
+      yield
+        removed shouldBe 1
+        freed should contain only true
+        freedSecond should contain only true
+        queue shouldBe empty
+
+  atest("a free interrupted between the two slots is finished by running it again"):
+    audited: _ =>
+      val interrupted = new AtomicBoolean(false)
+      for
+        f <- setup()
+        second <- fillSecondSlot(f)
+        _ <- f.queue()
+        failing = new CleanupHandlers(f.gateway, f.buckets):
+          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean,
+                                                 slot: TreeSlot) =
+            if slot == TreeSlot.Second && interrupted.compareAndSet(false, true) then
+              Future.failed(new Exception("test: interrupted"))
+            else
+              super.freeTree(rootObject, segments, slot)
+        drainer = f.drainer(failing)
+        first <- drainer.drainOnce()
+        count <- f.count
+        freedBetween <- allProvenDeleted(second)
+        _ = f.now += Backoff
+        last <- drainer.drainOnce()
+        freed <- f.freed
+        freedSecond <- allProvenDeleted(second)
+        queue <- queued(f.gateway)
+      yield
+        interrupted.get shouldBe true
+        first shouldBe 0
+        count shouldBe 1
+        freedBetween should contain only false
+        last shouldBe 1
+        freed should contain only true
+        freedSecond should contain only true
         queue shouldBe empty
 
   atest("inside another handler, a count above 1 is left as it is and logged as an error"):

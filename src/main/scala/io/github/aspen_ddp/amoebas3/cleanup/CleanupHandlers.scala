@@ -4,7 +4,7 @@ import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects, TreeSlot}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -94,9 +94,12 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         .prepareUpdates(gateway.queueInserts(queue), Nil, deletesAtRevision = List(q.key -> q.revision))
     case Finish.Nested => Future.unit
 
-  /** Frees the tree of segments in `rootObject`, its nodes and, with `segments`, its segments: the seam of a test */
-  private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean): Future[Unit] =
-    TreeFrees.freeSegmentTree(client, rootObject, segments)
+  /** Frees the tree of segments in `slot` of `rootObject`, its nodes and, with `segments`, its segments: the seam of a
+    * test
+    */
+  private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean,
+                                slot: TreeSlot = TreeSlot.First): Future[Unit] =
+    TreeFrees.freeSegmentTree(client, rootObject, segments, slot)
 
   /** Frees the KV tree whose encoded root is `root`, each entry handed to `onEntry` first: the seam of a test */
   private[cleanup] def freeRecordedTree(root: Array[Byte], onEntry: (Key, ValueState) => Future[Unit]): Future[Unit] =
@@ -111,13 +114,14 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     yield ()
 
   /** `FreeObject`: one reference to the root object is gone. By a settled read of it:
-    *  - proven deleted: the entry is ended alone, as the tree was freed before the root object, the part table with it
+    *  - proven deleted: the entry is ended alone, as the trees were freed before the root object, the part table with
+    *    it
     *  - a count above 1: one transaction lowers it by one, under the count key's revision, and ends the entry, so the
     *    reference is dropped exactly once. With `Nested` nothing makes it once (the caller may run again), so the
     *    count is left, which may leak the data but never frees data in use, and logged as an error
-    *  - a count of 1: the tree is freed with its segments, then one transaction frees the root object and the part
-    *    table, and ends the entry. The count stays 1 meanwhile, so an interrupted free runs again. First the entry is
-    *    looked for (`stillQueued`)
+    *  - a count of 1: the trees of both slots, whichever is live, are freed with their segments (the second only if
+    *    its key exists), then one transaction frees the root object and the part table, and ends the entry. The count
+    *    stays 1 meanwhile, so an interrupted free runs again. First the entry is looked for (`stillQueued`)
     *  - damaged: fails (`RootObjects.read`)
     */
   private def freeObject(rootObject: KeyValueObjectPointer, finish: Finish): Future[Unit] =
@@ -140,6 +144,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
             if queued then
               for
                 _ <- freeTree(rootObject, segments = true)
+                _ <-
+                  if root.hasSecond then freeTree(rootObject, segments = true, TreeSlot.Second)
+                  else Future.unit
                 _ <- last(finish)(Frees.prepareFree(client, rootObject :: root.partTable.toList))
               yield ()
             else

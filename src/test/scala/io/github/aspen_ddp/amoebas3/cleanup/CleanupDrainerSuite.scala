@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.uploads.{RacingUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -397,8 +397,8 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- put(f.store, "k", bytesOf(100))
         _ = f.now = System.currentTimeMillis() + Grace
         failing = new CleanupHandlers(f.gateway, f.buckets):
-          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean) =
-            TreeFrees.deleteSegmentTree(client, rootObject, Some: (_, v) =>
+          override private[cleanup] def freeTree(rootObject: KeyValueObjectPointer, segments: Boolean, slot: TreeSlot) =
+            TreeFrees.deleteSegmentTree(client, rootObject, slot, Some: (_, v) =>
               if calls.incrementAndGet() == 2 then Future.failed(new Exception("test: interrupted"))
               else TreeFrees.freeSegment(client, v))
         first <- f.drainer(handlers = Some(failing)).drainOnce()

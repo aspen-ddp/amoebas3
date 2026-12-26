@@ -232,7 +232,8 @@ class LargeObjectSuite extends AmoebaS3Suite:
                 segments.map(_._1) shouldBe (0 until count).map(_ * Segment.toLong)
                 segments.init.foreach(_._2.length shouldBe Segment)
                 segments.last._2.length shouldBe lastSize
-                root shouldBe RootInfo(1, root.countRevision, Segment, true, None)
+                root shouldBe RootInfo(1, root.countRevision, Segment, true, None, root.layoutRevision,
+                  TreeSlot.First, false, None)
                 rootContents.keySet shouldBe CommittedKeys
                 inFlight.map(_.value.tombstone.map(_.committed)) shouldBe Some(Some(true))
                 val added = queue.filterNot(queuedBefore.contains)

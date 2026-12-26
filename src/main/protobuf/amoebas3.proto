@@ -85,12 +85,24 @@ message RootCount {
   int64 count = 1;
 }
 
-// What a root object holds under its layout key: how its tree cuts the content into segments
+// What a root object holds under its layout key: which of its two tree slots holds the live tree, and how that tree
+// cuts the content into segments
 message RootLayout {
   // The segment size. When `uniform`, every segment but the last holds exactly `segment_size` bytes, the last at
   // most that many, so a segment's offset is its index times `segment_size`
   int32 segment_size = 1;
   bool uniform = 2;
+  // The live tree is the one in the second slot
+  bool second = 3;
+}
+
+// What a root object holds under its rewrite key while a rewrite of its data waits or runs: where the rewrite's entry
+// is in a waiting list
+message RootRewrite {
+  // The encoded KeyValueObjectPointer of the waiting list's object
+  bytes waiting_list = 1;
+  // The entry's key in it
+  bytes key = 2;
 }
 
 // What a root object holds under its staging key while its upload is in progress

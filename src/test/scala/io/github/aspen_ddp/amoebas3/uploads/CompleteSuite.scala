@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, 
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, RootInfo, RootObjects}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, RootInfo, RootObjects, TreeSlot}
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -941,7 +941,8 @@ class CompleteSuite extends AmoebaS3Suite:
         got <- f.objects.get(GetObjectRequest(Bucket, "k"))
         body <- ByteStream.readAll(got.body, 11 << 20)
       yield
-        root shouldBe RootInfo(1, root.countRevision, Segment, true, root.partTable)
+        root shouldBe RootInfo(1, root.countRevision, Segment, true, root.partTable, root.layoutRevision,
+          TreeSlot.First, false, None)
         entries.map(_._1) shouldBe ((0 until 10).map(_.toLong * Segment) :+ 10L * Segment)
         entries shouldBe expected
         allocations shouldBe 0

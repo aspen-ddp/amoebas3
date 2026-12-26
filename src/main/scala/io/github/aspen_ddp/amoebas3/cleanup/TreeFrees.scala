@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
-import io.github.aspen_ddp.amoebas3.objects.RootObjects
+import io.github.aspen_ddp.amoebas3.objects.{RootObjects, TreeSlot}
 import io.github.aspen_ddp.amoebas3.tree.{PerReadSettledReader, RecordedRootManager}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, StopRetrying}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -25,20 +25,21 @@ import scala.util.{Failure, Success}
   */
 private[amoebas3] object TreeFrees:
 
-  /** Frees the tree of segments in `rootObject`: its nodes, and with `segments` the segment each entry names (each a
-    * `Frees.free`). Does not free the root object, which the caller's last transaction does; once it is freed, its
-    * tree reads as gone and this does nothing
+  /** Frees the tree of segments in `slot` of `rootObject`, whose key must exist: its nodes, and with `segments` the
+    * segment each entry names (each a `Frees.free`). Does not free the root object, which the caller's last
+    * transaction does; once it is freed, its trees read as gone and this does nothing
     */
-  def freeSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer, segments: Boolean): Future[Unit] =
-    deleteSegmentTree(client, rootObject, Option.when(segments)((_, value) => freeSegment(client, value)))
+  def freeSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer, segments: Boolean,
+                      slot: TreeSlot = TreeSlot.First): Future[Unit] =
+    deleteSegmentTree(client, rootObject, slot, Option.when(segments)((_, value) => freeSegment(client, value)))
 
   /** `freeSegmentTree` with `onEntry` as its callback, any failure of which (a throw included) fails the call: the
     * seam of a test
     */
-  private[cleanup] def deleteSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer,
+  private[cleanup] def deleteSegmentTree(client: AspenClient, rootObject: KeyValueObjectPointer, slot: TreeSlot,
                                          onEntry: Option[(Key, Value) => Future[Unit]]): Future[Unit] =
     given ExecutionContext = client.clientContext
-    RootObjects.tree(client, rootObject, None).deleteTree(onEntry.map(stopping)).recoverWith:
+    RootObjects.tree(client, rootObject, None, slot).deleteTree(onEntry.map(stopping)).recoverWith:
       // A freed root object's tree reads as a gone KV tree, which the DataObjects tree refuses as of the wrong kind
       case err: WrongTreeKind =>
         client.readMetadata(rootObject).transform:

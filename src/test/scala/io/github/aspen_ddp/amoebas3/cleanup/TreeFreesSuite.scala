@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -123,7 +123,7 @@ class TreeFreesSuite extends AmoebaS3Suite with CleanupFixtures:
             Future.failed(failure)
           else
             TreeFrees.freeSegment(client, v)
-        err <- TreeFrees.deleteSegmentTree(client, rootObject, Some(failing)).failed
+        err <- TreeFrees.deleteSegmentTree(client, rootObject, TreeSlot.First, Some(failing)).failed
         partly <- allProvenDeleted(segmentsOf(tree))
         _ <- TreeFrees.freeSegmentTree(client, rootObject, segments = true)
         segments <- allProvenDeleted(segmentsOf(tree))
