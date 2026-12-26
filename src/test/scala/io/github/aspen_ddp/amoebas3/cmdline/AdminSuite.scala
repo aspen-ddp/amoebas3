@@ -1,10 +1,13 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
-import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service}
+import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service, ServiceTree}
 import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.Value
 
 import java.util.UUID
 import scala.concurrent.duration.DurationInt
@@ -103,6 +106,26 @@ class AdminSuite extends AmoebaS3Suite:
       noKeyEnable shouldBe a[NoSuchAccessKey]
       exists shouldBe a[AccessKeyExists]
       exists.getMessage should include("AKEY")
+
+  atest("deleteDamagedBucket removes a bucket whose record is damaged, and refuses any other"):
+    for
+      service <- newService()
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create("good", "AKEY")
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+        service.tree(ServiceTree.Buckets, settled = false)
+          .prepareUpdates(List(TKVLInsert(Buckets.registryKey("broken"), Value(Array[Byte](-1)))), Nil)
+      out <- Admin.deleteDamagedBucket(client, ServiceName, "broken")
+      again <- Admin.deleteDamagedBucket(client, ServiceName, "broken").failed
+      intact <- Admin.deleteDamagedBucket(client, ServiceName, "good").failed
+      still <- buckets.get("good")
+    yield
+      out should include("broken")
+      again.getMessage should include("broken")
+      intact.getMessage should include("good")
+      still should not be None
 
   atest("listGateways shows a named gateway's name, id, stamp age and queue length, and '-' for an unnamed one"):
     for

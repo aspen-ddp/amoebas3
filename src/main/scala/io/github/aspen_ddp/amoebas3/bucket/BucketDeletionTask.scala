@@ -257,10 +257,11 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     *
     * The name is remembered as deleted here, before the commit: a retry that finds no record then answers success
     * however soon after the commit it reads, before this client hears of the commit or the task completes. Early is
-    * safe, as the memory is consulted only for a name with no record: while this task's mark is on the bucket nothing
+    * safe for a request that finds no record: while this task's mark is on the bucket nothing
     * else removes its record, so the record is gone only once this transaction (or an earlier attempt of this step
     * reported TransactionOutcomeUnknown) committed. A transaction that does not commit leaves the record, and the step
-    * runs again until one does
+    * runs again until one does, or finds the bucket no longer its to delete and forgets the name. In between, a request
+    * that finds the record with another's mark may be answered success early
     */
   private def remove(state: State)(using Transaction): Future[Boolean] =
     ownRecord(state).flatMap:

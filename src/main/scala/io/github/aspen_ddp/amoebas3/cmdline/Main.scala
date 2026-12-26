@@ -170,6 +170,12 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
   private def keyArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
     clientArgs(p) ::: List(serviceArg(p), keyIdArg(p))
 
+  private def bucketArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    serviceArgs(p) ::: List(
+      p.arg[String]("<bucket>").text("Name of the bucket").
+        action((x, c) => c.copy(bucket = x)).
+        validate(nonEmpty("Bucket name")))
+
   private def keyAddArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
     keyArgs(p) ::: List(
       p.arg[String]("<secret>").text("Secret access key").
@@ -198,6 +204,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.listKeys(_, c.service))),
     Command("gateway-list", "Lists the gateways of a service, with their stamps and queues", serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),
+    Command("bucket-delete-damaged",
+      "Permanently removes a bucket whose registry record is damaged, losing everything in it", bucketArgs,
+      c => admin(c)(Admin.deleteDamagedBucket(_, c.service, c.bucket))),
     Command("bench", "Runs the collision benchmarks against a service", benchArgs, runBench),
   )
 

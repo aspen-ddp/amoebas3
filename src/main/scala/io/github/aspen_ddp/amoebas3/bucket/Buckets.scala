@@ -2,9 +2,10 @@ package io.github.aspen_ddp.amoebas3.bucket
 
 import com.google.protobuf.InvalidProtocolBufferException
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
+import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.asyncs3.storage.BucketInfo
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -12,6 +13,7 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+import scala.util.Try
 
 /** Where a settled read found a bucket's state. The state object always holds the state key, unless it was damaged or
   * lost: the bucket then has no state (`Buckets.isDamaged`), which must not keep it from being deleted
@@ -44,6 +46,18 @@ object Buckets:
   /** What S3 reports of the bucket `name` */
   def info(name: String, record: BucketRecord): BucketInfo =
     BucketInfo(name, record.owner, Instant.ofEpochMilli(record.createdMillis))
+
+  /** Whether the registry's value `value` does not describe a bucket: it does not parse, names no owner, or lacks a
+    * creation id, a tree root or a state object that can be read. (A value of no bytes parses, as a record with
+    * nothing in it.) No request can delete such a bucket, only `BucketRegistry.removeDamaged`
+    */
+  def isDamagedRecord(value: Value, client: AspenClient): Boolean =
+    Try:
+      val record = BucketRecord.parseFrom(value.bytes)
+      stateObject(record)
+      record.owner.nonEmpty
+    .toOption.forall(!_) ||
+      List(RootField.BucketIndex, RootField.BucketUploads).exists(_.read(value, client).isEmpty)
 
   /** The state in the bytes `bytes`, logged and without a case if they do not parse */
   def parseState(record: BucketRecord, bytes: Array[Byte]): BucketState =

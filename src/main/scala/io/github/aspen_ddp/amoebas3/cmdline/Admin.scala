@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.cmdline
 
+import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
@@ -80,6 +81,17 @@ object Admin:
       lines(summaries.map: g =>
         val age = g.stampAgeMillis.fold("never")(millis => s"${millis / 1000}s")
         s"${g.name.getOrElse("-")} ${g.id} $age ${g.queueLength}")
+
+  /** Removes the bucket `bucket`, whose registry record is damaged, with everything in it. Fails for a bucket whose
+    * record is intact
+    */
+  def deleteDamagedBucket(client: AspenClient, service: String, bucket: String): Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      _ <- new BucketRegistry(loaded).removeDamaged(bucket)
+    yield
+      s"Removed bucket $bucket. What it held is lost, and its space is not reclaimed"
 
   private def keys(client: AspenClient, service: String): Future[AccessKeys] =
     given ExecutionContext = client.clientContext

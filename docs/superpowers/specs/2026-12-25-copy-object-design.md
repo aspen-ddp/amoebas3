@@ -179,6 +179,9 @@ A lost state (the state key, or the whole state object, proven deleted) counts a
 there is nowhere to put the mark, and none is needed: every content write guards the state, so none can commit any more.
 Such a bucket stays read-only, but it can be emptied and deleted.
 
+A damaged bucket record says neither whose the bucket is nor where its trees are. Listings leave it out, and only an
+administrator can remove it (`bucket-delete-damaged`), losing what the bucket held and leaking its space.
+
 A damaged index entry counts as an object, so DeleteBucket answers BucketNotEmpty. A client can empty the bucket as
 usual: the entry is listed as an empty object, and deleting or overwriting it works, leaking what it named. Reads of it
 fail.

@@ -245,18 +245,75 @@ class BucketRegistrySuite extends AmoebaS3Suite:
       created shouldBe Buckets.info("bucket-a", record.get)
       listed shouldBe Vector(created)
 
-  atest("list fails on a record that does not parse, whoever owns it"):
+  /** The registry's value for the bucket `name` written over, or written new */
+  private def writeRecord(service: Service, name: String, bytes: Array[Byte]): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: writes a fixed value under a key nothing else writes")
+      service.tree(ServiceTree.Buckets, settled = false)
+        .prepareUpdates(List(TKVLInsert(Buckets.registryKey(name), Value(bytes))), Nil)
+    .map(_ => ())
+
+  atest("list leaves out a record that does not parse, and lists the rest"):
     for
       (service, buckets) <- registry()
-      _ <- buckets.create("alpha", "AKEY")
-      _ <- client.transact: tx =>
-        given Transaction = tx
-        tx.replaySafe("test: writes a fixed value under a key nothing else writes")
-        service.tree(ServiceTree.Buckets, settled = false)
-          .prepareUpdates(List(TKVLInsert(Buckets.registryKey("broken"), Value(Array[Byte](-1)))), Nil)
-      err <- buckets.list("AKEY").failed
+      alpha <- buckets.create("alpha", "AKEY")
+      zulu <- buckets.create("zulu", "AKEY")
+      _ <- writeRecord(service, "broken", Array[Byte](-1))
+      listed <- buckets.list("AKEY")
     yield
-      err shouldBe a [com.google.protobuf.InvalidProtocolBufferException]
+      listed shouldBe Vector(alpha, zulu)
+
+  private val recordDamage: List[(String, BucketRecord => Array[Byte])] = List(
+    "does not parse" -> (_ => Array[Byte](-1)),
+    "is empty" -> (_ => Array.emptyByteArray),
+    "names no owner" -> (_.withOwner("").toByteArray),
+    "has a malformed creation id" -> (_.withCreationId(ByteString.copyFrom(Array[Byte](1))).toByteArray),
+    "has a malformed index root" -> (_.withIndexRoot(ByteString.copyFrom(Array[Byte](1))).toByteArray),
+    "has no uploads root" -> (_.withUploadsRoot(ByteString.EMPTY).toByteArray),
+    "has a malformed state object" -> (_.withStateObject(ByteString.copyFrom(Array[Byte](1))).toByteArray))
+
+  for (what, damage) <- recordDamage do
+    atest(s"removeDamaged removes a bucket whose record $what, and its name can be created again"):
+      for
+        (service, buckets) <- registry()
+        other <- buckets.create("other", "AKEY")
+        _ <- buckets.create("bucket-a", "AKEY")
+        record <- buckets.get("bucket-a").map(_.get)
+        _ <- writeRecord(service, "bucket-a", damage(record))
+        _ <- buckets.removeDamaged("bucket-a")
+        gone <- buckets.get("bucket-a")
+        again <- buckets.create("bucket-a", "BKEY")
+        listed <- buckets.list("AKEY")
+      yield
+        gone shouldBe None
+        again.name shouldBe "bucket-a"
+        listed shouldBe Vector(other)
+
+  atest("removeDamaged refuses a bucket whose record is intact, and a name without one"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", "AKEY")
+      record <- buckets.get("bucket-a")
+      intact <- buckets.removeDamaged("bucket-a").failed
+      missing <- buckets.removeDamaged("bucket-b").failed
+      still <- buckets.get("bucket-a")
+    yield
+      intact shouldBe BucketNotDamaged("bucket-a")
+      missing shouldBe NoBucketRecord("bucket-b")
+      still shouldBe record
+
+  atest("removeDamaged reported TransactionOutcomeUnknown recognises its own commit"):
+    for
+      (service, buckets) <- registry()
+      _ <- writeRecord(service, "bucket-a", Array[Byte](-1))
+      _ <- waitForTransactionsToComplete()
+      _ = net.reportCommitAsUnknown(_ => true)
+      _ <- buckets.removeDamaged("bucket-a")
+      gone <- buckets.get("bucket-a")
+    yield
+      net.pendingUnknownCommits shouldBe 0
+      gone shouldBe None
 
   atest("whyGone: no record or another creation NoSuchBucket, deleting OperationAborted, live None"):
     for

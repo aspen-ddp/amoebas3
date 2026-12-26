@@ -28,6 +28,13 @@ import scala.util.{Failure, Success, Try}
   */
 private[amoebas3] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
+/** The registry holds nothing under this name */
+case class NoBucketRecord(name: String) extends Exception(s"No bucket $name")
+
+/** The bucket's record is intact, so an S3 client can empty and delete the bucket */
+case class BucketNotDamaged(name: String)
+  extends Exception(s"The record of bucket $name is not damaged: empty and delete the bucket over S3")
+
 /** The buckets of a service, in its bucket registry under their names (UTF-8). A bucket's record holds the roots of
   * its index and uploads trees, kept there by EntryRootManager, and the pointer of its state object, whose state key
   * says whether it is live or being deleted.
@@ -106,7 +113,8 @@ class BucketRegistry(service: Service):
     * there is no bucket of the name, BucketNotEmpty if it holds an object, and OperationAborted while another request
     * deletes it, unless that deletion runs in `gateway`.
     *
-    * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin), and enrolls a
+    * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin; a bucket
+    * without a state object goes unmarked, as no content write into it can commit), and enrolls a
     * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task, or fails
     * ServiceUnavailable once it has waited `deleteBucketWait`, leaving the task running. The mark comes before any step
     * removes the record: the bucket guard covers only the state key. A mark reported TransactionOutcomeUnknown is
@@ -195,24 +203,46 @@ class BucketRegistry(service: Service):
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
       _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
 
-  /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse fails
-    * the listing: the scan logs and skips a callback's failure, so the callback keeps it for after the scan
+  /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse, whose
+    * owner is therefore unknown, is logged and left out: it must not fail the listing of every owner
     */
   def list(owner: String): Future[Vector[BucketInfo]] =
     val owned = ArrayBuffer.empty[BucketInfo]
-    var unreadable: Option[Throwable] = None
     service.tree(ServiceTree.Buckets).foreach: (_, key, vs) =>
       Try(BucketRecord.parseFrom(vs.value.bytes)) match
         case Success(record) =>
           if record.owner == owner then
             owned += info(new String(key.bytes, UTF_8), record)
         case Failure(err) =>
-          if unreadable.isEmpty then
-            unreadable = Some(err)
+          scribe.error(s"The record of bucket ${new String(key.bytes, UTF_8)} is damaged, and left out of listings " +
+            s"(bucket-delete-damaged removes it): $err")
       Future.unit
-    .map: _ =>
-      unreadable.foreach(err => throw err)
-      owned.toVector
+    .map(_ => owned.toVector)
+
+  /** Removes the bucket `name`, whose record is damaged (`Buckets.isDamagedRecord`), from the registry, whatever it
+    * holds: nothing says any more where its trees are, so its objects are lost and their space leaks. For an
+    * administrator only, as the record no longer says whose the bucket is. Fails NoBucketRecord if there is no such
+    * name, BucketNotDamaged if the record is intact.
+    *
+    * Pinned by the record's revision, so a record replaced since it was judged is not removed. A deletion task of the
+    * bucket still enrolled finds no record of its bucket, and ends
+    */
+  def removeDamaged(name: String): Future[Unit] =
+    val key = registryKey(name)
+    val retry = StopRetrying.collisionRetry()
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("bucket.removeDamaged")(retry.onFailure)):
+      service.tree(ServiceTree.Buckets).get(key).flatMap:
+        // An attempt reported TransactionOutcomeUnknown removed it
+        case None if retry.mayHaveCommitted => Future.unit
+        case None => Future.failed(NoBucketRecord(name))
+        case Some(vs) if !Buckets.isDamagedRecord(vs.value, client) => Future.failed(BucketNotDamaged(name))
+        case Some(vs) =>
+          client.transact: tx =>
+            given Transaction = tx
+            service.tree(ServiceTree.Buckets, settled = false)
+              .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
+          .map: _ =>
+            scribe.warn(s"Removed bucket $name, whose record was damaged: what it held is lost")
 
   /** Why a write into the trees of the bucket `name` of `creationId` found its tree gone (HostEntryGone), from a
     * settled re-read of the record: NoSuchBucket if there is no record or one of another creation, OperationAborted

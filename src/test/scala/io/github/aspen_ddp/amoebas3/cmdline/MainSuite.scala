@@ -55,6 +55,9 @@ class MainSuite extends AnyFunSuite with Matchers:
       parse(name, "svc").get.service shouldBe "svc"
     for name <- List("key-disable", "key-enable", "key-remove") do
       parse(name, "svc", "AKID").get.keyId shouldBe "AKID"
+    val b = parse("bucket-delete-damaged", "svc", "bucket-a").get
+    (b.service, b.bucket) shouldBe (("svc", "bucket-a"))
+    parse("bucket-delete-damaged", "svc") shouldBe None
 
   test("bench parses its options"):
     val c = parse("bench", "rising-keys", "--service", "svc", "--gateways", "2", "--concurrency", "1,4,16",
@@ -85,9 +88,10 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("bench", "queue", "--service", "s", "--repeat", "0") shouldBe None
     parse("bench", "queue") shouldBe None
 
-  test("the commands are these eleven, in this order"):
+  test("the commands are these twelve, in this order"):
     Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "key-create", "key-add",
-      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list", "bench")
+      "key-disable", "key-enable", "key-remove", "key-list", "gateway-list", "bucket-delete-damaged",
+      "bench")
 
   test("every command has a description in --help"):
     val help = Main.helpRequest(Seq("--help")).get
