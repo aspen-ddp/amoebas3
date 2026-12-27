@@ -141,21 +141,32 @@ not running and has nothing left to do (shown):
 
 1. It counts the entries of the cleanup queue, the in-flight tree (tombstones included) and the waiting list, and the
    pending tasks. If any are left it refuses, printing the counts and that a running gateway of the service will finish
-   them. The last entries fall due a minute, or the data grace period, after the last write
+   them. That can take a while: a waiting rewrite falls due two data grace periods after its Complete, and what it
+   replaced is freed one later, so up to about 45 minutes with the default of 15
 2. It takes the stamp as a caretaker would, naming itself by a random id: at once if the stamp names a caretaker, else
    after the watch of a normal start, refusing if the gateway itself stamps. It then holds the stamp for the settle
    period, doing no background work, so that no other process still adds entries
 3. It counts again, and refuses as in 1 if something was added. A caretaker takes the gateway back a minute later
-4. One transaction, requiring the stamp's revision, removes the gateway from the registry, its name from the name
-   registry, and every key from the state object. From then on a frozen process that wakes finds no queue, and its
-   requests fail
+4. One transaction removes the gateway from the registry, its name from the name registry, and every key from the state
+   object. It requires the stamp's revision, the executor object's revision, and that no task object holds a task, so a
+   bucket deletion enrolled since the count makes the removal fail
 5. It frees the state object, the waiting list's object, the executor object with its pooled task objects, and the empty
    trees' nodes. A crash between 4 and 5 leaks these few small objects (my call)
+
+A process of the gateway that was frozen, or had loaded it but not stamped, may wake after step 4. Its requests that
+queue something find no queue, and fail. Two writes would not notice, so both must also require the state object's id key,
+at the revision read when the gateway was loaded (my call):
+- **The first stamp**, forced or not. It is written over an absent stamp as replay-safe because a stamp is never deleted,
+  which step 4 makes untrue. A process that finds the id key gone exits, saying that the gateway was removed
+- **DeleteBucket's mark**, which writes the bucket and a task object only. Without this the bucket would stay marked for a
+  task nobody runs: no write to it, and no later DeleteBucket, would succeed. With the id key gone the request fails, not
+  retried, and the bucket is untouched
 
 Emptying the state object comes before freeing it because a transaction cannot both require a key of an object and
 change the object's refcount. A gateway that returns before 4 takes its stamp, and the removal fails, changing nothing. One
 that starts after 4 registers anew under the name. An entry added between the count in 3 and the commit in 4, by a process
-frozen for longer than the settle period, is lost: that leaks space, and never frees data in use (my call to accept).
+frozen for longer than the settle period, is lost: that leaks space or leaves a tombstone, and never frees data in use (my
+call to accept).
 
 A command that is interrupted before 4 changed only the stamp. A gateway whose state object is damaged cannot be removed
 (non-goal).
@@ -180,7 +191,8 @@ In `sbt test`, with short intervals and the fixtures of `LivenessSuite`, `ServeS
 - The caretaker dies: a third takes both. The caretaker cannot stamp: it stops that gateway only, and still serves
 - A return while caretaken, during the caretaker's first stamp, and two returns at once
 - `gateway-remove`: refused while running, and with each kind of work left; a return in the middle wins; the name can be
-  used again; nothing is left of the gateway's objects
+  used again; nothing is left of the gateway's objects; a process that loaded the gateway before the removal can neither
+  stamp nor mark a bucket after it; a mark between the count and the removal makes the removal fail
 
 On three hosts, a new `scripts/takeover.sh` starts a second gateway, `kill -9`s it with uploads, deletes and a bucket
 deletion in progress, and checks that the first finishes all of it (`gateway-list` shows the queue at 0, the bucket is
