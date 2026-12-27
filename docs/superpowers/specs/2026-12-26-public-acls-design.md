@@ -76,7 +76,8 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
 - The owner shown (GetObjectAcl, listings with owners, ListMultipartUploads and ListParts) is worked out by L from the
   setting as it is now, the writer, and whether the write carried `bucket-owner-full-control`, a fact stored beside the
   ACL that PutObjectAcl never changes (my call: on AWS `BucketOwnerPreferred` decides once, at the write). No right
-  depends on it. An upload's `Initiator` stays the account that began it. For objects written by another account this changes what a default bucket shows today, the writer
+  depends on it. An upload's `Initiator` stays the account that began it. For objects written by another
+  account this changes what a default bucket shows today, the writer
 
 ## ACLs
 
