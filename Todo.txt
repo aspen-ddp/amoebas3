@@ -20,17 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-8. Public read access (not in the outline)
-   L: requests without a signature, which are served only where a bucket allows everyone to read, and are refused
-      everywhere else; the s3-tests that need public-read buckets (CORS's among them) where the design accepts that ACL
-   A: public read recorded with the bucket's grants, judged by the same check
-   To settle in the design:
-   - What public means. On S3 a bucket's `public-read` ACL lets anyone list it, and reading an object takes an ACL of
-     the object's own or a bucket policy. Grants here are for whole buckets, so taking that ACL to mean "anyone may
-     read everything" would expose more than the client asked for
-   - How it is turned on: an administrator's command, the ACLs, or a small subset of bucket policies
-   - What an anonymous request may do, for every operation, and whether an administrator can forbid public buckets
-
 9. Object tagging and GetObjectAttributes
    L: `x-amz-tagging` on PUT, CreateMultipartUpload and CopyObject (with the tagging directive); Get, Put and
       DeleteObjectTagging; the tag count on GET and HEAD; GetObjectAttributes, with its parts listing
@@ -76,11 +65,14 @@ Rules for every item
    - Each object keeps its own result and its own condition: one that fails must not fail the others
    - Recognising what was committed after an unknown outcome
 
-14. Public ACLs, for full parity with AWS and Ceph on public reads (needs 8; not in the outline)
+14. Public ACLs, for full parity with AWS and Ceph on public reads (not in the outline)
    L: `public-read` on buckets (anyone may list) and on objects (anyone may read that object), by header and by
       PutBucketAcl and PutObjectAcl; GetAcl answers what is set; the Object Ownership setting of a bucket, which turns
       its ACLs on or off; the s3-tests that set public ACLs, CORS's among them
    A: an ACL in each index entry, so each copy has its own; Object Ownership is a setting of the bucket
+   Builds on public reads by bucket policy (docs/superpowers/specs/2026-12-26-public-read-policy-design.md): unsigned
+   requests are served and judged by L's `Authorization`; a bucket's record holds what everyone may do; the public
+   access block is kept, and its `BlockPublicAcls` and `IgnorePublicAcls`, today without effect, get theirs
    To settle in the design:
    - Whether ACLs are off in a new bucket, as on AWS, or on, as in Ceph and as the s3-tests expect
    - Reads are then judged after the object's entry is found, where today the bucket's record decides before it: a
@@ -90,8 +82,9 @@ Rules for every item
 
 Not in Phase 2
 --------------
-Versioning, Object Lock, bucket policies, quotas, encryption and event notifications are Phase 3. Browser uploads by
-POST form are in neither phase of the outline; presigned PUT with CORS (both done) covers uploads from a browser.
+Versioning, Object Lock, bucket policies beyond public reads, quotas, encryption and event notifications are Phase 3.
+Browser uploads by POST form are in neither phase of the outline; presigned PUT with CORS (both done) covers uploads
+from a browser.
 
 For bucket and user policies:
 - `s3:CreateBucket` and `s3:ListAllMyBuckets` (L's `S3Action`) are never asked for today, as every account has both. A

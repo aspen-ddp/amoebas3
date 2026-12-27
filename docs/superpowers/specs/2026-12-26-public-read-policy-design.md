@@ -1,6 +1,6 @@
 # Public read access by bucket policy
 
-Date: 2026-12-26. Status: draft. It is item 8 of Phase 2 (`Todo.txt`).
+Date: 2026-12-26. Status: implemented. It is item 8 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided; "shown" what was proposed to
 the user, who did not object; "my call" a choice made while writing this, open to correction.
@@ -179,19 +179,25 @@ of the bucket's record, which is what finding out takes.
 - `BucketRecord` gains the public rules, and the block as a message of its own: absent means none is configured. A
   record that does not parse serves nobody, as today
 - A new `BucketSetting` for the policy's text, whose key CreateBucket writes with the others
-- **A policy change** is one transaction: the bucket guarded live, the record rewritten at the revision of its settled
-  read, and the text's key at its own. So text and rules never differ. **A block change** rewrites the record alone
+- **A policy change** is one transaction: the record rewritten at the revision of its settled read, and the text's key
+  at its own. So text and rules never differ. **A block change** rewrites the record alone
 - Both follow the rules of a grant change (`BucketGrants`): each collides with other changes of the record (grants, root
   splits) and tries again, keeping the other's fields; a bucket recreated meanwhile is not changed. After an unknown
   outcome `RevisionRetry` decides; a caller over S3 gets `ServiceUnavailable` where the command line gets
   `GrantOutcomeUnknown`. Content writes do not touch the record, so they never collide
+- **The bucket's state**: a put of a policy guards the bucket live, so it needs a sound state. A block change (any, also
+  one that opens) and a removal of the policy guard the state as they find it, damaged or lost included, and are refused
+  only while the bucket is being deleted: damage must not keep an owner from closing a bucket
 - **Room**: the record may take half a node of the registry (8 KiB of 16), shared by rules and grants. A policy that
   does not fit is refused, and so is a grant; the grant's message must name the policy as a possible cause
 - **Damage**: a text that is lost or does not decode fails GetBucketPolicy alone; the rules stay in force, and a put or
   delete writes over the text. If the settings object itself is lost, these fail too, but the block can still be set:
   `RestrictPublicBuckets` closes the bucket
-- `grant-list` also shows what the policy gives, as `everyone` with `read` or `list` and its patterns, and says if the
-  block suspends it (my call): the administrator has no switch, but can see
+- `grant-list` also shows what the policy gives (my call): the administrator has no switch, but can see. A line for each
+  rule: `(everyone) read photos/*`, `(everyone) list` (with a pattern, if it has one), `(everyone) location`. While
+  `RestrictPublicBuckets` suspends the policy they start `(everyone, blocked)`: at the start, where no pattern can
+  imitate it. In a pattern, which the owner chose, control and format characters, line and paragraph separators and
+  unpaired surrogates are shown as `\uXXXX` and a backslash is doubled, so that it can neither forge nor hide a line
 - `Buckets.access` logs a malformed owner or grant at every request, which now needs no key. Add it to Backlog.txt
   beside the entry on damaged settings
 
@@ -214,7 +220,10 @@ of the bucket's record, which is what finding out takes.
   `test_block_public_policy`, `test_block_public_restrict_public_buckets`, and any other that passes for the right
   reason
 - **Smoke, on three hosts**: with boto3, a bucket opened, read with plain `curl`, and closed again; with `mc`,
-  `anonymous set download` on a bucket and on a prefix, refused while blocked and working after, then `set private`
+  `anonymous set download` on a bucket, refused while blocked and working after, then `set private`. On a prefix it is
+  refused as `NotImplemented` even then: `mc` sends `StringEquals` on `s3:prefix`, which "What is accepted" does not
+  take, so the test opens a prefix with `mc anonymous set-json`. **Open, for the user**: whether to accept
+  `StringEquals`
 
 ## Order of work
 

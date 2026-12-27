@@ -38,6 +38,9 @@ Work in progress. Implemented so far:
 - CORS rules on a bucket (see below), so that a web page of another origin can upload and download through presigned
   URLs. Validated on three real host processes with the boto3 smoke test, the s3-tests of the library's Phase 1 and
   Phase 2 lists (`test_set_cors` among them) and, by hand, a page in headless Chrome
+- Public buckets (see below): a bucket policy that lets everyone read, and AWS's public access block. Validated on three
+  real host processes with the boto3 and mc smoke tests, `scripts/accounts.sh`, the s3-tests of the library's Phase 1
+  and Phase 2 lists (11 tests of policies and of the block among them) and, by hand, `grant-list`
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -120,8 +123,8 @@ bucket:
 - deleting the bucket, and the ACL calls, stay the owner's alone
 
 Anything else is answered `403 AccessDenied`. The bucket's owner has every right on every object in it, whoever wrote
-it; having written an object gives no right to it. There are no users within accounts, no policies, no public access and
-no ACLs: a request that asks for a public or shared ACL is refused.
+it; having written an object gives no right to it. There are no users within accounts and no ACLs: a request that asks
+for a public or shared ACL is refused. The one policy a bucket takes lets everyone read (see Public buckets below).
 
 A change of a grant holds for every request that starts after it, on every gateway; one that is under way finishes. A
 key disabled or removed works for up to `--credential-cache-ttl` (10 s by default) more. `grant` and `revoke` refuse the
@@ -131,6 +134,34 @@ shows them by its id, which `revoke` takes.
 If a command that changes something says that its outcome is not known, or that the change may have been made, look at
 the list it names before trying again. A key that `key-create` may have made is of no use, as its secret was not shown:
 if `key-list` shows it, remove it.
+
+### Public buckets
+
+A bucket's owner can let anyone read it without a key, over S3, with a bucket policy: all of it or the keys under a
+prefix, and listing it too if the policy says so. A new bucket has all four settings of AWS's public access block on,
+so its owner must lift that block first (`delete-public-access-block`).
+[async-s3-server's README](../async-s3-server/README.md#public-reads) has the details: an example, which policies are
+taken, what can be asked for without a key, and how to close the bucket. Here:
+
+- An administrator sees what a bucket gives everyone, but cannot forbid it: policy and block are the owner's alone.
+  `grant-list` shows it after the grants, a line for each rule, which starts `(everyone, blocked)` while
+  `RestrictPublicBuckets` suspends the policy:
+
+  ```
+  alice owner
+  bob read
+  (everyone) read public/*
+  (everyone) list public/*
+  (everyone) location
+  ```
+
+  Characters in a pattern that could forge or hide a line are shown as `\uXXXX`, and a backslash is doubled
+- A change of either holds for every request that starts after it, on every gateway. Requests make no more reads for it
+- A policy's rules share the room of the bucket's record with its grants: a policy whose rules do not fit
+  is refused with `InvalidRequest`, and one with many rules leaves room for fewer grants
+- If the policy's text is damaged or lost, `get-bucket-policy` fails but its rules stay in force. Putting or deleting
+  the policy mends that, unless the bucket's whole settings object is lost: then `RestrictPublicBuckets=true` still
+  closes the bucket. An owner can also close a bucket whose state is damaged or lost, but not give it a new policy
 
 ### Presigned URLs and virtual-hosted addressing
 
