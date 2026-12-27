@@ -34,16 +34,17 @@ class AclRecordsSuite extends AnyFunSuite, Matchers:
     ObjectOwnership.values.toList.map(ownership => ownership -> AclRecords.encode(Some(ownership)).value) shouldBe
       List(ObjectOwnership.BucketOwnerEnforced -> 1, ObjectOwnership.BucketOwnerPreferred -> 2,
         ObjectOwnership.ObjectWriter -> 3)
+    AclRecords.encode(None).value shouldBe 4
 
-  test("a record without them has a private ACL and no ownership"):
+  test("a record without them has a private ACL, and an ownership that turns ACLs off"):
     val empty = BucketRecord.parseFrom(Array.emptyByteArray)
     AclRecords.decode(empty.acl, "the test's ACL") shouldBe CannedAcl.Private
-    AclRecords.decode(empty.ownership, "the test's ownership") shouldBe None
+    AclRecords.decode(empty.ownership, "the test's ownership") shouldBe Some(ObjectOwnership.BucketOwnerEnforced)
 
   test("a number not known is private, or enforced"):
     for number <- List(-1, 3, 4, 1000) do
       storedAcl(codec.CannedAcl.fromValue(number)) shouldBe CannedAcl.Private
-    for number <- List(-1, 4, 1000) do
+    for number <- List(-1, 5, 1000) do
       storedOwnership(codec.ObjectOwnership.fromValue(number)) shouldBe Some(ObjectOwnership.BucketOwnerEnforced)
 
   test("a number not known is logged with the bucket's name, and a known one is not"):

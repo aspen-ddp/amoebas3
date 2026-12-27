@@ -189,7 +189,8 @@ ACLs on and not ignored pay it.
 - The index's `ObjectEntry` and the upload's `Live` record gain the ACL, and whether the write carried
   `bucket-owner-full-control`
 - **Damage never reads as public**: an ACL value not known is private, and an ownership value not known is
-  `BucketOwnerEnforced`. Ownership absent means none is set, so CreateBucket always writes one
+  `BucketOwnerEnforced`. So is an absent one (decided after the final review; first it meant none is set): an
+  ownership that was removed is a value of its own
 - **A change of a bucket's ACL or ownership** rewrites the record at the revision of its settled read, by the rules of a
   block change (`BucketPublicAccess`): it keeps other changes of the record, retries by `RevisionRetry`, and checks no
   room, as it adds a few bytes at most. One that closes (`private`, `BucketOwnerEnforced`) guards the state as found,

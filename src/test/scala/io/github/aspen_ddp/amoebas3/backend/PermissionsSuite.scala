@@ -472,7 +472,7 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
       grant(AccountIds.encode(Grantee), Set(Write)),
       grant(AccountIds.encode(Stranger), Set(Write))))
     Buckets.access(Bucket, record) shouldBe
-      BucketAccess(Owner, Map(Grantee -> Set(Read, Write), Stranger -> Set(Write)), ownership = None)
+      BucketAccess(Owner, Map(Grantee -> Set(Read, Write), Stranger -> Set(Write)))
 
   atest("DeleteObjects judges each key"):
     for

@@ -716,23 +716,23 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
     yield
       room
 
-  atest("a record without room for more takes an ACL and an ownership"):
+  atest("a record without room for more takes an ownership and an ACL"):
     audited: _ =>
       for
         (service, buckets, access) <- unblocked()
         // So that the ownership set makes the record larger
-        _ <- setOwnership(None)(access)
+        _ <- change(service)(_.copy(ownership = codec.ObjectOwnership.OWNERSHIP_ABSENT))
         room <- fillRecord(service)
         full <- buckets.getUnchecked(Bucket).map(_.get)
-        _ <- setAcl(PublicRead)(access)
-        public <- buckets.getUnchecked(Bucket).map(_.get)
         _ <- setOwnership(Some(ObjectWriter))(access)
         owned <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- setAcl(PublicRead)(access)
+        public <- buckets.getUnchecked(Bucket).map(_.get)
         now <- held(buckets)
       yield
         full.serializedSize shouldBe room
-        public.serializedSize should be > room
-        owned.serializedSize should be > public.serializedSize
+        owned.serializedSize should be > room
+        public.serializedSize should be > owned.serializedSize
         (now.acl, now.ownership) shouldBe (PublicRead, Some(ObjectWriter))
 
   atest("a record without room for more takes a block, a smaller policy and the policy's removal"):

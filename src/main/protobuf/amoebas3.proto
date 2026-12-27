@@ -63,7 +63,7 @@ message BucketRecord {
   PublicAccessBlock public_access_block = 12;
   // Counts only while the ownership leaves ACLs on. A value not known is private
   CannedAcl acl = 13;
-  // Whether ACLs are on. A value not known turns them off
+  // Whether ACLs are on. Absent, or a value not known, they are off
   ObjectOwnership ownership = 14;
 
   message Grant {
@@ -81,13 +81,15 @@ enum CannedAcl {
   ACL_AUTHENTICATED_READ = 2;
 }
 
-// A bucket's Object Ownership setting. Only BUCKET_OWNER_ENFORCED turns ACLs off
+// A bucket's Object Ownership setting. ACLs are on only with one of the last three
 enum ObjectOwnership {
-  // The setting was removed: ACLs are on
-  OWNERSHIP_UNSET = 0;
+  // Never written. A record without the field: as BUCKET_OWNER_ENFORCED
+  OWNERSHIP_ABSENT = 0;
   BUCKET_OWNER_ENFORCED = 1;
   BUCKET_OWNER_PREFERRED = 2;
   OBJECT_WRITER = 3;
+  // The owner removed the setting, which turns ACLs on
+  OWNERSHIP_REMOVED = 4;
 }
 
 // What a bucket's policy gives everyone: reading objects, listing them and asking for the bucket's location

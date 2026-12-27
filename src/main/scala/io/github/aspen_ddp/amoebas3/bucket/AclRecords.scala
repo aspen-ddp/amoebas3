@@ -4,7 +4,8 @@ import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, ObjectOwnership}
 
 /** ACLs and Object Ownership settings as records hold them. A stored value that is not known never reads as public: it
-  * is a private ACL, or the ownership that turns ACLs off, and is logged as an error naming `what` it is
+  * is a private ACL, or the ownership that turns ACLs off, and is logged as an error naming `what` it is. Nor does an
+  * absent one, which is not logged
   */
 private[amoebas3] object AclRecords:
 
@@ -23,14 +24,16 @@ private[amoebas3] object AclRecords:
 
   /** `None`: the setting was removed */
   def encode(ownership: Option[ObjectOwnership]): codec.ObjectOwnership = ownership match
-    case None => codec.ObjectOwnership.OWNERSHIP_UNSET
+    case None => codec.ObjectOwnership.OWNERSHIP_REMOVED
     case Some(ObjectOwnership.BucketOwnerEnforced) => codec.ObjectOwnership.BUCKET_OWNER_ENFORCED
     case Some(ObjectOwnership.BucketOwnerPreferred) => codec.ObjectOwnership.BUCKET_OWNER_PREFERRED
     case Some(ObjectOwnership.ObjectWriter) => codec.ObjectOwnership.OBJECT_WRITER
 
+  /** `None`: the setting was removed */
   def decode(ownership: codec.ObjectOwnership, what: => String): Option[ObjectOwnership] = ownership match
-    case codec.ObjectOwnership.OWNERSHIP_UNSET => None
-    case codec.ObjectOwnership.BUCKET_OWNER_ENFORCED => Some(ObjectOwnership.BucketOwnerEnforced)
+    case codec.ObjectOwnership.OWNERSHIP_REMOVED => None
+    case codec.ObjectOwnership.OWNERSHIP_ABSENT | codec.ObjectOwnership.BUCKET_OWNER_ENFORCED =>
+      Some(ObjectOwnership.BucketOwnerEnforced)
     case codec.ObjectOwnership.BUCKET_OWNER_PREFERRED => Some(ObjectOwnership.BucketOwnerPreferred)
     case codec.ObjectOwnership.OBJECT_WRITER => Some(ObjectOwnership.ObjectWriter)
     case codec.ObjectOwnership.Unrecognized(value) =>

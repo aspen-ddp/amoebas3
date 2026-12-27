@@ -146,8 +146,7 @@ if `key-list` shows it, remove it.
 A bucket's owner can let anyone read it without a key, over S3, with a bucket policy: all of it or the keys under a
 prefix, and listing it too if the policy says so. A new bucket has all four settings of AWS's public access block on,
 so its owner must lift that block first (`delete-public-access-block`). A bucket created before the block existed has
-none, and takes a policy until its owner sets one. One created before ACLs were served has them on, though no ACL in it
-is public until its owner sets one.
+none, and takes a policy until its owner sets one. One created before ACLs were served has them off.
 [async-s3-server's README](../async-s3-server/README.md#public-reads) has the details: an example, which policies are
 taken, what can be asked for without a key, and how to close the bucket.
 
@@ -189,8 +188,8 @@ ACLs opened, objects included.
 - An owner can close a bucket whose state is damaged or lost, but not give it a new policy, a public ACL or an ownership
   that has ACLs on. Its public access block can still be changed either way: lifting it lets a policy or public ACLs
   that the bucket already has take effect again
-- An ACL or an ownership with a value this version does not know counts as private, and as ACLs off. A bucket without
-  any ownership, as `delete-bucket-ownership-controls` leaves it, has ACLs on
+- An ACL or an ownership with a value this version does not know counts as private, and as ACLs off. So does a
+  missing one. Only `delete-bucket-ownership-controls`, `ObjectWriter` or `BucketOwnerPreferred` turns ACLs on
 
 ### Presigned URLs and virtual-hosted addressing
 
