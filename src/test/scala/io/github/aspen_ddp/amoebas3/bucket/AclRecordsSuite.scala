@@ -41,8 +41,9 @@ class AclRecordsSuite extends AnyFunSuite, Matchers:
     AclRecords.decode(empty.ownership, "the test's ownership") shouldBe None
 
   test("a number not known is private, or enforced"):
-    for number <- List(-1, 4, 1000) do
+    for number <- List(-1, 3, 4, 1000) do
       storedAcl(codec.CannedAcl.fromValue(number)) shouldBe CannedAcl.Private
+    for number <- List(-1, 4, 1000) do
       storedOwnership(codec.ObjectOwnership.fromValue(number)) shouldBe Some(ObjectOwnership.BucketOwnerEnforced)
 
   test("a number not known is logged with the bucket's name, and a known one is not"):

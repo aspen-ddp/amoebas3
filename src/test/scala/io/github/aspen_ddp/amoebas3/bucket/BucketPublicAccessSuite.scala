@@ -82,7 +82,7 @@ trait PublicAccessFixtures extends SettingsFixtures:
       Held(PublicAccessRecords.decode(record.publicRules),
         new String(settings.contents(BucketSetting.Policy.key).value.bytes, UTF_8),
         record.publicAccessBlock.map(PublicAccessRecords.decode),
-        AclRecords.decode(record.acl, "the ACL"), AclRecords.decode(record.ownership, "the ownership"))
+        AclRecords.decode(record.acl, s"bucket $Bucket"), AclRecords.decode(record.ownership, s"bucket $Bucket"))
 
   /** `setup`, with `Bucket` not blocked, so that it takes policies */
   protected def unblocked(): Future[(Service, BucketRegistry, BucketPublicAccess)] =

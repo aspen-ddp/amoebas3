@@ -105,7 +105,7 @@ What callers without a key can impose on a gateway
   An unsigned request with an Origin header also reads the bucket's settings object, for its CORS rules, which may hold
   a policy of 20 KB.
 
-No test of a lost state object whose bucket's record is removed under a change of its policy or block
+No test of a lost state object whose bucket's record is removed under a change of its policy, block, ACL or ownership
   A deletion then has no state to mark, so it may remove the record before the change commits. Reasoned only
   (BucketPublicAccess): the change requires the record at the revision it read, so it aborts.
 

@@ -157,11 +157,12 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
 
   /** Makes `change` of the record of `bucket` alone, if `judge` takes it. It is judged at every attempt, on the very
     * record the transaction requires, but for one that finds the change made after an attempt of its own whose outcome
-    * is unknown. One already made is not written again. A change that `closes` the bucket guards its state as
-    * `prepareGuardUndeleted`, any other guards it live. The rest is as `retrying` says
+    * is unknown. The access is made only if `judge` uses it, as making it logs what is damaged. A change already made
+    * is not written again. One that `closes` the bucket guards its state as `prepareGuardUndeleted`, any other guards
+    * it live. The rest is as `retrying` says
     */
   private def changing(site: String, bucket: String, check: AccessCheck, closes: Boolean,
-                       judge: BucketAccess => Either[S3Error, Unit])
+                       judge: (=> BucketAccess) => Either[S3Error, Unit])
                       (change: BucketRecord => BucketRecord): Future[Unit] =
     retrying(site, bucket, check): (record, revision, retry) =>
       // Of the values as stored, so that a private ACL is written over one that is not known, which reads as private

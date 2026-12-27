@@ -61,9 +61,9 @@ object Buckets:
 
   /** Who has access to the bucket `name`. A malformed owner is replaced by an id made up here, which is nobody's:
     * `AccountIds.Unknown` would make an owner of a caller of that id. A grant whose account id is malformed is logged
-    * and gives nothing; the grants of one account add up. The public rules and the ACL always
-    * come with the block, which may suspend them, and the ACL with the ownership, which may turn it off. An ACL or
-    * ownership that is not known is logged, and gives nothing (`AclRecords`)
+    * and gives nothing; the grants of one account add up. The public rules and the ACL always come with the block,
+    * which may suspend them, and the ACL with the ownership, which may turn it off. An ACL or ownership that is not
+    * known is logged, and gives nothing (`AclRecords`)
     */
   def access(name: String, record: BucketRecord): BucketAccess =
     val recorded = owner(name, record)
