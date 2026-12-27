@@ -41,9 +41,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
   private def sequentially(n: Int)(f: Int => Future[Long]): Future[Unit] =
     (0 until n).foldLeft(Future.unit)((acc, i) => acc.flatMap(_ => f(i).map(_ => ())))
 
-  test("only delete-objects, whose keys run out, takes no warm-up"):
+  test("only delete-objects and bulk-delete, whose keys run out, take no warm-up"):
     Patterns.names.map(n => n -> Patterns.warmup(n, 5.seconds)) shouldBe
-      Patterns.names.map(n => n -> (if n == "delete-objects" then Duration.Zero else 5.seconds))
+      Patterns.names.map(n => n -> (if Set("delete-objects", "bulk-delete")(n) then Duration.Zero else 5.seconds))
 
   atest("the bench's account is created once, and found from then on; one being removed is refused"):
     for
@@ -62,9 +62,10 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
     def run(name: String): Future[List[Point]] =
       val (hot, control) = patterns(name)
       // A consumable pattern takes no warm-up. delete-objects measures a longer window, as the bench does
-      // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms
+      // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms, and so can a
+      // bulk-delete's of 100
       val s = settings.copy(warmup = Patterns.warmup(name, settings.warmup),
-        duration = if name == "delete-objects" then 3.seconds else settings.duration)
+        duration = if name == "delete-objects" || name == "bulk-delete" then 3.seconds else settings.duration)
       for
         h <- Runner.point(name, hot, 1, 2, 1, s)
         c <- Runner.point(name, control, 1, Patterns.controlConcurrency(name, 2), 1, s)
@@ -201,6 +202,27 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
     yield
       h shouldBe 200
       c shouldBe 200
+
+  atest("a bulk-delete operation deletes 100 neighbouring keys, and the teardown drains their tombstones"):
+    val (hot, _) = patterns("bulk-delete", sizes = small.copy(keys = 250))
+    val v = hot.asInstanceOf[BenchVariant]
+    val run =
+      for
+        _ <- newService(ServiceName)
+        _ <- v.setup(1)
+        // 10 batches for the one writer, more than `keys`
+        before <- keysOf(v)
+        n <- v.op(0)
+        after <- keysOf(v)
+        tombstones <- BenchGateways.queuedTombstones(v.gateways.gateway(0))
+        _ <- v.teardown()
+        left <- BenchGateways.queuedTombstones(v.gateways.gateway(0))
+      yield
+        n shouldBe 100L
+        after shouldBe before.drop(100)
+        tombstones shouldBe 100L
+        left shouldBe 0L
+    run.transformWith(r => v.teardown().transform(_ => r))
 
   atest("a queue point and a large-puts point leave no live objects in their bucket after teardown"):
     def leftOver(name: String): Future[(Vector[String], Long)] =

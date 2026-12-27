@@ -181,7 +181,7 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       opt[Int]("repeat").valueName("<count>").text(s"Runs of each point. Default: ${d.repeat}").
         validate(x => if x > 0 then success else failure("--repeat must be positive")).
         action((x, c) => c.copy(bench = c.bench.copy(repeat = x))),
-      opt[Int]("keys").valueName("<count>").text(s"Keys delete-objects prefills. Default: ${d.keys}").
+      opt[Int]("keys").valueName("<count>").text(s"Keys delete-objects and bulk-delete prefill. Default: ${d.keys}").
         validate(x => if x > 0 then success else failure("--keys must be positive")).
         action((x, c) => c.copy(bench = c.bench.copy(keys = x))),
       opt[String]("out").valueName("<dir>").text(s"Directory of the jsonl results. Default: ${d.out}").

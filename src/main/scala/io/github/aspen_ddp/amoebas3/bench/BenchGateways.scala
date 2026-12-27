@@ -6,6 +6,7 @@ import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, Liveness, StampRole}
 import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -68,12 +69,15 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
   /** The gateway writer `writer` uses: gateway `writer % count` */
   def gateway(writer: Int): Gateway = running(writer % count)._1
 
+  /** The bucket registry of `gateway(writer)` */
+  def registry(writer: Int): BucketRegistry = running(writer % count)._3
+
   /** Starts the cleanup drainers of gateways started without (`drainer` false), so they free what they queued: for
-    * after the measurement. Once only
+    * after the measurement. Once only. An entry is due once `clock` has reached its due time
     */
-  def startDrainers(): Unit =
+  def startDrainers(clock: () => Long = () => System.currentTimeMillis()): Unit =
     if !drainer && drainersStarted.compareAndSet(false, true) then
-      running.foreach((g, _, buckets) => CleanupDrainer.start(g, buckets))
+      running.foreach((g, _, buckets) => CleanupDrainer.start(g, buckets, clock))
 
   /** The backend writer `writer` uses, over `gateway(writer)` */
   def backend(writer: Int): AspenBackend = running(writer % count)._2
@@ -113,6 +117,27 @@ object BenchGateways:
       case _: Entry.FreeData | _: Entry.FreeObject | _: Entry.FreeTree | _: Entry.FreeUploadRemainder |
           _: Entry.FreeReplacedTree => true
       case _ => false
+
+  /** The tombstones that the entries of `gateway`'s queue purge, by a settled walk */
+  def queuedTombstones(gateway: Gateway): Future[Long] =
+    given ExecutionContext = gateway.service.client.clientContext
+    gateway.cleanupQueue(deadlinePerRead = true).foldLeft(0L): (n, contents) =>
+      n + contents.valuesIterator.map(purged).sum
+
+  /** Whether an entry of `gateway`'s queue purges tombstones: a settled walk that ends at the first. While there are
+    * some it reads little, and so hardly slows the drain it watches
+    */
+  def holdsTombstones(gateway: Gateway): Future[Boolean] =
+    given ExecutionContext = gateway.service.client.clientContext
+    @volatile var found = false
+    gateway.cleanupQueue(deadlinePerRead = true).foreach(
+      (_, _, vs) =>
+        if purged(vs) > 0 then found = true
+        Future.unit,
+      () => found
+    ).map(_ => found)
+
+  private def purged(vs: ValueState): Int = CleanupEntry.parseFrom(vs.value.bytes).getPurgeTombstone.keys.size
 
   /** The entries of `gateway`'s queue that free data, by a settled walk */
   def dataEntries(gateway: Gateway): Future[Long] =

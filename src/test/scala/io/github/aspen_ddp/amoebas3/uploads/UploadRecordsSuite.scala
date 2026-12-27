@@ -103,6 +103,8 @@ class UploadRecordsSuite extends AnyFunSuite:
     assert(info == PartInfo(4, "ab" * 16, 9, Instant.ofEpochMilli(3L)))
 
   test("purge names the uploads tree"):
-    UploadRecords.purge("b", record, UploadKeys.uploadKey("k", UUID.randomUUID()), UUID.randomUUID()).entry match
-      case CleanupEntry.Entry.PurgeTombstone(p) => assert(p.uploads && p.bucket == "b")
+    val key = UploadKeys.uploadKey("k", UUID.randomUUID())
+    UploadRecords.purge("b", record, key, UUID.randomUUID()).entry match
+      case CleanupEntry.Entry.PurgeTombstone(p) =>
+        assert(p.uploads && p.bucket == "b" && p.keys == Seq(ByteString.copyFrom(key.bytes)))
       case other => fail(s"not a purge: $other")

@@ -14,10 +14,11 @@ import scala.jdk.CollectionConverters.*
   * observe: a counted handler returns what it did before. A benchmark reads them with `snapshot` and `delta` to see
   * which sites' transactions collide.
   *
-  * Sites: `object.put`, `object.copy`, `object.acl`, `object.tags`, `object.delete`, `staging.start`, `staging.step`,
-  * `staged.commit`, `staged.fail`, `upload.create`, `upload.complete`, `upload.abort`, `upload.part`,
-  * `assembly.start`, `assembly.step`, `bucket.create`, `bucket.delete`, `bucket.removeDamaged`, `bucket.grant`,
-  * `bucket.setting`, `bucket.policy`, `bucket.block`, `bucket.acl`, `bucket.ownership`, `bucket.lifecycle`,
+  * Sites: `object.put`, `object.copy`, `object.acl`, `object.tags`, `object.delete`, `object.bulkDelete`,
+  * `staging.start`, `staging.step`, `staged.commit`, `staged.fail`, `upload.create`, `upload.complete`,
+  * `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`, `bucket.create`, `bucket.delete`,
+  * `bucket.removeDamaged`, `bucket.grant`, `bucket.setting`, `bucket.policy`, `bucket.block`,
+  * `bucket.acl`, `bucket.ownership`, `bucket.lifecycle`,
   * `frees.free`, `gateway.register`, `gateway.remove`, `service.create`, `keys.add`, `keys.update`, `keys.remove`,
   * `accounts.create`, `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`,
   * `accounts.remove`;

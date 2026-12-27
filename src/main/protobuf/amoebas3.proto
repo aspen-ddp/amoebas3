@@ -370,11 +370,12 @@ message CleanupEntry {
     bytes state_object = 3;
     bytes settings_object = 4;
   }
-  // Removes a tombstone from a bucket's index once its replay window has closed, unless the key has moved on
+  // Removes tombstones of one delete id from a bucket's index once their replay window has closed, but for those whose
+  // key has moved on
   message PurgeTombstone {
     string bucket = 1;
     bytes creation_id = 2;
-    bytes key = 3;
+    repeated bytes keys = 3;
     bytes delete_id = 4;
     // false: the bucket's object index; true: its uploads tree
     bool uploads = 5;

@@ -1,7 +1,10 @@
 package io.github.aspen_ddp.amoebas3.bench
 
 import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, Accounts, NoSuchAccount}
+import io.github.aspen_ddp.amoebas3.bucket.AccessCheck
+import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.GatewayConfig
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore}
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -10,6 +13,7 @@ import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action}
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.AspenClient
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -21,8 +25,9 @@ import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Random, Success}
 
 /** The bench's sizes: `small` (rising-keys), `part` (one-upload), `queue` (queue: above the inline limit, so each
-  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (delete-objects' prefilled keys),
-  * `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the queue pattern overwrites)
+  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (the prefilled keys of delete-objects
+  * and bulk-delete), `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the queue pattern
+  * overwrites)
   */
 final case class Sizes(small: Int = 1024, part: Int = 1 << 20, queue: Int = 64 << 10, large: Int = 32 << 20,
                        keys: Int = 20000, deleteBatch: Int = 1000, queueKeys: Int = 1000)
@@ -132,9 +137,9 @@ private[bench] final class BenchVariant(val name: String,
           .map(_ => r.context.gateways.stop())
       case _ => Future.unit
 
-/** The bench's five patterns, each a pair of variants (hot, control) differing only in spreading their writes */
+/** The bench's six patterns, each a pair of variants (hot, control) differing only in spreading their writes */
 object Patterns:
-  val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "large-puts")
+  val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "large-puts")
 
   /** The name of the account that owns the bench's buckets and objects */
   val AccountName = "amoebas3-bench"
@@ -155,14 +160,17 @@ object Patterns:
         throw AccountBeingRemoved(found.name)
       found.id
 
-  /** The writers of delete-objects' prefill */
+  /** The patterns that delete prefilled keys until they run out */
+  private val Consuming = Set("delete-objects", "bulk-delete")
+
+  /** The writers of a prefill */
   val PrefillWriters = 64
 
-  /** The warm-up of a point of `name` for a warm-up `w`: none for delete-objects, whose keys a warm-up would consume
-    * (its point ends when they run out), `w` for the others
+  /** The warm-up of a point of `name` for a warm-up `w`: none for delete-objects and bulk-delete, whose keys a warm-up
+    * would consume (their points end when they run out), `w` for the others
     */
   def warmup(name: String, w: FiniteDuration): FiniteDuration =
-    if name == "delete-objects" then Duration.Zero else w
+    if Consuming(name) then Duration.Zero else w
 
   /** The largest concurrency the pattern `name` runs at, if it has one: delete-objects' (its control runs 16 × as
     * many writers, and each point prefills 10 batches per hot writer)
@@ -170,8 +178,9 @@ object Patterns:
   def maxConcurrency(name: String): Option[Int] =
     if name == "delete-objects" then Some(8) else None
 
-  /** The keys delete-objects prefills for a hot concurrency `c`, for hot and control alike: `sizes.keys`, or 10
-    * batches per hot writer when that is more, so a point measures deleting and not running out of keys
+  /** The keys delete-objects and bulk-delete prefill for a hot concurrency `c`, for hot and control alike:
+    * `sizes.keys`, or 10 batches of `deleteBatch` per hot writer when that is more, so a point measures deleting and
+    * not running out of keys
     */
   def prefillKeys(sizes: Sizes, c: Int): Int = math.max(sizes.keys, sizes.deleteBatch * c * 10)
 
@@ -239,6 +248,25 @@ object Patterns:
           ctx => deleting(ctx, ctx.concurrency)(keys => w => deleteBatch(ctx, w, keys, sizes.deleteBatch)),
           // The control runs `controlConcurrency` writers for its hot concurrency
           ctx => deleting(ctx, ctx.concurrency / 16)(keys => w => deleteOne(ctx, w, keys)))
+      case "bulk-delete" =>
+        val payload = Payload.of(sizes.small)
+        // Batches of neighbours in the index on the hot side, scattered over it on the control's. No drainer runs
+        // beside them: the drain of what they queue is timed after the point
+        def deleting(side: String)(order: Vector[BulkDelete.Item] => Vector[BulkDelete.Item])
+                    (ctx: PointContext): Future[Workload] =
+          for
+            _ <- prefill(ctx, prefillKeys(sizes, ctx.concurrency), payload)
+            check = new AccessCheck(ctx.authorize(S3Action.DeleteObject, ""))
+            record <- ctx.gateways.registry(0).get(ctx.bucket, check)
+            items <- indexItems(ctx, record)
+          yield
+            val batches = new ConcurrentLinkedQueue(order(items).grouped(BulkDelete.MaxBatch).toSeq.asJava)
+            new Workload:
+              def op(writer: Int): Future[Long] = Option(batches.poll()) match
+                case None => Future.successful(0L)
+                case Some(batch) => bulkDelete(ctx, writer, record, batch)
+              override def finish(): Future[Unit] = drainTombstones(ctx, s"$name ($side)")
+        both((1, 1), (false, false))(deleting("hot")(identity), deleting("control")(Random.shuffle(_)))
       case "large-puts" =>
         val payload = Payload.of(sizes.large)
         def key(w: Int, i: Int) = f"w$w%02d-$i"
@@ -313,6 +341,45 @@ object Patterns:
         ctx.backend(writer)
           .deleteObject(DeleteObjectRequest(ctx.authorize(S3Action.DeleteObject, key), ctx.bucket, key))
           .map(_ => 1L)
+
+  /** The objects of the point's bucket, in key order, as a lifecycle run would read them */
+  private def indexItems(ctx: PointContext, record: BucketRecord)
+                        (using ExecutionContext): Future[Vector[BulkDelete.Item]] =
+    val items = Vector.newBuilder[BulkDelete.Item]
+    ctx.gateways.registry(0).indexTree(ctx.bucket, record, deadlinePerRead = true).foreach: (_, key, vs) =>
+      val name = new String(key.bytes, UTF_8)
+      items += BulkDelete.Item(name, IndexEntries.parse(vs.value.bytes).getEntry, vs.revision)
+      Future.unit
+    .map(_ => items.result())
+
+  /** One `BulkDelete.delete` of `batch`; its keys. One not deleted fails the operation */
+  private def bulkDelete(ctx: PointContext, writer: Int, record: BucketRecord, batch: Vector[BulkDelete.Item])
+                        (using ExecutionContext): Future[Long] =
+    val gateway = ctx.gateways.gateway(writer)
+    val buckets = ctx.gateways.registry(writer)
+    new BulkDelete(gateway, buckets, new ObjectStore(gateway, buckets))
+      .delete(ctx.bucket, record, batch)((_, _) => false, (), () => Future.successful(true))
+      .map: result =>
+        if result.deleted != batch.size then
+          throw new IllegalStateException(s"A bulk delete of ${batch.size} objects ended as $result")
+        result.deleted.toLong
+
+  /** Starts the drainer of the point's gateway, by a clock that has every purge of a tombstone due, and prints how
+    * fast it purges what the point deleted
+    */
+  private def drainTombstones(ctx: PointContext, label: String)(using ExecutionContext): Future[Unit] =
+    val gateway = ctx.gateways.gateway(0)
+    def drained(): Future[Unit] =
+      BenchGateways.holdsTombstones(gateway).flatMap: left =>
+        if !left then Future.unit
+        else gateway.service.client.after(BenchGateways.DrainPoll).flatMap(_ => drained())
+    BenchGateways.queuedTombstones(gateway).flatMap: tombstones =>
+      val started = System.nanoTime()
+      ctx.gateways.startDrainers(() => System.currentTimeMillis() + IndexEntries.TombstonePurgeDelay.toMillis)
+      drained().map: _ =>
+        val seconds = (System.nanoTime() - started) / 1e9
+        println(f"$label at concurrency ${ctx.concurrency}: $tombstones tombstones drained in $seconds%.1f s, " +
+          f"${tombstones / seconds}%.1f keys/s")
 
   /** UploadPart of `payload` into the upload `of(writer)` gives; `finish` aborts every upload of `all` */
   private def uploadWorkload(ctx: PointContext, payload: Payload, all: List[RollingUpload],

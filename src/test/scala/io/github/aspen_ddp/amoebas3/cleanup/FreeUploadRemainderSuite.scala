@@ -231,7 +231,7 @@ class FreeUploadRemainderSuite extends AmoebaS3Suite with CleanupFixtures:
           val (due, purge) = purges.head
           val delay = IndexEntries.TombstonePurgeDelay.toMillis
           due should (be >= start + delay and be <= finish + delay)
-          Key(purge.key.toByteArray) shouldBe UploadKeys.uploadKey("k", UploadKeys.parseId(id).get)
+          purge.keys.map(k => Key(k.toByteArray)) shouldBe Seq(UploadKeys.uploadKey("k", UploadKeys.parseId(id).get))
           purge.deleteId shouldBe ended.get.endId
           purged shouldBe None
           queue shouldBe empty

@@ -5,15 +5,18 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, DeleteObjectRequest, ListObjectsRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
+
+import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -285,3 +288,62 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         removed should be >= 1
         queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("a purge of many keys removes those that still hold its tombstone in one transaction, and leaves the others"):
+    audited: audit =>
+      def tombstoneOf(f: Fixture, key: String): Future[ByteString] =
+        f.indexValue(key).map(v => IndexEntries.parse(v.get).getTombstone.deleteId)
+      for
+        f <- setup()
+        _ <- Future.traverse(List("mine-1", "mine-2", "object", "other"))(put(f, _, Array[Byte](1)))
+        record <- f.record
+        items <- Future.traverse(Vector("mine-1", "mine-2", "object")): key =>
+          f.buckets.indexTree(Bucket, record).get(IndexEntries.indexKey(key)).map: held =>
+            BulkDelete.Item(key, IndexEntries.parse(held.get.value.bytes).getEntry, held.get.revision)
+        _ <- new BulkDelete(f.gateway, f.buckets, f.store).delete(Bucket, record, items)((_, _) => false, (),
+          () => Future.successful(true))
+        deleteId <- tombstoneOf(f, "mine-1")
+        // `object` moves on; `other` is deleted by another request
+        _ <- put(f, "object", Array[Byte](2))
+        _ <- delete(f, "other")
+        otherBefore <- f.indexValue("other")
+        purge = CleanupEntry.PurgeTombstone(Bucket, record.creationId,
+          List("absent", "mine-1", "mine-2", "object", "other").map(ByteString.copyFromUtf8), deleteId)
+        _ <- waitForTransactionsToComplete()
+        before = audit.builtExceptMarks.size
+        _ <- new CleanupHandlers(f.gateway, f.buckets)
+          .handle(CleanupEntry(CleanupEntry.Entry.PurgeTombstone(purge)), Finish.Nested)
+        transactions = audit.builtExceptMarks.size - before
+        left <- Future.traverse(List("absent", "mine-1", "mine-2"))(f.indexValue)
+        listed <- f.listed
+        otherAfter <- f.indexValue("other")
+      yield
+        transactions shouldBe 1
+        left shouldBe List(None, None, None)
+        listed shouldBe List("object")
+        otherAfter.map(_.toSeq) shouldBe otherBefore.map(_.toSeq)
+
+  atest("a damaged value is left, and does not keep the tombstones beside it"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- put(f, "damaged", Array[Byte](1))
+        _ <- delete(f, "k")
+        record <- f.record
+        purge <- f.purges.map(_.head)
+        key = IndexEntries.indexKey("damaged")
+        tree = f.buckets.indexTree(Bucket, record, settled = false)
+        held <- tree.get(key)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tree.prepareUpdates(List(TKVLInsert(key, Value(Array[Byte](-1, -1)),
+            requiredRevision = Some(held.get.revision))), Nil)
+        both = purge.copy(keys = List("damaged", "k").map(ByteString.copyFromUtf8))
+        _ <- new CleanupHandlers(f.gateway, f.buckets)
+          .handle(CleanupEntry(CleanupEntry.Entry.PurgeTombstone(both)), Finish.Nested)
+        k <- f.indexValue("k")
+        damaged <- f.indexValue("damaged")
+      yield
+        k shouldBe None
+        damaged.map(_.toList) shouldBe Some(List[Byte](-1, -1))

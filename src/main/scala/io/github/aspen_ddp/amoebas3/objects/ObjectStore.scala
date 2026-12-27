@@ -395,8 +395,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     */
   private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                   (using Transaction): Future[Option[ValueState]] =
-    buckets.indexTree(name, record, settled = false).prepareUpdatesReporting(List(insert), Nil)
-      .map(_.getOrElse(insert.key, None))
+    indexWriteAll(name, record, List(insert)).map(_.getOrElse(insert.key, None))
+
+  /** Stages `inserts` into the index of the bucket `record` describes, all of a transaction's, each node written once,
+    * yielding what the leaves it read held at their keys
+    */
+  private[objects] def indexWriteAll(name: String, record: BucketRecord, inserts: List[TKVLInsert])
+                                    (using Transaction): Future[Map[Key, Option[ValueState]]] =
+    buckets.indexTree(name, record, settled = false).prepareUpdatesReporting(inserts, Nil)
 
   /** A settled read of `key` in the index of the bucket `record` describes: `stageEntry`'s confirmation of a held
     * key. A seam: tests count it, or write the key before it
@@ -548,13 +554,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       val now = System.currentTimeMillis()
       val value = IndexEntries.tombstone(deleteId, now)
       val insert = TKVLInsert(IndexEntries.indexKey(key), Value(value.toByteArray), requiredRevision = Some(revision))
-      val purge = CleanupEntry(CleanupEntry.Entry.PurgeTombstone(CleanupEntry.PurgeTombstone(
-        bucket = name,
-        creationId = record.creationId,
-        key = ByteString.copyFrom(IndexEntries.indexKey(key).bytes),
-        deleteId = value.getTombstone.deleteId)))
-      val cleanup = (purge -> (now + IndexEntries.TombstonePurgeDelay.toMillis)) ::
-        IndexEntries.dataCleanup(entry).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
+      val cleanup = BulkDelete.cleanup(name, record, Seq(BulkDelete.Item(key, entry, revision)), deleteId, now,
+        gateway.config.dataGracePeriod)
       for
         _ <- indexWrite(name, record, insert)
         _ <- gateway.prepareQueueAll(cleanup)

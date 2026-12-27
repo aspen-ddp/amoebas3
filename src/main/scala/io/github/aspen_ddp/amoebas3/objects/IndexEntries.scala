@@ -135,22 +135,27 @@ object IndexEntries:
     IndexValue().withEntry(IndexValue.ObjectEntry(md5 = zeros, writeId = zeros,
       owner = AccountIds.encode(AccountIds.Unknown), data = IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)))
 
+  /** `parse` for what goes by all an entry says of the object at `key`: an object entry holding a part that cannot be
+    * read (its data, write id or checksum) fails too
+    */
+  private[amoebas3] def parseSound(key: String, bytes: Array[Byte]): IndexValue =
+    val value = parse(bytes)
+    value.value.entry.foreach: entry =>
+      info(key, entry)
+      writeId(entry)
+      segment(entry)
+      rootObject(entry)
+      if entry.data.isEmpty then
+        throw new IllegalStateException("An object entry has no data case set")
+    value
+
   /** `parse` for what must not be stopped by a damaged value: the writes and deletes that replace the one at `key`, and
-    * listings, so that a client can always find it, delete it and so empty its bucket. A value `parse` refuses, or an
-    * object entry holding a part that cannot be read (its data, write id or checksum), is logged and counts as
-    * `Damaged`. What it named is then not known, so replacing it leaks its data. Reads of the object use `parse`
+    * listings, so that a client can always find it, delete it and so empty its bucket. A value `parseSound` refuses is
+    * logged and counts as `Damaged`. What it named is then not known, so replacing it leaks its data. Reads of
+    * the object use `parse`
     */
   def parseOrDamaged(key: String, bytes: Array[Byte]): IndexValue =
-    try
-      val value = parse(bytes)
-      value.value.entry.foreach: entry =>
-        info(key, entry)
-        writeId(entry)
-        segment(entry)
-        rootObject(entry)
-        if entry.data.isEmpty then
-          throw new IllegalStateException("An object entry has no data case set")
-      value
+    try parseSound(key, bytes)
     catch case NonFatal(err) =>
       scribe.error(s"The index entry of $key is damaged and counts as an empty object. Deleting or overwriting it " +
         s"leaks any data it named: $err")

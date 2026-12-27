@@ -1063,7 +1063,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         val (due, purge) = purges(queue).head
         purge.bucket shouldBe Bucket
         purge.creationId.toByteArray shouldBe record.creationId.toByteArray
-        purge.key.toByteArray shouldBe key.getBytes(UTF_8)
+        purge.keys shouldBe Seq(ByteString.copyFromUtf8(key))
         purge.deleteId shouldBe tombstone.deleteId
         due should be >= before + IndexEntries.TombstonePurgeDelay.toMillis
 
@@ -1085,7 +1085,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         val (due, purge) = purges(queue).head
         purge.bucket shouldBe Bucket
         purge.creationId.toByteArray shouldBe record.creationId.toByteArray
-        purge.key.toByteArray shouldBe "k".getBytes(UTF_8)
+        purge.keys shouldBe Seq(ByteString.copyFromUtf8("k"))
         purge.deleteId shouldBe tombstone.deleteId
         due should be >= before + IndexEntries.TombstonePurgeDelay.toMillis
         freed.map(_._2) shouldBe List(Seq(segment))

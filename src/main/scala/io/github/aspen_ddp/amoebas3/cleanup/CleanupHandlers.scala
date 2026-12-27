@@ -4,7 +4,7 @@ import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Rewrite, RootInfo, RootObjects, TreeSlot}
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, Rewrite, RootInfo, RootObjects, TreeSlot}
 import io.github.aspen_ddp.amoebas3.repack.WaitingList
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
@@ -15,6 +15,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValu
   ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
@@ -259,33 +260,41 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
           case None => Future.successful(0)
 
   /** `PurgeTombstone`: a settled read of the bucket's record decides to drop the entry (the bucket is gone, or is
-    * another creation), and a settled read of the key whether it still holds this tombstone (an index tombstone with
-    * the entry's `delete_id`, or an `Ended` upload record whose `end_id` is it). If so, the delete goes through the
-    * unsettled tree under the revision the read answered, in the transaction that ends the entry: a stale decision
-    * fails rather than deletes something newer, and the entry is handled again. Anything else (absent, an object, a
-    * later tombstone with its own entry) ends the entry alone. A tree gone (`HostEntryGone`) ends it too, once a
+    * another creation), and settled reads of the keys which of them still hold this tombstone (an index tombstone with
+    * the entry's `delete_id`, or an `Ended` upload record whose `end_id` is it). Those are deleted through the
+    * unsettled tree, each under the revision the read answered, in the transaction that ends the entry: a stale
+    * decision fails rather than deletes something newer, and the entry is handled again. Keys with anything else
+    * (absent, an object, a later tombstone with its own entry) are left. So is a value that does not parse, which is
+    * logged: it must not keep the tombstones beside it. A tree gone (`HostEntryGone`) ends the entry too, once a
     * settled read of the record confirms it: otherwise the write path's read was stale, and the handler fails
     */
   private def purgeTombstone(purge: CleanupEntry.PurgeTombstone, finish: Finish): Future[Unit] =
     val creationId = decoded("creation id", purge.creationId)(byte2uuid)
     val deleteId = decoded("delete id", purge.deleteId)(byte2uuid)
-    val key = Key(purge.key.toByteArray)
-    def ours(vs: ValueState): Boolean =
-      if purge.uploads then
-        UploadRecords.parse(vs.value.bytes).value.ended.exists(e => byte2uuid(e.endId.toByteArray) == deleteId)
-      else
-        IndexEntries.parse(vs.value.bytes).value.tombstone.exists(t => byte2uuid(t.deleteId.toByteArray) == deleteId)
+    val keys = purge.keys.map(k => Key(k.toByteArray))
+    def tombstoneId(vs: ValueState): Option[UUID] =
+      val id =
+        if purge.uploads then UploadRecords.parse(vs.value.bytes).value.ended.map(_.endId)
+        else IndexEntries.parse(vs.value.bytes).value.tombstone.map(_.deleteId)
+      id.map(bytes => byte2uuid(bytes.toByteArray))
+    def ours(key: Key, vs: ValueState): Boolean = Try(tombstoneId(vs)) match
+      case Success(id) => id.contains(deleteId)
+      case Failure(err) =>
+        val tree = if purge.uploads then "uploads" else "index"
+        scribe.error(s"An entry in the $tree of bucket ${purge.bucket} is damaged, and is not purged: its key is " +
+          new String(key.bytes, UTF_8), err)
+        false
     def tree(record: BucketRecord, settled: Boolean) =
-      if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled)
-      else buckets.indexTree(purge.bucket, record, settled)
+      if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled, deadlinePerRead = settled)
+      else buckets.indexTree(purge.bucket, record, settled, deadlinePerRead = settled)
     inBucket(purge.bucket, creationId, finish): record =>
-      tree(record, settled = true).get(key).flatMap: held =>
-        held.filter(ours) match
-          case None => last(finish)(Future.successful(0))
-          case Some(vs) =>
-            last(finish):
-              tree(record, settled = false)
-                .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision)).map(_ => 1)
+      BulkDelete.held(tree(record, settled = true), keys).flatMap: held =>
+        val deletes = held.toList.collect { case (key, vs) if ours(key, vs) => key -> vs.revision }
+        last(finish):
+          if deletes.isEmpty then
+            Future.successful(0)
+          else
+            tree(record, settled = false).prepareUpdates(Nil, Nil, deletesAtRevision = deletes).map(_ => deletes.size)
 
   /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
     * (`freePart`, with nothing taken: `BucketDeletionTask` left no part record of a completed upload, whose segments an

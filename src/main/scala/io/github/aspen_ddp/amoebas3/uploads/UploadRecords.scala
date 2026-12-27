@@ -186,6 +186,6 @@ object UploadRecords:
     CleanupEntry(CleanupEntry.Entry.PurgeTombstone(CleanupEntry.PurgeTombstone(
       bucket = bucket,
       creationId = record.creationId,
-      key = ByteString.copyFrom(key.bytes),
+      keys = Seq(ByteString.copyFrom(key.bytes)),
       deleteId = ByteString.copyFrom(uuid2byte(endId)),
       uploads = true)))

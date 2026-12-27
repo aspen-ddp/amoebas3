@@ -50,6 +50,24 @@ written expires, as with logs and metrics. It is the last operation of the Phase
 Clean-up is batched too (shown), or the drainer, with an entry and a transaction for each purge and each free, would be
 the bottleneck.
 
+**Measured** on 2026-12-27, on the development laptop: three hosts, one client, 1 KiB objects, `scripts/bench.sh`.
+
+| | Objects a second |
+|---|---|
+| `delete-objects` (DeleteObjects of 1,000), 2 runs | 25 and 25 |
+| `bulk-delete` (100 neighbouring keys a transaction), 20,000 objects, 6 runs | 1,013 to 1,858 |
+| `bulk-delete`, 80,000 objects, 1 run | 936 |
+| Drain of the 20,000 tombstones, 3 runs | 534, 869 and 936 |
+| Drain of 80,000 tombstones, 1 run | about 220, then stuck: 3 of 800 purges had not committed 15 minutes on |
+
+No drainer ran beside the deletes. The drain was timed after them, with every purge due at once and the drainer's
+default of 4 entries at a time. The deletes are far above the 115 a second that 10 million a day take, but the drain is
+slower than the deletes. Purges abort (26 to 41 times in a drain of 200), and the drainer's backoff of 5 s and more then
+sets the pace of the last ones. The hosts were behind with finalization actions all the while: with the allocations of
+index nodes that the point's own prefill left, a load that a lifecycle run would not have, and with the removal of the
+nodes that the purges emptied. The 3 purges that did not commit were aborted at each of 8 attempts in 15 minutes, while
+two tail removals on the hosts were retried without end. The cause is not known.
+
 ## The rules in storage (A)
 
 - `BucketSetting.Lifecycle`, `Key(3)`: a `LifecycleSettings` message, the rules in the order given and `rules_id`, 16
