@@ -348,7 +348,7 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       prefixes shouldBe (accounts :: everyone).mkString("\n")
       all shouldBe s"$accounts\n(everyone) read *\n(everyone) list"
       others shouldBe prefixes
-      blocked shouldBe (accounts :: everyone.map(_ + " (blocked)")).mkString("\n")
+      blocked shouldBe (accounts :: everyone.map(_.replace("(everyone)", "(everyone, blocked)"))).mkString("\n")
 
   atest("listGrants escapes what could forge or hide a line in the policy's patterns"):
     def unit(hex: String): String = Integer.parseInt(hex, 16).toChar.toString
@@ -361,7 +361,9 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       (s"d${unit("db40")}${unit("dc01")}${unit("d83d")}${unit("de00")}",
         s"d\\udb40\\udc01${unit("d83d")}${unit("de00")}"),
       ("e\\u000a", "e\\\\u000a"),
-      ("één twee", "één twee"))
+      ("één twee", "één twee"),
+      // Not taken for a suspended rule, whose line starts otherwise
+      ("one (blocked)", "one (blocked)"))
     val rules = PublicRules(patterns.map((text, _) => KeyPattern(text, false)).toVector,
       listPrefixes = Vector(KeyPattern("p\n", true)))
     for
