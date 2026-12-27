@@ -549,6 +549,22 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
         listed shouldBe ""
         again shouldBe NoSuchGateway("gw-a")
 
+  atest("removeGateway takes a gateway's name before another gateway's id"):
+    audited: _ =>
+      for
+        service <- newService()
+        other <- downGateway(None)
+        _ <- downGateway(Some(other.id.toString))
+        byName <- Admin.removeGateway(client, ServiceName, other.id.toString, 2.seconds)
+        kept <- Gateway.describe(service, () => 0L)
+        byId <- Admin.removeGateway(client, ServiceName, other.id.toString, 2.seconds)
+        listed <- Admin.listGateways(client, ServiceName)
+      yield
+        byName shouldBe s"Removed gateway ${other.id}"
+        kept.map(g => (g.name, g.id)) shouldBe List((None, other.id))
+        byId shouldBe s"Removed gateway ${other.id}"
+        listed shouldBe ""
+
   atest("removeGateway fails for an unknown gateway, and for one with work left, saying what finishes the work"):
     audited: _ =>
       val unknownId = UUID.randomUUID().toString

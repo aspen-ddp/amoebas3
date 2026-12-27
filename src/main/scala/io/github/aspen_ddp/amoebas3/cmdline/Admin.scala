@@ -192,8 +192,8 @@ object Admin:
         s"${g.name.getOrElse("-")} ${g.id} $age ${g.caretaker.getOrElse("-")} ${g.queueLength} ${g.waitingRewrites}")
 
   /** Retires for good the gateway of the name or id `gateway`, which must not run and must have no work left
-    * (`GatewayRemoval`); this process stamps it every `stampInterval` meanwhile. Takes several stamp intervals. A
-    * registered gateway's id is taken as that, and anything else as a name
+    * (`GatewayRemoval`); this process stamps it every `stampInterval` meanwhile. Takes several stamp intervals.
+    * `gateway` is taken as an id only if no gateway has it as its name, which may be the id of another gateway
     */
   def removeGateway(client: AspenClient, service: String, gateway: String, stampInterval: FiniteDuration = 5.seconds)
   : Future[String] =
@@ -216,13 +216,15 @@ object Admin:
           ""
       s"Removed gateway $gateway$left"
 
-  /** The id of the gateway of the name or id `gateway`. Fails NoSuchGateway */
+  /** The id of the gateway of the name `gateway`, or if there is none, of the id `gateway`. Fails NoSuchGateway */
   private def gatewayId(service: Service, gateway: String): Future[UUID] =
     given ExecutionContext = service.client.clientContext
-    val asId = Try(UUID.fromString(gateway)).toOption
-    asId.fold(Future.successful(None))(id => Gateway.registration(service, id).map(_.map(_ => id))).flatMap:
+    GatewayNames.lookup(service, gateway).flatMap:
       case Some(id) => Future.successful(id)
-      case None => GatewayNames.lookup(service, gateway).map(_.getOrElse(throw NoSuchGateway(gateway)))
+      case None =>
+        Try(UUID.fromString(gateway)).toOption match
+          case Some(id) => Gateway.registration(service, id).map(_.fold(throw NoSuchGateway(gateway))(_ => id))
+          case None => Future.failed(NoSuchGateway(gateway))
 
   /** Removes the bucket `bucket`, whose registry record is so damaged that its objects cannot be reached or that it has
     * no owner, with everything in it. Fails for any other bucket

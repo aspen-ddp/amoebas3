@@ -43,6 +43,13 @@ case class GatewayReturned(id: UUID)
 /** Gateway `id` cannot be removed, as what it consists of cannot be read */
 case class GatewayDamaged(id: UUID, why: String) extends Exception(s"Gateway $id cannot be removed: $why")
 
+/** The removal of gateway `id` failed with `cause` after a commit of unknown outcome: the gateway may have been
+  * removed, or may still be
+  */
+case class GatewayRemovalUncertain(id: UUID, cause: Throwable)
+  extends Exception(s"Gateway $id may have been removed, or may still be: check with gateway-list, and if it is " +
+    s"there, remove it again. The storage system did not say whether the removal took effect, and then: $cause", cause)
+
 object GatewayRemoval:
   /** What the removal read of the gateway's state object, at `pointer`, and of its entry in the registry */
   private final case class Loaded(pointer: KeyValueObjectPointer, registryRevision: ObjectRevision,
@@ -99,23 +106,36 @@ final class GatewayRemoval private[amoebas3] (service: Service,
   /** A test seam: called once the final transaction committed; a failure of it is the attempt's */
   @volatile private[amoebas3] var afterCommit: () => Future[Unit] = () => Future.unit
 
-  /** A test seam: called before the gateway's objects are freed; a failure of it is a failure to free them */
+  /** A test seam: each count of the gateway's work waits for it; a failure of it is a failed read */
+  @volatile private[amoebas3] var beforeInspect: () => Future[Unit] = () => Future.unit
+
+  /** A test seam: called before each tree is freed, and before the objects are; a failure of it is a failure to free
+    * that tree, or the objects
+    */
   @volatile private[amoebas3] var beforeFree: () => Future[Unit] = () => Future.unit
+
+  /** How long `run` waits for the gateway's objects to be freed. Tests shorten it */
+  @volatile private[amoebas3] var freeLimit: FiniteDuration = 2.minutes
 
   @volatile private var left = false
 
-  /** Whether `run`, which succeeded, could not free every object of the gateway: some small ones may be left behind */
+  /** Whether `run`, which succeeded, could not free every object of the gateway, or not in `freeLimit`: some small
+    * ones may be left behind
+    */
   def mayHaveLeft: Boolean = left
 
   /** Removes the gateway. Succeeds also if another removal finishes it meanwhile, and if its objects cannot be freed
-    * once it is removed (`mayHaveLeft`). Fails, with the gateway not removed:
+    * once it is removed (`mayHaveLeft`). Fails with GatewayRemovalUncertain if the gateway may have been removed, or
+    * may still be: a commit had an unknown outcome, and what followed did not settle it. Any other failure means that
+    * the gateway is not removed:
     *  - NoSuchGateway if it is not registered
     *  - GatewayHasWork if work is left, or was added while this ran
     *  - GatewayRunning if its own process stamped it during the watch
     *  - GatewayReturned if this process lost the stamp after it took it
     *  - GatewayDamaged if an object of it is lost or does not parse
     *
-    * A collision, or an unknown outcome, of the final transaction is tried again without limit
+    * A collision, or an unknown outcome, of the final transaction is tried again without limit. So is the first stamp:
+    * while the state object cannot be read or written then, this waits
     */
   def run(): Future[Unit] =
     registered().flatMap:
@@ -133,26 +153,33 @@ final class GatewayRemoval private[amoebas3] (service: Service,
   private def registered(): Future[Option[(KeyValueObjectPointer, ObjectRevision)]] =
     Gateway.registration(service, id)
 
+  /** The revision of the registry entry of the gateway whose state object is `stateObject`; None if it was removed */
+  private def registryRevision(stateObject: KeyValueObjectPointer): Future[Option[ObjectRevision]] =
+    registered().map(_.collect { case (pointer, revision) if pointer.id == stateObject.id => revision })
+
+  /** None if the gateway was removed, which explains the failure `err` of something that needs it; else `err`, or
+    * GatewayDamaged for a lost object
+    */
+  private def noneIfRemoved(stateObject: KeyValueObjectPointer, err: Throwable): Future[Option[Nothing]] =
+    registryRevision(stateObject).flatMap:
+      case None => Future.successful(None)
+      case Some(_) =>
+        Future.failed:
+          err match
+            case lost: FatalReadError => GatewayDamaged(id, s"an object of it is lost or cannot be read: $lost")
+            case _ => err
+
   /** `read`, which reads the gateway whose state object is `stateObject`; None if the gateway was removed: it is not
     * registered, or was registered anew since. A read that fails looks for that first, as the removal of a gateway,
     * this one's own of unknown outcome included, may commit under it
     */
   private def unlessRemoved[T](stateObject: KeyValueObjectPointer)(read: ObjectRevision => Future[T])
       : Future[Option[T]] =
-    def current(): Future[Option[ObjectRevision]] =
-      registered().map(_.collect { case (pointer, revision) if pointer.id == stateObject.id => revision })
-    current().flatMap:
+    registryRevision(stateObject).flatMap:
       case None => Future.successful(None)
       case Some(revision) =>
         Future.delegate(read(revision)).map(Some(_)).recoverWith:
-          case NonFatal(err) =>
-            current().flatMap:
-              case None => Future.successful(None)
-              case Some(_) =>
-                Future.failed:
-                  err match
-                    case lost: FatalReadError => GatewayDamaged(id, s"an object of it is lost or cannot be read: $lost")
-                    case _ => err
+          case NonFatal(err) => noneIfRemoved(stateObject, err)
 
   /** The state object, by a settled read */
   private def load(stateObject: KeyValueObjectPointer, registryRevision: ObjectRevision): Future[Loaded] =
@@ -166,6 +193,7 @@ final class GatewayRemoval private[amoebas3] (service: Service,
   private def inspect(stateObject: KeyValueObjectPointer): Future[Option[Inspected]] =
     unlessRemoved(stateObject): registryRevision =>
       for
+        _ <- beforeInspect()
         loaded <- load(stateObject, registryRevision)
         waitingList <- settledReader.read(loaded.state.waitingList)
         roots = List(rootIn(loaded.contents, Gateway.CleanupQueueKey), rootIn(loaded.contents, Gateway.InFlightKey),
@@ -214,9 +242,14 @@ final class GatewayRemoval private[amoebas3] (service: Service,
       case None => Future.successful(None)
       case Some(over) =>
         val config = GatewayConfig(service.name, id, readDeadline = service.readDeadline, stampInterval = stampInterval)
-        Future.delegate(startGateway(config)).flatMap(settle(_, over)).map(Some(_)).recoverWith:
-          case _: GatewayRemoved => Future.successful(None)
-          case _: StampMoved => holdStamp(stateObject)
+        Future.delegate(startGateway(config)).map(Some(_)).recoverWith:
+          case NonFatal(err) => noneIfRemoved(stateObject, err)
+        .flatMap:
+          case None => Future.successful(None)
+          case Some(gateway) =>
+            settle(gateway, over).map(Some(_)).recoverWith:
+              case _: GatewayRemoved => Future.successful(None)
+              case _: StampMoved => holdStamp(stateObject)
 
   /** The revision of the stamp to write over (none: there is no stamp): a caretaker's as found, any other once it stood
     * still during the watch. None if the gateway was removed. Fails GatewayRunning if the gateway's own process wrote
@@ -263,7 +296,9 @@ final class GatewayRemoval private[amoebas3] (service: Service,
     *  - the registry entry, which it deletes, and the name's, at their revisions
     *  - the executor object's revision, so no task object was added to it, and no task in any of its task objects
     *
-    * An attempt that finds the gateway removed after one of unknown outcome was preceded by this call's own commit
+    * An attempt that finds the gateway removed after one of unknown outcome was preceded by this call's own commit. One
+    * that fails after it fails GatewayRemovalUncertain, as the uncertain one may have committed or still may, unless
+    * what it found is the opposite of what that one required: another process's stamp, or a task
     */
   private def unregister(stateObject: KeyValueObjectPointer, processId: UUID): Future[Option[Inspected]] =
     val retry = StopRetrying.collisionRetry()
@@ -286,6 +321,17 @@ final class GatewayRemoval private[amoebas3] (service: Service,
             _ <- client.transact(tx => prepareUnregister(found, name)(using tx))
             _ <- afterCommit()
           yield Some(found)
+    .recoverWith:
+      case NonFatal(err) =>
+        val excludesCommit = err match
+          case _: GatewayReturned => true
+          case GatewayHasWork(_, work) => work.tasks > 0
+          case _ => false
+        Future.failed:
+          if retry.mayHaveCommitted && !excludesCommit then
+            GatewayRemovalUncertain(id, err)
+          else
+            err
 
   private def prepareUnregister(found: Inspected, name: Option[String])(using tx: Transaction): Future[Unit] =
     val held = found.loaded.contents.contents
@@ -301,22 +347,27 @@ final class GatewayRemoval private[amoebas3] (service: Service,
     yield ()
 
   /** Frees every object of the removed gateway: the nodes of its trees, which are empty, then the objects its state
-    * object named and itself. Never fails: what cannot be freed is logged, and left (`mayHaveLeft`)
+    * object named and itself. Never fails: what cannot be freed is logged, and left (`mayHaveLeft`). So is what is not
+    * freed within `freeLimit`, as the deletion of a tree reads a node again for as long as it cannot be read; the frees
+    * then go on for as long as the process does
     */
   private def free(removed: Inspected): Future[Unit] =
     val state = removed.loaded.state
     val objects = removed.loaded.pointer :: state.waitingList :: state.executorObject :: removed.tasks
 
     def attempt(f: => Future[Unit]): Future[Unit] =
-      Future.delegate(f).recover:
+      Future.delegate(beforeFree()).flatMap(_ => f).recover:
         case NonFatal(err) =>
           left = true
           scribe.warn(s"Gateway $id is removed, but objects of it could not be freed: $err", err)
 
-    attempt:
-      for
-        _ <- beforeFree()
-        _ <- removed.roots.foldLeft(Future.unit): (done, root) =>
-          done.flatMap(_ => TreeFrees.freeRecordedTree(client, root, service.readDeadline, (_, _) => Future.unit))
-      yield ()
+    val freed = removed.roots.foldLeft(Future.unit): (done, root) =>
+      done.flatMap: _ =>
+        attempt(TreeFrees.freeRecordedTree(client, root, service.readDeadline, (_, _) => Future.unit))
     .flatMap(_ => attempt(Frees.free(client, objects)))
+
+    val overdue = client.after(freeLimit).map: _ =>
+      if !freed.isCompleted then
+        left = true
+        scribe.warn(s"Gateway $id is removed, but its objects were not all freed within $freeLimit")
+    Future.firstCompletedOf(List(freed, overdue))

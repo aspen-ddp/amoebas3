@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.repack.WaitingList
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.storage.Authorize
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -14,6 +14,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Success
 
 /** Removals of gateways that are down. A removal stamps every 2 s, as one that stalls for two intervals, on a loaded
   * machine, loses the gateway, so its settle period is 6 s. A dead gateway's last stamp names a caretaker where the
@@ -373,6 +374,43 @@ class GatewayRemovalSuite extends CaretakingFixtures:
         gone shouldBe List(true, true)
         r.mayHaveLeft shouldBe false
 
+  atest("a read that fails after a commit of unknown outcome: the gateway may have been removed"):
+    ending: _ =>
+      for
+        f <- service()
+        dead <- lookedAfter(f)
+        r = removal(dead)
+        // Not committed yet, as far as the next attempt can see, whose reads then wait for its locks in vain
+        _ = onceBeforeCommit(r):
+          r.beforeInspect = () => Future.failed(new ReadTimeout(dead.stateObject))
+          Future.failed(unknown())
+        err <- r.run().failed
+      yield
+        err shouldBe a[GatewayRemovalUncertain]
+        err.getCause shouldBe a[ReadTimeout]
+        err.getMessage should (include(dead.id.toString) and include("may have been removed") and
+          include("gateway-list"))
+        err.getMessage.linesIterator.size shouldBe 1
+
+  atest("what an attempt finds after a commit of unknown outcome is certain only if that commit required the opposite"):
+    ending: _ =>
+      def after(f: RepackFixture)(change: Gateway => Future[Unit]): Future[(UUID, Throwable)] =
+        for
+          dead <- lookedAfter(f)
+          r = removal(dead)
+          _ = onceBeforeCommit(r)(change(dead).flatMap(_ => Future.failed(unknown())))
+          err <- r.run().failed
+        yield (dead.id, err)
+      for
+        f <- service()
+        (queuedIn, queuedErr) <- after(f)(queuePurge)
+        (enrolledIn, enrolledErr) <- after(f)(enroll(f, _, Bucket))
+        (returned, returnedErr) <- after(f)(StampFixtures.foreignStamp(_, DeadInterval).map(_ => ()))
+      yield
+        queuedErr shouldBe GatewayRemovalUncertain(queuedIn, GatewayHasWork(queuedIn, NoTasks.copy(queued = 1)))
+        enrolledErr shouldBe GatewayHasWork(enrolledIn, NoTasks.copy(tasks = 1))
+        returnedErr shouldBe GatewayReturned(returned)
+
   atest("a gateway whose state object is damaged or lost is not removed, with a printable message"):
     ending: _ =>
       val damages = List[Gateway => Future[Unit]](
@@ -395,6 +433,78 @@ class GatewayRemovalSuite extends CaretakingFixtures:
           err.getMessage should include(id.toString)
           err.getMessage.linesIterator.size shouldBe 1
         outcomes.map(_._3) should contain only true
+
+  atest("a gateway that never stamped is removed"):
+    ending: _ =>
+      for
+        f <- service()
+        dead <- deadGateway(f, stamped = false)
+        _ <- removal(dead).run()
+        there <- registered(dead)
+      yield
+        there shouldBe false
+
+  atest("of two removals at once, neither hangs and one at least succeeds"):
+    ending: _ =>
+      for
+        f <- service()
+        dead <- lookedAfter(f)
+        removals = List.fill(2)(new GatewayRemoval(dead.service, dead.id, Interval, OtherProcess.of(dead, _)))
+        outcomes <- Future.traverse(removals)(_.run().transform(Success(_)))
+        there <- registered(dead)
+      yield
+        outcomes.count(_.isSuccess) should be >= 1
+        outcomes.flatMap(_.failed.toOption).filterNot(_ == GatewayReturned(dead.id)) shouldBe empty
+        there shouldBe false
+
+  atest("a start that fails because another removal finished meanwhile is no failure"):
+    ending: _ =>
+      for
+        f <- service()
+        dead <- lookedAfter(f)
+        r = new GatewayRemoval(dead.service, dead.id, Interval, _ =>
+          removal(dead).run().flatMap(_ => Future.failed(GatewayStateMalformed(dead.id, dead.stateObject))))
+        _ <- r.run()
+        there <- registered(dead)
+      yield
+        there shouldBe false
+
+  atest("a tree that cannot be freed does not keep the gateway's other objects"):
+    ending: _ =>
+      val calls = new AtomicInteger(0)
+      for
+        f <- service()
+        g <- newGateway(f)
+        _ <- use(f, g)
+        _ <- StampFixtures.foreignStamp(g, DeadInterval, Some(UUID.randomUUID()))
+        _ = g.stop()
+        objects <- objectsOfGateway(g)
+        queue <- client.settledReader.read(g.stateObject)
+          .flatMap(s => walk(client, Root(client, s.contents(Gateway.CleanupQueueKey).value.bytes)))
+        r = removal(g)
+        _ = r.beforeFree = () =>
+          if calls.incrementAndGet() == 1 then Future.failed(new Exception("test: no free")) else Future.unit
+        _ <- r.run()
+        _ <- waitForTransactionsToComplete()
+        gone <- freed(objects)
+      yield
+        val left = objects.zip(gone).collect { case (p, false) => p.id }
+        left.toSet shouldBe queue.nodes.map(_.id).toSet
+        r.mayHaveLeft shouldBe true
+
+  atest("frees that do not end are not waited for beyond the limit"):
+    ending: _ =>
+      for
+        f <- service()
+        dead <- lookedAfter(f)
+        r = removal(dead)
+        _ = r.beforeFree = () => Future.never
+        _ = r.freeLimit = 100.millis
+        _ <- r.run()
+        there <- registered(dead)
+      yield
+        there shouldBe false
+        r.mayHaveLeft shouldBe true
 
   atest("a gateway that is not registered is NoSuchGateway"):
     ending: _ =>
