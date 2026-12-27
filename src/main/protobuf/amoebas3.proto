@@ -68,6 +68,8 @@ message BucketRecord {
   CannedAcl acl = 13;
   // Whether ACLs are on. Absent, or a value not known, they are off
   ObjectOwnership ownership = 14;
+  // The id of the lifecycle rules in force (16 random bytes), which are a setting (BucketSetting). Empty: none
+  bytes lifecycle_id = 15;
 
   message Grant {
     // 32 bytes
@@ -134,6 +136,61 @@ message CorsSettings {
     optional int32 max_age_seconds = 6;
   }
   repeated Rule rules = 1;
+}
+
+// A bucket's lifecycle rules, under the lifecycle key of its settings object. An empty value: not set
+message LifecycleSettings {
+  message Rule {
+    // Every condition given must hold
+    message Filter {
+      optional string prefix = 1;
+      repeated Tag tags = 2;
+      // Exclusive bounds
+      optional int64 size_greater_than = 3;
+      optional int64 size_less_than = 4;
+      // The prefix was given in the rule itself, S3's old form
+      bool in_rule = 5;
+    }
+    message Noncurrent {
+      int32 days = 1;
+      optional int32 newer_versions = 2;
+    }
+    string id = 1;
+    bool enabled = 2;
+    // Always written: a rule without it is damaged
+    Filter filter = 3;
+    oneof expiration {
+      int32 days = 4;
+      int64 date_millis = 5;
+      bool expired_delete_marker = 6;
+    }
+    optional int32 abort_uploads_after_days = 7;
+    Noncurrent noncurrent_expiration = 8;
+  }
+  // Chosen by the put that wrote the rules, and in the bucket's record too: BucketRecord.lifecycle_id
+  bytes rules_id = 1;
+  // In the order given
+  repeated Rule rules = 2;
+}
+
+// The last run of a bucket's lifecycle rules, under the run key of its settings object. An empty value: none yet
+message LifecycleRun {
+  message Running {
+    // 16 UUID bytes
+    bytes run_id = 1;
+    // The gateway whose executor has the run's task (16 UUID bytes)
+    bytes gateway_id = 2;
+  }
+  message Done {
+    // When the run began, in days since the epoch
+    int64 day = 1;
+    // The rules it went by
+    bytes rules_id = 2;
+  }
+  oneof state {
+    Running running = 1;
+    Done done = 2;
+  }
 }
 
 message BucketState {

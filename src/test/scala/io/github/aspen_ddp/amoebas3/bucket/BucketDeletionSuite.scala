@@ -192,7 +192,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       _ <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
       settings <- client.read(Buckets.settingsObject(record))
     yield
-      settings.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
+      settings.contents.keySet shouldBe BucketSettings.initialContent.keySet
 
   // Not a tombstone, so not known to be deleted: a value of no kind (as a later chunk's kind reads to an earlier
   // gateway) and one that does not parse both count as an object

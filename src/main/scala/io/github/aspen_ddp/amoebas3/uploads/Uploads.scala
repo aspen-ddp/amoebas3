@@ -148,7 +148,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * the answer yet: a client that timed out may have repeated this request, and the object that fails the condition
     * may be the one its other Complete just made of this upload. So the upload record is read again (settled). Still
     * at the revision step 1 read, no Complete of the upload had committed when the precondition was judged, and its
-    * error is the answer; else Complete starts again from step 1, which answers as step 2 does
+    * error is the answer; else Complete starts again from step 1, which answers as step 2 does.
+    *
+    * The info answered has its expiration by the bucket's lifecycle rules (`LifecycleRules.withExpiration`)
     */
   private[uploads] def complete(r: CompleteUploadRequest, endId: UUID, writeId: UUID): Future[ObjectInfo] =
     val name = r.bucket
@@ -157,6 +159,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     @volatile var recommitted = false
     // The latest attempt's commit: what a retry recognises it by, and what it answered
     @volatile var attempted: Option[(CompleteRead, ObjectInfo)] = None
+    // The bucket's record as the latest attempt read it
+    @volatile var found: Option[BucketRecord] = None
 
     // Stages the commit of `read` into the caller's transaction: the bucket held live, then `commitComplete`
     def prepare(read: CompleteRead, layout: Layout, now: Long)
@@ -193,6 +197,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     def attempt(): Future[ObjectInfo] =
       attempted = None
       withBucket(name, check): record =>
+        found = Some(record)
         readCompletion(r, record).flatMap:
           case None => retriedAnswer(r, record)
           case Some(read) =>
@@ -229,6 +234,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
             case _ => retriedAnswer(r, read.record).map(Some(_))
 
     AccessCheck.unlessUncertain(recommitted)(WriteRetries.retried(client, "upload.complete")(recognise)(attempt))
+      .flatMap: info =>
+        found.fold(Future.successful(info))(objects.lifecycle.withExpiration(name, _, info))
 
   /** Succeeds if the upload record and every part record `read` lists are still at the revisions it read (settled
     * reads); else fails AssemblyLost

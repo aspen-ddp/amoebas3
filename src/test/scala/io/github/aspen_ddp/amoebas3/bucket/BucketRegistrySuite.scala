@@ -98,7 +98,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
         record <- buckets.getUnchecked("bucket-a").map(_.get)
         settings <- client.read(Buckets.settingsObject(record))
       yield
-        settings.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
+        settings.contents.keySet shouldBe BucketSettings.initialContent.keySet
         settings.contents.values.map(_.value.bytes.length).toSet shouldBe Set(0)
 
   atest("a new bucket is blocked, without a policy"):

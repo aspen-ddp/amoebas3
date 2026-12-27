@@ -11,10 +11,11 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CorsConfiguration, CorsRule, DeleteBucketCorsRequest,
-  DeleteBucketRequest, DeleteObjectRequest, GetBucketCorsRequest, PutBucketCorsRequest, PutObjectRequest}
+  DeleteBucketRequest, DeleteObjectRequest, GetBucketCorsRequest, ObjectInfo, PutBucketCorsRequest,
+  PutObjectRequest}
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
 
 import com.google.protobuf.ByteString
 import org.scalatest.Assertion
@@ -105,7 +106,9 @@ trait SettingsFixtures extends GrantFixtures:
     yield ()
 
   protected def putObject(backend: AspenBackend, key: String): Future[Any] =
-    val data = bytes(s"content of $key")
+    putBytes(backend, key, bytes(s"content of $key"))
+
+  protected def putBytes(backend: AspenBackend, key: String, data: Array[Byte]): Future[ObjectInfo] =
     val digests = BodyDigests(data.length, MessageDigest.getInstance("MD5").digest(data), None)
     backend.putObject(PutObjectRequest(Authorize.Always, Bucket, key, data.length, ByteStream(data),
       Future.successful(digests), Owner))
@@ -127,7 +130,15 @@ class BucketSettingsSuite extends AmoebaS3Suite, SettingsFixtures:
         held <- stored(buckets)
       yield
         List(unset, first, second, last) shouldBe List("", "one", "another", "")
-        held.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
+        held.contents.keySet shouldBe BucketSettings.initialContent.keySet
+
+  atest("a new bucket's settings object holds every setting and the run key, all empty"):
+    for
+      (_, buckets, _) <- setup()
+      held <- stored(buckets)
+    yield
+      held.contents.keySet shouldBe (1 to 4).map(Key(_)).toSet
+      held.contents.values.map(_.value.bytes.length).toSet shouldBe Set(0)
 
   atest("a value already there is not written again"):
     audited: _ =>
@@ -497,21 +508,39 @@ class SmallPoolSettingsSuite extends AmoebaS3Suite, SettingsFixtures:
         err.getMessage should include("metadata pool are too small")
         kept shouldBe "one"
 
+  /** The largest size of a value accepted, from `low`, which is, up to `high`, which is not */
+  private def largest(settings: BucketSettings, low: Int, high: Int): Future[Int] =
+    if high - low <= 1 then
+      Future.successful(low)
+    else
+      val size = (low + high) / 2
+      for
+        _ <- set(settings, "")
+        accepted <- set(settings, "x" * size).map(_ => true).recover:
+          case _: S3Error.InvalidRequest => false
+        found <- if accepted then largest(settings, size, high) else largest(settings, low, size)
+      yield found
+
+  // A claim of a run without room for it would be refused as a collision is, and tried for ever
+  atest("the largest value that is not refused leaves room for a run key's, whatever that holds by then"):
+    for
+      (service, buckets, _) <- setup()
+      settings = new BucketSettings(service, buckets)
+      record <- buckets.getUnchecked(Bucket).map(_.get)
+      run = (size: Int) => setKey(client, Buckets.settingsObject(record), BucketSettings.RunKey,
+        Some(new Array[Byte](size)))
+      size <- largest(settings, 1, 60000)
+      _ <- set(settings, "x" * size)
+      _ <- run(BucketSettings.RunRoom)
+      full <- largest(settings, 1, 60000)
+      held <- stored(buckets)
+    yield
+      full shouldBe size
+      held.contents(BucketSettings.RunKey).value.bytes should have length BucketSettings.RunRoom
+
   // Whatever is not refused must be what the stores take: they refuse a larger update as they do a collision
   atest("the largest value that is not refused is written, and can be replaced by one no larger, and unset"):
     audited: _ =>
-      /** The largest size accepted, from `low`, which is, up to `high`, which is not */
-      def largest(settings: BucketSettings, low: Int, high: Int): Future[Int] =
-        if high - low <= 1 then
-          Future.successful(low)
-        else
-          val size = (low + high) / 2
-          for
-            _ <- set(settings, "")
-            accepted <- set(settings, "x" * size).map(_ => true).recover:
-              case _: S3Error.InvalidRequest => false
-            found <- if accepted then largest(settings, size, high) else largest(settings, low, size)
-          yield found
       for
         (service, buckets, _) <- setup()
         settings = new BucketSettings(service, buckets)

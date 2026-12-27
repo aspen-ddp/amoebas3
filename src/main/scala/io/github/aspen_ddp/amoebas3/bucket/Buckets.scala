@@ -51,7 +51,9 @@ object Buckets:
 
   def stateObject(record: BucketRecord): KeyValueObjectPointer = KeyValueObjectPointer(record.stateObject.toByteArray)
 
-  /** The pointer of the bucket's settings object, which holds a key for each `BucketSetting` */
+  /** The pointer of the bucket's settings object, which holds a key for each `BucketSetting`, and
+    * `BucketSettings.RunKey`
+    */
   def settingsObject(record: BucketRecord): KeyValueObjectPointer =
     KeyValueObjectPointer(record.settingsObject.toByteArray)
 

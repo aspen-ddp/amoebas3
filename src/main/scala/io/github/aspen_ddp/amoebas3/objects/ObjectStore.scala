@@ -2,9 +2,10 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.S3Errors
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, StaleWritePath}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleRules
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -88,10 +89,17 @@ object ObjectStore:
   * never changed, is read ordinarily.
   *
   * Writes go into `gateway`'s cleanup queue: the data of an object replaced, freed after the gateway's
-  * `dataGracePeriod` so that a GET which read the old entry can still serve it
+  * `dataGracePeriod` so that a GET which read the old entry can still serve it.
+  *
+  * What a write, GET and HEAD answer says when the object expires by `lifecycle`, the rules of buckets: by the rules
+  * that the bucket's record named as the request read it
   */
-class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
+class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] val lifecycle: LifecycleRules):
   import ObjectStore.*
+
+  def this(gateway: Gateway, buckets: BucketRegistry) =
+    this(gateway, buckets,
+      new LifecycleRules(gateway.service, buckets, new BucketSettings(gateway.service, buckets)))
 
   private val client = gateway.service.client
 
@@ -139,6 +147,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         if request.length > size then
           Staging(this, gateway, buckets, record, request.body, request.length, request.digests, writeId, size,
             IndexTarget(record, request, writeId)).run()
+            .flatMap(lifecycle.withExpiration(request.bucket, record, _))
         else
           for
             bytes <- ByteStream.readAll(request.body, request.length).recover:
@@ -223,7 +232,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * the commit, answered with the info of the entry as it is by then, but with the tags the commit wrote (the library
     * judges those a copy answers); the state the attempt required means it did not commit; anything else fails
     * InternalError. A bucket deleted since reads as an absent key, whatever the attempt did, so once an outcome was
-    * Unknown a refusal (AccessDenied, of the bucket recreated) is answered ServiceUnavailable
+    * Unknown a refusal (AccessDenied, of the bucket recreated) is answered ServiceUnavailable. The info answered has
+    * its expiration, by the record of the latest attempt
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
                                  (attempt: (Long, (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
@@ -279,6 +289,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                 freshAttempt()
               case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
           case _ => freshAttempt()
+    .flatMap: info =>
+      attempted.fold(Future.successful(info))((record, _, _) => lifecycle.withExpiration(name, record, info))
 
   /** Makes the object `request` names a copy of its source (`CopyObjectRequest`'s contract), as `ObjectCopy.run`
     * says. Fails NotImplemented for a version of the source
@@ -592,7 +604,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     */
   def get(request: GetObjectRequest): Future[ObjectData] =
     refuseVersion(request.versionId):
-      readEntry(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: entry =>
+      readHeld(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: held =>
+        val entry = held.entry
         val info = IndexEntries.info(request.key, entry)
         request.select(info) match
           case Left(err) => Future.failed(err)
@@ -603,8 +616,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                 case None => Future.successful((selected.map(within(_, info.size)), None))
                 case Some(n) => partOf(entry, root.map(_._2), n)
               body <- served(entry, root, range)
+              // Last, as it never fails: nobody would cancel the body
+              expiring <- lifecycle.withExpiration(request.bucket, held.record, info)
             yield
-              ObjectData(info, range, body, partChecksum)
+              ObjectData(expiring, range, body, partChecksum)
 
   /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
     * those of the entry the info is read from, its own or in the part table of the root object it names, which no
@@ -685,8 +700,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     */
   def head(request: HeadObjectRequest): Future[ObjectInfo] =
     refuseVersion(request.versionId):
-      readEntry(request.bucket, request.key, new AccessCheck(request.authorize))
-        .map(IndexEntries.info(request.key, _))
+      readHeld(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: held =>
+        lifecycle.withExpiration(request.bucket, held.record, IndexEntries.info(request.key, held.entry))
 
   /** A page of the bucket's listing (the library's `ListObjectsRequest` contract), from settled reads of the record
     * and of the index tree, each node read with its own deadline (a page may read many); tombstones read as absent.

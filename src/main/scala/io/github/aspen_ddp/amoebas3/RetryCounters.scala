@@ -17,9 +17,10 @@ import scala.jdk.CollectionConverters.*
   * Sites: `object.put`, `object.copy`, `object.acl`, `object.tags`, `object.delete`, `staging.start`, `staging.step`,
   * `staged.commit`, `staged.fail`, `upload.create`, `upload.complete`, `upload.abort`, `upload.part`,
   * `assembly.start`, `assembly.step`, `bucket.create`, `bucket.delete`, `bucket.removeDamaged`, `bucket.grant`,
-  * `bucket.setting`, `bucket.policy`, `bucket.block`, `bucket.acl`, `bucket.ownership`, `frees.free`,
-  * `gateway.register`, `gateway.remove`, `service.create`, `keys.add`, `keys.update`, `keys.remove`, `accounts.create`,
-  * `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`, `accounts.remove`;
+  * `bucket.setting`, `bucket.policy`, `bucket.block`, `bucket.acl`, `bucket.ownership`, `bucket.lifecycle`,
+  * `frees.free`, `gateway.register`, `gateway.remove`, `service.create`, `keys.add`, `keys.update`, `keys.remove`,
+  * `accounts.create`, `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`,
+  * `accounts.remove`;
   * `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's 25
   * ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other); `caretaker.exit` (the
   * same of another gateway's stamp, held as its caretaker, Other)

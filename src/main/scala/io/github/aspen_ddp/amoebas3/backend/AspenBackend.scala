@@ -15,7 +15,8 @@ import scala.concurrent.{ExecutionContext, Future}
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are kept
   * by BucketSettings, and read anew for every request that needs them; its policy, public access block, Object
-  * Ownership and ACL by BucketPublicAccess; PUT, CopyObject, PutObjectAcl, the changes of tags, GET, HEAD, DELETE and
+  * Ownership and ACL by BucketPublicAccess; its lifecycle rules by LifecycleRules, the ObjectStore's, which tells by
+  * them when an object expires; PUT, CopyObject, PutObjectAcl, the changes of tags, GET, HEAD, DELETE and
   * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
   * AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over
   * `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and a source whose data
@@ -42,6 +43,8 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   private given ExecutionContext = gateway.service.client.clientContext
 
   private val uploads = new Uploads(gateway, buckets, objects)
+
+  private val lifecycle = objects.lifecycle
 
   private val publicAccess = new BucketPublicAccess(gateway.service, buckets, settings)
 
@@ -80,6 +83,17 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def deleteBucketCors(request: DeleteBucketCorsRequest): Future[Unit] =
     answer:
       settings.write(request.bucket, new AccessCheck(request.authorize), BucketSetting.Cors, Array.emptyByteArray)
+
+  /** Rules that are damaged or lost fail it, logged, until a put or a delete writes over them */
+  override def getBucketLifecycle(request: GetBucketLifecycleRequest)
+                                 (using ExecutionContext): Future[Option[LifecycleConfiguration]] =
+    answer(lifecycle.get(request.bucket, new AccessCheck(request.authorize)))
+
+  override def putBucketLifecycle(request: PutBucketLifecycleRequest): Future[Unit] =
+    answer(lifecycle.set(request.bucket, new AccessCheck(request.authorize), Some(request.configuration)))
+
+  override def deleteBucketLifecycle(request: DeleteBucketLifecycleRequest): Future[Unit] =
+    answer(lifecycle.set(request.bucket, new AccessCheck(request.authorize), None))
 
   /** A text that is damaged or lost fails it, logged, until a put or a delete writes over it */
   override def getBucketPolicy(request: GetBucketPolicyRequest)(using ExecutionContext): Future[Option[String]] =

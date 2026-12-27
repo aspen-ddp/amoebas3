@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ReadTimeout, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 
 import com.google.protobuf.ByteString
@@ -14,6 +14,19 @@ import com.google.protobuf.ByteString
 import java.util.Arrays
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
+
+object BucketSettings:
+  /** The key of the settings object that holds the last run of the bucket's lifecycle rules, a LifecycleRun. It is no
+    * setting, but kept there as no content write reads that object
+    */
+  val RunKey: Key = Key(4)
+
+  /** The most bytes the value of the run key takes. Room is always left for them (`checkRoom`) */
+  val RunRoom = 64
+
+  /** What a new bucket's settings object holds: every setting, not set, and the run key, no run yet */
+  private[amoebas3] val initialContent: Map[Key, Value] =
+    (BucketSetting.values.map(_.key) :+ RunKey).map(_ -> Value(Array.emptyByteArray)).toMap
 
 /** Reads and changes the settings of buckets, each a value under its key of the bucket's settings object
   * (`BucketSetting`). The values are not looked into: what one means, and whether it parses, is the caller's.
@@ -94,8 +107,8 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
   /** The settings object of `bucket`, which `record` describes, from a settled read for `setting`. Fails, logged, if it
     * is lost, or the record's pointer of it does not decode; a missing key of `setting` is logged
     */
-  private[bucket] def readObject(bucket: String, record: BucketRecord,
-                                 setting: BucketSetting): Future[KeyValueObjectState] =
+  private[amoebas3] def readObject(bucket: String, record: BucketRecord,
+                                   setting: BucketSetting): Future[KeyValueObjectState] =
     Try(Buckets.settingsObject(record)) match
       case Success(pointer) => readSettings(bucket, pointer, setting)
       case Failure(err) =>
@@ -131,10 +144,11 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
 
   /** Fails InvalidRequest if `settings`, with `setting` as `value`, would be larger than its pool's stores let an
     * object grow. They refuse such an update as they do one that collides, so the change would be tried for ever.
-    * One that does not grow the object they always take
+    * One that does not grow the object they always take. The run key counts as if it held its longest value, `RunRoom`
+    * bytes, whatever it holds: a run could else not be claimed for want of room
     */
-  private[bucket] def checkRoom(settings: KeyValueObjectState, setting: BucketSetting,
-                                value: Array[Byte]): Future[Unit] =
+  private[amoebas3] def checkRoom(settings: KeyValueObjectState, setting: BucketSetting,
+                                    value: Array[Byte]): Future[Unit] =
     // An entry in a store's slice: a revision, a timestamp, the key and its part of the value, each with its length (of
     // at most 5 bytes)
     def entrySize(key: Int, value: Int): Long =
@@ -142,6 +156,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
 
     client.getStoragePool(settings.pointer.poolId).map: pool =>
       val sizes = settings.contents.map((key, vs) => key -> entrySize(key.bytes.length, vs.value.bytes.length))
+        .updated(BucketSettings.RunKey, entrySize(BucketSettings.RunKey.bytes.length, BucketSettings.RunRoom))
       val changed = sizes.updated(setting.key, entrySize(setting.key.bytes.length, value.length))
       // A byte of flags and the number of entries precede them
       val size = 1 + 5 + changed.values.sum

@@ -853,7 +853,7 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         _ <- setPolicy(Some(One))(access)
         registry = new SeamRegistry(service, { case 2 => setPolicy(again)(access) })
         settings = new BucketSettings(service, registry):
-          override private[bucket] def readObject(bucket: String, record: BucketRecord, setting: BucketSetting)
+          override private[amoebas3] def readObject(bucket: String, record: BucketRecord, setting: BucketSetting)
               : Future[KeyValueObjectState] =
             val before = if registry.gets.get == 1 then setPolicy(None)(access) else Future.unit
             before.flatMap(_ => super.readObject(bucket, record, setting))

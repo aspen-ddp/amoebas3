@@ -68,11 +68,11 @@ class BucketRegistry(service: Service, accounts: Accounts):
     owner != AccountIds.Unknown && owner == account
 
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
-    * (every setting's key, empty: not set), its record, with two empty trees whose nodes will come from the service's
-    * index allocator, under the name. Its Object Ownership is `ownership`, its ACL private; it has no policy, and all
-    * of its public access block is on. Fails AccessDenied if there is no account `owner` or it is being removed,
-    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the
-    * owner on record is malformed.
+    * (every setting's key, empty: not set, and the run key, empty too), its record, with two empty trees whose nodes
+    * will come from the service's index allocator, under the name. Its Object Ownership is `ownership`, its ACL
+    * private; it has no policy and no lifecycle rules, and all of its public access block is on. Fails AccessDenied if
+    * there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a bucket of the name,
+    * BucketAlreadyExists if another owner has, or the owner on record is malformed.
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -98,7 +98,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
         uploadsRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
         state <- allocator.allocateKeyValueObject(
           Map(StateKey -> Value(BucketState().withLive(BucketState.Live()).toByteArray)))
-        settings <- allocator.allocateKeyValueObject(BucketSetting.initialContent)
+        settings <- allocator.allocateKeyValueObject(BucketSettings.initialContent)
         record = BucketRecord(
           owner = AccountIds.encode(owner),
           createdMillis = System.currentTimeMillis(),

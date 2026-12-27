@@ -1,17 +1,10 @@
 package io.github.aspen_ddp.amoebas3.bucket
 
-import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.accounts.Accounts
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.service.Service
-import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, BucketPolicy, CannedAcl, ObjectOwnership, PublicAccessBlock,
   PublicRules}
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
-
-import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -35,9 +28,9 @@ private[amoebas3] case class PolicyTextLost(bucket: String)
   */
 class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: BucketSettings):
 
-  private val client = service.client
+  private given ExecutionContext = service.client.clientContext
 
-  private given ExecutionContext = client.clientContext
+  private val changes = new RecordChanges(service, buckets, settings)
 
   /** The text of the policy of `bucket`, `None` if its record holds no rules, whatever the text says: nothing is in
     * force then. Two settled reads, as `BucketSettings.read`, which it fails as. Fails, logged, if the text is not
@@ -78,13 +71,13 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
     * changes, so its revision tells of every change. The block is judged at every attempt, on the very record the
     * transaction requires, which `check` does not do: it does not judge again a bucket it passed. Only a put that finds
     * its policy there after an attempt of its own whose outcome is unknown succeeds whatever the block says: it may
-    * have been set since. The rest is as `retrying` says
+    * have been set since. The rest is as `RecordChanges.retrying` says
     */
   def setPolicy(bucket: String, check: AccessCheck, policy: Option[BucketPolicy]): Future[Unit] =
     val rules = policy.fold(PublicRules.None)(_.rules)
     val text = policy.fold(Array.emptyByteArray)(_.text.getBytes(UTF_8))
 
-    retrying("bucket.policy", bucket, check): (record, revision, retry) =>
+    changes.retrying("bucket.policy", bucket, check): (record, revision, retry) =>
       settings.readObject(bucket, record, BucketSetting.Policy).flatMap: held =>
         val heldText = held.contents.get(BucketSetting.Policy.key).map(_.value.bytes)
         val asWanted =
@@ -107,19 +100,8 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
           for
             _ <- checkRoom(record, changed)
             _ <- settings.checkRoom(held, BucketSetting.Policy, text)
-            _ = retry.requiring(revision)
-            _ <- client.transact: tx =>
-              given Transaction = tx
-              for
-                _ <-
-                  if policy.isDefined then
-                    buckets.prepareGuardSame(bucket, record)
-                  else
-                    prepareGuardUndeleted(record)
-                _ <- buckets.prepareRewrite(bucket, changed, revision)
-                _ = settings.prepareSet(held, BucketSetting.Policy, text)
-                _ <- prepared()
-              yield ()
+            _ <- changes.commit(bucket, record, revision, retry, changed, closes = policy.isEmpty,
+              Some(RecordChanges.SettingChange(held, BucketSetting.Policy, text)))(prepared())
           yield ()
 
   /** The public access block of `bucket`, `None` if it has none. One settled read. Fails as `BucketRegistry.get` */
@@ -158,13 +140,13 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
   /** Makes `change` of the record of `bucket` alone, if `judge` takes it. It is judged at every attempt, on the very
     * record the transaction requires, but for one that finds the change made after an attempt of its own whose outcome
     * is unknown. The access is made only if `judge` uses it, as making it logs what is damaged. A change already made
-    * is not written again. One that `closes` the bucket guards its state as `prepareGuardUndeleted`, any other guards
-    * it live. The rest is as `retrying` says
+    * is not written again. One that `closes` the bucket guards its state as found, any other guards it live
+    * (`RecordChanges.commit`). The rest is as `RecordChanges.retrying` says
     */
   private def changing(site: String, bucket: String, check: AccessCheck, closes: Boolean,
                        judge: (=> BucketAccess) => Either[S3Error, Unit])
                       (change: BucketRecord => BucketRecord): Future[Unit] =
-    retrying(site, bucket, check): (record, revision, retry) =>
+    changes.retrying(site, bucket, check): (record, revision, retry) =>
       // Of the values as stored, so that a private ACL is written over one that is not known, which reads as private
       val changed = change(record)
       if changed == record && retry.mayHaveCommitted then
@@ -177,59 +159,10 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
           case Left(refusal) => Future.failed(refusal)
           case Right(()) if changed == record => Future.unit
           case Right(()) =>
-            retry.requiring(revision)
-            client.transact: tx =>
-              given Transaction = tx
-              for
-                _ <-
-                  if closes then
-                    prepareGuardUndeleted(record)
-                  else
-                    buckets.prepareGuardSame(bucket, record)
-                _ <- buckets.prepareRewrite(bucket, changed, revision)
-                _ <- prepared()
-              yield ()
+            changes.commit(bucket, record, revision, retry, changed, closes)(prepared())
 
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit
-
-  /** Holds the state of the bucket `record` describes as it is found until the transaction commits, so that a deletion
-    * marking the bucket meanwhile aborts one of the two. Fails OperationAborted while the bucket is being deleted. A
-    * damaged or lost state is no obstacle: reads go on without looking at it, so an owner must be able to end the
-    * public access. Not a pin, nor does it tell the bucket from one recreated under the name: the transaction must
-    * rewrite the record at its revision
-    */
-  private def prepareGuardUndeleted(record: BucketRecord)(using Transaction): Future[Unit] =
-    buckets.readStateAt(record).map: (state, at) =>
-      if state.state.isDeleting && !Buckets.isDamaged(state) then
-        throw S3Error.OperationAborted()
-      else
-        Buckets.prepareGuardStateAt(record, at)
-
-  /** Makes `attempt` on the record of `bucket`, which `check` passed, and its revision, until it succeeds. It collides
-    * with other changes of the record (grants, splits of the roots of the bucket's trees), and is then made again on
-    * what they wrote, but never with content writes. It is made again too when a stale read of the registry, on the way
-    * to the write, does not find the record at the revision read. A bucket recreated under the name is another one, and
-    * is not changed: NoSuchBucket.
-    *
-    * Once an attempt ended TransactionOutcomeUnknown, a later one goes by the rule of `RevisionRetry`: what is wanted
-    * is success, and a record changed since is ServiceUnavailable, as is a refusal
-    */
-  private def retrying(site: String, bucket: String, check: AccessCheck)
-                      (attempt: (BucketRecord, ObjectRevision, RevisionRetry) => Future[Unit]): Future[Unit] =
-    val retry = new RevisionRetry
-    // The creation id of the bucket the first attempt found
-    @volatile var incarnation: Option[ByteString] = None
-
-    AccessCheck.unlessUncertain(retry.mayHaveCommitted):
-      client.retryStrategy.retryUntilSuccessful(
-          RetryCounters.counting(site)(Accounts.retried(retry.onFailure))):
-        buckets.getRevised(bucket, check).flatMap: (record, revision) =>
-          if incarnation.exists(_ != record.creationId) then
-            Future.failed(S3Error.NoSuchBucket(bucket))
-          else
-            incarnation = Some(record.creationId)
-            attempt(record, revision, retry)
 
   /** Fails InvalidRequest if `changed`, which replaces `record`, is larger and the registry has no room for it */
   private def checkRoom(record: BucketRecord, changed: BucketRecord): Future[Unit] =
