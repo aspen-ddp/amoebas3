@@ -2,12 +2,9 @@ package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNameTaken, GatewayNames, GatewayRemoved,
-  GatewayRunning, Liveness, StampRole}
-import io.github.aspen_ddp.amoebas3.objects.ObjectStore
-import io.github.aspen_ddp.amoebas3.repack.Repacker
+import io.github.aspen_ddp.amoebas3.gateway.{BackgroundWork, Gateway, GatewayConfig, GatewayNameTaken, GatewayNames,
+  GatewayRemoved, GatewayRunning, Liveness, StampRole}
 import io.github.aspen_ddp.asyncs3.netty.{NettyServer, NettyServerConfig}
 import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Handler}
 import io.github.aspen_ddp.aspen.client.AspenClient
@@ -47,22 +44,14 @@ object Serve:
   /** Starts `serve`: resolves the gateway's name, starts the gateway, binds its S3 listener and prints
     * `listening on host:port` (the bound port) to `out`. Then, in the background, its `Liveness` takes the stamp
     * (watching it first, unless `options.force` or a caretaker holds it) and, after the settle period, starts the
-    * gateway's tasks, its cleanup drainer (whose loop runs the in-flight sweep) and its repacker: the only background
-    * work, which could harm another process running the gateway, starts only there. `exit` is how the process ends when
-    * it must stop (`halt` in production). A failure before the listener binds fails the future, the gateway, if
-    * started, stopped: nothing was stamped, and no background work ran. Once it listens, a stamp that cannot be taken
-    * (other than a refusal, which exits itself) or background work that fails to start calls `exit` too
+    * gateway's background work (`BackgroundWork`): that work, which could harm another process running the gateway,
+    * starts only there. `exit` is how the process ends when it must stop (`halt` in production). A failure before the
+    * listener binds fails the future, the gateway, if started, stopped: nothing was stamped, and no background work
+    * ran. Once it listens, a stamp that cannot be taken (other than a refusal, which exits itself) or background work
+    * that fails to start calls `exit` too
     */
   def start(client: AspenClient, options: ServeOptions, out: PrintStream, exit: String => Unit): Future[Serving] =
     start(client, options, out, exit, config => Gateway.start(client, config, resume = false))
-
-  /** The gateway's background work: its tasks, its cleanup drainer, whose loop runs the in-flight sweep, and its
-    * repacker
-    */
-  private def startBackground(gateway: Gateway, buckets: BucketRegistry): Unit =
-    gateway.executor.resumeTasks()
-    CleanupDrainer.start(gateway, buckets)
-    Repacker.start(gateway, new ObjectStore(gateway, buckets))
 
   /** `start`, the gateway started by `startGateway` (a test seam: another process's start of a gateway) and its
     * background work by `background`
@@ -72,7 +61,7 @@ object Serve:
                               out: PrintStream,
                               exit: String => Unit,
                               startGateway: GatewayConfig => Future[Gateway],
-                              background: (Gateway, BucketRegistry) => Unit = startBackground): Future[Serving] =
+                              background: (Gateway, BucketRegistry) => Unit = BackgroundWork.start): Future[Serving] =
     given ExecutionContext = client.clientContext
     def configOf(id: UUID): GatewayConfig =
       options.gateway(GatewayConfig(options.serviceName, id, gatewayName = Some(options.gatewayName)))

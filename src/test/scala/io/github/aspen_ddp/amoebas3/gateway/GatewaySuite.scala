@@ -90,6 +90,26 @@ class GatewaySuite extends AmoebaS3Suite:
       found shouldBe None
       expired shouldBe a[io.github.aspen_ddp.aspen.client.ReadTimeout]
 
+  atest("a start that may not register fails GatewayRemoved for an unknown id, and registers nothing"):
+    val cfg = config().copy(gatewayName = Some("gw-unknown"))
+    for
+      service <- newService()
+      err <- Gateway.start(client, cfg, register = false).failed
+      inRegistry <- registered(service, cfg.gatewayId)
+      named <- GatewayNames.lookup(service, "gw-unknown")
+      found = Gateway.lookup(cfg.gatewayId)
+      // Nothing is left claimed: the id starts, registered, and a start that may not register then loads it
+      first <- Gateway.start(client, cfg)
+      _ = first.stop()
+      loaded <- Gateway.start(client, cfg, register = false)
+    yield
+      loaded.stop()
+      err shouldBe GatewayRemoved(cfg.gatewayId)
+      inRegistry shouldBe None
+      named shouldBe None
+      found shouldBe None
+      loaded.stateObject shouldBe first.stateObject
+
   atest("a restart loads the same state object and executor"):
     val cfg = config()
     for

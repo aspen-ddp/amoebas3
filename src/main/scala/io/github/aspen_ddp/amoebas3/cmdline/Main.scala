@@ -144,6 +144,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         action((x, c) => c.copy(gateway = c.gateway.andThen(_.copy(repackMinSavings = x)))),
       countOption("repack-parallelism", s"How many objects are rewritten at once. Default: ${d.repackParallelism}"):
         (g, x) => g.copy(repackParallelism = x),
+      durationOption("take-over-after",
+        s"How long a task that this process does not run is left before it is run here. Default: ${d.takeOverAfter}"):
+        (g, x) => g.copy(takeOverAfter = x),
 
       serviceArg(p),
       arg[String]("<gateway-name>").

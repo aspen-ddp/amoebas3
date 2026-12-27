@@ -265,6 +265,34 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       early shouldBe false
       before.size shouldBe 1
 
+  atest("a bucket deletion enrolled by a slow process after this one loaded the gateway is finished"):
+    val enrolled = Promise[Unit]()
+    val stalled = Promise[Unit]()
+    val scans = new AtomicInteger(0)
+    val o = options(300.millis)
+    for
+      service <- newService()
+      buckets = new BucketRegistry(service)
+      _ <- buckets.create(Bucket, Owner)
+      serving <- serve(o.copy(gateway = o.gateway.andThen(_.copy(takeOverAfter = 500.millis))))
+      g = serving.gateway
+      _ <- serving.settled
+      // A task of this gateway's id finds this gateway, so the seam is its: the first scan is the slow process's
+      _ = g.beforeScanPage = _ =>
+        if scans.incrementAndGet() == 1 then
+          enrolled.trySuccess(())
+          stalled.future
+        else
+          Future.unit
+      slow <- OtherProcess.of(g, g.config)
+      // Never completes: the slow process does not get past its task's first step
+      _ = buckets.delete(Bucket, slow, Authorize.Always)
+      _ <- enrolled.future
+      _ = slow.stop()
+      _ <- eventually("the bucket removed", 20.seconds)(buckets.getUnchecked(Bucket).map(_.isEmpty))
+    yield
+      scans.get shouldBe 2
+
   atest("a served gateway rewrites an object uploaded in 5 MiB parts, once it has settled"):
     val part = bytesOf(5 << 20)
     val bytes = part ++ part ++ part.take(1000)

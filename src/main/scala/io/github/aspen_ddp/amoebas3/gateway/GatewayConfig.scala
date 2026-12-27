@@ -33,6 +33,9 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   *                         a rewrite into full segments must save for the object to be rewritten (`Repacks.qualifies`).
   *                         100 turns rewriting off
   * @param repackParallelism how many objects the gateway rewrites at once
+  * @param takeOverAfter how long the gateway's background work leaves a task that this process does not run before
+  *                      running it: it looks every this long for such tasks, and runs one found by two looks in a row
+  *                      (`BackgroundWork`)
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
@@ -48,4 +51,5 @@ final case class GatewayConfig(serviceName: String,
                                gatewayName: Option[String] = None,
                                stampInterval: FiniteDuration = 5.seconds,
                                repackMinSavings: Int = 10,
-                               repackParallelism: Int = 2)
+                               repackParallelism: Int = 2,
+                               takeOverAfter: FiniteDuration = 1.minute)

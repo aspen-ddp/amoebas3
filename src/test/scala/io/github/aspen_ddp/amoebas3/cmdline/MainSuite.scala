@@ -20,14 +20,14 @@ class MainSuite extends AnyFunSuite with Matchers:
       "--credential-cache-ttl", "4s", "--data-grace-period", "5 minutes", "--delete-bucket-wait", "6s",
       "--deleted-bucket-memory", "7 minutes", "--cleanup-parallelism", "8", "--cleanup-batch", "9",
       "--cleanup-poll-interval", "500ms", "--in-flight-sweep-interval", "2 minutes",
-      "--repack-min-savings", "25", "--repack-parallelism", "3", "svc", "gw-1").get
+      "--repack-min-savings", "25", "--repack-parallelism", "3", "--take-over-after", "30s", "svc", "gw-1").get
     val o = c.serveOptions
     (o.serviceName, o.gatewayName, o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe
       (("svc", "gw-1", "127.0.0.1", 9100, "eu-1", Some("https://s3.example.com"), true))
     o.gateway(GatewayConfig("svc", UUID.randomUUID())) should matchPattern:
-      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 25, 3)
+      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 25, 3, d30)
         if d3 == 3.seconds && d4 == 4.seconds && d5 == 5.minutes && d6 == 6.seconds && d7 == 7.minutes &&
-          d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds =>
+          d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds && d30 == 30.seconds =>
 
   test("serve defaults"):
     val o = parse("serve", "svc", "gw").get.serveOptions
@@ -35,6 +35,7 @@ class MainSuite extends AnyFunSuite with Matchers:
     o.baseDomains shouldBe Nil
     val id = UUID.randomUUID()
     o.gateway(GatewayConfig("svc", id)) shouldBe GatewayConfig("svc", id)
+    o.gateway(GatewayConfig("svc", id)).takeOverAfter shouldBe 1.minute
 
   test("--base-domain may be given more than once, is lowercased, and must be a domain name"):
     val c = parse("serve", "--base-domain", "S3.example.com", "--base-domain", "localhost", "svc", "gw").get
@@ -52,6 +53,7 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("serve", "--read-deadline", "0s", "svc", "gw") shouldBe None
     parse("serve", "--read-deadline", "Inf", "svc", "gw") shouldBe None
     parse("serve", "--cleanup-poll-interval", "soon", "svc", "gw") shouldBe None
+    parse("serve", "--take-over-after", "0s", "svc", "gw") shouldBe None
     parse("serve", "--cleanup-batch", "0", "svc", "gw") shouldBe None
     parse("serve", "svc") shouldBe None
 

@@ -99,12 +99,16 @@ object Gateway:
     * With `config.gatewayName`, a first start registers the name to the gateway's id in the transaction that registers
     * the gateway, failing GatewayNameTaken if another process registered the name meanwhile; a later start (the load
     * path) does not touch the name, nor check that it is registered to this id. An invalid name fails
-    * InvalidGatewayName before any read
+    * InvalidGatewayName before any read.
+    *
+    * With `register` false, for a gateway that must exist (one looked after for another process), an id the registry
+    * does not hold fails GatewayRemoved and nothing is written
     */
   def start(client: AspenClient,
             config: GatewayConfig,
             resume: Boolean = true,
-            ticker: Ticker = Ticker.systemTicker()): Future[Gateway] =
+            ticker: Ticker = Ticker.systemTicker(),
+            register: Boolean = true): Future[Gateway] =
     given ExecutionContext = client.clientContext
     val id = config.gatewayId
     val invalidName = config.gatewayName.flatMap: n =>
@@ -118,7 +122,7 @@ object Gateway:
         for
           service <- Service.load(client, config.serviceName, config.readDeadline)
           allocator <- service.indexAllocator
-          state <- registerOrLoad(service, allocator, id, config.gatewayName)
+          state <- registerOrLoad(service, allocator, id, config.gatewayName, register)
           executor <- SimpleTaskExecutor(client, allocator, state.executorObject, resume = false)
         yield
           val gateway = new Gateway(service, config, state.stateObject, state.waitingList, executor, ticker)
@@ -170,20 +174,26 @@ object Gateway:
       Future.unit
     .map(_ => found.toArray(Array.empty[(UUID, KeyValueObjectPointer)]).toList)
 
-  /** The gateway's state object and what it names, registering the gateway first if the registry does not hold
-    * it. Each attempt looks the id up with a settled read, so a retry after TransactionOutcomeUnknown finds a
-    * registration that committed, and loads it as its own: the registry holding the id with a state object naming it
+  /** The gateway's state object and what it names. If the registry does not hold the gateway, it is registered first
+    * with `mayRegister`, and without it this fails GatewayRemoved, having written nothing. Each attempt looks the id up
+    * with a settled read, so a retry after TransactionOutcomeUnknown finds a registration that committed, and loads it
+    * as its own: the registry holding the id with a state object naming it
     */
   private def registerOrLoad(service: Service,
                              allocator: ObjectAllocator,
                              id: UUID,
-                             name: Option[String]): Future[State] =
+                             name: Option[String],
+                             mayRegister: Boolean): Future[State] =
     given ExecutionContext = service.client.clientContext
     val onFailure = RetryCounters.counting("gateway.register")(FirstNodeRace.retried(StopRetrying.unlessCollision))
     service.client.retryStrategy.retryUntilSuccessful(onFailure):
       service.tree(ServiceTree.Gateways).get(registryKey(id)).flatMap:
         case Some(vs) => load(service, id, KeyValueObjectPointer(vs.value.bytes))
-        case None => register(service, allocator, id, name)
+        case None =>
+          if mayRegister then
+            register(service, allocator, id, name)
+          else
+            Future.failed(GatewayRemoved(id))
 
   private def registryKey(id: UUID): Key = Key(uuid2byte(id))
 
