@@ -33,8 +33,10 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   *                         a rewrite into full segments must save for the object to be rewritten (`Repacks.qualifies`).
   *                         100 turns rewriting off
   * @param repackParallelism how many objects the gateway rewrites at once
-  * @param takeOverAfter how long the gateway's background work leaves a task that this process does not run before
-  *                      running it: it looks every this long for such tasks, and runs one found by two looks in a row
+  * @param takeOverAfter how long another gateway's liveness stamp must stand still before this gateway looks after it
+  *                      (`Caretaker`), at least: three of the intervals the stamp records, if that is longer. Also how
+  *                      long the gateway's background work leaves a task that this process does not run before running
+  *                      it: it looks every this long for such tasks, and runs one found by two looks in a row
   *                      (`BackgroundWork`)
   */
 final case class GatewayConfig(serviceName: String,

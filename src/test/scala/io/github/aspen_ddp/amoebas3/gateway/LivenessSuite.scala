@@ -10,9 +10,10 @@ import com.google.protobuf.ByteString
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 /** Timings: lower bounds are asserted as the rules give them, upper bounds with a margin for a loaded machine */
 class LivenessSuite extends AmoebaS3Suite:
@@ -362,6 +363,51 @@ class LivenessSuite extends AmoebaS3Suite:
         // The longer interval, of the caretaker's second stamp, counts
         millisBetween(t0, at) should be >= 1800L
         exits.calls.get shouldBe 0
+
+  atest("a start whose first stamp collides with the caretaker's sweep tries again soon, not an interval later"):
+    ending:
+      val exits = Exits()
+      val attempts = new AtomicInteger(0)
+      for
+        gateway <- started(5.seconds)
+        _ <- StampFixtures.foreignStamp(gateway, 5.seconds, Some(UUID.randomUUID()))
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
+        // The sweep guards the stamp key, which it leaves as it is
+        _ = liveness.beforeStamp = () =>
+          if attempts.incrementAndGet() <= 3 then Future.failed(new IllegalStateException("the stamp collided"))
+          else Future.unit
+        t0 = System.nanoTime()
+        _ <- liveness.start(() => ())
+        startedIn = millisSince(t0)
+        stamped <- storedProcess(gateway)
+      yield
+        startedIn should be < 5000L
+        attempts.get shouldBe 4
+        stamped shouldBe Some(liveness.processId)
+        exits.calls.get shouldBe 0
+
+  atest("a start that cannot stamp over a caretaker's for an interval then tries every interval"):
+    ending:
+      val attempts = new ConcurrentLinkedQueue[Long]()
+      val now = new AtomicLong(0)
+      for
+        gateway <- started(300.millis)
+        _ <- StampFixtures.foreignStamp(gateway, 300.millis, Some(UUID.randomUUID()))
+        // By this clock the interval is over after the second attempt
+        liveness = new Liveness(gateway, StampRole.Own(force = false), Exits(), () => now.get)
+        _ = liveness.beforeStamp = () =>
+          attempts.add(System.nanoTime())
+          if attempts.size == 2 then
+            now.set(300)
+          if attempts.size <= 4 then Future.failed(new IllegalStateException("the stamp cannot commit"))
+          else Future.unit
+        _ <- liveness.start(() => ())
+        times = attempts.asScala.toList
+        gaps = times.zip(times.tail).map(millisBetween)
+      yield
+        gaps.size shouldBe 4
+        gaps.tail.foreach(_ should be >= 300L)
+        succeed
 
   atest("of two starts over a caretaker's stamp one runs and the other is refused"):
     ending:

@@ -145,7 +145,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       countOption("repack-parallelism", s"How many objects are rewritten at once. Default: ${d.repackParallelism}"):
         (g, x) => g.copy(repackParallelism = x),
       durationOption("take-over-after",
-        s"How long a task that this process does not run is left before it is run here. Default: ${d.takeOverAfter}"):
+        "How long another gateway of the service must show no sign of life before this one does its background " +
+          "work, and how long a task that no process seems to run is left before it is run here. " +
+          s"Default: ${d.takeOverAfter}"):
         (g, x) => g.copy(takeOverAfter = x),
 
       serviceArg(p),

@@ -442,6 +442,46 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       exits.calls.get shouldBe 0
       b.gateway.id shouldBe a.gateway.id
 
+  atest("a gateway restarted under caretaking serves, without --force, and gets its work back"):
+    val exits = Exits()
+    val caretakerExits = Exits()
+    def withTakeOver(o: ServeOptions): ServeOptions =
+      o.copy(gateway = o.gateway.andThen(_.copy(takeOverAfter = 1.second)))
+    // The interval is long, so that a stall of a loaded machine does not make a process lose its stamp
+    val o = withTakeOver(options(2.seconds, cleanupPoll = 100.millis))
+    for
+      service <- newService()
+      credentials <- new AccessKeys(service).create(Owner)
+      a <- serve(options(1.second))
+      _ <- a.liveness
+      // Killed
+      _ = a.server.close()
+      _ = a.gateway.stop()
+      b <- serve(o.copy(gatewayName = "gw-b"), caretakerExits)
+      caretaker <- b.caretaker
+      _ <- eventually("the dead gateway is looked after", 30.seconds):
+        Liveness.read(service, a.gateway.stateObject)
+          .map(_.flatMap((stamp, _) => Liveness.caretakerOf(stamp)).contains(b.gateway.id))
+      kept = caretaker.caretaken.keySet
+      restarted <- serve(o, exits, startGateway = secondProcess(a.gateway))
+      made <- send(restarted.server.port, "PUT", s"/$Bucket", credentials)
+      _ <- restarted.liveness
+      _ <- eventually("the caretaker gave it up", 30.seconds)(Future.successful(caretaker.caretaken.isEmpty))
+      _ <- restarted.settled
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a purge of no entry, due at once")
+        restarted.gateway.prepareQueue(InFlightEntries.purge(a.gateway.id, UUID.randomUUID()),
+          System.currentTimeMillis())
+      _ <- eventually("its queue drained", 30.seconds)(queued(restarted.gateway).map(_.isEmpty))
+    yield
+      kept shouldBe Set(a.gateway.id)
+      made.statusCode shouldBe 200
+      // Not taken over again meanwhile
+      caretaker.caretaken shouldBe empty
+      exits.calls.get shouldBe 0
+      caretakerExits.calls.get shouldBe 0
+
   atest("a missing service fails before binding"):
     val exits = Exits()
     val out = Out()

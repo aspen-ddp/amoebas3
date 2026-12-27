@@ -153,7 +153,8 @@ final class Liveness(gateway: Gateway,
     * first, unless it is forced, there is none, or it is a caretaker's. `onSettled` is called once this process has
     * held the stamp for `3 × max(stampInterval, the replaced stamp's interval)`, unless `exit` was called first.
     * Completes once the first stamp commits. Reads of the stamp and the first stamp that fail are tried again an
-    * interval later. It fails, and then nothing runs, with:
+    * interval later; a first stamp of an `Own` start over a caretaker's sooner, for its first interval. It fails, and
+    * then nothing runs, with:
     *  - GatewayRunning, having called `exit`, if a stamp of the gateway's own process moved under an `Own` start that
     *    is not forced. A caretaker's is taken instead
     *  - StampMoved, without calling `exit`, if a `Caretaker` does not find the stamp at `over`
@@ -205,9 +206,14 @@ final class Liveness(gateway: Gateway,
     * Fails GatewayRemoved (`stampLost`) if `found` lacks the gateway's id, which the write requires as found. A failed
     * write reads the stamp: this process's (it committed after all) is held; one still as in `found` is written over
     * again an interval later; another process's is written over by a forced start, and by any `Own` start if it is a
-    * caretaker's; else the stamp is lost (`stampLost`)
+    * caretaker's; else the stamp is lost (`stampLost`).
+    *
+    * An `Own` start over a caretaker's stamp still as in `found` writes again after `RetryMillis` instead, until
+    * `until`, an interval after the first attempt: the caretaker's sweep guards the stamp key, so the write collides
+    * with a retirement without the stamp moving, and that sweep may retire this process's uploads until it commits
     */
-  private def firstStamp(found: Liveness.Found, replaced: Long): Future[Long] =
+  private def firstStamp(found: Liveness.Found, replaced: Long,
+                         until: Long = clock() + intervalMillis): Future[Long] =
     if halted.get then Future.never
     else if found.idRevision.isEmpty then stampLost(found)
     else
@@ -220,18 +226,23 @@ final class Liveness(gateway: Gateway,
           def again() =
             scribe.error(s"Gateway ${gateway.id} cannot write its first stamp, so its background work (tasks, " +
               s"cleanup, the in-flight sweep) has not started; it tries again in $interval: $err")
-            delay(intervalMillis).flatMap(_ => firstStamp(found, replaced))
+            delay(intervalMillis).flatMap(_ => firstStamp(found, replaced, until))
           readState().transformWith:
             case Failure(_) => again()
             case Success(Liveness.Found(Some((stamp, revision)), _)) if ours(stamp) =>
               committed(revision, stamp.writtenMillis)
               Future.successful(3 * replaced)
             case Success(now) if now.idRevision.isEmpty => stampLost(now)
-            case Success(now) if now.stampRevision == found.stampRevision => again()
+            case Success(now) if now.stampRevision == found.stampRevision =>
+              role match
+                case _: StampRole.Own if now.underCaretaker && clock() + Liveness.RetryMillis < until =>
+                  RetryCounters.count("stamp.retry", RetryCounters.Kind.KeyChanged)
+                  delay(Liveness.RetryMillis).flatMap(_ => firstStamp(found, replaced, until))
+                case _ => again()
             case Success(now) =>
               role match
                 case StampRole.Own(force) if force || now.underCaretaker =>
-                  firstStamp(now, now.longerInterval(replaced))
+                  firstStamp(now, now.longerInterval(replaced), until)
                 case _ => stampLost(now)
 
   /** Ends a start that may not write over what it `found`: the state object of a removed gateway (GatewayRemoved), or
