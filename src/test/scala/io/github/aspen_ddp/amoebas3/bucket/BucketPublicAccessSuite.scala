@@ -179,6 +179,27 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         raced.prepares.get shouldBe 1
         now shouldBe Held(None, Some(Blocking))
 
+  atest("the policy a bucket has is refused once the bucket is blocked, and can be removed"):
+    audited: _ =>
+      for
+        (service, buckets, _) <- unblocked()
+        access = new SeamAccess(service, buckets)
+        _ <- setPolicy(Some(One))(access)
+        _ <- setBlock(Some(Blocking))(access)
+        before <- revision(buckets)
+        err <- setPolicy(Some(One))(access).failed
+        after <- revision(buckets)
+        kept <- held(buckets)
+        prepares = access.prepares.get
+        _ <- setPolicy(None)(access)
+        removed <- held(buckets)
+      yield
+        err shouldBe a[S3Error.AccessDenied]
+        after shouldBe before
+        kept shouldBe Held(Some(One), Some(Blocking))
+        prepares shouldBe 2
+        removed shouldBe Held(None, Some(Blocking))
+
   // Collisions
 
   atest("a change and a grant at once are both kept"):
@@ -401,6 +422,19 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
           net.pendingUnknownCommits shouldBe 0
           err shouldBe a[S3Error.ServiceUnavailable]
           now shouldBe Held(None, Some(PublicAccessBlock.All))
+
+  atest("a policy that committed, reported Unknown, recognises its own commit though the bucket was blocked since"):
+    audited: _ =>
+      for
+        (service, buckets, access) <- unblocked()
+        retried = new SeamAccess(service, new SeamRegistry(service, { case 2 => setBlock(Some(Blocking))(access) }))
+        _ = net.reportCommitAsUnknown(_ => true)
+        _ <- setPolicy(Some(One))(retried)
+        now <- held(buckets)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        retried.prepares.get shouldBe 1
+        now shouldBe Held(Some(One), Some(Blocking))
 
   atest("a policy whose bucket is blocked after an attempt of unknown outcome is ServiceUnavailable"):
     audited: _ =>

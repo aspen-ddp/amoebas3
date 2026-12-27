@@ -54,14 +54,16 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
         case None => None
 
   /** Gives `bucket` the policy `policy` in place of the one it has, or none. A policy that is already so, rules and
-    * text, is left alone. Fails as `BucketRegistry.get`, OperationAborted while the bucket is being deleted, for a put
-    * AccessDenied if the bucket's block refuses policies, and InvalidRequest if the bucket's record has no room for its
-    * rules, or the settings object none for its text.
+    * text, is not written again, but a put of it is refused by the block as any other. Fails as `BucketRegistry.get`,
+    * OperationAborted while the bucket is being deleted, for a put AccessDenied if the bucket's block refuses policies,
+    * and InvalidRequest if the bucket's record has no room for its rules, or the settings object none for its text.
     *
     * One transaction guards the bucket live and rewrites the record and the text's key, each at the revision a settled
     * read found it at: its pins. The record is rewritten even if only the text changes, so its revision tells of every
     * change. The block is judged at every attempt, on the very record the transaction requires, which `check` does not
-    * do: it does not judge again a bucket it passed. The rest is as `retrying` says
+    * do: it does not judge again a bucket it passed. Only a put that finds its policy there after an attempt of its own
+    * whose outcome is unknown succeeds whatever the block says: it may have been set since. The rest is as `retrying`
+    * says
     */
   def setPolicy(bucket: String, check: AccessCheck, policy: Option[BucketPolicy]): Future[Unit] =
     val rules = policy.fold(PublicRules.None)(_.rules)
@@ -70,18 +72,24 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
     retrying("bucket.policy", bucket, check): (record, revision, retry) =>
       settings.readObject(bucket, record, BucketSetting.Policy).flatMap: held =>
         val heldText = held.contents.get(BucketSetting.Policy.key).map(_.value.bytes)
-        if PublicAccessRecords.decode(record.publicRules) == rules && heldText.exists(Arrays.equals(_, text)) then
+        val asWanted =
+          PublicAccessRecords.decode(record.publicRules) == rules && heldText.exists(Arrays.equals(_, text))
+        val judged =
+          if policy.isDefined then
+            Authorization.takesPolicy(Buckets.access(bucket, record))
+          else
+            Right(())
+        if asWanted && retry.mayHaveCommitted then
+          Future.unit
+        else if judged.isLeft then
+          Future.fromTry(judged.toTry)
+        else if asWanted then
           Future.unit
         else if retry.isOvertaken(revision) then
           Future.failed(S3Error.ServiceUnavailable())
         else
           val changed = record.copy(publicRules = PublicAccessRecords.encode(rules))
           for
-            _ <-
-              if policy.isDefined then
-                Future.fromTry(Authorization.takesPolicy(Buckets.access(bucket, record)).toTry)
-              else
-                Future.unit
             _ <- checkRoom(record, changed)
             _ <- settings.checkRoom(held, BucketSetting.Policy, text)
             _ = retry.requiring(revision)
