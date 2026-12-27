@@ -7,6 +7,7 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValu
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, SameAllocator, StagedRoot,
   Staging, StagingTarget, WriteRetries}
+import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -71,7 +72,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   def create(r: CreateUploadRequest): Future[UploadInfo] = create(r, UploadKeys.newUploadId())
 
   /** Starts the upload `id` of `r.key`, holding the request's metadata, checksum settings, ACL and tags. Fails
-    * NoSuchBucket, with `authorize`'s refusal, and OperationAborted while the bucket is being deleted.
+    * NoSuchBucket, with `authorize`'s refusal, OperationAborted while the bucket is being deleted, and InvalidRequest
+    * for a record too large for the uploads tree (`EntryRoom`). The object's entry, which may be larger, is checked by
+    * Complete.
     *
     * One transaction holds the bucket live (`prepareGuardLive`) and inserts the `Live` record under DoesNotExist,
     * replay safe because a key is absent only once the replay window of whatever removed it has closed (upload records
@@ -91,6 +94,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     def attempt(): Future[UploadInfo] = client.transact: tx =>
       given Transaction = tx
       buckets.prepareGuardLive(name, check).flatMap: record =>
+        EntryRoom.checkIn(client, record.uploadsRoot, key, value.bytes, None)
+          .left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
         attempted = Some(record)
         tx.replaySafe("tombstones: a key is absent only after its replay window closed")
         buckets.answeringGone(name, record):
@@ -109,7 +114,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Completes the upload into the object at `r.key`, the upload's tombstone marked with `endId` and the object's
     * entry with `writeId`. Fails NoSuchBucket, with `authorize`'s refusal before the upload is looked at,
     * OperationAborted while the bucket is being deleted, as `WritePrecondition.check` for a precondition false while
-    * the upload is live (which leaves the upload and its parts as they were), and as `Multipart.complete` and
+    * the upload is live (which leaves the upload and its parts as they were), InvalidRequest for an entry too large
+    * for the index (`ObjectStore.stageEntry`), which leaves them too, and as `Multipart.complete` and
     * `Multipart.retried` say.
     *
     *  1. Settled reads of the bucket record and of the upload record

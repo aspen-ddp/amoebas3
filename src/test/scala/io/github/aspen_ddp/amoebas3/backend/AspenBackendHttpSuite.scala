@@ -675,6 +675,21 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         tags.body() should include("<Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value>2</Value></Tag>")
         List(byPlainHead, byPlainGet, byHead, byGet, byTags) shouldBe List.fill(5)(2)
 
+  atest("an object whose headers are too large together is InvalidRequest, and is not stored"):
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- expect(200, port, credentials, "PUT", "/room")
+        refused <- sendBytes(port, "PUT", "/room/key", credentials, Some(new Array[Byte](4096)),
+          extra = Seq("content-disposition" -> "d" * 13000))
+        absent <- send(port, "HEAD", "/room/key", credentials)
+      yield
+        val body = new String(refused.body(), UTF_8)
+        withClue(body)(refused.statusCode() shouldBe 400)
+        body should include("<Code>InvalidRequest</Code>")
+        body should include("headers, metadata and tags are too large together")
+        absent.statusCode() shouldBe 404
+
   // Attributes
 
   atest("GetObjectAttributes reads as a HEAD does, and with ObjectParts the root object too"):

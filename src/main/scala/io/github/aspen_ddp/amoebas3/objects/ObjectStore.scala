@@ -6,6 +6,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, StaleWr
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -311,13 +312,28 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * judged on the confirmed value, and one that an absent key fails (`IfMatch`) has the absence confirmed first
     * (settled), a key found then being an ordinary retry, KeyNotAtRevision. `IfNoneMatch` at an absent key passes with
     * no further read: DoesNotExist rejects the commit if the leaf read was stale
+    *
+    * A value too large for the index (`EntryRoom`) aborts the transaction with InvalidRequest, unless it is no larger
+    * than the one it replaces. That too is judged on settled values only, after the precondition. Only such a value
+    * has the key read before the leaf as well: Aspen refuses one larger than a node as it is staged, and that failure
+    * (NodeSizeExceeded) says nothing of what the key holds
     */
   private[amoebas3] def stageEntry(name: String, record: BucketRecord, key: String, value: Value,
                                    precondition: Option[WritePrecondition] = None)
                                   (using tx: Transaction): Future[Option[ValueState]] =
     val indexKey = IndexEntries.indexKey(key)
-    indexWrite(name, record, TKVLInsert(indexKey, value)).flatMap: reported =>
-      if reported.isEmpty && precondition.forall(_.check(key, None).isRight) then
+
+    def room(replaced: Option[ValueState]): Either[S3Error, Unit] =
+      EntryRoom.checkIn(client, record.indexRoot, indexKey, value.bytes, replaced.map(_.value.bytes))
+
+    def refuse(held: Option[ValueState]): Unit =
+      judge(key, held, precondition).foreach(failed => tx.abortAndThrow(failed))
+      room(held).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
+
+    val fits = room(None).isRight
+    val judged = if fits then Future.unit else confirmHeld(name, record, indexKey).map(refuse)
+    judged.flatMap(_ => indexWrite(name, record, TKVLInsert(indexKey, value))).flatMap: reported =>
+      if fits && reported.isEmpty && precondition.forall(_.check(key, None).isRight) then
         Future.successful(None)
       else
         confirmHeld(name, record, indexKey).map: confirmed =>
@@ -328,7 +344,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               // The leaf read reported no revision to name: the one it missed
               tx.abortAndThrow(KeyNotAtRevision(indexKey, held.revision))
             case (Some(_), _) | (None, None) =>
-              judge(key, confirmed, precondition).foreach(failed => tx.abortAndThrow(failed))
+              refuse(confirmed)
               confirmed
 
   /** Fails ConditionFailed if `precondition` is false now, from a settled read of `key` in the index of the bucket

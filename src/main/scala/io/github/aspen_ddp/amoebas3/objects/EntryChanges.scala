@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, AclRecords, BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.IndexValue
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
+import io.github.aspen_ddp.amoebas3.tree.{EntryRoom, RevisionRetry}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, PutObjectAclRequest, PutObjectTagsRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -38,8 +38,9 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
   /** Makes `change` of the entry at `key` of the bucket `name`, its retries counted at `site`. All else of the entry
     * stays: with the write id, a PUT or copy whose outcome was unknown still recognises its entry. No root object,
     * count or cleanup entry is touched. Fails NoSuchBucket, with `authorize`'s refusal before the key is read,
-    * NoSuchKey for an absent or deleted key, IllegalStateException for an entry that HEAD cannot read, and
-    * OperationAborted while the bucket is being deleted.
+    * NoSuchKey for an absent or deleted key, IllegalStateException for an entry that HEAD cannot read, InvalidRequest
+    * for a change that grows the entry to more than the index takes (`EntryRoom`), and OperationAborted while the
+    * bucket is being deleted.
     *
     * An entry that is so already is not written. Else one transaction holds the bucket the request was checked on live
     * (`BucketRegistry.prepareGuardSame`) and rewrites the entry at the revision a settled read found it at (the pin).
@@ -84,15 +85,21 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
           else if retry.isOvertaken(found.revision) then
             Future.failed(S3Error.ServiceUnavailable())
           else
-            retry.requiring(found.revision)
-            write(name, key, found, changed)
+            val value = encoded(changed)
+            EntryRoom.checkIn(client, found.record.indexRoot, IndexEntries.indexKey(key), value,
+                Some(encoded(found.entry))) match
+              case Left(tooLarge) => Future.failed(tooLarge)
+              case Right(()) =>
+                retry.requiring(found.revision)
+                write(name, key, found, value)
 
-  /** The transaction of `run`: `changed` in place of `found` */
-  private def write(name: String, key: String, found: HeldEntry, changed: IndexValue.ObjectEntry): Future[Unit] =
+  private def encoded(entry: IndexValue.ObjectEntry): Array[Byte] = IndexValue().withEntry(entry).toByteArray
+
+  /** The transaction of `run`: `value` in place of `found` */
+  private def write(name: String, key: String, found: HeldEntry, value: Array[Byte]): Future[Unit] =
     client.transact: tx =>
       given Transaction = tx
-      val insert = TKVLInsert(IndexEntries.indexKey(key), Value(IndexValue().withEntry(changed).toByteArray),
-        requiredRevision = Some(found.revision))
+      val insert = TKVLInsert(IndexEntries.indexKey(key), Value(value), requiredRevision = Some(found.revision))
       for
         record <- buckets.prepareGuardSame(name, found.record)
         _ <- buckets.answeringGone(name, record)(store.indexWrite(name, record, insert))
