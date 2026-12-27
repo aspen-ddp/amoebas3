@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.bucket
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
-import io.github.aspen_ddp.amoebas3.codec.BucketRecord
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.asyncs3.auth.Anonymous
@@ -11,8 +11,11 @@ import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketPolicy, DeleteBucketPolicyRequest,
   GetBucketPolicyRequest, GetObjectRequest, KeyPattern, Permission, PublicAccessBlock, PublicRules,
   PutBucketPolicyRequest, PutPublicAccessBlockRequest}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+
+import com.google.protobuf.ByteString
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicInteger
@@ -549,7 +552,8 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
     yield
       (buckets, backend, access)
 
-  for (what, value) <- List("that is not UTF-8" -> Some(Array[Byte]('a', -1)), "whose key is missing" -> None) do
+  for (what, value) <- List("that is not UTF-8" -> Some(Array[Byte]('a', -1)), "whose key is missing" -> None,
+    "that is empty" -> Some(Array.emptyByteArray)) do
     atest(s"a policy's text $what fails GetBucketPolicy alone, and a put and a delete write over it"):
       def damage(buckets: BucketRegistry): Future[Unit] =
         buckets.getUnchecked(Bucket).flatMap: record =>
@@ -586,6 +590,42 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
       none shouldBe None
       now shouldBe Held(Some(One), None)
 
+  atest("a policy's text without its rules in the record reads as none, and a put writes them again"):
+    for
+      (service, buckets, access) <- unblocked()
+      gateway <- startGateway(service)
+      backend = new AspenBackend(gateway, buckets)
+      _ <- putObject(backend, "one/key")
+      _ <- setPolicy(Some(One))(access)
+      _ <- change(service)(_.copy(publicRules = None))
+      none <- getText(backend)
+      read <- served(backend)
+      _ <- putPolicy(backend, One)
+      now <- held(buckets)
+      after <- served(backend)
+    yield
+      none shouldBe None
+      read shouldBe false
+      now shouldBe Held(Some(One), None)
+      after shouldBe true
+
+  // Removed between the read of the record and that of the text, and put again, if at all, before the record is read
+  // again
+  for (what, again) <- List("removed" -> None, "removed and put again" -> Some(Two)) do
+    atest(s"a policy $what while it is read is not taken for damage"):
+      for
+        (service, buckets, access) <- unblocked()
+        _ <- setPolicy(Some(One))(access)
+        registry = new SeamRegistry(service, { case 2 => setPolicy(again)(access) })
+        settings = new BucketSettings(service, registry):
+          override private[bucket] def readObject(bucket: String, record: BucketRecord, setting: BucketSetting)
+              : Future[KeyValueObjectState] =
+            val before = if registry.gets.get == 1 then setPolicy(None)(access) else Future.unit
+            before.flatMap(_ => super.readObject(bucket, record, setting))
+        read <- new BucketPublicAccess(service, registry, settings).policy(Bucket, always)
+      yield
+        read shouldBe again.map(_.text)
+
   atest("without its settings object a bucket takes no policy, and a block stops the reads"):
     for
       (buckets, backend, _) <- public()
@@ -602,11 +642,16 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
       read shouldBe true
       blocked shouldBe false
 
+  private val DamagedDeleting = "is a deletion's with a damaged request id"
+
   // Each on the bucket's state, which reads never look at
   private val stateDamages = List[(String, BucketRecord => Future[Unit])](
     "does not parse" -> (record =>
       setKey(client, Buckets.stateObject(record), Buckets.StateKey, Some(Array[Byte](-1)))),
     "is missing" -> (record => setKey(client, Buckets.stateObject(record), Buckets.StateKey, None)),
+    DamagedDeleting -> (record =>
+      setKey(client, Buckets.stateObject(record), Buckets.StateKey, Some(BucketState(BucketState.State.Deleting(
+        BucketState.Deleting(ByteString.copyFrom(new Array[Byte](15))))).toByteArray))),
     "is gone with its object" -> (record => deleteObject(Buckets.stateObject(record))))
 
   private val closings = List[(String, BucketPublicAccess => Future[Unit], Held)](
@@ -669,7 +714,10 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         after <- buckets.getUnchecked(Bucket).map(_.get)
         now <- held(buckets)
       yield
-        err shouldBe a[S3Error.InternalError]
+        if how == DamagedDeleting then
+          err shouldBe a[S3Error.OperationAborted]
+        else
+          err shouldBe a[S3Error.InternalError]
         after shouldBe before
         now shouldBe Held(Some(One), None)
 

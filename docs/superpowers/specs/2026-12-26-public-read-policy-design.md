@@ -189,7 +189,8 @@ of the bucket's record, which is what finding out takes.
   one that opens) and a removal of the policy guard the state as they find it, damaged or lost included, and are refused
   only while the bucket is being deleted: damage must not keep an owner from closing a bucket
 - **Room**: the record may take half a node of the registry (8 KiB of 16), shared by rules and grants. A policy that
-  does not fit is refused, and so is a grant; the grant's message must name the policy as a possible cause
+  does not fit is refused, and so is a grant; the grant's message must name the policy as a possible cause. A
+  change of the block checks no room, so that closing a bucket never fails for it
 - **Damage**: a text that is lost or does not decode fails GetBucketPolicy alone; the rules stay in force, and a put or
   delete writes over the text. If the settings object itself is lost, these fail too, but the block can still be set:
   `RestrictPublicBuckets` closes the bucket

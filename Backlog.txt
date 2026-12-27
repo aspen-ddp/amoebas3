@@ -94,13 +94,19 @@ Many failing rewrites make the repack loop read its waiting list over and over
   Possible fix: do not look at a rewrite's end when the last look found nothing to start, or start from the lowest key
   not backed off. The cleanup drainer has the same shape.
 
-A damaged bucket setting can fill a gateway's log
+What callers without a key can impose on a gateway
   Damage of a bucket's setting is logged as an error at every request with an Origin header, which needs no key, so
   anyone can fill the log of a gateway serving a damaged bucket. The library also prints a line for every failed lookup
   of the rules, a read timeout's ServiceUnavailable included (async-s3-server's Backlog.txt).
   Buckets.access likewise logs a malformed owner or grant in a bucket's record at every request that names the bucket,
   which needs no key either now that unsigned requests are judged by the bucket's policy.
   Possible fix: log it once per bucket incarnation, or at a limited rate.
+  An unsigned request with an Origin header also reads the bucket's settings object, for its CORS rules, which may hold
+  a policy of 20 KB.
+
+No test of a lost state object whose bucket's record is removed under a change of its policy or block
+  A deletion then has no state to mark, so it may remove the record before the change commits. Reasoned only
+  (BucketPublicAccess): the change requires the record at the revision it read, so it aborts.
 
 BucketSettings.checkRoom restates how Aspen's stores size a KV entry
   A change in Aspen's encoding would leave it wrong. KeyValueObjectState.guessSizeOnStoreAfterUpdate and sizeOnStore

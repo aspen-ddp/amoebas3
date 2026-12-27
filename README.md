@@ -39,8 +39,9 @@ Work in progress. Implemented so far:
   URLs. Validated on three real host processes with the boto3 smoke test, the s3-tests of the library's Phase 1 and
   Phase 2 lists (`test_set_cors` among them) and, by hand, a page in headless Chrome
 - Public buckets (see below): a bucket policy that lets everyone read, and AWS's public access block. Validated on three
-  real host processes with the boto3 and mc smoke tests, `scripts/accounts.sh`, the s3-tests of the library's Phase 1
-  and Phase 2 lists (11 tests of policies and of the block among them) and, by hand, `grant-list`
+  real host processes with the boto3 and mc smoke tests, the s3-tests of the library's Phase 1 and Phase 2 lists (11
+  tests of policies and of the block among them) and, by hand, `grant-list`. `scripts/accounts.sh`, which makes no
+  bucket public, was rerun to show that grants behave as before
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -139,7 +140,8 @@ if `key-list` shows it, remove it.
 
 A bucket's owner can let anyone read it without a key, over S3, with a bucket policy: all of it or the keys under a
 prefix, and listing it too if the policy says so. A new bucket has all four settings of AWS's public access block on,
-so its owner must lift that block first (`delete-public-access-block`).
+so its owner must lift that block first (`delete-public-access-block`). A bucket created before this version has no
+block, and takes a policy until its owner sets one.
 [async-s3-server's README](../async-s3-server/README.md#public-reads) has the details: an example, which policies are
 taken, what can be asked for without a key, and how to close the bucket. Here:
 
@@ -156,6 +158,7 @@ taken, what can be asked for without a key, and how to close the bucket. Here:
   ```
 
   Characters in a pattern that could forge or hide a line are shown as `\uXXXX`, and a backslash is doubled
+- What a policy allows, it allows every account too, granted or not, and `revoke` does not take it away
 - A change of either holds for every request that starts after it, on every gateway. Requests make no more reads for it
 - A policy's rules share the room of the bucket's record with its grants: a policy whose rules do not fit
   is refused with `InvalidRequest`, and one with many rules leaves room for fewer grants

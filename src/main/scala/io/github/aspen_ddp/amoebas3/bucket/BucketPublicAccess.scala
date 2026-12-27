@@ -18,7 +18,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Arrays
 import scala.concurrent.{ExecutionContext, Future}
 
-/** The policy's text of `bucket` is missing, though its record holds the policy's rules */
+/** The policy's text of `bucket` is missing or empty, though its record holds the policy's rules */
 private[amoebas3] case class PolicyTextLost(bucket: String)
   extends Exception(s"The text of the policy of bucket $bucket is lost. The policy is still in force")
 
@@ -37,23 +37,34 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
 
   private given ExecutionContext = client.clientContext
 
-  /** The text of the policy of `bucket`, `None` if it has none. Two settled reads, as `BucketSettings.read`, which it
-    * fails as. Fails, logged, if the text is not UTF-8, or its key is missing while the record holds rules. (A change
-    * between the two reads cannot look so: every change leaves the key there.)
+  /** The text of the policy of `bucket`, `None` if its record holds no rules, whatever the text says: nothing is in
+    * force then. Two settled reads, as `BucketSettings.read`, which it fails as. Fails, logged, if the text is not
+    * UTF-8, or is empty or missing while the record holds rules. The policy may have been removed between the two
+    * reads, so the record is then read again, and only one that did not change shows damage
     */
   def policy(bucket: String, check: AccessCheck): Future[Option[String]] =
-    for
-      record <- buckets.get(bucket, check)
-      held <- settings.readObject(bucket, record, BucketSetting.Policy)
-    yield
-      held.contents.get(BucketSetting.Policy.key).map(_.value.bytes) match
-        case Some(bytes) =>
-          try Option.when(bytes.nonEmpty)(UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
-          catch case err: CharacterCodingException =>
-            scribe.error(s"The setting ${BucketSetting.Policy} of bucket $bucket is damaged: $err")
-            throw err
-        case None if record.publicRules.isDefined => throw PolicyTextLost(bucket)
-        case None => None
+    buckets.getRevised(bucket, check).flatMap: (record, revision) =>
+      settings.readObject(bucket, record, BucketSetting.Policy).flatMap: held =>
+        val bytes = held.contents.get(BucketSetting.Policy.key).fold(Array.emptyByteArray)(_.value.bytes)
+        if PublicAccessRecords.decode(record.publicRules).isEmpty then
+          Future.successful(None)
+        else if bytes.nonEmpty then
+          Future.successful(Some(decodeText(bucket, bytes)))
+        else
+          buckets.getRevised(bucket, check).flatMap: (_, now) =>
+            if now == revision then
+              val lost = PolicyTextLost(bucket)
+              scribe.error(lost.getMessage)
+              Future.failed(lost)
+            else
+              policy(bucket, check)
+
+  /** The policy's text in `bytes`, whose damage is logged */
+  private def decodeText(bucket: String, bytes: Array[Byte]): String =
+    try UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString
+    catch case err: CharacterCodingException =>
+      scribe.error(s"The setting ${BucketSetting.Policy} of bucket $bucket is damaged: $err")
+      throw err
 
   /** Gives `bucket` the policy `policy` in place of the one it has, or none. A policy that is already so, rules and
     * text, is not written again, but a put of it is refused by the block as any other. Fails as `BucketRegistry.get`,
