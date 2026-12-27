@@ -266,10 +266,13 @@ class CaretakerSuite extends RepackFixtures:
         // Neither starts it before both have begun: both saw the same stamp
         begun = new AtomicInteger(0)
         both = Promise[Unit]()
+        gaveUp = new AtomicInteger(0)
         start = (config: GatewayConfig) =>
           if begun.incrementAndGet() == 2 then
             both.success(())
-          both.future.flatMap(_ => OtherProcess.of(dead, config))
+          both.future.flatMap(_ => OtherProcess.of(dead, config)).map: g =>
+            g.onStop(() => gaveUp.incrementAndGet())
+            g
         watchers = List(f.gateway, other).map(Watcher(_, startGateway = Some(start)))
         alive = () => Future.traverse(List(f.gateway, other))(StampFixtures.foreignStamp(_, DeadInterval))
         _ <- alive()
@@ -277,8 +280,11 @@ class CaretakerSuite extends RepackFixtures:
         _ <- alive()
         looks <- Future.traverse(watchers)(_.lookAfter(TakeOverAfter))
         _ <- eventually("one of them holds the stamp, and the other gave up"):
-          caretakerOf(dead).map(by => by.isDefined && watchers.map(_.keeps.size).sum == 1)
+          caretakerOf(dead).map(_.isDefined && gaveUp.get == 1)
         by <- caretakerOf(dead)
+        keepers = watchers.filter(_.keeps == Set(dead.id)).map(_.gateway.id)
+        idle = watchers.count(_.keeps.isEmpty)
+        skips = watchers.map(_.caretaker.skipped)
         _ = watchers.foreach(_.gateway.stop())
         // Two dead gateways, beside the three above, which this caretaker is not to see dead
         g <- service2(f)
@@ -291,8 +297,11 @@ class CaretakerSuite extends RepackFixtures:
         _ <- Future.traverse(two)(w.holds)
       yield
         looks shouldBe List(Some(dead.id), Some(dead.id))
+        keepers shouldBe by.toList
+        idle shouldBe 1
+        // Losing the race is no failure: neither is backed off
+        skips shouldBe List(Map.empty, Map.empty)
         watchers.filter(_.keeps.nonEmpty) shouldBe empty
-        List(f.gateway.id, other.id) should contain(by.get)
         first should not be None
         second should not be None
         Set(first, second).flatten shouldBe two.map(_.id).toSet
@@ -502,7 +511,7 @@ class CaretakerSuite extends RepackFixtures:
               given Transaction = tx
               s.tree(ServiceTree.Gateways, settled = false)
                 .prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> held.get.revision))
-            started <- Gateway.start(client, config, resume = false, register = false)
+            started <- Caretaker.startExisting(client, config)
           yield started
         w = Watcher(f.gateway, startGateway = Some(removing))
         _ <- w.lookAfter(0)
@@ -550,7 +559,7 @@ class CaretakerSuite extends RepackFixtures:
         start = (config: GatewayConfig) =>
           for
             _ <- gate.future
-            g <- Gateway.start(client, config, resume = false, register = false)
+            g <- Caretaker.startExisting(client, config)
           yield
             g.onStop(() => stopped.success(()))
             g

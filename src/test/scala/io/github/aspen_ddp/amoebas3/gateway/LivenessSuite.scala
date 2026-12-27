@@ -71,8 +71,8 @@ class LivenessSuite extends AmoebaS3Suite:
   private def storedCaretaker(gateway: Gateway): Future[Option[UUID]] =
     Liveness.read(gateway.service, gateway.stateObject).map(_.flatMap(s => Liveness.caretakerOf(s._1)))
 
-  private def caretakerExits(): Long =
-    RetryCounters.snapshot().getOrElse(("caretaker.exit", RetryCounters.Kind.Other), 0L)
+  private def exitsCounted(site: String): Long =
+    RetryCounters.snapshot().getOrElse((site, RetryCounters.Kind.Other), 0L)
 
   /** Has `f` run once, before the first stamp transaction of `liveness` is sent */
   private def beforeFirstStamp(liveness: Liveness)(f: => Future[Any]): Unit =
@@ -442,7 +442,16 @@ class LivenessSuite extends AmoebaS3Suite:
         gateway <- started(400.millis)
         over <- StampFixtures.foreignStamp(gateway, 400.millis)
         caretaken = sibling(gateway, 400.millis)
-        caretaker = Liveness(caretaken, StampRole.Caretaker(by, Some(over)), caretakerExit)
+        // `stamp.exit` as the stamp that finds the gateway returned begins, and at the exit: other suites, running
+        // beside this one, count there too, so the time between is kept short
+        atLastStamp = new AtomicLong(0)
+        atExit = new AtomicLong(-1)
+        caretaker = Liveness(caretaken, StampRole.Caretaker(by, Some(over)), message =>
+          atExit.set(exitsCounted("stamp.exit"))
+          caretakerExit(message))
+        _ = caretaker.beforeStamp = () =>
+          atLastStamp.set(exitsCounted("stamp.exit"))
+          Future.unit
         t0 = System.nanoTime()
         _ <- caretaker.start(() => ())
         startedIn = millisSince(t0)
@@ -450,7 +459,7 @@ class LivenessSuite extends AmoebaS3Suite:
         _ <- sleep(600)
         named <- storedCaretaker(gateway)
         stamped <- storedProcess(gateway)
-        exitsBefore = caretakerExits()
+        exitsBefore = exitsCounted("caretaker.exit")
         own = Liveness(gateway, StampRole.Own(force = false), ownExits)
         t1 = System.nanoTime()
         _ <- own.start(() => ())
@@ -464,7 +473,8 @@ class LivenessSuite extends AmoebaS3Suite:
         caretaken.stampGuard should not be None
         millisBetween(t1, exitedAt) should be <= 800L
         caretakerExit.calls.get shouldBe 1
-        caretakerExits() should be > exitsBefore
+        exitsCounted("caretaker.exit") should be > exitsBefore
+        atExit.get shouldBe atLastStamp.get
         returned shouldBe Some(own.processId)
         ownExits.calls.get shouldBe 0
 

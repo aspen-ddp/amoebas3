@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
+import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.DaemonThreads
 
@@ -17,6 +18,12 @@ object Caretaker:
     val caretaker = new Caretaker(gateway)
     caretaker.startLoop()
     caretaker
+
+  /** Starts the gateway of `config`, which must be registered, for its work to be looked after: it fails GatewayRemoved
+    * if it is not, and never registers it. Its tasks are not resumed
+    */
+  private[amoebas3] def startExisting(client: AspenClient, config: GatewayConfig): Future[Gateway] =
+    Gateway.start(client, config, resume = false, register = false)
 
   /** A gateway's stamp as the looks saw it: at `revision` (none: absent) ever since `since`, by the caretaker's clock
     */
@@ -56,7 +63,7 @@ final class Caretaker private[amoebas3] (gateway: Gateway,
            background: (Gateway, BucketRegistry) => Unit = BackgroundWork.start,
            clock: () => Long = () => System.nanoTime() / 1000000) =
     this(gateway, background, clock,
-      config => Gateway.start(gateway.service.client, config, resume = false, register = false))
+      Caretaker.startExisting(gateway.service.client, _))
 
   private val service = gateway.service
 
@@ -152,18 +159,14 @@ final class Caretaker private[amoebas3] (gateway: Gateway,
   private def takeOver(dead: Dead): Unit =
     val id = dead.id
     scribe.info(s"Gateway $id shows no sign of life: gateway ${gateway.id} takes over its background work")
-    Future.delegate(startGateway(gateway.config.copy(gatewayId = id, gatewayName = None))).flatMap: started =>
-      if hold(started) then
-        new Liveness(started, StampRole.Caretaker(gateway.id, dead.over), why => lost(started, why))
-          .start(() => settled(started))
-      else
-        Future.unit
-    .onComplete:
-      case Success(_) => ()
-      case Failure(err @ (_: StampMoved | _: GatewayRemoved)) =>
-        drop(id)
-        scribe.info(s"Gateway $id is not taken over: ${err.getMessage}")
-      case Failure(err) => failed(id, err)
+    Future.delegate(startGateway(gateway.config.copy(gatewayId = id, gatewayName = None))).onComplete:
+      case Failure(err) => ended(id, None, err)
+      case Success(started) =>
+        if hold(started) then
+          Future.delegate:
+            new Liveness(started, StampRole.Caretaker(gateway.id, dead.over), why => lost(started, why))
+              .start(() => settled(started))
+          .failed.foreach(ended(id, Some(started), _))
 
   /** Counts `started` as looked after from now on; or stops it and answers false, if this caretaker has stopped */
   private def hold(started: Gateway): Boolean = synchronized:
@@ -182,35 +185,49 @@ final class Caretaker private[amoebas3] (gateway: Gateway,
         if running.get(caretaken.id).contains(caretaken) then
           background(caretaken, new BucketRegistry(service))
           backoffs -= caretaken.id
-    outcome.failed.foreach(failed(caretaken.id, _))
+    outcome.failed.foreach(ended(caretaken.id, Some(caretaken), _))
 
   /** The `exit` of the Liveness of `caretaken`: its stamp cannot be held any longer */
   private def lost(caretaken: Gateway, why: String): Unit =
-    drop(caretaken.id)
-    scribe.info(s"Gateway ${gateway.id} no longer looks after gateway ${caretaken.id}: $why")
+    if drop(caretaken) then
+      scribe.info(s"Gateway ${gateway.id} no longer looks after gateway ${caretaken.id}: $why")
 
-  /** Drops the gateway and backs its next take-over off */
-  private def failed(id: UUID, err: Throwable): Unit =
-    val delay = synchronized:
-      drop(id)
-      val d = backoffs.get(id).map((_, last) => (last * 2).min(CleanupDrainer.MaxBackoff))
-        .getOrElse(CleanupDrainer.FirstBackoff)
-      backoffs += id -> (clock() + d.toMillis, d)
-      d
-    scribe.warn(s"The take-over of gateway $id failed; it is tried again in $delay at the soonest: $err", err)
+  /** The take-over of the gateway `id` failed with `err`: before it was loaded, or of the `started` one, which is then
+    * dropped. Its next take-over is backed off, unless the stamp moved or the gateway was removed. Does nothing if
+    * `started` is no longer looked after: a later take-over is not its concern
+    */
+  private def ended(id: UUID, started: Option[Gateway], err: Throwable): Unit = synchronized:
+    val current = started match
+      case Some(g) => drop(g)
+      case None =>
+        starting -= id
+        true
+    if current then
+      err match
+        case _: StampMoved | _: GatewayRemoved =>
+          scribe.info(s"Gateway $id is not taken over: ${err.getMessage}")
+        case _ =>
+          val delay = backoffs.get(id).map((_, last) => (last * 2).min(CleanupDrainer.MaxBackoff))
+            .getOrElse(CleanupDrainer.FirstBackoff)
+          backoffs += id -> (clock() + delay.toMillis, delay)
+          scribe.warn(s"The take-over of gateway $id failed; it is tried again in $delay at the soonest: $err", err)
 
-  /** Stops the gateway in this process, if it was started, and no longer looks after it */
-  private def drop(id: UUID): Unit = synchronized:
-    // Stopped first: once it is gone from `running` the gateway can be started again
-    running.get(id).foreach(_.stop())
-    running -= id
-    starting -= id
+  /** Stops `caretaken` and no longer looks after it. Answers false, having done nothing, if this process does not look
+    * after that very instance: it was stopped before, and another stop would release the claim of a later one
+    */
+  private def drop(caretaken: Gateway): Boolean = synchronized:
+    val current = running.get(caretaken.id).contains(caretaken)
+    if current then
+      // Stopped first: once it is gone from `running` the gateway can be started again
+      caretaken.stop()
+      running -= caretaken.id
+    current
 
   /** Stops the loop and every gateway looked after. One being started stops once it has (`hold`) */
   private def stop(): Unit = synchronized:
     stopped = true
     scheduler.shutdownNow()
-    running.keys.foreach(drop)
+    running.values.foreach(drop)
 
   /** Looks at once, and again a quarter of `takeOverAfter` after each look ends, give or take a tenth, so that the
     * looks of several gateways do not keep in step. A look that fails is logged
