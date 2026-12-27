@@ -364,6 +364,17 @@ final class Gateway private[gateway] (val service: Service,
     deletions.put(requestId, completion)
     completion.onComplete(_ => deletions.remove(requestId, completion))
 
+  /** Guards, in the caller's transaction, that this gateway is still registered: its state object holds its id key, at
+    * the revision a settled read finds now. The gateway's removal deletes the key, so the transaction cannot commit
+    * after it. For a write that leaves work to this gateway without touching its state object. Fails GatewayRemoved,
+    * having staged nothing, if the key is absent or the object proven deleted; a read that fails otherwise, as it
+    * failed. The guard is no pin: the caller's transaction must hold one
+    */
+  private[amoebas3] def prepareGuardRegistered()(using tx: Transaction): Future[Unit] =
+    Liveness.readIdRevision(service, stateObject).map:
+      case Some(revision) => tx.guardKeys(stateObject, None, List(SharedKeyGuard.Item.Present(IdKey, revision)))
+      case None => throw GatewayRemoved(id)
+
   /** The completion of the bucket deletion marked by `requestId`, if it is running here */
   private[amoebas3] def deletionRunning(requestId: UUID): Option[Future[Option[AnyRef]]] = deletions.get(requestId)
 

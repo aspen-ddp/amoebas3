@@ -146,12 +146,13 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * ServiceUnavailable.
     *
     * One transaction marks the bucket deleting, rewriting its state key under its `KeyRevision` (a pin; a bucket
-    * without a state object goes unmarked, as no content write into it can commit), and enrolls a
-    * BucketDeletionTask in `gateway`'s executor, which does the rest; the call completes with the task, or fails
-    * ServiceUnavailable once it has waited `deleteBucketWait`, leaving the task running. The mark comes before any step
-    * removes the record: the bucket guard covers only the state key. A mark reported TransactionOutcomeUnknown is
-    * settled by the executor, which re-reads the task object and runs the task if the transaction enrolled it, and
-    * otherwise fails the task's future as the commit failed, which retries the mark. If that re-read fails, the retry
+    * without a state object goes unmarked, as no content write into it can commit), guards that `gateway` is still
+    * registered (`Gateway.prepareGuardRegistered`: of a removed one this fails GatewayRemoved, not retried, and the
+    * bucket stays as it was), and enrolls a BucketDeletionTask in `gateway`'s executor, which does the rest; the call
+    * completes with the task, or fails ServiceUnavailable once it has waited `deleteBucketWait`, leaving the task
+    * running. The mark comes before any step removes the record: the bucket guard covers only the state key. A mark
+    * reported TransactionOutcomeUnknown is settled by the executor, which re-reads the task object and runs the task if
+    * the transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark. If that re-read fails, the retry
     * may find this request's own mark: the task is enrolled and runs when the gateway next resumes its tasks, and the
     * request fails ServiceUnavailable.
     *
@@ -190,7 +191,9 @@ class BucketRegistry(service: Service, accounts: Accounts):
                 val tx = client.newTransaction()
                 given Transaction = tx
                 prepareSetStateAt(record, BucketDeletionTask.deleting(requestId), at)
-                val prepared = Future.delegate(BucketDeletionTask.prepare(gateway, name, record, requestId))
+                // A removed gateway runs no task: the mark would leave the bucket deleting for ever
+                val prepared = Future.delegate(gateway.prepareGuardRegistered())
+                  .flatMap(_ => BucketDeletionTask.prepare(gateway, name, record, requestId))
                 prepared.failed.foreach(err => tx.abort(err))
                 // Tracked before the commit: another request may read the mark as soon as it commits, before this
                 // client hears of it and the executor creates the task (which tracks it again). A request that joins

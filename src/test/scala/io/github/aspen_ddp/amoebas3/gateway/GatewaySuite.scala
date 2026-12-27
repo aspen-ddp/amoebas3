@@ -110,6 +110,22 @@ class GatewaySuite extends AmoebaS3Suite:
       found shouldBe None
       loaded.stateObject shouldBe first.stateObject
 
+  atest("a transaction guarding a gateway's registration cannot commit after its removal, and none is guarded after"):
+    val cfg = config()
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, cfg)
+      tx = client.newTransaction()
+      _ <- gateway.prepareGuardRegistered()(using tx)
+      _ = tx.replaySafe("test: a transaction of a guard alone, which never commits")
+      _ <- StampFixtures.removeId(gateway)
+      aborted <- tx.commit().failed
+      after <- gateway.prepareGuardRegistered()(using client.newTransaction()).failed
+    yield
+      gateway.stop()
+      aborted shouldBe a[io.github.aspen_ddp.aspen.client.TransactionAborted]
+      after shouldBe GatewayRemoved(cfg.gatewayId)
+
   atest("a restart loads the same state object and executor"):
     val cfg = config()
     for

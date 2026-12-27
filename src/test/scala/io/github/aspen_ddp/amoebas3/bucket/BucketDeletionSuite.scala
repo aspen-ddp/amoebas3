@@ -3,16 +3,17 @@ package io.github.aspen_ddp.amoebas3.bucket
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish, Frees}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, PartRecord}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted, StampFixtures}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
-  DeleteObjectRequest, UploadPartRequest}
+  DeleteBucketRequest, DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
@@ -56,6 +57,16 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       gateway <- Gateway.start(client, cfg, ticker = ticker)
     yield
       (gateway, new BucketRegistry(service))
+
+  /** Deletes the gateway's state object */
+  private def deleteStateObject(gateway: Gateway): Future[Unit] =
+    for
+      state <- client.settledReader.read(gateway.stateObject)
+      _ <- client.transact: tx =>
+        tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
+        Future.unit
+      _ <- waitForTransactionsToComplete()
+    yield ()
 
   /** A clock that moves only when a test advances it */
   private class ManualTicker extends Ticker:
@@ -464,6 +475,33 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
     yield
       err shouldBe S3Error.NoSuchBucket("bucket-a")
+
+  for (what, remove) <- List[(String, Gateway => Future[Unit])](
+      "without its id" -> StampFixtures.removeId,
+      "deleted" -> deleteStateObject) do
+    atest(s"a DeleteBucket through a removed gateway, its state object $what, answers ServiceUnavailable and " +
+        "leaves the bucket live"):
+      val data = "abc".getBytes(UTF_8)
+      for
+        (gateway, buckets) <- setup()
+        other <- Gateway.start(client, config())
+        _ <- buckets.create("bucket-a", Owner)
+        record <- buckets.getUnchecked("bucket-a").map(_.get)
+        _ <- remove(gateway)
+        // Within 5 s: it is not retried
+        err <- bounded("the DeleteBucket through the removed gateway", 5.seconds):
+          new AspenBackend(gateway, buckets).deleteBucket(DeleteBucketRequest(Authorize.Always, "bucket-a"))
+        .failed
+        (state, _) <- buckets.readState(record)
+        _ <- new AspenBackend(other).putObject(PutObjectRequest(Authorize.Always, "bucket-a", "object", data.length,
+          ByteStream(data),
+          Future.successful(BodyDigests(data.length, MessageDigest.getInstance("MD5").digest(data), None)), Owner))
+        // Not stuck: another gateway judges it as any live bucket
+        notEmpty <- buckets.delete("bucket-a", other, Authorize.Always).failed
+      yield
+        err shouldBe a [S3Error.ServiceUnavailable]
+        state.state.isLive shouldBe true
+        notEmpty shouldBe S3Error.BucketNotEmpty("bucket-a")
 
   atest("the name can be created again after delete"):
     for

@@ -64,6 +64,20 @@ object Liveness:
     /** The longer of `millis` and the interval the stamp records */
     def longerInterval(millis: Long): Long = stamp.fold(millis)(s => math.max(millis, s._1.intervalMillis))
 
+  /** The revision of the id key of `stateObject`, by a settled read; None for a removed gateway's: the key absent, or
+    * the object proven deleted
+    */
+  private[gateway] def readIdRevision(service: Service, stateObject: KeyValueObjectPointer)
+      : Future[Option[ObjectRevision]] =
+    given ExecutionContext = service.client.clientContext
+    readStateOrRemoved(service, stateObject).map(_.idRevision)
+
+  /** `readState`, but nothing, as a removed gateway's, if the object is proven deleted */
+  private def readStateOrRemoved(service: Service, stateObject: KeyValueObjectPointer): Future[Found] =
+    given ExecutionContext = service.client.clientContext
+    readState(service, stateObject).recover:
+      case err: InvalidObject if err.provesDeletion => Found(None, None)
+
   /** What `stateObject` holds, by a settled read */
   private def readState(service: Service, stateObject: KeyValueObjectPointer): Future[Found] =
     given ExecutionContext = service.client.clientContext
@@ -166,8 +180,7 @@ final class Liveness(gateway: Gateway,
 
   /** What the gateway's state object holds: nothing, as a removed gateway's, if it is proven deleted */
   private def readState(): Future[Liveness.Found] =
-    Liveness.readState(gateway.service, gateway.stateObject).recover:
-      case err: InvalidObject if err.provesDeletion => Liveness.Found(None, None)
+    Liveness.readStateOrRemoved(gateway.service, gateway.stateObject)
 
   /** A read of the stamp before the first stamp. One that fails is logged and tried again an interval later, until
     * one succeeds or this Liveness stops: a read failing longer only makes the watch longer, never shorter
