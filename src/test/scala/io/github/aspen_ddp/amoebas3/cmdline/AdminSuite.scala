@@ -350,6 +350,34 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       others shouldBe prefixes
       blocked shouldBe (accounts :: everyone.map(_ + " (blocked)")).mkString("\n")
 
+  atest("listGrants escapes what could forge or hide a line in the policy's patterns"):
+    def unit(hex: String): String = Integer.parseInt(hex, 16).toChar.toString
+    // Each text of a pattern, and how it is shown
+    val patterns = List(
+      ("a\n(everyone) list", "a\\u000a(everyone) list"),
+      (s"b${unit("1b")}[2K${unit("7f")}${unit("9b")}", "b\\u001b[2K\\u007f\\u009b"),
+      (s"c${unit("202e")}${unit("2028")}${unit("2029")}", "c\\u202e\\u2028\\u2029"),
+      // U+E0001, a format character outside the BMP, and U+1F600, which is none
+      (s"d${unit("db40")}${unit("dc01")}${unit("d83d")}${unit("de00")}",
+        s"d\\udb40\\udc01${unit("d83d")}${unit("de00")}"),
+      ("e\\u000a", "e\\\\u000a"),
+      ("één twee", "één twee"))
+    val rules = PublicRules(patterns.map((text, _) => KeyPattern(text, false)).toVector,
+      listPrefixes = Vector(KeyPattern("p\n", true)))
+    for
+      (service, _, _) <- setup()
+      _ <- change(service)(_.copy(publicRules = PublicAccessRecords.encode(rules), publicAccessBlock = None))
+      listed <- Admin.listGrants(client, ServiceName, Bucket)
+    yield
+      listed.split("\n").toList shouldBe
+        "owner owner" :: patterns.map((_, shown) => s"(everyone) read $shown") ::: List("(everyone) list p\\u000a*")
+
+  test("an unpaired surrogate in a pattern is escaped"):
+    // Protobuf would replace it in a record
+    val high = Integer.parseInt("d83d", 16).toChar
+    val low = Integer.parseInt("de00", 16).toChar
+    Admin.escaped(s"a${high}b$low") shouldBe "a\\ud83db\\ude00"
+
   atest("listGrants shows a removed account by its id, which revoke takes"):
     for
       service <- newService()

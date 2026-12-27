@@ -214,7 +214,11 @@ object Admin:
     * block suspends it
     */
   private def everyone(access: BucketAccess): List[String] =
-    def shown(pattern: KeyPattern): String = if pattern.prefix then s"${pattern.text}*" else pattern.text
+    def shown(pattern: KeyPattern): String =
+      if pattern.prefix then
+        s"${escaped(pattern.text)}*"
+      else
+        escaped(pattern.text)
     val rules = access.publicRules
     val listing =
       if rules.listAll then
@@ -224,6 +228,22 @@ object Admin:
     val rights = rules.read.map(p => s"read ${shown(p)}") ++ listing ++ Option.when(rules.location)("location")
     val suspended = if access.block.exists(_.restrictPublicBuckets) then " (blocked)" else ""
     rights.map(right => s"(everyone) $right$suspended").toList
+
+  /** `text`, which a bucket's owner chose, made safe to show: it can neither forge nor hide a line in the
+    * administrator's terminal. Control and format characters, line and paragraph separators and unpaired surrogates are
+    * `\uXXXX` for each UTF-16 unit, and a backslash is doubled
+    */
+  private[cmdline] def escaped(text: String): String =
+    // An unpaired surrogate is a code point of its own here
+    text.codePoints().toArray.map: codePoint =>
+      val chars = Character.toString(codePoint)
+      Character.getType(codePoint).toByte match
+        case Character.CONTROL | Character.FORMAT | Character.LINE_SEPARATOR | Character.PARAGRAPH_SEPARATOR |
+            Character.SURROGATE =>
+          chars.map(unit => f"\\u${unit.toInt}%04x").mkString
+        case _ if codePoint == '\\' => "\\\\"
+        case _ => chars
+    .mkString
 
   private def keys(client: AspenClient, service: String): Future[AccessKeys] =
     given ExecutionContext = client.clientContext
