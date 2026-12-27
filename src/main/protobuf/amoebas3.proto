@@ -57,6 +57,10 @@ message BucketRecord {
   // The pointer of the bucket's settings object, which holds one key for each setting (BucketSetting). An empty value:
   // not set
   bytes settings_object = 10;
+  // What the bucket's policy gives everyone. Its text is a setting (BucketSetting)
+  PublicRules public_rules = 11;
+  // Absent: nothing is blocked
+  PublicAccessBlock public_access_block = 12;
 
   message Grant {
     // 32 bytes
@@ -64,6 +68,30 @@ message BucketRecord {
     bool read = 2;
     bool write = 3;
   }
+}
+
+// What a bucket's policy gives everyone: reading objects, listing them and asking for the bucket's location
+message PublicRules {
+  // Literal text, or everything that starts with it
+  message Pattern {
+    string text = 1;
+    bool prefix = 2;
+  }
+  // The keys of the objects
+  repeated Pattern read = 1;
+  // Listing with any prefix. Else only with those that match list_prefixes
+  bool list_all = 2;
+  repeated Pattern list_prefixes = 3;
+  bool location = 4;
+}
+
+// The four settings of a bucket's public access block
+message PublicAccessBlock {
+  bool block_public_acls = 1;
+  bool ignore_public_acls = 2;
+  bool block_public_policy = 3;
+  // While it is on, the public rules give nothing
+  bool restrict_public_buckets = 4;
 }
 
 // A bucket's CORS rules, under the CORS key of its settings object. No rules: not set

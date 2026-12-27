@@ -11,6 +11,9 @@ private[amoebas3] enum BucketSetting(val key: Key):
   /** The value is a CorsSettings */
   case Cors extends BucketSetting(Key(1))
 
+  /** The value is the text of the bucket's policy, in UTF-8. What it gives everyone is in the bucket's record */
+  case Policy extends BucketSetting(Key(2))
+
 private[amoebas3] object BucketSetting:
   /** What a new bucket's settings object holds: every setting, not set */
   val initialContent: Map[Key, Value] = values.map(_.key -> Value(Array.emptyByteArray)).toMap

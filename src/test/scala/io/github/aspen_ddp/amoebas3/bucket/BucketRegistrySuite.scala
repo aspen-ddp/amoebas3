@@ -10,7 +10,7 @@ import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo, PublicAccessBlock, PublicRules}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
@@ -98,6 +98,16 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       yield
         settings.contents.keySet shouldBe BucketSetting.values.map(_.key).toSet
         settings.contents.values.map(_.value.bytes.length).toSet shouldBe Set(0)
+
+  atest("a new bucket is blocked, without a policy"):
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("bucket-a", Owner)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
+    yield
+      val access = Buckets.access("bucket-a", record)
+      access.block shouldBe Some(PublicAccessBlock.All)
+      access.publicRules shouldBe PublicRules.None
 
   atest("a bucket whose settings pointer is damaged is not a damaged bucket"):
     for

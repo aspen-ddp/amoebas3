@@ -96,6 +96,8 @@ A damaged bucket setting can fill a gateway's log
   Damage of a bucket's setting is logged as an error at every request with an Origin header, which needs no key, so
   anyone can fill the log of a gateway serving a damaged bucket. The library also prints a line for every failed lookup
   of the rules, a read timeout's ServiceUnavailable included (async-s3-server's Backlog.txt).
+  Buckets.access likewise logs a malformed owner or grant in a bucket's record at every request that names the bucket,
+  which needs no key either now that unsigned requests are judged by the bucket's policy.
   Possible fix: log it once per bucket incarnation, or at a limited rate.
 
 BucketSettings.checkRoom restates how Aspen's stores size a KV entry

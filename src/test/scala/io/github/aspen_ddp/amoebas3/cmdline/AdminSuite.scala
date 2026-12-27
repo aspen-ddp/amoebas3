@@ -2,14 +2,16 @@ package io.github.aspen_ddp.amoebas3.cmdline
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
-import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, AccountFixtures, AccountIds,
-  AccountOwnsBuckets, Accounts, BadAccountName, NoSuchAccount}
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, GrantToOwner, NoBucketRecord}
+import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, AccountIds, AccountOwnsBuckets,
+  Accounts, BadAccountName, NoSuchAccount}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, GrantFixtures, GrantToOwner, NoBucketRecord,
+  PublicAccessRecords}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
+import io.github.aspen_ddp.asyncs3.storage.{KeyPattern, PublicAccessBlock, PublicRules}
 import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -24,7 +26,7 @@ import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.concurrent.duration.DurationInt
 
 /** The administrative commands on the in-memory system */
-class AdminSuite extends AmoebaS3Suite with AccountFixtures:
+class AdminSuite extends AmoebaS3Suite with GrantFixtures:
   private val ServiceName = "s3-test"
 
   private def pool: String = radicle.poolId.uuid.toString
@@ -318,6 +320,35 @@ class AdminSuite extends AmoebaS3Suite with AccountFixtures:
       byId shouldBe "zoe has no grant on bucket-a"
       again shouldBe byId
       left shouldBe "owner owner\nstranger read"
+
+  atest("listGrants shows what everyone may do"):
+    val read = Vector(KeyPattern("photos/", true), KeyPattern("one", false))
+    val byPrefix = PublicRules(read, listPrefixes = Vector(KeyPattern("photos/", true)), location = true)
+    // What everyone may do while the bucket has these rules and this block
+    def shown(service: Service, rules: PublicRules, block: Option[PublicAccessBlock]): Future[String] =
+      for
+        _ <- change(service)(_.copy(publicRules = PublicAccessRecords.encode(rules),
+          publicAccessBlock = block.map(PublicAccessRecords.encode)))
+        listed <- Admin.listGrants(client, ServiceName, Bucket)
+      yield
+        listed
+    for
+      (service, _, _) <- setup()
+      _ <- Admin.grant(client, ServiceName, Bucket, "stranger", Set(Read))
+      without <- Admin.listGrants(client, ServiceName, Bucket)
+      prefixes <- shown(service, byPrefix, None)
+      all <- shown(service, PublicRules(Vector(KeyPattern("", true)), listAll = true), Some(PublicAccessBlock()))
+      others <- shown(service, byPrefix, Some(PublicAccessBlock.All.copy(restrictPublicBuckets = false)))
+      blocked <- shown(service, byPrefix, Some(PublicAccessBlock(restrictPublicBuckets = true)))
+    yield
+      val accounts = "owner owner\nstranger read"
+      val everyone = List("(everyone) read photos/*", "(everyone) read one", "(everyone) list photos/*",
+        "(everyone) location")
+      without shouldBe accounts
+      prefixes shouldBe (accounts :: everyone).mkString("\n")
+      all shouldBe s"$accounts\n(everyone) read *\n(everyone) list"
+      others shouldBe prefixes
+      blocked shouldBe (accounts :: everyone.map(_ + " (blocked)")).mkString("\n")
 
   atest("listGrants shows a removed account by its id, which revoke takes"):
     for

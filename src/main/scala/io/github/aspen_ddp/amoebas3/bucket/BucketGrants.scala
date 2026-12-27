@@ -22,7 +22,8 @@ case class GrantToOwner(bucket: String)
 /** The bucket's record has no room for another grant */
 case class TooManyGrants(bucket: String)
   extends Exception(s"Bucket $bucket has no room for the grant: a bucket takes at most ${BucketGrants.MaxGrants} " +
-    "grants, and fewer if the service's metadata pool or allocation group takes only small objects")
+    "grants, and fewer if the bucket's policy has many rules, or if the service's metadata pool or allocation group " +
+    "takes only small objects")
 
 /** The bucket's deletion has begun */
 case class BucketBeingDeleted(bucket: String) extends Exception(s"Bucket $bucket is being deleted")
@@ -42,7 +43,9 @@ case class GrantOutcomeUnknown(bucket: String)
     "change is unknown, and the bucket was changed meanwhile. Check them with grant-list")
 
 object BucketGrants:
-  /** The most grants a bucket takes. Fewer where the service's trees have small nodes (`BucketGrants.set`) */
+  /** The most grants a bucket takes. Fewer where the bucket's policy has many rules, or the service's trees small nodes
+    * (`BucketGrants.set`)
+    */
   val MaxGrants = 100
 
 /** The rights that accounts have in buckets they do not own, in the buckets' records. Requests read them there
@@ -101,7 +104,8 @@ class BucketGrants(service: Service):
       case None => throw NoBucketRecord(bucket)
       case Some(record) =>
         val access = Buckets.access(bucket, record)
-        BucketAccess(Buckets.owner(bucket, record), access.grants.filter((_, rights) => rights.nonEmpty))
+        access.copy(owner = Buckets.owner(bucket, record),
+          grants = access.grants.filter((_, rights) => rights.nonEmpty))
 
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit
@@ -153,6 +157,6 @@ class BucketGrants(service: Service):
 
   /** Fails TooManyGrants if `record` has too many grants, or is too large */
   private def checkRoom(bucket: String, record: BucketRecord): Future[Unit] =
-    service.tree(ServiceTree.Buckets, settled = false).rootManager.getMaxNodeSize(0).map: nodeSize =>
-      if record.grants.size > MaxGrants || record.serializedSize > nodeSize / 2 then
+    buckets.fitsRecord(record).map: fits =>
+      if record.grants.size > MaxGrants || !fits then
         throw TooManyGrants(bucket)

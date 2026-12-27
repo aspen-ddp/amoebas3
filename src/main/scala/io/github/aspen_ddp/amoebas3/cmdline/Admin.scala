@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.Permission
+import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, KeyPattern, Permission}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
@@ -156,7 +156,8 @@ object Admin:
       s"$name has no grant on $bucket"
 
   /** Who has access to the bucket `bucket`, one line each: its owner's name and `owner`, then each account granted
-    * rights and `read`, `write` or `read-write`, in name order. An account that is not found is shown by its id
+    * rights and `read`, `write` or `read-write`, in name order, then what the bucket's policy gives `(everyone)`, which
+    * no account can be named. An account that is not found is shown by its id
     */
   def listGrants(client: AspenClient, service: String, bucket: String): Future[String] =
     given ExecutionContext = client.clientContext
@@ -167,7 +168,8 @@ object Admin:
     yield
       def name(id: AccountId): String = names.getOrElse(id, id.toString)
       val granted = access.grants.toList.map((id, rights) => name(id) -> named(rights, "-")).sorted
-      lines(s"${name(access.owner)} owner" :: granted.map((account, rights) => s"$account $rights"))
+      val accounts = s"${name(access.owner)} owner" :: granted.map((account, rights) => s"$account $rights")
+      lines(accounts ::: everyone(access))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
     * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process
@@ -207,6 +209,21 @@ object Admin:
   private def named(rights: Set[Permission], and: String): String =
     val words = List(Permission.Read -> "read", Permission.Write -> "write")
     words.collect { case (right, word) if rights(right) => word }.mkString(and)
+
+  /** What the bucket's policy gives everyone, one line each, ending in `(blocked)` while the bucket's public access
+    * block suspends it
+    */
+  private def everyone(access: BucketAccess): List[String] =
+    def shown(pattern: KeyPattern): String = if pattern.prefix then s"${pattern.text}*" else pattern.text
+    val rules = access.publicRules
+    val listing =
+      if rules.listAll then
+        Vector("list")
+      else
+        rules.listPrefixes.map(p => s"list ${shown(p)}")
+    val rights = rules.read.map(p => s"read ${shown(p)}") ++ listing ++ Option.when(rules.location)("location")
+    val suspended = if access.block.exists(_.restrictPublicBuckets) then " (blocked)" else ""
+    rights.map(right => s"(everyone) $right$suspended").toList
 
   private def keys(client: AspenClient, service: String): Future[AccessKeys] =
     given ExecutionContext = client.clientContext

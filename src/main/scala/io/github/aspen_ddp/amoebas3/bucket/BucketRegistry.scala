@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, PublicAccessBlock}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
@@ -67,9 +67,9 @@ class BucketRegistry(service: Service, accounts: Accounts):
 
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
     * (every setting's key, empty: not set), its record, with two empty trees whose nodes will come from the service's
-    * index allocator, under the name. Fails AccessDenied if there is no account `owner` or it is being removed,
-    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the
-    * owner on record is malformed.
+    * index allocator, under the name. It has no policy, and all of its public access block is on. Fails AccessDenied if
+    * there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a bucket of the name,
+    * BucketAlreadyExists if another owner has, or the owner on record is malformed.
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -104,7 +104,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
           indexRoot = ByteString.copyFrom(indexRoot.encode()),
           uploadsRoot = ByteString.copyFrom(uploadsRoot.encode()),
           stateObject = ByteString.copyFrom(state.toArray),
-          settingsObject = ByteString.copyFrom(settings.toArray))
+          settingsObject = ByteString.copyFrom(settings.toArray),
+          publicAccessBlock = Some(PublicAccessRecords.encode(PublicAccessBlock.All)))
         _ <- service.tree(ServiceTree.Buckets, settled = false)
           .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:
@@ -247,6 +248,11 @@ class BucketRegistry(service: Service, accounts: Accounts):
     recordRead(name)
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
       _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
+
+  /** Whether the registry has room for `record`: half a node, which its grants and its policy's rules share */
+  private[bucket] def fitsRecord(record: BucketRecord): Future[Boolean] =
+    service.tree(ServiceTree.Buckets, settled = false).rootManager.getMaxNodeSize(0).map: nodeSize =>
+      record.serializedSize <= nodeSize / 2
 
   /** The buckets `owner` owns, in name order, from a settled scan of the registry. A record that does not parse, or
     * whose owner is malformed, belongs to nobody known: it is logged and left out, and must not fail the listing of

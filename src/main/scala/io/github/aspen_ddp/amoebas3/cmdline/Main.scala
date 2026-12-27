@@ -277,7 +277,8 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       c => admin(c)(Admin.grant(_, c.service, c.bucket, c.account, c.rights))),
     Command("revoke", "Revokes what an account was granted in a bucket", bucketAccountArgs,
       c => admin(c)(Admin.revoke(_, c.service, c.bucket, c.account))),
-    Command("grant-list", "Lists who has access to a bucket: its owner, then the accounts granted rights in it",
+    Command("grant-list", "Lists who has access to a bucket: its owner, the accounts granted rights in it, " +
+      "then what its policy gives everyone",
       bucketArgs,
       c => admin(c)(Admin.listGrants(_, c.service, c.bucket))),
     Command("gateway-list", "Lists the gateways of a service, with their stamps, queues and waiting rewrites",

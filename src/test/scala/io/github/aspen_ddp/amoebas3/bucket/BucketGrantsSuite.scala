@@ -13,7 +13,8 @@ import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, HeadBucketRequest, Permission, PutObjectRequest}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, HeadBucketRequest, KeyPattern, Permission,
+  PublicAccessBlock, PublicRules, PutObjectRequest}
 import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{TieredKeyValueList, TKVLInsert}
@@ -96,7 +97,11 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
     override private[bucket] def read(bucket: String): Future[Option[(BucketRecord, ObjectRevision)]] =
       atRead.applyOrElse(reads.incrementAndGet(), _ => Future.unit).flatMap(_ => super.read(bucket))
 
-  private def grants(entries: (AccountId, Set[Permission])*): BucketAccess = BucketAccess(Owner, entries.toMap)
+  /** The access of a bucket as it was created, but for its owner and grants */
+  private def created(owner: AccountId, grants: Map[AccountId, Set[Permission]] = Map.empty): BucketAccess =
+    BucketAccess(owner, grants, block = Some(PublicAccessBlock.All))
+
+  private def grants(entries: (AccountId, Set[Permission])*): BucketAccess = created(Owner, entries.toMap)
 
   atest("a right is set, replaced and revoked, and revoked again"):
     audited: _ =>
@@ -150,6 +155,51 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
         refused shouldBe TooManyGrants(Bucket)
         replaced.grants shouldBe full.grants.updated(account(50), Set(Read))
         last.grants shouldBe (replaced.grants - account(1)).updated(account(101), Set(Read))
+
+  atest("a grant keeps the policy's rules and the block"):
+    val rules = PublicRules(Vector(KeyPattern("photos/", true)), listPrefixes = Vector(KeyPattern("one", false)),
+      location = true)
+    val block = PublicAccessBlock(blockPublicPolicy = true)
+    audited: _ =>
+      for
+        (service, buckets, grants) <- setup()
+        _ <- change(service)(_.copy(publicRules = PublicAccessRecords.encode(rules),
+          publicAccessBlock = Some(PublicAccessRecords.encode(block))))
+        _ <- grants.set(Bucket, Stranger, Set(Read))
+        granted <- grants.list(Bucket)
+        record <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- grants.set(Bucket, Stranger, Set.empty)
+        revoked <- grants.list(Bucket)
+      yield
+        granted shouldBe BucketAccess(Owner, Map(Stranger -> Set(Read)), rules, Some(block))
+        Buckets.access(Bucket, record) shouldBe granted
+        revoked shouldBe BucketAccess(Owner, Map.empty, rules, Some(block))
+
+  atest("a policy can take the room of a grant"):
+    // Each takes less of the record than a grant
+    def withRules(record: BucketRecord, count: Int): BucketRecord =
+      record.copy(publicRules = PublicAccessRecords.encode(
+        PublicRules((1 to count).map(i => KeyPattern(f"photos/$i%08d", true)).toVector)))
+    audited: _ =>
+      for
+        (service, buckets, grants) <- setup()
+        room <- service.tree(ServiceTree.Buckets).rootManager.getMaxNodeSize(0).map(_ / 2)
+        _ <- change(service)(record =>
+          Iterator.from(1).map(withRules(record, _)).takeWhile(_.serializedSize <= room).toList.last)
+        full <- buckets.getUnchecked(Bucket).map(_.get)
+        fits <- buckets.fitsRecord(full)
+        refused <- grants.set(Bucket, Stranger, Set(Read)).failed
+        still <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- change(service)(_.clearPublicRules)
+        _ <- grants.set(Bucket, Stranger, Set(Read))
+        access <- grants.list(Bucket)
+      yield
+        room shouldBe 8192
+        fits shouldBe true
+        refused shouldBe TooManyGrants(Bucket)
+        refused.getMessage should include("the bucket's policy")
+        still shouldBe full
+        access shouldBe this.grants(Stranger -> Set(Read))
 
   atest("a missing bucket is refused"):
     for
@@ -364,7 +414,7 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
         _ <- recreate(service, buckets, gateway)
         access <- grants.list(Bucket)
       yield
-        access shouldBe BucketAccess(account(1))
+        access shouldBe created(account(1))
 
   for (what, outcome) <- List("aborts" -> None, "fails Unknown" -> Some(() => unknown())) do
     atest(s"a set that $what, its bucket recreated meanwhile, grants nothing in the new bucket"):
@@ -378,7 +428,7 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
           access <- grants.list(Bucket)
         yield
           err shouldBe NoBucketRecord(Bucket)
-          access shouldBe BucketAccess(account(1))
+          access shouldBe created(account(1))
 
   // Damage
 
@@ -408,7 +458,7 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
         _ <- grants.set(Bucket, Owner, Set(Read))
         access <- grants.list(Bucket)
       yield
-        access shouldBe BucketAccess(AccountIds.Unknown, Map(Owner -> Set(Read)))
+        access shouldBe created(AccountIds.Unknown, Map(Owner -> Set(Read)))
 
   for (what, state) <- List("damaged" -> Some(Array[Byte](-1)), "lost" -> None) do
     atest(s"a bucket whose state is $what takes no change; only its owner can remove it, over S3"):
