@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, KeyPattern, Permission}
+import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, CannedAcl, KeyPattern, Permission}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator}
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
@@ -157,8 +157,9 @@ object Admin:
 
   /** Who has access to the bucket `bucket`, one line each: its owner's name and `owner`, then each account granted
     * rights and `read`, `write` or `read-write`, in name order, then what the bucket's policy gives `(everyone)`, or
-    * `(everyone, blocked)` while it is suspended, which no account can be named. An account that is not found is shown
-    * by its id
+    * `(everyone, blocked)` while it is suspended, which no account can be named, then what the bucket's ACL gives, and
+    * whether the ACLs of objects, which are not looked at, may give more. An account that is not found is shown by its
+    * id
     */
   def listGrants(client: AspenClient, service: String, bucket: String): Future[String] =
     given ExecutionContext = client.clientContext
@@ -170,7 +171,7 @@ object Admin:
       def name(id: AccountId): String = names.getOrElse(id, id.toString)
       val granted = access.grants.toList.map((id, rights) => name(id) -> named(rights, "-")).sorted
       val accounts = s"${name(access.owner)} owner" :: granted.map((account, rights) => s"$account $rights")
-      lines(accounts ::: everyone(access))
+      lines(accounts ::: everyone(access) ::: byAcl(access))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
     * `never`, the length of its cleanup queue and the number of rewrites waiting. None of them need run in this process
@@ -229,6 +230,21 @@ object Admin:
     val rights = rules.read.map(p => s"read ${shown(p)}") ++ listing ++ Option.when(rules.location)("location")
     val who = if access.block.exists(_.restrictPublicBuckets) then "(everyone, blocked)" else "(everyone)"
     rights.map(right => s"$who $right").toList
+
+  /** What the bucket's ACL gives, starting as `everyone`'s lines do while the block ignores ACLs, then that object ACLs
+    * are in force, if they are. Nothing while ACLs are off
+    */
+  private def byAcl(access: BucketAccess): List[String] =
+    val ignored = access.block.exists(_.ignorePublicAcls)
+    val listers = access.acl match
+      case CannedAcl.Private => None
+      case CannedAcl.PublicRead => Some("everyone")
+      case CannedAcl.AuthenticatedRead => Some("every account")
+    if access.aclsEnabled then
+      listers.map(who => s"($who${if ignored then ", blocked" else ""}) list, by ACL").toList :::
+        Option.when(!ignored)("object ACLs are in force: single objects may be public").toList
+    else
+      Nil
 
   /** `text`, which a bucket's owner chose, made safe to show: it can neither forge nor hide a line in the
     * administrator's terminal. Control and format characters, line and paragraph separators and unpaired surrogates are

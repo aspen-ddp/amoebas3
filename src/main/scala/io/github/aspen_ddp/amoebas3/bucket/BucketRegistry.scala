@@ -8,7 +8,8 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, PublicAccessBlock}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, CannedAcl, ObjectOwnership,
+  PublicAccessBlock}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
@@ -68,9 +69,10 @@ class BucketRegistry(service: Service, accounts: Accounts):
 
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
     * (every setting's key, empty: not set), its record, with two empty trees whose nodes will come from the service's
-    * index allocator, under the name. It has no policy, and all of its public access block is on. Fails AccessDenied if
-    * there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a bucket of the name,
-    * BucketAlreadyExists if another owner has, or the owner on record is malformed.
+    * index allocator, under the name. Its Object Ownership is `ownership`, its ACL private; it has no policy, and all
+    * of its public access block is on. Fails AccessDenied if there is no account `owner` or it is being removed,
+    * BucketAlreadyOwnedByYou if `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the
+    * owner on record is malformed.
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -79,7 +81,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * ServiceUnavailable. The attempt may have committed and the bucket been deleted since; made again, it would come
     * back, under the creation id of the deleted one.
     */
-  def create(name: String, owner: AccountId): Future[BucketInfo] =
+  def create(name: String, owner: AccountId,
+             ownership: ObjectOwnership = ObjectOwnership.BucketOwnerEnforced): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
     val retry = StopRetrying.collisionRetry()
@@ -106,7 +109,9 @@ class BucketRegistry(service: Service, accounts: Accounts):
           uploadsRoot = ByteString.copyFrom(uploadsRoot.encode()),
           stateObject = ByteString.copyFrom(state.toArray),
           settingsObject = ByteString.copyFrom(settings.toArray),
-          publicAccessBlock = Some(PublicAccessRecords.encode(PublicAccessBlock.All)))
+          publicAccessBlock = Some(PublicAccessRecords.encode(PublicAccessBlock.All)),
+          acl = AclRecords.encode(CannedAcl.Private),
+          ownership = AclRecords.encode(Some(ownership)))
         _ <- service.tree(ServiceTree.Buckets, settled = false)
           .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:
@@ -132,7 +137,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
           case None if retry.mayHaveCommitted => Future.failed(S3Error.ServiceUnavailable())
           // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
           // another request to create the name and a DeleteBucket to finish in between
-          case None => create(name, owner)
+          case None => create(name, owner, ownership)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
     * there is no bucket of the name, `authorize`'s refusal before anything else of it is looked at, BucketNotEmpty if

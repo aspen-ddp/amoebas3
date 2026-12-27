@@ -3,14 +3,16 @@ package io.github.aspen_ddp.amoebas3.bucket
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.asyncs3.auth.Anonymous
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketPolicy, DeleteBucketPolicyRequest,
-  GetBucketPolicyRequest, GetObjectRequest, KeyPattern, Permission, PublicAccessBlock, PublicRules,
-  PutBucketPolicyRequest, PutPublicAccessBlockRequest}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketPolicy, CannedAcl, DeleteBucketOwnershipRequest,
+  DeleteBucketPolicyRequest, GetBucketOwnershipRequest, GetBucketPolicyRequest, GetObjectRequest, KeyPattern,
+  ListObjectsRequest, ObjectOwnership, Permission, PublicAccessBlock, PublicRules, PutBucketAclRequest,
+  PutBucketOwnershipRequest, PutBucketPolicyRequest, PutPublicAccessBlockRequest}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
@@ -21,14 +23,16 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
 
-/** What the suites of policies and blocks share */
+/** What the suites of policies, blocks and ACLs share */
 trait PublicAccessFixtures extends SettingsFixtures:
   this: AmoebaS3Suite =>
 
-  /** What is held of the public access of `Bucket`: the policy's rules and block in its record, and the policy's text
-    * in its settings object
+  /** What is held of the public access of `Bucket`: the policy's rules, the block, the ACL and the ownership in its
+    * record, and the policy's text in its settings object. The last two default to a new bucket's
     */
-  protected case class Held(rules: PublicRules, text: String, block: Option[PublicAccessBlock])
+  protected case class Held(rules: PublicRules, text: String, block: Option[PublicAccessBlock],
+                            acl: CannedAcl = CannedAcl.Private,
+                            ownership: Option[ObjectOwnership] = Some(ObjectOwnership.BucketOwnerEnforced))
 
   protected object Held:
     def apply(policy: Option[BucketPolicy], block: Option[PublicAccessBlock]): Held =
@@ -60,6 +64,16 @@ trait PublicAccessFixtures extends SettingsFixtures:
   protected def setBlock(block: Option[PublicAccessBlock])(access: BucketPublicAccess): Future[Unit] =
     access.setBlock(Bucket, always, block)
 
+  protected def setAcl(acl: CannedAcl)(access: BucketPublicAccess): Future[Unit] =
+    access.setAcl(Bucket, always, acl)
+
+  protected def setOwnership(ownership: Option[ObjectOwnership])(access: BucketPublicAccess): Future[Unit] =
+    access.setOwnership(Bucket, always, ownership)
+
+  /** ACLs turned on, and the bucket's then `acl` */
+  protected def withAcl(acl: CannedAcl)(access: BucketPublicAccess): Future[Unit] =
+    setOwnership(Some(ObjectOwnership.ObjectWriter))(access).flatMap(_ => setAcl(acl)(access))
+
   protected def held(buckets: BucketRegistry): Future[Held] =
     for
       record <- buckets.getUnchecked(Bucket).map(_.get)
@@ -67,7 +81,8 @@ trait PublicAccessFixtures extends SettingsFixtures:
     yield
       Held(PublicAccessRecords.decode(record.publicRules),
         new String(settings.contents(BucketSetting.Policy.key).value.bytes, UTF_8),
-        record.publicAccessBlock.map(PublicAccessRecords.decode))
+        record.publicAccessBlock.map(PublicAccessRecords.decode),
+        AclRecords.decode(record.acl, "the ACL"), AclRecords.decode(record.ownership, "the ownership"))
 
   /** `setup`, with `Bucket` not blocked, so that it takes policies */
   protected def unblocked(): Future[(Service, BucketRegistry, BucketPublicAccess)] =
@@ -80,9 +95,17 @@ trait PublicAccessFixtures extends SettingsFixtures:
       (service, buckets, access)
 
 class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
+  import CannedAcl.{AuthenticatedRead, Private, PublicRead}
+  import ObjectOwnership.{BucketOwnerEnforced, BucketOwnerPreferred, ObjectWriter}
+
+  private type Change = BucketPublicAccess => Future[Unit]
 
   private val Blocking = PublicAccessBlock(blockPublicPolicy = true)
   private val Restricting = PublicAccessBlock(restrictPublicBuckets = true)
+
+  /** What a bucket without a policy or a block holds, with this ACL and ownership */
+  private def aclHeld(acl: CannedAcl, ownership: Option[ObjectOwnership] = Some(ObjectWriter)): Held =
+    Held(None, None).copy(acl = acl, ownership = ownership)
 
   private def revision(buckets: BucketRegistry): Future[ObjectRevision] =
     buckets.getRevised(Bucket, always).map(_._2)
@@ -151,6 +174,51 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         prepares shouldBe 2
         now shouldBe Held(Some(reworded), Some(Restricting))
 
+  atest("an ACL and an ownership are written, read, replaced and removed"):
+    audited: _ =>
+      for
+        (service, buckets, access) <- unblocked()
+        grants = new BucketGrants(service)
+        _ <- grants.set(Bucket, Stranger, Set(Permission.Read))
+        _ <- setPolicy(Some(One))(access)
+        changes = List[(Change, CannedAcl, Option[ObjectOwnership])](
+          (setOwnership(Some(BucketOwnerPreferred)), Private, Some(BucketOwnerPreferred)),
+          (setAcl(PublicRead), PublicRead, Some(BucketOwnerPreferred)),
+          (setOwnership(Some(ObjectWriter)), PublicRead, Some(ObjectWriter)),
+          (setAcl(AuthenticatedRead), AuthenticatedRead, Some(ObjectWriter)),
+          (setOwnership(None), AuthenticatedRead, None),
+          (setAcl(Private), Private, None),
+          (setOwnership(Some(BucketOwnerEnforced)), Private, Some(BucketOwnerEnforced)))
+        _ <- inTurn(changes): (change, acl, ownership) =>
+          for
+            _ <- change(access)
+            now <- held(buckets)
+            read <- access.ownership(Bucket, always)
+          yield
+            now shouldBe Held(Some(One), None).copy(acl = acl, ownership = ownership)
+            read shouldBe ownership
+        granted <- grants.list(Bucket)
+      yield
+        granted.grants shouldBe Map(Stranger -> Set(Permission.Read))
+
+  atest("an ACL and an ownership already so are not written again"):
+    audited: _ =>
+      for
+        (service, buckets, _) <- unblocked()
+        access = new SeamAccess(service, buckets)
+        created <- revision(buckets)
+        _ <- setAcl(Private)(access)
+        _ <- setOwnership(Some(BucketOwnerEnforced))(access)
+        untouched <- revision(buckets)
+        _ <- withAcl(PublicRead)(access)
+        before <- revision(buckets)
+        _ <- withAcl(PublicRead)(access)
+        after <- revision(buckets)
+      yield
+        untouched shouldBe created
+        after shouldBe before
+        access.prepares.get shouldBe 2
+
   atest("a refused check changes nothing, and a missing bucket is NoSuchBucket"):
     def refused = new AccessCheck(Authorization.authorize(Stranger, S3Action.PutBucketPolicy, Bucket, None))
     audited: _ =>
@@ -158,13 +226,17 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         (service, buckets, _) <- unblocked()
         access = new SeamAccess(service, buckets)
         denied <- Future.sequence(List(access.policy(Bucket, refused).failed, access.block(Bucket, refused).failed,
-          access.setPolicy(Bucket, refused, Some(One)).failed, access.setBlock(Bucket, refused, Some(Blocking)).failed))
+          access.setPolicy(Bucket, refused, Some(One)).failed, access.setBlock(Bucket, refused, Some(Blocking)).failed,
+          access.ownership(Bucket, refused).failed, access.setOwnership(Bucket, refused, None).failed,
+          access.setAcl(Bucket, refused, Private).failed))
         missing <- Future.sequence(List(access.policy("missing", always).failed, access.block("missing", always).failed,
-          access.setPolicy("missing", always, Some(One)).failed, access.setBlock("missing", always, None).failed))
+          access.setPolicy("missing", always, Some(One)).failed, access.setBlock("missing", always, None).failed,
+          access.ownership("missing", always).failed, access.setOwnership("missing", always, None).failed,
+          access.setAcl("missing", always, Private).failed))
         now <- held(buckets)
       yield
         denied.foreach(_ shouldBe a[S3Error.AccessDenied])
-        missing shouldBe List.fill(4)(S3Error.NoSuchBucket("missing"))
+        missing shouldBe List.fill(7)(S3Error.NoSuchBucket("missing"))
         access.prepares.get shouldBe 0
         now shouldBe Held(None, None)
 
@@ -204,6 +276,84 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         prepares shouldBe 2
         removed shouldBe Held(None, Some(Blocking))
 
+  // What the ACL, the ownership and the block refuse of each other
+
+  /** A change that is refused once `meanwhile` was made while it was prepared, or before it, and what is then held */
+  private case class Refusal(what: String, start: Change, change: Change, meanwhile: Change,
+                             isRefused: Throwable => Boolean, left: Held)
+
+  private val BlockingAcls = PublicAccessBlock(blockPublicAcls = true)
+
+  private val refusals = List(
+    Refusal("public ACL and the block set", withAcl(Private), setAcl(PublicRead), setBlock(Some(BlockingAcls)),
+      err => err.isInstanceOf[S3Error.AccessDenied] && err.getMessage.contains("BlockPublicAcls"),
+      aclHeld(Private).copy(block = Some(BlockingAcls))),
+    Refusal("public ACL and ACLs turned off", withAcl(Private), setAcl(AuthenticatedRead),
+      setOwnership(Some(BucketOwnerEnforced)), _.isInstanceOf[S3Error.AccessControlListNotSupported],
+      aclHeld(Private, Some(BucketOwnerEnforced))),
+    Refusal("turning off of ACLs and a public ACL", withAcl(Private), setOwnership(Some(BucketOwnerEnforced)),
+      setAcl(PublicRead), _.isInstanceOf[S3Error.InvalidBucketAclWithObjectOwnership], aclHeld(PublicRead)))
+
+  for r <- refusals do
+    atest(s"a ${r.what} while it is prepared: it is refused"):
+      audited: _ =>
+        for
+          (service, buckets, access) <- unblocked()
+          _ <- r.start(access)
+          raced = new SeamAccess(service, buckets, { case 1 => r.meanwhile(access) })
+          err <- r.change(raced).failed
+          again <- r.change(raced).failed
+          now <- held(buckets)
+        yield
+          withClue(err)(r.isRefused(err) shouldBe true)
+          withClue(again)(r.isRefused(again) shouldBe true)
+          raced.prepares.get shouldBe 1
+          now shouldBe r.left
+
+    atest(s"a ${r.what} after an attempt of unknown outcome: it is ServiceUnavailable"):
+      audited: _ =>
+        for
+          (service, buckets, access) <- unblocked()
+          _ <- r.start(access)
+          unsent = new SeamAccess(service, buckets, { case 1 =>
+            r.meanwhile(access).flatMap(_ => Future.failed(unknown())) })
+          err <- r.change(unsent).failed
+          now <- held(buckets)
+        yield
+          err shouldBe a[S3Error.ServiceUnavailable]
+          now shouldBe r.left
+
+  atest("the public ACL a bucket has is refused once the bucket is blocked, and can be made private"):
+    audited: _ =>
+      for
+        (service, buckets, access) <- unblocked()
+        _ <- withAcl(PublicRead)(access)
+        _ <- setBlock(Some(BlockingAcls))(access)
+        before <- revision(buckets)
+        err <- setAcl(PublicRead)(access).failed
+        after <- revision(buckets)
+        _ <- setAcl(Private)(access)
+        now <- held(buckets)
+      yield
+        err shouldBe a[S3Error.AccessDenied]
+        after shouldBe before
+        now shouldBe aclHeld(Private).copy(block = Some(BlockingAcls))
+
+  atest("an ACL that committed, reported Unknown, recognises its own commit though the bucket was blocked since"):
+    audited: _ =>
+      for
+        (service, buckets, access) <- unblocked()
+        _ <- withAcl(Private)(access)
+        _ <- waitForTransactionsToComplete()
+        retried = new SeamAccess(service, new SeamRegistry(service, { case 2 => setBlock(Some(BlockingAcls))(access) }))
+        _ = net.reportCommitAsUnknown(_ => true)
+        _ <- setAcl(PublicRead)(retried)
+        now <- held(buckets)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        retried.prepares.get shouldBe 1
+        now shouldBe aclHeld(PublicRead).copy(block = Some(BlockingAcls))
+
   // Collisions
 
   atest("a change and a grant at once are both kept"):
@@ -222,15 +372,48 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         granted.grants shouldBe Map(Stranger -> Set(Permission.Read), account(1) -> Set(Permission.Write))
         now shouldBe Held(Some(One), Some(Restricting))
 
-  private val changes = List[(String, BucketPublicAccess => Future[Unit], Held)](
-    ("policy", setPolicy(Some(One)), Held(Some(One), None)),
-    ("block", setBlock(Some(Restricting)), Held(None, Some(Restricting))))
+  private val nothing: Change = _ => Future.unit
 
-  for (what, change, made) <- changes do
+  // Each made after the change before it
+  private val changes = List[(String, Change, Change, Held)](
+    ("policy", nothing, setPolicy(Some(One)), Held(Some(One), None)),
+    ("block", nothing, setBlock(Some(Restricting)), Held(None, Some(Restricting))),
+    ("ACL", withAcl(Private), setAcl(PublicRead), aclHeld(PublicRead)),
+    ("ACL to private", withAcl(PublicRead), setAcl(Private), aclHeld(Private)),
+    ("ownership", nothing, setOwnership(Some(BucketOwnerPreferred)), aclHeld(Private, Some(BucketOwnerPreferred))),
+    ("ownership to enforced", withAcl(Private), setOwnership(Some(BucketOwnerEnforced)),
+      aclHeld(Private, Some(BucketOwnerEnforced))))
+
+  for (what, start, change, made) <- changes do
+    atest(s"a change of the $what, a grant and a change of another setting at once are all kept"):
+      audited: _ =>
+        for
+          (service, buckets, access) <- unblocked()
+          _ <- start(access)
+          grants = new BucketGrants(service)
+          ignoring = PublicAccessBlock(ignorePublicAcls = true)
+          // The policy beside the block, and the block beside all others
+          other = if what == "block" then setPolicy(Some(One)) else setBlock(Some(ignoring))
+          raced = new SeamAccess(service, buckets, {
+            case 1 => grants.set(Bucket, Stranger, Set(Permission.Read))
+            case 2 => other(access)
+          })
+          _ <- change(raced)
+          granted <- grants.list(Bucket)
+          now <- held(buckets)
+        yield
+          raced.prepares.get shouldBe 3
+          granted.grants shouldBe Map(Stranger -> Set(Permission.Read))
+          if what == "block" then
+            now shouldBe Held(Some(One), made.block)
+          else
+            now shouldBe made.copy(block = Some(ignoring))
+
     atest(s"a change of the $what and a split of the index's root are both kept"):
       audited: _ =>
         for
-          (service, buckets, _) <- unblocked()
+          (service, buckets, access) <- unblocked()
+          _ <- start(access)
           _ <- fill(buckets, RootField.BucketIndex, 0, 10)
           before <- shape(buckets, RootField.BucketIndex)
           raced = new SeamAccess(service, buckets, { case 1 =>
@@ -248,7 +431,8 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
     atest(s"a change of the $what that finds the record at another revision than it read is made again"):
       audited: _ =>
         for
-          (service, buckets, _) <- unblocked()
+          (service, buckets, access) <- unblocked()
+          _ <- start(access)
           stale = new SeamAccess(service, buckets, { case 1 =>
             Future.failed(KeyNotAtRevision(Buckets.registryKey(Bucket), ObjectRevision.Null)) })
           _ <- change(stale)
@@ -300,13 +484,18 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
 
   // Deletion
 
-  // Each on a bucket that has the policy `One`
-  private val besideDeletion = List[(String, BucketPublicAccess => Future[Unit])](
-    "policy" -> setPolicy(Some(Two)),
-    "policy, its removal," -> setPolicy(None),
-    "block" -> setBlock(Some(Restricting)))
+  // Each on a bucket that has the policy `One`, after the change before it
+  private val besideDeletion = List[(String, Change, Change)](
+    ("policy", nothing, setPolicy(Some(Two))),
+    ("policy, its removal,", nothing, setPolicy(None)),
+    ("block", nothing, setBlock(Some(Restricting))),
+    ("ACL", withAcl(Private), setAcl(PublicRead)),
+    ("ACL to private", withAcl(PublicRead), setAcl(Private)),
+    ("ownership", nothing, setOwnership(Some(ObjectWriter))),
+    ("ownership, its removal,", nothing, setOwnership(None)),
+    ("ownership to enforced", withAcl(Private), setOwnership(Some(BucketOwnerEnforced))))
 
-  for (what, change) <- besideDeletion do
+  for (what, start, change) <- besideDeletion do
     atest(s"a change of the $what while the bucket is being deleted is OperationAborted"):
       val scanning = Promise[Unit]()
       val released = Promise[Unit]()
@@ -315,6 +504,8 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         for
           (service, buckets, access) <- unblocked()
           _ <- setPolicy(Some(One))(access)
+          _ <- start(access)
+          before <- held(buckets)
           gateway <- startGateway(service)
           _ = gateway.beforeScanPage = _ =>
             scanning.trySuccess(())
@@ -331,7 +522,7 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         yield
           during shouldBe a[S3Error.OperationAborted]
           later shouldBe a[S3Error.OperationAborted]
-          now shouldBe Held(Some(One), None)
+          now shouldBe before
           gone shouldBe S3Error.NoSuchBucket(Bucket)
 
     for (how, outcome) <- List("aborts" -> None, "fails Unknown" -> Some(() => unknown())) do
@@ -340,6 +531,7 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
           for
             (service, buckets, access) <- unblocked()
             _ <- setPolicy(Some(One))(access)
+            _ <- start(access)
             gateway <- startGateway(service)
             raced = new SeamAccess(service, buckets, { case 1 =>
               recreate(service, gateway).flatMap(_ => outcome.fold(Future.unit)(err => Future.failed(err()))) })
@@ -365,7 +557,17 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
     Case("block", setBlock(None), setBlock(Some(Restricting)), Held(None, Some(Restricting)),
       setBlock(Some(Blocking)), Held(None, Some(Blocking))),
     Case("block's removal", setBlock(Some(Restricting)), setBlock(None), Held(None, None),
-      setBlock(Some(Blocking)), Held(None, Some(Blocking))))
+      setBlock(Some(Blocking)), Held(None, Some(Blocking))),
+    Case("public ACL", withAcl(Private), setAcl(PublicRead), aclHeld(PublicRead),
+      setAcl(AuthenticatedRead), aclHeld(AuthenticatedRead)),
+    Case("private ACL", withAcl(PublicRead), setAcl(Private), aclHeld(Private),
+      setAcl(AuthenticatedRead), aclHeld(AuthenticatedRead)),
+    Case("change of ownership", withAcl(Private), setOwnership(Some(BucketOwnerPreferred)),
+      aclHeld(Private, Some(BucketOwnerPreferred)), setOwnership(None), aclHeld(Private, None)),
+    Case("removal of the ownership", withAcl(Private), setOwnership(None), aclHeld(Private, None),
+      setOwnership(Some(BucketOwnerPreferred)), aclHeld(Private, Some(BucketOwnerPreferred))),
+    Case("turning off of ACLs", withAcl(Private), setOwnership(Some(BucketOwnerEnforced)),
+      aclHeld(Private, Some(BucketOwnerEnforced)), setOwnership(None), aclHeld(Private, None)))
 
   for c <- cases do
     atest(s"a ${c.what} reported Unknown after it committed recognises its own commit"):
@@ -431,17 +633,20 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
 
   for (what, action, change) <- List[(String, S3Action, (BucketPublicAccess, AccessCheck) => Future[Unit])](
     ("policy", S3Action.PutBucketPolicy, _.setPolicy(Bucket, _, Some(One))),
-    ("block", S3Action.PutBucketPublicAccessBlock, _.setBlock(Bucket, _, Some(Blocking)))) do
+    ("block", S3Action.PutBucketPublicAccessBlock, _.setBlock(Bucket, _, Some(Blocking))),
+    ("public ACL", S3Action.PutBucketAcl, _.setAcl(Bucket, _, PublicRead)),
+    ("removal of the ownership", S3Action.PutBucketOwnershipControls, _.setOwnership(Bucket, _, None))) do
     atest(s"a $what refused by the check after an attempt of unknown outcome is ServiceUnavailable"):
       audited: _ =>
         for
-          (service, buckets, _) <- unblocked()
+          (service, buckets, access) <- unblocked()
+          _ <- withAcl(Private)(access)
           gateway <- startGateway(service)
-          access = new SeamAccess(service,
+          retried = new SeamAccess(service,
             new SeamRegistry(service, { case 2 => recreate(service, gateway, Stranger) }))
           _ <- waitForTransactionsToComplete()
           _ = net.reportCommitAsUnknown(_ => true)
-          err <- change(access, new AccessCheck(Authorization.authorize(Owner, action, Bucket, None))).failed
+          err <- change(retried, new AccessCheck(Authorization.authorize(Owner, action, Bucket, None))).failed
           now <- held(buckets)
         yield
           net.pendingUnknownCommits shouldBe 0
@@ -497,18 +702,44 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         kept shouldBe Held(Some(One), None)
         now shouldBe Held(Some(Two), None)
 
-  atest("a record without room for more takes a block, a smaller policy and the policy's removal"):
+  /** Gives the record of `Bucket` rules that fill its room, and yields how much that is */
+  private def fillRecord(service: Service): Future[Int] =
     def withRules(record: BucketRecord, count: Int): BucketRecord =
       record.copy(publicRules = PublicAccessRecords.encode(patterns(count)))
+    for
+      room <- service.tree(ServiceTree.Buckets).rootManager.getMaxNodeSize(0).map(_ / 2)
+      _ <- change(service): record =>
+        val full = Iterator.from(1).map(withRules(record, _)).takeWhile(_.serializedSize <= room).toList.last
+        // The last pattern is made longer, to fill what is left
+        full.copy(publicRules = full.publicRules.map(rules => rules.withRead(rules.read.init :+
+          rules.read.last.withText(rules.read.last.text + "x" * (room - full.serializedSize)))))
+    yield
+      room
+
+  atest("a record without room for more takes an ACL and an ownership"):
     audited: _ =>
       for
         (service, buckets, access) <- unblocked()
-        room <- service.tree(ServiceTree.Buckets).rootManager.getMaxNodeSize(0).map(_ / 2)
-        _ <- change(service): record =>
-          val full = Iterator.from(1).map(withRules(record, _)).takeWhile(_.serializedSize <= room).toList.last
-          // The last pattern is made longer, to fill what is left
-          full.copy(publicRules = full.publicRules.map(rules => rules.withRead(rules.read.init :+
-            rules.read.last.withText(rules.read.last.text + "x" * (room - full.serializedSize)))))
+        // So that the ownership set makes the record larger
+        _ <- setOwnership(None)(access)
+        room <- fillRecord(service)
+        full <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- setAcl(PublicRead)(access)
+        public <- buckets.getUnchecked(Bucket).map(_.get)
+        _ <- setOwnership(Some(ObjectWriter))(access)
+        owned <- buckets.getUnchecked(Bucket).map(_.get)
+        now <- held(buckets)
+      yield
+        full.serializedSize shouldBe room
+        public.serializedSize should be > room
+        owned.serializedSize should be > public.serializedSize
+        (now.acl, now.ownership) shouldBe (PublicRead, Some(ObjectWriter))
+
+  atest("a record without room for more takes a block, a smaller policy and the policy's removal"):
+    audited: _ =>
+      for
+        (service, buckets, access) <- unblocked()
+        room <- fillRecord(service)
         full <- buckets.getUnchecked(Bucket).map(_.get)
         _ <- setBlock(Some(Restricting))(access)
         blocked <- buckets.getUnchecked(Bucket).map(_.get)
@@ -658,7 +889,47 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
     ("block set", setBlock(Some(PublicAccessBlock.All)), Held(Some(One), Some(PublicAccessBlock.All))),
     ("policy removed", setPolicy(None), Held(None, None)))
 
+  /** What of the ACLs closes a bucket: the change, made after `start` */
+  private val aclClosings = List[(String, Change, Change, Held)](
+    ("ACL made private", withAcl(PublicRead), setAcl(Private), aclHeld(Private)),
+    ("ACLs turned off", withAcl(Private), setOwnership(Some(BucketOwnerEnforced)),
+      aclHeld(Private, Some(BucketOwnerEnforced))))
+
+  private val aclOpenings = List[(String, AspenBackend => Future[Unit])](
+    "public ACL" -> (_.putBucketAcl(PutBucketAclRequest(Authorize.Always, Bucket, PublicRead))),
+    "ownership" -> (_.putBucketOwnership(
+      PutBucketOwnershipRequest(Authorize.Always, Bucket, BucketOwnerPreferred))),
+    "removal of its ownership" -> (_.deleteBucketOwnership(DeleteBucketOwnershipRequest(Authorize.Always, Bucket))))
+
   for (how, damage) <- stateDamages do
+    for (what, start, close, closed) <- aclClosings do
+      atest(s"a bucket whose state $how has its $what"):
+        for
+          (_, buckets, access) <- unblocked()
+          _ <- start(access)
+          _ <- buckets.getUnchecked(Bucket).flatMap(record => damage(record.get))
+          _ <- audited(_ => close(access))
+          now <- held(buckets)
+        yield
+          now shouldBe closed
+
+    for (what, open) <- aclOpenings do
+      atest(s"a bucket whose state $how takes no $what"):
+        for
+          (service, buckets, access) <- unblocked()
+          _ <- withAcl(Private)(access)
+          gateway <- startGateway(service)
+          before <- buckets.getUnchecked(Bucket).map(_.get)
+          _ <- damage(before)
+          err <- open(new AspenBackend(gateway, buckets)).failed
+          after <- buckets.getUnchecked(Bucket).map(_.get)
+        yield
+          if how == DamagedDeleting then
+            err shouldBe a[S3Error.OperationAborted]
+          else
+            err shouldBe a[S3Error.InternalError]
+          after shouldBe before
+
     for (what, close, closed) <- closings do
       atest(s"a bucket whose state $how is closed by its $what"):
         for
@@ -673,6 +944,8 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
           after shouldBe false
           now shouldBe closed
 
+    for (what, start, close, closed) <- closings.map((what, close, closed) =>
+        (what, setPolicy(Some(One)), close, closed)) ++ aclClosings do
       // The deletion is held once its mark committed. Without a state object it has nothing to mark, and then takes the
       // record as the change left it
       atest(s"a bucket whose state $how, its deletion begun before its $what"):
@@ -681,7 +954,8 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
         @volatile var deletion: Future[Unit] = Future.failed(new IllegalStateException("not started"))
         for
           (service, buckets, access) <- unblocked()
-          _ <- setPolicy(Some(One))(access)
+          _ <- start(access)
+          before <- held(buckets)
           gateway <- startGateway(service)
           _ <- buckets.getUnchecked(Bucket).flatMap(record => damage(record.get))
           _ = gateway.beforeScanPage = _ =>
@@ -702,7 +976,7 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
             now shouldBe closed
           else
             outcome.get shouldBe a[S3Error.OperationAborted]
-            now shouldBe Held(Some(One), None)
+            now shouldBe before
           gone shouldBe None
 
     atest(s"a bucket whose state $how takes no policy"):
@@ -720,6 +994,60 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
           err shouldBe a[S3Error.InternalError]
         after shouldBe before
         now shouldBe Held(Some(One), None)
+
+  /** Whether an unsigned listing of the bucket is served */
+  private def listed(backend: AspenBackend): Future[Boolean] =
+    val authorize = Authorization.authorize(Anonymous, S3Action.ListBucket, Bucket, None)
+    backend.listObjects(ListObjectsRequest(authorize, Bucket)).map(_ => true).recover:
+      case _: S3Error.AccessDenied => false
+
+  atest("another gateway sees a change of the ACL, of the ownership and of the block at once"):
+    for
+      (service, buckets, access) <- unblocked()
+      other <- Service.load(client, service.name)
+      gateway <- startGateway(other)
+      backend = new AspenBackend(gateway)
+      ownership = () => backend.getBucketOwnership(GetBucketOwnershipRequest(Authorize.Always, Bucket))
+      created <- listed(backend)
+      _ <- withAcl(PublicRead)(access)
+      public <- listed(backend)
+      writer <- ownership()
+      _ <- setBlock(Some(PublicAccessBlock(ignorePublicAcls = true)))(access)
+      ignored <- listed(backend)
+      _ <- setBlock(None)(access)
+      again <- listed(backend)
+      _ <- setAcl(Private)(access)
+      closed <- listed(backend)
+      _ <- setOwnership(None)(access)
+      removed <- ownership()
+    yield
+      (created, public, ignored, again, closed) shouldBe (false, true, false, true, false)
+      (writer, removed) shouldBe (Some(ObjectWriter), None)
+
+  atest("a stored ACL or ownership that is not known is not public, takes no public ACL, and is written over"):
+    def damaged(record: BucketRecord): BucketRecord =
+      record.copy(acl = codec.CannedAcl.Unrecognized(9), ownership = codec.ObjectOwnership.Unrecognized(9))
+    for
+      (service, buckets, access) <- unblocked()
+      gateway <- startGateway(service)
+      backend = new AspenBackend(gateway, buckets)
+      _ <- withAcl(PublicRead)(access)
+      _ <- change(service)(_.copy(acl = codec.CannedAcl.Unrecognized(9)))
+      unknownAcl <- listed(backend)
+      _ <- setAcl(PublicRead)(access)
+      _ <- change(service)(_.copy(ownership = codec.ObjectOwnership.Unrecognized(9)))
+      unknownOwnership <- listed(backend)
+      ownership <- access.ownership(Bucket, always)
+      refused <- setAcl(AuthenticatedRead)(access).failed
+      _ <- change(service)(damaged)
+      _ <- audited(_ => setAcl(Private)(access).flatMap(_ => setOwnership(Some(BucketOwnerEnforced))(access)))
+      record <- buckets.getUnchecked(Bucket).map(_.get)
+    yield
+      (unknownAcl, unknownOwnership) shouldBe (false, false)
+      ownership shouldBe Some(BucketOwnerEnforced)
+      refused shouldBe a[S3Error.AccessControlListNotSupported]
+      (record.acl, record.ownership) shouldBe
+        (codec.CannedAcl.ACL_PRIVATE, codec.ObjectOwnership.BUCKET_OWNER_ENFORCED)
 
 /** Policies in a service whose index pool takes only small objects */
 class SmallPoolPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:

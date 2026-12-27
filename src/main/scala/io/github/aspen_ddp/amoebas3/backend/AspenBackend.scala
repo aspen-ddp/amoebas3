@@ -14,9 +14,9 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are
-  * kept by BucketSettings, and read anew for every request that needs them; its policy and its public access block by
-  * BucketPublicAccess; PUT, CopyObject, GET, HEAD, DELETE and DeleteObjects of objects go to an ObjectStore;
-  * CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
+  * kept by BucketSettings, and read anew for every request that needs them; its policy, public access block, Object
+  * Ownership and ACL by BucketPublicAccess; PUT, CopyObject, GET, HEAD, DELETE and DeleteObjects of objects go to an
+  * ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
   * ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and `uploadPart`: a part
   * copied is staged, committed and freed as one uploaded, and a source whose data is freed under a copy (one longer
   * than `dataGracePeriod`) fails it. Futures run on the client's context.
@@ -50,7 +50,7 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
     Future.delegate(f).transform(identity, toS3Error)
 
   def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
-    answer(buckets.create(request.name, request.owner))
+    answer(buckets.create(request.name, request.owner, request.ownership))
 
   def deleteBucket(request: DeleteBucketRequest): Future[Unit] =
     answer(buckets.delete(request.name, gateway, request.authorize))
@@ -100,6 +100,19 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   override def deletePublicAccessBlock(request: DeletePublicAccessBlockRequest): Future[Unit] =
     answer(publicAccess.setBlock(request.bucket, new AccessCheck(request.authorize), None))
+
+  override def getBucketOwnership(request: GetBucketOwnershipRequest)
+                                 (using ExecutionContext): Future[Option[ObjectOwnership]] =
+    answer(publicAccess.ownership(request.bucket, new AccessCheck(request.authorize)))
+
+  override def putBucketOwnership(request: PutBucketOwnershipRequest): Future[Unit] =
+    answer(publicAccess.setOwnership(request.bucket, new AccessCheck(request.authorize), Some(request.ownership)))
+
+  override def deleteBucketOwnership(request: DeleteBucketOwnershipRequest): Future[Unit] =
+    answer(publicAccess.setOwnership(request.bucket, new AccessCheck(request.authorize), None))
+
+  override def putBucketAcl(request: PutBucketAclRequest): Future[Unit] =
+    answer(publicAccess.setAcl(request.bucket, new AccessCheck(request.authorize), request.acl))
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 

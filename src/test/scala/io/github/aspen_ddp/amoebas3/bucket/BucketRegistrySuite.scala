@@ -4,13 +4,15 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo, PublicAccessBlock, PublicRules}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo, CannedAcl, ObjectOwnership, PublicAccessBlock,
+  PublicRules}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
@@ -108,6 +110,40 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       val access = Buckets.access("bucket-a", record)
       access.block shouldBe Some(PublicAccessBlock.All)
       access.publicRules shouldBe PublicRules.None
+
+  atest("a new bucket has the ownership asked for, enforced without one, and a private ACL"):
+    val wanted = ObjectOwnership.values.toList
+    for
+      (_, buckets) <- registry()
+      _ <- buckets.create("default", Owner)
+      default <- buckets.getUnchecked("default").map(_.get)
+      records <- Future.traverse(wanted): ownership =>
+        val name = ownership.name.toLowerCase
+        buckets.create(name, Owner, ownership).flatMap(_ => buckets.getUnchecked(name)).map(_.get)
+    yield
+      default.ownership shouldBe codec.ObjectOwnership.BUCKET_OWNER_ENFORCED
+      records.map(Buckets.access("a bucket", _)).map(access => (access.ownership, access.acl)) shouldBe
+        wanted.map(ownership => (Some(ownership), CannedAcl.Private))
+
+  atest("a create that found the name taken, and then free again, keeps the ownership asked for"):
+    for
+      (service, buckets) <- registry()
+      gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
+      _ <- buckets.create("bucket-a", Stranger)
+      reads = new AtomicInteger
+      raced = new BucketRegistry(service):
+        // The first read follows the attempt that found the name taken: the bucket is deleted before it
+        override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+          if reads.incrementAndGet() == 1 then
+            buckets.delete(name, gateway, Authorize.Always).flatMap(_ => super.getUnchecked(name))
+          else
+            super.getUnchecked(name)
+      _ <- raced.create("bucket-a", Owner, ObjectOwnership.ObjectWriter)
+      record <- buckets.getUnchecked("bucket-a").map(_.get)
+    yield
+      reads.get shouldBe 1
+      record.owner shouldBe AccountIds.encode(Owner)
+      record.ownership shouldBe codec.ObjectOwnership.OBJECT_WRITER
 
   atest("a bucket whose settings pointer is damaged is not a damaged bucket"):
     for

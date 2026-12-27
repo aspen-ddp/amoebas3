@@ -6,7 +6,8 @@ import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Error}
-import io.github.aspen_ddp.asyncs3.storage.{BucketPolicy, PublicAccessBlock, PublicRules}
+import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, BucketPolicy, CannedAcl, ObjectOwnership, PublicAccessBlock,
+  PublicRules}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
@@ -22,14 +23,15 @@ import scala.concurrent.{ExecutionContext, Future}
 private[amoebas3] case class PolicyTextLost(bucket: String)
   extends Exception(s"The text of the policy of bucket $bucket is lost. The policy is still in force")
 
-/** Reads and changes a bucket's policy and its public access block. What the policy gives everyone, and the block, are
-  * in the bucket's record, on which every request is judged (`Buckets.access`), so a change decides every request that
-  * starts after it. The policy's text is a setting (`BucketSetting.Policy`), written by the transaction that writes its
-  * rules, so the two never differ.
+/** Reads and changes a bucket's policy, its public access block, its ACL and its Object Ownership. What the policy
+  * gives everyone, and the other three, are in the bucket's record, on which every request is judged
+  * (`Buckets.access`), so a change decides every request that starts after it. The policy's text is a setting
+  * (`BucketSetting.Policy`), written by the transaction that writes its rules, so the two never differ.
   *
   * A text that is damaged or lost fails `policy` alone: the rules stay in force, and `setPolicy` writes over it. A lost
-  * settings object fails `setPolicy` too, but not `setBlock`, which can still end the public access. So can it, and a
-  * removal of the policy, in a bucket whose state is damaged or lost, which takes no new policy
+  * settings object fails `setPolicy` too, but not `setBlock`, which can still end the public access. So can it, a
+  * removal of the policy, a private ACL and the ownership that turns ACLs off, in a bucket whose state is damaged or
+  * lost, which takes no new policy, no public ACL and no other ownership
   */
 class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: BucketSettings):
 
@@ -129,21 +131,63 @@ class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: Bu
     * keep an owner from closing a bucket whose policy fills it
     */
   def setBlock(bucket: String, check: AccessCheck, block: Option[PublicAccessBlock]): Future[Unit] =
-    retrying("bucket.block", bucket, check): (record, revision, retry) =>
-      if record.publicAccessBlock.map(PublicAccessRecords.decode) == block then
+    changing("bucket.block", bucket, check, closes = true, _ => Right(())):
+      _.copy(publicAccessBlock = block.map(PublicAccessRecords.encode))
+
+  /** Gives `bucket` the ACL `acl` in place of the one it has. As `setBlock`, but only `Private` is taken by a bucket
+    * whose state is damaged or lost, and the ACL is judged against the bucket's ownership and block as `setPolicy`
+    * judges a policy: fails AccessControlListNotSupported or AccessDenied if they refuse it
+    */
+  def setAcl(bucket: String, check: AccessCheck, acl: CannedAcl): Future[Unit] =
+    changing("bucket.acl", bucket, check, closes = acl == CannedAcl.Private, Authorization.takesAcl(_, acl)):
+      _.copy(acl = AclRecords.encode(acl))
+
+  /** The Object Ownership of `bucket`, `None` if it was removed. One settled read. Fails as `BucketRegistry.get` */
+  def ownership(bucket: String, check: AccessCheck): Future[Option[ObjectOwnership]] =
+    buckets.get(bucket, check).map(record => AclRecords.decode(record.ownership, s"bucket $bucket"))
+
+  /** Gives `bucket` the Object Ownership `ownership` in place of the one it has, or none, which turns ACLs on. As
+    * `setAcl`, `BucketOwnerEnforced` being the one taken whatever the state: fails InvalidBucketAclWithObjectOwnership
+    * if it would turn ACLs off under an ACL that is not private
+    */
+  def setOwnership(bucket: String, check: AccessCheck, ownership: Option[ObjectOwnership]): Future[Unit] =
+    changing("bucket.ownership", bucket, check, closes = ownership.contains(ObjectOwnership.BucketOwnerEnforced),
+        access => ownership.fold(Right(()))(Authorization.takesOwnership(access, _))):
+      _.copy(ownership = AclRecords.encode(ownership))
+
+  /** Makes `change` of the record of `bucket` alone, if `judge` takes it. It is judged at every attempt, on the very
+    * record the transaction requires, but for one that finds the change made after an attempt of its own whose outcome
+    * is unknown. One already made is not written again. A change that `closes` the bucket guards its state as
+    * `prepareGuardUndeleted`, any other guards it live. The rest is as `retrying` says
+    */
+  private def changing(site: String, bucket: String, check: AccessCheck, closes: Boolean,
+                       judge: BucketAccess => Either[S3Error, Unit])
+                      (change: BucketRecord => BucketRecord): Future[Unit] =
+    retrying(site, bucket, check): (record, revision, retry) =>
+      // Of the values as stored, so that a private ACL is written over one that is not known, which reads as private
+      val changed = change(record)
+      if changed == record && retry.mayHaveCommitted then
         Future.unit
+      // Before it is judged: a refusal would say that nothing was done
       else if retry.isOvertaken(revision) then
         Future.failed(S3Error.ServiceUnavailable())
       else
-        retry.requiring(revision)
-        client.transact: tx =>
-          given Transaction = tx
-          for
-            _ <- prepareGuardUndeleted(record)
-            _ <- buckets.prepareRewrite(bucket,
-              record.copy(publicAccessBlock = block.map(PublicAccessRecords.encode)), revision)
-            _ <- prepared()
-          yield ()
+        judge(Buckets.access(bucket, record)) match
+          case Left(refusal) => Future.failed(refusal)
+          case Right(()) if changed == record => Future.unit
+          case Right(()) =>
+            retry.requiring(revision)
+            client.transact: tx =>
+              given Transaction = tx
+              for
+                _ <-
+                  if closes then
+                    prepareGuardUndeleted(record)
+                  else
+                    buckets.prepareGuardSame(bucket, record)
+                _ <- buckets.prepareRewrite(bucket, changed, revision)
+                _ <- prepared()
+              yield ()
 
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit

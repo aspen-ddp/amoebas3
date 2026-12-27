@@ -4,14 +4,14 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists, AccountIds, AccountOwnsBuckets,
   Accounts, BadAccountName, NoSuchAccount}
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, GrantFixtures, GrantToOwner, NoBucketRecord,
-  PublicAccessRecords}
+import io.github.aspen_ddp.amoebas3.bucket.{AclRecords, BucketRegistry, Buckets, GrantFixtures, GrantToOwner,
+  NoBucketRecord, PublicAccessRecords}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.{KeyPattern, PublicAccessBlock, PublicRules}
+import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, KeyPattern, ObjectOwnership, PublicAccessBlock, PublicRules}
 import io.github.aspen_ddp.asyncs3.storage.Permission.{Read, Write}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -349,6 +349,39 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       all shouldBe s"$accounts\n(everyone) read *\n(everyone) list"
       others shouldBe prefixes
       blocked shouldBe (accounts :: everyone.map(_.replace("(everyone)", "(everyone, blocked)"))).mkString("\n")
+
+  atest("listGrants shows what the ACLs give"):
+    import CannedAcl.{AuthenticatedRead, Private, PublicRead}
+    import ObjectOwnership.{BucketOwnerEnforced, BucketOwnerPreferred, ObjectWriter}
+    val rules = PublicRules(listPrefixes = Vector(KeyPattern("photos/", true)))
+    val ignoring = PublicAccessBlock(ignorePublicAcls = true)
+    val objects = "object ACLs are in force: single objects may be public"
+    // Each ownership, ACL and block, and the lines after the policy's
+    val cases = List[(Option[ObjectOwnership], CannedAcl, Option[PublicAccessBlock], List[String])](
+      (Some(ObjectWriter), PublicRead, None, List("(everyone) list, by ACL", objects)),
+      (None, AuthenticatedRead, None, List("(every account) list, by ACL", objects)),
+      (Some(BucketOwnerPreferred), Private, None, List(objects)),
+      (Some(ObjectWriter), PublicRead, Some(PublicAccessBlock(blockPublicAcls = true)),
+        List("(everyone) list, by ACL", objects)),
+      (Some(ObjectWriter), PublicRead, Some(ignoring), List("(everyone, blocked) list, by ACL")),
+      (None, AuthenticatedRead, Some(ignoring), List("(every account, blocked) list, by ACL")),
+      (None, Private, Some(ignoring), Nil),
+      (Some(BucketOwnerEnforced), PublicRead, None, Nil),
+      (Some(BucketOwnerEnforced), PublicRead, Some(ignoring), Nil))
+    for
+      (service, _, _) <- setup()
+      _ <- Admin.grant(client, ServiceName, Bucket, "stranger", Set(Read))
+      _ <- inTurn(cases): (ownership, acl, block, expected) =>
+        for
+          _ <- change(service)(_.copy(publicRules = PublicAccessRecords.encode(rules), acl = AclRecords.encode(acl),
+            ownership = AclRecords.encode(ownership), publicAccessBlock = block.map(PublicAccessRecords.encode)))
+          listed <- Admin.listGrants(client, ServiceName, Bucket)
+        yield
+          withClue((ownership, acl, block)):
+            listed.split("\n").toList shouldBe
+              "owner owner" :: "stranger read" :: "(everyone) list photos/*" :: expected
+    yield
+      succeed
 
   atest("listGrants escapes what could forge or hide a line in the policy's patterns"):
     def unit(hex: String): String = Integer.parseInt(hex, 16).toChar.toString
