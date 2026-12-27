@@ -7,11 +7,12 @@ import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{FirstNodeRace, PerReadSettledReader}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.BucketAccess
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ObjectAllocator, ObjectReader, StopRetrying,
+  Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
   TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer,
-  Value}
+  ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
@@ -57,16 +58,16 @@ object Gateway:
   // The state object's fixed keys
   private[gateway] val IdKey = Key(1)
   private[amoebas3] val ExecutorKey = Key(2)
-  private val CleanupQueueKey = Key(3)
-  private val InFlightKey = Key(4)
+  private[gateway] val CleanupQueueKey = Key(3)
+  private[gateway] val InFlightKey = Key(4)
   /** The gateway's liveness stamp, a `GatewayStamp` (`Liveness`) */
   private[amoebas3] val StampKey = Key(5)
   /** The pointer of the object holding the gateway's waiting list (`WaitingList`) */
   private val WaitingListKey = Key(6)
 
   /** What a state object names: the executor object and the waiting list's object */
-  private final case class State(stateObject: KeyValueObjectPointer, executorObject: KeyValueObjectPointer,
-                                 waitingList: KeyValueObjectPointer)
+  private[gateway] final case class State(stateObject: KeyValueObjectPointer, executorObject: KeyValueObjectPointer,
+                                          waitingList: KeyValueObjectPointer)
 
   /** The gateways started in this process, by id: task factories find their gateway here */
   private val started = TrieMap.empty[UUID, Gateway]
@@ -200,7 +201,16 @@ object Gateway:
           else
             Future.failed(GatewayRemoved(id))
 
-  private def registryKey(id: UUID): Key = Key(uuid2byte(id))
+  private[gateway] def registryKey(id: UUID): Key = Key(uuid2byte(id))
+
+  /** The state object of the gateway `id` and the revision of its registry entry, by a settled read; None if `service`
+    * has no such gateway
+    */
+  private[amoebas3] def registration(service: Service, id: UUID)
+      : Future[Option[(KeyValueObjectPointer, ObjectRevision)]] =
+    given ExecutionContext = service.client.clientContext
+    service.tree(ServiceTree.Gateways).get(registryKey(id)).map: found =>
+      found.map(vs => (KeyValueObjectPointer(vs.value.bytes), vs.revision))
 
   /** Reads the registered state object (settled), which must name the gateway, its executor object and its waiting
     * list
@@ -209,14 +219,20 @@ object Gateway:
                    id: UUID,
                    stateObject: KeyValueObjectPointer): Future[State] =
     given ExecutionContext = service.client.clientContext
-    service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject).map: kvos =>
-      (kvos.contents.get(IdKey), kvos.contents.get(ExecutorKey), kvos.contents.get(WaitingListKey)) match
-        case (Some(owner), Some(executor), Some(waitingList)) =>
-          if byte2uuid(owner.value.bytes) != id then
-            throw GatewayStateMismatch(id, stateObject)
-          State(stateObject, KeyValueObjectPointer(executor.value.bytes),
-            KeyValueObjectPointer(waitingList.value.bytes))
-        case _ => throw GatewayStateMalformed(id, stateObject)
+    service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject).map(stateIn(id, _))
+
+  /** What `kvos`, the state object of the gateway `id` as read, names. Throws GatewayStateMismatch if it is another
+    * gateway's, and GatewayStateMalformed if it lacks a key
+    */
+  private[gateway] def stateIn(id: UUID, kvos: KeyValueObjectState): State =
+    val stateObject = kvos.pointer
+    (kvos.contents.get(IdKey), kvos.contents.get(ExecutorKey), kvos.contents.get(WaitingListKey)) match
+      case (Some(owner), Some(executor), Some(waitingList)) =>
+        if byte2uuid(owner.value.bytes) != id then
+          throw GatewayStateMismatch(id, stateObject)
+        State(stateObject, KeyValueObjectPointer(executor.value.bytes),
+          KeyValueObjectPointer(waitingList.value.bytes))
+      case _ => throw GatewayStateMalformed(id, stateObject)
 
   /** Registers the gateway in one transaction: allocates its executor object (empty), the object of its waiting list
     * (an empty tree) and its state object, holding its id, the pointers of those two and the roots of its empty

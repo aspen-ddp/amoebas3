@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.cmdline
 import io.github.aspen_ddp.amoebas3.accounts.{AccountRemoval, Accounts, NoSuchAccount}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketGrants, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
-import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNames, GatewayRemoval, NoSuchGateway}
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, CannedAcl, KeyPattern, Permission}
@@ -12,12 +12,15 @@ import io.github.aspen_ddp.aspen.cmdline.CommandSupport
 
 import com.google.protobuf.InvalidProtocolBufferException
 
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Try
 
 /** The administrative commands of the `amoebas3` program, as functions over a client. Each answers the text to print;
   * what the user got wrong (an unknown service, account, key, bucket or allocator, an existing name, an account that
-  * owns buckets, a grant to a bucket's owner) fails the future with an exception whose message is
-  * printable. Only `createKey` ever shows a secret
+  * owns buckets, a gateway that runs or has work left, a grant to a bucket's owner) fails the
+  * future with an exception whose message is printable. Only `createKey` ever shows a secret
   */
 object Admin:
 
@@ -187,6 +190,39 @@ object Admin:
       lines(summaries.map: g =>
         val age = g.stampAgeMillis.fold("never")(millis => s"${millis / 1000}s")
         s"${g.name.getOrElse("-")} ${g.id} $age ${g.caretaker.getOrElse("-")} ${g.queueLength} ${g.waitingRewrites}")
+
+  /** Retires for good the gateway of the name or id `gateway`, which must not run and must have no work left
+    * (`GatewayRemoval`); this process stamps it every `stampInterval` meanwhile. Takes several stamp intervals. A
+    * registered gateway's id is taken as that, and anything else as a name
+    */
+  def removeGateway(client: AspenClient, service: String, gateway: String, stampInterval: FiniteDuration = 5.seconds)
+  : Future[String] =
+    given ExecutionContext = client.clientContext
+    for
+      loaded <- Service.load(client, service)
+      id <- gatewayId(loaded, gateway)
+      answer <- removeGateway(new GatewayRemoval(loaded, id, stampInterval), gateway)
+    yield
+      answer
+
+  /** Runs `removal`, of the gateway that the user named `gateway` */
+  private[cmdline] def removeGateway(removal: GatewayRemoval, gateway: String)(using ExecutionContext)
+  : Future[String] =
+    removal.run().map: _ =>
+      val left =
+        if removal.mayHaveLeft then
+          ". Not all of its storage could be freed: some small objects may be left behind"
+        else
+          ""
+      s"Removed gateway $gateway$left"
+
+  /** The id of the gateway of the name or id `gateway`. Fails NoSuchGateway */
+  private def gatewayId(service: Service, gateway: String): Future[UUID] =
+    given ExecutionContext = service.client.clientContext
+    val asId = Try(UUID.fromString(gateway)).toOption
+    asId.fold(Future.successful(None))(id => Gateway.registration(service, id).map(_.map(_ => id))).flatMap:
+      case Some(id) => Future.successful(id)
+      case None => GatewayNames.lookup(service, gateway).map(_.getOrElse(throw NoSuchGateway(gateway)))
 
   /** Removes the bucket `bucket`, whose registry record is so damaged that its objects cannot be reached or that it has
     * no owner, with everything in it. Fails for any other bucket

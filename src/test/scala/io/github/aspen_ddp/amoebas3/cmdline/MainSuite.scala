@@ -142,6 +142,12 @@ class MainSuite extends AnyFunSuite with Matchers:
     (b.service, b.bucket) shouldBe (("svc", "bucket-a"))
     parse("bucket-delete-damaged", "svc") shouldBe None
 
+  test("gateway-remove takes service and gateway"):
+    val c = parse("gateway-remove", "svc", "gw-1").get
+    (c.mode, c.service, c.gatewayName) shouldBe (("gateway-remove", "svc", "gw-1"))
+    parse("gateway-remove", "svc") shouldBe None
+    parse("gateway-remove", "svc", "") shouldBe None
+
   test("bench parses its options"):
     val c = parse("bench", "rising-keys", "--service", "svc", "--gateways", "2", "--concurrency", "1,4,16",
       "--duration", "10s", "--warmup", "2s", "--repeat", "5", "--keys", "500", "--out", "/tmp/b").get
@@ -171,16 +177,19 @@ class MainSuite extends AnyFunSuite with Matchers:
     parse("bench", "queue", "--service", "s", "--repeat", "0") shouldBe None
     parse("bench", "queue") shouldBe None
 
-  test("the commands are these nineteen, in this order"):
+  test("the commands are these twenty, in this order"):
     Main.Commands.map(_.name) shouldBe List("serve", "service-create", "service-list", "account-create",
       "account-list", "account-rename", "account-remove", "key-create", "key-add", "key-disable", "key-enable",
-      "key-remove", "key-list", "grant", "revoke", "grant-list", "gateway-list", "bucket-delete-damaged", "bench")
+      "key-remove", "key-list", "grant", "revoke", "grant-list", "gateway-list", "gateway-remove",
+      "bucket-delete-damaged", "bench")
 
-  test("every administrative command that is not a listing is a change, whose listing exists; one waits without limit"):
+  test("every administrative command that is not a listing is a change, whose listing exists; two wait without " +
+    "limit"):
     val names = Main.Commands.map(_.name)
     Main.Changes.keySet shouldBe names.filterNot(n => n.endsWith("-list") || n == "serve" || n == "bench").toSet
     names should contain allElementsOf Main.Changes.values.toSet
-    Main.Unlimited shouldBe Set("account-remove")
+    Main.Unlimited shouldBe Set("account-remove", "gateway-remove")
+    Main.Changes("gateway-remove") shouldBe "gateway-list"
     Main.Limits() shouldBe Main.Limits(read = 30.seconds, change = 2.minutes)
 
   test("every command has a description in --help"):

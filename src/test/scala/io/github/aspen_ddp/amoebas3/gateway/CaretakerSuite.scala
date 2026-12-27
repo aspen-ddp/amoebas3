@@ -5,13 +5,11 @@ import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.InFlightSweep
 import io.github.aspen_ddp.amoebas3.codec.InFlightEntry
 import io.github.aspen_ddp.amoebas3.objects.SeamStore
-import io.github.aspen_ddp.amoebas3.repack.RepackFixtures
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, GetObjectRequest, PutObjectRequest}
-import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -19,10 +17,9 @@ import io.github.aspen_ddp.aspen.common.util.uuid2byte
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
+import scala.concurrent.duration.DurationInt
 import scala.util.{Random, Success}
 
 /** The looks are made by hand, by a clock that only the tests move, but for the settle periods, which are real. A
@@ -30,85 +27,9 @@ import scala.util.{Random, Success}
   * gateways recorded an interval of 200 ms; a caretaker stamps every 2 s, as one that stalls for two intervals, on a
   * loaded machine, gives the gateway up
   */
-class CaretakerSuite extends RepackFixtures:
-  private val DeadInterval = 200.millis
-  private val TakeOverAfter = 1000L
+class CaretakerSuite extends CaretakingFixtures:
   /** Above the inline limit, so an object of several is staged across transactions */
   private val Segment = 4096 + 1
-
-  private val NoWork: (Gateway, BucketRegistry) => Unit = (_, _) => ()
-
-  /** The gateways a test started, stopped as it ends */
-  private val started = new ConcurrentLinkedQueue[Gateway]()
-
-  /** `body` under an audit, its gateways stopped once it completes: no stamp runs while the test waits for its
-    * transactions
-    */
-  private def ending[A](body: PinAudit => Future[A]): Future[A] =
-    audited(body).transform: outcome =>
-      Iterator.continually(started.poll()).takeWhile(_ != null).foreach(_.stop())
-      outcome
-
-  /** A caretaker of `gateway` by a clock of its own, its loop not started */
-  private class Watcher(val gateway: Gateway,
-                        background: (Gateway, BucketRegistry) => Unit = NoWork,
-                        startGateway: Option[GatewayConfig => Future[Gateway]] = None):
-    @volatile var now = 0L
-    val caretaker: Caretaker = startGateway match
-      case Some(start) => new Caretaker(gateway, background, () => now, start)
-      case None => new Caretaker(gateway, background, () => now)
-
-    /** A look `millis` later */
-    def lookAfter(millis: Long): Future[Option[UUID]] =
-      now += millis
-      caretaker.look()
-
-    def keeps: Set[UUID] = caretaker.caretaken.keySet
-
-    /** Waits until this caretaker's stamp is on `other` */
-    def holds(other: Gateway): Future[Unit] =
-      eventually(s"${gateway.id} holds the stamp of ${other.id}"):
-        caretakerOf(other).map(_.contains(gateway.id))
-
-  /** Sweeps every second: a retirement that collides with a stamp is left for the next sweep */
-  private def configured(c: GatewayConfig): GatewayConfig =
-    c.copy(stampInterval = 2.seconds, takeOverAfter = TakeOverAfter.millis, dataGracePeriod = 500.millis,
-      cleanupPollInterval = 100.millis, inFlightSweepInterval = 1.second)
-
-  private def newGateway(f: RepackFixture, id: UUID = UUID.randomUUID()): Future[Gateway] =
-    f.another(c => configured(c).copy(gatewayId = id)).map: g =>
-      started.add(g.gateway)
-      g.gateway
-
-  /** The gateway of a process that died: stamped, unless `stamped` is false, and stopped */
-  private def deadGateway(f: RepackFixture, id: UUID = UUID.randomUUID(), stamped: Boolean = true): Future[Gateway] =
-    for
-      g <- newGateway(f, id)
-      _ <- if stamped then StampFixtures.foreignStamp(g, DeadInterval) else Future.unit
-    yield
-      g.stop()
-      g
-
-  /** The first gateway of a service, which a test ends with: `setup` started it */
-  private def service(): Future[RepackFixture] =
-    setup(configure = configured).map: f =>
-      started.add(f.gateway)
-      f
-
-  private def caretakerOf(g: Gateway): Future[Option[UUID]] =
-    Liveness.read(g.service, g.stateObject).map(_.flatMap(s => Liveness.caretakerOf(s._1)))
-
-  /** Waits (real time, up to `limit`) until `cond` holds */
-  private def eventually(what: String, limit: FiniteDuration = 30.seconds)(cond: => Future[Boolean]): Future[Unit] =
-    val until = System.nanoTime() + limit.toNanos
-    def loop(): Future[Unit] =
-      cond.flatMap: holds =>
-        if holds then Future.unit
-        else if System.nanoTime() > until then Future.failed(new AssertionError(s"Never happened: $what"))
-        else client.after(20.millis).flatMap(_ => loop())
-    loop()
-
-  private def eventuallySo(what: String)(cond: => Boolean): Future[Unit] = eventually(what)(Future.successful(cond))
 
   /** An id that comes before those of a larger `rank` in the registry */
   private def idOfRank(rank: Int): UUID = new UUID(rank.toLong, UUID.randomUUID().getLeastSignificantBits)
@@ -144,13 +65,6 @@ class CaretakerSuite extends RepackFixtures:
       acc ++ contents.values.map(vs => InFlightEntries.parse(vs.value.bytes))
 
   private def liveEntries(g: Gateway): Future[Int] = inFlight(g).map(_.count(!_.value.isTombstone))
-
-  /** Queues in `g` a purge of no entry, due at once */
-  private def queuePurge(g: Gateway): Future[Unit] =
-    client.transact: tx =>
-      given Transaction = tx
-      tx.replaySafe("test: a purge of no entry under a new key")
-      g.prepareQueue(InFlightEntries.purge(g.id, UUID.randomUUID()), System.currentTimeMillis())
 
   private def nothingDue(g: Gateway): Future[Boolean] =
     queued(g).map(_.forall(_._1 > System.currentTimeMillis()))

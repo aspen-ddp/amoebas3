@@ -7,7 +7,8 @@ import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountExists
 import io.github.aspen_ddp.amoebas3.bucket.{AclRecords, BucketRegistry, Buckets, GrantFixtures, GrantToOwner,
   NoBucketRecord, PublicAccessRecords}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeyExists, AccessKeys, NoSuchAccessKey}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, InFlightEntries, StampFixtures}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayHasWork, GatewayNames, GatewayRemoval,
+  InFlightEntries, NoSuchGateway, StampFixtures}
 import io.github.aspen_ddp.amoebas3.codec.AccessKeyRecord
 import io.github.aspen_ddp.amoebas3.service.{NoSuchService, Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
@@ -521,3 +522,69 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       byId(namedId).waitingRewrites shouldBe 3
       byId(unnamedId).name shouldBe None
       byId(unnamedId).stampAgeMillis shouldBe None
+
+  /** A gateway of the service that is down, and that a gateway which is gone looked after last */
+  private def downGateway(name: Option[String]): Future[Gateway] =
+    for
+      gateway <- Gateway.start(client, GatewayConfig(ServiceName, UUID.randomUUID(), gatewayName = name),
+        resume = false)
+      _ <- StampFixtures.foreignStamp(gateway, 200.millis, Some(UUID.randomUUID()))
+    yield
+      gateway.stop()
+      gateway
+
+  atest("removeGateway takes the gateway by name or by id"):
+    audited: _ =>
+      for
+        _ <- newService()
+        _ <- downGateway(Some("gw-a"))
+        unnamed <- downGateway(None)
+        byName <- Admin.removeGateway(client, ServiceName, "gw-a", 2.seconds)
+        byId <- Admin.removeGateway(client, ServiceName, unnamed.id.toString, 2.seconds)
+        listed <- Admin.listGateways(client, ServiceName)
+        again <- Admin.removeGateway(client, ServiceName, "gw-a", 2.seconds).failed
+      yield
+        byName shouldBe "Removed gateway gw-a"
+        byId shouldBe s"Removed gateway ${unnamed.id}"
+        listed shouldBe ""
+        again shouldBe NoSuchGateway("gw-a")
+
+  atest("removeGateway fails for an unknown gateway, and for one with work left, saying what finishes the work"):
+    audited: _ =>
+      val unknownId = UUID.randomUUID().toString
+      for
+        _ <- newService()
+        down <- downGateway(Some("gw-a"))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a queued purge")
+          down.prepareQueue(InFlightEntries.purge(down.id, UUID.randomUUID()), 0L)
+        noName <- Admin.removeGateway(client, ServiceName, "gw-b").failed
+        noId <- Admin.removeGateway(client, ServiceName, unknownId).failed
+        noService <- Admin.removeGateway(client, "missing", "gw-a").failed
+        hasWork <- Admin.removeGateway(client, ServiceName, "gw-a").failed
+        listed <- Admin.listGateways(client, ServiceName)
+      yield
+        noName shouldBe NoSuchGateway("gw-b")
+        noName.getMessage should include("gw-b")
+        noId shouldBe NoSuchGateway(unknownId)
+        noId.getMessage should include(unknownId)
+        noService shouldBe a[NoSuchService]
+        hasWork shouldBe a[GatewayHasWork]
+        hasWork.getMessage should (include("1 cleanup") and include("A running gateway of the service"))
+        all(List(noName, noId, hasWork).map(_.getMessage.linesIterator.size)) shouldBe 1
+        listed should startWith(s"gw-a ${down.id} ")
+
+  atest("removeGateway says that a gateway is removed whose objects could not all be freed"):
+    audited: _ =>
+      for
+        service <- newService()
+        down <- downGateway(Some("gw-a"))
+        removal = new GatewayRemoval(service, down.id, 2.seconds)
+        _ = removal.beforeFree = () => Future.failed(new Exception("test: no free"))
+        answer <- Admin.removeGateway(removal, "gw-a")
+        listed <- Admin.listGateways(client, ServiceName)
+      yield
+        answer should (startWith("Removed gateway gw-a.") and include("may be left behind"))
+        answer.linesIterator.size shouldBe 1
+        listed shouldBe ""

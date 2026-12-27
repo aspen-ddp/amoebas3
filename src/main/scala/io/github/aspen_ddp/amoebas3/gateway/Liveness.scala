@@ -53,6 +53,13 @@ object Liveness:
     else
       None
 
+  /** The process that wrote `stamp` (`Liveness.processId`); None for a value that is no id */
+  private[gateway] def processOf(stamp: GatewayStamp): Option[UUID] =
+    if stamp.processId.size == 16 then
+      Some(byte2uuid(stamp.processId.toByteArray))
+    else
+      None
+
   /** What a state object holds, by one read: its stamp with the stamp key's revision, and the revision of its id key,
     * which only a removed gateway's lacks
     */

@@ -222,6 +222,12 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
   private def bucketAccountArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
     bucketArgs(p) ::: List(accountArg(p))
 
+  private def oneGatewayArgs(p: ArgParser): List[OptionDef[?, AmoebaS3Args]] =
+    serviceArgs(p) ::: List(
+      p.arg[String]("<gateway>").text("Name of the gateway, or its id").
+        action((x, c) => c.copy(gatewayName = x)).
+        validate(nonEmpty("Gateway")))
+
   /** What `grant` can give, by its argument */
   private val Rights: Map[String, Set[Permission]] = Map(
     "read" -> Set(Permission.Read),
@@ -290,6 +296,10 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       "Lists the gateways of a service, with their stamps, caretakers, queues and waiting rewrites",
       serviceArgs,
       c => admin(c)(Admin.listGateways(_, c.service))),
+    Command("gateway-remove",
+      "Removes a gateway that is not running and has no work left, for good. Takes about half a minute",
+      oneGatewayArgs,
+      c => admin(c)(Admin.removeGateway(_, c.service, c.gatewayName))),
     Command("bucket-delete-damaged",
       "Permanently removes a bucket whose registry record is so damaged that its objects cannot be reached, or that " +
         "it has no owner",
@@ -335,12 +345,14 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     "key-remove" -> "key-list",
     "grant" -> "grant-list",
     "revoke" -> "grant-list",
+    "gateway-remove" -> "gateway-list",
     "bucket-delete-damaged" -> "grant-list")
 
-  /** The changes whose work grows with the service, waited for without limit: account-remove reads every bucket's
-    * record and every key, and deletes the account's keys one by one
+  /** The changes waited for without limit. The work of account-remove grows with the service: it reads every bucket's
+    * record and every key, and deletes the account's keys one by one. gateway-remove waits for stamp intervals, as long
+    * as those the gateway's stamp records, and must not end between the removal and the freeing of what is left
     */
-  private[cmdline] val Unlimited: Set[String] = Set("account-remove")
+  private[cmdline] val Unlimited: Set[String] = Set("account-remove", "gateway-remove")
 
   /** How long an administrative command is waited for: one that only reads, and one that makes a change. A change may
     * take a transaction of unknown outcome, known only past Aspen's transaction horizon (20 s), and more after it
