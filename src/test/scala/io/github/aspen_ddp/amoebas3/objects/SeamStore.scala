@@ -12,7 +12,7 @@ import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
 /** For suites outside `objects`: a SmallTreeStore whose writes wait for `beforeIndexWrite` before each stages its index
-  * entry, and whose PUTs, copies and changes of an ACL wait for `prepared` once an attempt is staged, before its
+  * entry, and whose PUTs, copies and changes of an entry wait for `prepared` once an attempt is staged, before its
   * transaction is sent, and the first two for `beforeRecognition` before a retry reads what an attempt of unknown
   * outcome did
   */
@@ -29,7 +29,7 @@ class SeamStore(gateway: Gateway, buckets: BucketRegistry, segment: Int, nodeSiz
     beforeIndexWrite().flatMap(_ => super.indexWrite(name, record, insert))
   override private[objects] def putPrepared(): Future[Unit] = prepared().map(_ => ())
   override private[objects] def copyPrepared(): Future[Unit] = prepared().map(_ => ())
-  override private[objects] def aclPrepared(): Future[Unit] = prepared().map(_ => ())
+  override private[objects] def changePrepared(): Future[Unit] = prepared().map(_ => ())
   override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
                                               required: Option[ObjectRevision])
       : Future[ObjectStore.PutRecognition] =

@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObje
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, Completion, ObjectAcl, ObjectMetadata,
-  PartInfo, UploadInfo}
+  ObjectTags, PartInfo, UploadInfo}
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -20,6 +20,9 @@ class IndexEntriesSuite extends AnyFunSuite:
   private val md5 = Array.tabulate[Byte](16)(i => (i * 17).toByte)
   private val inline = IndexValue.ObjectEntry.Data.Inline(ByteString.copyFromUtf8("hello"))
 
+  /** Two tags, one without a value */
+  private val Tags = ObjectTags.of(Seq("b" -> "", "a" -> "één")).toOption.get
+
   test("an entry round-trips to the ObjectInfo it was made from"):
     val crc = Array[Byte](1, 2, 3, 4)
     val digests = BodyDigests(5, md5, Some(ChecksumAlgorithm.CRC32 -> crc))
@@ -28,7 +31,8 @@ class IndexEntriesSuite extends AnyFunSuite:
       contentLanguage = Some("en"), cacheControl = Some("no-cache"), expires = Some("Thu, 01 Dec 2033 16:00:00 GMT"),
       user = Vector("b" -> "2", "a" -> "1"))
     val writeId = UUID.randomUUID()
-    val entry = IndexEntries.objectEntry("k", 5, digests, Owner, metadata, ObjectAcl(), writeId, 1234567L, inline)
+    val entry = IndexEntries.objectEntry("k", 5, digests, Owner, metadata, ObjectAcl(), Tags, writeId, 1234567L,
+      inline)
     val parsed = IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray) match
       case IndexValue(IndexValue.Value.Entry(e), _) => e
       case other => fail(s"not an entry: $other")
@@ -38,6 +42,7 @@ class IndexEntriesSuite extends AnyFunSuite:
     assert(info.etag == digests.md5Hex)
     assert(info.owner == Owner)
     assert(info.metadata == metadata)
+    assert(info.tags == Tags)
     assert(info.lastModified == Instant.ofEpochMilli(1234567L))
     assert(info.checksum == Some(Checksum(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32.encode(crc),
       ChecksumType.FullObject)))
@@ -46,10 +51,11 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   test("an entry without a checksum has none"):
     val digests = BodyDigests(0, md5, None)
-    val entry = IndexEntries.objectEntry("k", 0, digests, Owner, ObjectMetadata(), ObjectAcl(), UUID.randomUUID(), 1L,
-      IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY))
+    val entry = IndexEntries.objectEntry("k", 0, digests, Owner, ObjectMetadata(), ObjectAcl(), ObjectTags.Empty,
+      UUID.randomUUID(), 1L, IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY))
     val info = IndexEntries.info("k", entry)
     assert(info.checksum.isEmpty)
+    assert(info.tags == ObjectTags.Empty)
     assert(info.metadata == ObjectMetadata())
 
   test("a malformed owner is shown as 64 zeros, and a damaged entry's too"):
@@ -81,7 +87,8 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   private val digests = BodyDigests(5, md5, None)
   private def entryWith(data: IndexValue.ObjectEntry.Data) =
-    IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), ObjectAcl(), UUID.randomUUID(), 1L, data)
+    IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), ObjectAcl(), ObjectTags.Empty,
+      UUID.randomUUID(), 1L, data)
   private def kvPointer(n: Long) =
     new KeyValueObjectPointer(ObjectId(new UUID(1, n)), PoolId(new UUID(2, 0)), new Array[Byte](40))
 
@@ -161,13 +168,14 @@ class IndexEntriesSuite extends AnyFunSuite:
     val source = entryWith(inline)
     val completion = Completion(Vector.empty, 0, s"${"00" * 16}-1", None)
     for acl <- acls do
-      val put = IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), acl, UUID.randomUUID(), 1L, inline)
+      val put = IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), acl, ObjectTags.Empty,
+        UUID.randomUUID(), 1L, inline)
       assert(IndexEntries.info("k", reread(put)).acl == acl)
       val upload = UploadInfo("k", "id", Instant.EPOCH, Owner, acl = acl)
       val completed = IndexEntries.multipartEntry("k", completion, upload, UUID.randomUUID(), 1L, inline)
       assert(IndexEntries.info("k", reread(completed)).acl == acl)
       for asked <- acls do
-        val copy = IndexEntries.copyEntry(put, Stranger, None, asked, UUID.randomUUID(), 2L, inline)
+        val copy = IndexEntries.copyEntry(put, Stranger, None, asked, None, UUID.randomUUID(), 2L, inline)
         assert(IndexEntries.info("k", reread(copy)).acl == asked)
     assert(IndexEntries.info("k", source).acl == ObjectAcl())
 
@@ -180,3 +188,35 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   test("a damaged entry is private"):
     assert(IndexEntries.info("k", IndexEntries.parseOrDamaged("k", Array.emptyByteArray).getEntry).acl == ObjectAcl())
+
+  // A round trip does not see two fields swapped in both directions
+  test("an entry holds its tags in order, each text in its field"):
+    val tagged = IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), ObjectAcl(), Tags,
+      UUID.randomUUID(), 1L, inline)
+    assert(tagged.tags == Seq(codec.Tag(key = "a", value = "één"), codec.Tag(key = "b", value = "")))
+
+  test("a completed object has its upload's tags"):
+    val completion = Completion(Vector.empty, 0, s"${"00" * 16}-1", None)
+    for tags <- List(Tags, ObjectTags.Empty) do
+      val upload = UploadInfo("k", "id", Instant.EPOCH, Owner, tags = tags)
+      val completed = IndexEntries.multipartEntry("k", completion, upload, UUID.randomUUID(), 1L, inline)
+      assert(IndexEntries.info("k", reread(completed)).tags == tags)
+
+  test("a copy has the tags it is given, else the source's, whatever its metadata"):
+    val replacement = ObjectTags.of(Seq("c" -> "3")).toOption.get
+    val source = entryWith(inline).copy(tags = IndexEntries.tagsToProto(Tags))
+    for
+      metadata <- List(None, Some(ObjectMetadata(contentType = Some("a/b"))))
+      (asked, expected) <- List(None -> Tags, Some(replacement) -> replacement,
+        Some(ObjectTags.Empty) -> ObjectTags.Empty)
+    do
+      val copy = IndexEntries.copyEntry(source, Stranger, metadata, ObjectAcl(), asked, UUID.randomUUID(), 2L, inline)
+      assert(IndexEntries.info("k", reread(copy)).tags == expected)
+
+  test("stored tags that break the rules are read as they are, and their entry is not damaged"):
+    val stored = Seq("z" * 200 -> "v" * 300, "aws:x" -> "\u0001", "aws:x" -> "", "" -> "") ++
+      (1 to 10).map(i => s"k$i" -> "")
+    assert(ObjectTags.of(stored).isLeft)
+    val value = IndexValue().withEntry(entryWith(inline).copy(tags = stored.map((k, v) => codec.Tag(k, v))))
+    assert(IndexEntries.parseOrDamaged("k", value.toByteArray) == value)
+    assert(IndexEntries.info("k", reread(value.getEntry)).tags.entries == stored)

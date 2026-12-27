@@ -683,24 +683,28 @@ class BucketPublicAccessSuite extends AmoebaS3Suite, PublicAccessFixtures:
   private def patterns(count: Int): PublicRules =
     PublicRules(read = (1 to count).map(i => KeyPattern(f"photos/$i%033d", prefix = true)).toVector)
 
-  atest("a policy too large for the record is InvalidRequest"):
-    val large = BucketPolicy("large", patterns(400))
-    audited: _ =>
-      for
-        (service, buckets, _) <- unblocked()
-        access = new SeamAccess(service, buckets)
-        _ <- setPolicy(Some(One))(access)
-        err <- setPolicy(Some(large))(access).failed
-        kept <- held(buckets)
-        _ <- setPolicy(Some(Two))(access)
-        now <- held(buckets)
-      yield
-        large.rules.read.map(_.text.length).toSet shouldBe Set(40)
-        err shouldBe a[S3Error.InvalidRequest]
-        err.getMessage should include("rules")
-        access.prepares.get shouldBe 2
-        kept shouldBe Held(Some(One), None)
-        now shouldBe Held(Some(Two), None)
+  for (what, rules) <- List[(String, PublicRules)](
+      "objects" -> patterns(400),
+      "tags" -> PublicRules(readTags = patterns(400).read),
+      "attributes" -> PublicRules(readAttributes = patterns(400).read)) do
+    atest(s"a policy of rules on $what too large for the record is InvalidRequest"):
+      val large = BucketPolicy("large", rules)
+      audited: _ =>
+        for
+          (service, buckets, _) <- unblocked()
+          access = new SeamAccess(service, buckets)
+          _ <- setPolicy(Some(One))(access)
+          err <- setPolicy(Some(large))(access).failed
+          kept <- held(buckets)
+          _ <- setPolicy(Some(Two))(access)
+          now <- held(buckets)
+        yield
+          patterns(400).read.map(_.text.length).toSet shouldBe Set(40)
+          err shouldBe a[S3Error.InvalidRequest]
+          err.getMessage should include("rules")
+          access.prepares.get shouldBe 2
+          kept shouldBe Held(Some(One), None)
+          now shouldBe Held(Some(Two), None)
 
   /** Gives the record of `Bucket` rules that fill its room, and yields how much that is */
   private def fillRecord(service: Service): Future[Int] =

@@ -642,6 +642,30 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       yield
         seen shouldBe Vector.fill(20)((204, 200, 204, 403))
 
+  // Tags
+
+  atest("HEAD and GET of a tagged object make as many settled reads as of an untagged one, and show the count"):
+    val reads = new Reads
+    def count(response: HttpResponse[?]): Option[String] =
+      Option(response.headers().firstValue("x-amz-tagging-count").orElse(null))
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(reads.backend)
+        _ <- expect(200, port, credentials, "PUT", "/tagged")
+        _ <- expect(200, port, credentials, "PUT", "/tagged/plain", body = "content")
+        _ <- expect(200, port, credentials, "PUT", "/tagged/key", body = "content",
+          extra = Seq("x-amz-tagging" -> "b=2&a=1"))
+        (plainHead, byPlainHead) <- reads.allOf(send(port, "HEAD", "/tagged/plain", credentials))
+        (plainGet, byPlainGet) <- reads.allOf(send(port, "GET", "/tagged/plain", credentials))
+        (head, byHead) <- reads.allOf(send(port, "HEAD", "/tagged/key", credentials))
+        (get, byGet) <- reads.allOf(send(port, "GET", "/tagged/key", credentials))
+        (tags, byTags) <- reads.allOf(send(port, "GET", "/tagged/key", credentials, query = "tagging"))
+      yield
+        List(plainHead, plainGet, head, get, tags).map(_.statusCode()) shouldBe List.fill(5)(200)
+        List(plainHead, plainGet, head, get).map(count) shouldBe List(None, None, Some("2"), Some("2"))
+        tags.body() should include("<Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value>2</Value></Tag>")
+        List(byPlainHead, byPlainGet, byHead, byGet, byTags) shouldBe List.fill(5)(2)
+
   // Objects read by their ACL
 
   /** Sends `method path` with `body`, and fails unless the answer is `status` */

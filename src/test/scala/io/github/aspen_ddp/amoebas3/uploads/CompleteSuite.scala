@@ -464,6 +464,26 @@ class CompleteSuite extends AmoebaS3Suite:
         upload.flatMap(_.value.ended).map(e => byte2uuid(e.endId.toByteArray)) shouldBe Some(endId)
         queue.size shouldBe 1
 
+  for (what, sizes) <- Seq("one segment" -> Seq(100), "an assembly" -> Seq(MiB5, 100)) do
+    atest(s"an object of $what completed, its outcome unknown, and completed again, has its upload's tags"):
+      audited: _ =>
+        val tags = ObjectTags.of(Seq("a" -> "1", "b" -> "")).toOption.get
+        for
+          f <- setup()
+          // Replaced, whose tags it does not take over
+          _ <- f.objects.put(putRequest("k", bytesOf(10)).copy(tags = ObjectTags.stored(Seq("old" -> "1"))))
+          info <- f.uploads.create(createRequest("k").copy(tags = tags))
+          parts <- Future.sequence(sizes.zipWithIndex.map((size, i) =>
+            f.uploads.uploadPart(partRequest("k", info.uploadId, i + 1, bytesOf(size)))))
+          reported <- nextReportedUnknown(isCommitOf("k", info.uploadId))
+          done <- f.uploads.complete(completeRequest("k", info.uploadId, parts*))
+          again <- f.uploads.complete(completeRequest("k", info.uploadId, parts*))
+          head <- f.objects.head(HeadObjectRequest(Authorize.Always, Bucket, "k"))
+        yield
+          reported() shouldBe true
+          List(info.tags, done.tags) shouldBe List(tags, tags)
+          List(again, head) shouldBe List(done, done)
+
   atest("a complete reported Unknown though it committed, its key overwritten by a PUT before the retry, answers the " +
     "object by its endId, where Multipart.retried alone answers NoSuchUpload"):
     audited: _ =>

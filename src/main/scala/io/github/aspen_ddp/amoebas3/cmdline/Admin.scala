@@ -227,7 +227,10 @@ object Admin:
         Vector("list")
       else
         rules.listPrefixes.map(p => s"list ${shown(p)}")
-    val rights = rules.read.map(p => s"read ${shown(p)}") ++ listing ++ Option.when(rules.location)("location")
+    val reading = rules.read.map(p => s"read ${shown(p)}") ++
+      rules.readTags.map(p => s"read tags of ${shown(p)}") ++
+      rules.readAttributes.map(p => s"read attributes of ${shown(p)}")
+    val rights = reading ++ listing ++ Option.when(rules.location)("location")
     val who = if access.block.exists(_.restrictPublicBuckets) then "(everyone, blocked)" else "(everyone)"
     rights.map(right => s"$who $right").toList
 

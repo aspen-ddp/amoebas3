@@ -24,42 +24,47 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.Future
 import scala.util.Random
 
-object ObjectAclsSuite:
-  private val Segment = 8192
+object EntryFixtures:
+  val Segment = 8192
 
   /** How the data of an object is held */
-  private enum Kind(val name: String, val size: Int):
+  enum Kind(val name: String, val size: Int):
     case Inline extends Kind("an inline object", 10)
     case OneSegment extends Kind("a one-segment object", 5000)
     case Tree extends Kind("a segmented object", 2 * Segment + 5)
 
-/** `ObjectStore.putAcl`, alone and against what else writes the entry */
-class ObjectAclsSuite extends AmoebaS3Suite, SettingsFixtures:
-  import CannedAcl.{AuthenticatedRead, Private, PublicRead}
-  import ObjectAclsSuite.*
+/** For the suites of what changes an index entry's own properties: objects whose ACL and tags are changed, alone and
+  * against what else writes the entry
+  */
+trait EntryFixtures extends SettingsFixtures:
+  this: AmoebaS3Suite =>
+  import EntryFixtures.*
 
-  private val Other = "bucket-b"
+  protected val Other = "bucket-b"
 
-  private def bytesOf(kind: Kind, seed: Int): Array[Byte] =
+  protected def bytesOf(kind: Kind, seed: Int): Array[Byte] =
     val b = new Array[Byte](kind.size)
     new Random(seed).nextBytes(b)
     b
 
-  private case class Fixture(service: Service, gateway: Gateway, buckets: BucketRegistry):
+  protected case class Fixture(service: Service, gateway: Gateway, buckets: BucketRegistry):
     val store = new SmallTreeStore(gateway, buckets, Segment, 256)
 
     /** A store whose writes run what `at` gives for the number of an attempt, once it is staged */
     def seamed(at: PartialFunction[Int, Future[Any]] = PartialFunction.empty): Seamed = new Seamed(this, at)
 
-    def put(kind: Kind, acl: ObjectAcl = ObjectAcl(), seed: Int = 1, key: String = "k", through: ObjectStore = store)
-        : Future[ObjectInfo] =
+    def put(kind: Kind, acl: ObjectAcl = ObjectAcl(), seed: Int = 1, key: String = "k", through: ObjectStore = store,
+            tags: ObjectTags = ObjectTags.Empty): Future[ObjectInfo] =
       val bytes = bytesOf(kind, seed)
       through.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
         Future.successful(BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)), Owner,
-        ObjectMetadata(contentType = Some("text/plain")), acl = acl))
+        ObjectMetadata(contentType = Some("text/plain")), acl = acl, tags = tags))
 
     def setAcl(acl: CannedAcl, key: String = "k", through: ObjectStore = store): Future[Unit] =
       through.putAcl(PutObjectAclRequest(Authorize.Always, Bucket, key, acl))
+
+    def setTags(tags: ObjectTags, key: String = "k", through: ObjectStore = store): Future[Unit] =
+      through.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, tags))
 
     def copyTo(to: (String, String), through: ObjectStore = store,
                select: ObjectInfo => Either[S3Error, Unit] = _ => Right(())): Future[ObjectInfo] =
@@ -92,7 +97,7 @@ class ObjectAclsSuite extends AmoebaS3Suite, SettingsFixtures:
             TKVLInsert(IndexEntries.indexKey("k"), Value(bytes), requiredRevision = Some(now.revision))), Nil)
       yield ()
 
-  private class Seamed(f: Fixture, at: PartialFunction[Int, Future[Any]])
+  protected class Seamed(f: Fixture, at: PartialFunction[Int, Future[Any]])
       extends SeamStore(f.gateway, f.buckets, Segment, 256):
     val prepares = new AtomicInteger
     prepared = () => at.applyOrElse(prepares.incrementAndGet(), _ => Future.unit)
@@ -104,7 +109,7 @@ class ObjectAclsSuite extends AmoebaS3Suite, SettingsFixtures:
       beforeConfirm.applyOrElse(confirms.incrementAndGet(), _ => Future.unit)
         .flatMap(_ => super.confirmHeld(name, record, key))
 
-  private def start(): Future[Fixture] =
+  protected def start(): Future[Fixture] =
     for
       (service, buckets, _) <- setup()
       _ <- buckets.create(Other, Owner)
@@ -112,15 +117,21 @@ class ObjectAclsSuite extends AmoebaS3Suite, SettingsFixtures:
     yield
       Fixture(service, gateway, buckets)
 
-  /** `start`, and an object of `kind` at `k` with `acl` */
-  private def holding(kind: Kind, acl: ObjectAcl = ObjectAcl()): Future[Fixture] =
+  /** `start`, and an object of `kind` at `k` with `acl` and `tags` */
+  protected def holding(kind: Kind, acl: ObjectAcl = ObjectAcl(), tags: ObjectTags = ObjectTags.Empty)
+      : Future[Fixture] =
     for
       f <- start()
-      _ <- f.put(kind, acl)
+      _ <- f.put(kind, acl, tags = tags)
     yield f
 
-  private def nextCommitReportedUnknown(): Future[Unit] =
+  protected def nextCommitReportedUnknown(): Future[Unit] =
     waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(_ => true))
+
+/** `ObjectStore.putAcl`, alone and against what else writes the entry */
+class ObjectAclsSuite extends AmoebaS3Suite, EntryFixtures:
+  import CannedAcl.{AuthenticatedRead, Private, PublicRead}
+  import EntryFixtures.Kind
 
   // Alone
 

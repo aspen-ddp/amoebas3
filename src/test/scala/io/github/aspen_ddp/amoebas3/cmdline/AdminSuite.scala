@@ -323,7 +323,8 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
 
   atest("listGrants shows what everyone may do"):
     val read = Vector(KeyPattern("photos/", true), KeyPattern("one", false))
-    val byPrefix = PublicRules(read, listPrefixes = Vector(KeyPattern("photos/", true)), location = true)
+    val byPrefix = PublicRules(read, listPrefixes = Vector(KeyPattern("photos/", true)), location = true,
+      readTags = read, readAttributes = Vector(KeyPattern("", true)))
     // What everyone may do while the bucket has these rules and this block
     def shown(service: Service, rules: PublicRules, block: Option[PublicAccessBlock]): Future[String] =
       for
@@ -342,7 +343,8 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       blocked <- shown(service, byPrefix, Some(PublicAccessBlock(restrictPublicBuckets = true)))
     yield
       val accounts = "owner owner\nstranger read"
-      val everyone = List("(everyone) read photos/*", "(everyone) read one", "(everyone) list photos/*",
+      val everyone = List("(everyone) read photos/*", "(everyone) read one", "(everyone) read tags of photos/*",
+        "(everyone) read tags of one", "(everyone) read attributes of *", "(everyone) list photos/*",
         "(everyone) location")
       without shouldBe accounts
       prefixes shouldBe (accounts :: everyone).mkString("\n")

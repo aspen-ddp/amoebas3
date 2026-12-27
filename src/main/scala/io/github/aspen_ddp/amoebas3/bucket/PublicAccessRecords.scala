@@ -14,7 +14,9 @@ private[amoebas3] object PublicAccessRecords:
         read = rules.read.map(encode),
         listAll = rules.listAll,
         listPrefixes = rules.listPrefixes.map(encode),
-        location = rules.location)
+        location = rules.location,
+        readTags = rules.readTags.map(encode),
+        readAttributes = rules.readAttributes.map(encode))
 
   def decode(rules: Option[codec.PublicRules]): PublicRules =
     rules.fold(PublicRules.None): r =>
@@ -22,7 +24,9 @@ private[amoebas3] object PublicAccessRecords:
         read = r.read.map(decode).toVector,
         listAll = r.listAll,
         listPrefixes = r.listPrefixes.map(decode).toVector,
-        location = r.location)
+        location = r.location,
+        readTags = r.readTags.map(decode).toVector,
+        readAttributes = r.readAttributes.map(decode).toVector)
 
   def encode(block: PublicAccessBlock): codec.PublicAccessBlock =
     codec.PublicAccessBlock(

@@ -7,23 +7,17 @@ import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{Permission, StorageBackend}
-import io.github.aspen_ddp.asyncs3.testkit.{AccessConformance, AclConformance, BucketConformance,
-  CopyConformance, CorsConformance, ListingConformance, MultipartConformance, ObjectConformance,
-  PartCopyConformance, PublicAccessConformance}
+import io.github.aspen_ddp.asyncs3.testkit.StorageBackendConformance
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-/** The library's bucket, object, listing, multipart, copy, part copy, access, CORS, public access and ACL conformance
-  * tests against AspenBackend, on a fresh Aspen system, service and gateway per test, every transaction audited for its
-  * pin
+/** All the library's conformance tests against AspenBackend, on a fresh Aspen system, service and gateway per test,
+  * every transaction audited for its pin
   */
-class AspenConformanceSuite extends AmoebaS3Suite with BucketConformance with ObjectConformance
-  with ListingConformance with MultipartConformance with CopyConformance with PartCopyConformance
-  with AccessConformance with CorsConformance with PublicAccessConformance with AclConformance
-  with CleanupFixtures:
+class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance with CleanupFixtures:
   private var gateway: Option[Gateway] = None
   private var drainer: Option[CleanupDrainer] = None
   /** The drainer's clock: past every due time, and moved on past the backoff of an entry skipped */

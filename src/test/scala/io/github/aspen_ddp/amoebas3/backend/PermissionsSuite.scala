@@ -157,6 +157,9 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
       backend.copyObject(CopyObjectRequest(authorize, authorizeSource, to._1, to._2, CopySource(from._1, from._2),
         Owner, selectSource = selectSource))
 
+    def putTags(authorize: Authorize, key: String): Future[Unit] =
+      backend.putObjectTags(PutObjectTagsRequest(authorize, Bucket, key, ObjectTags.stored(Seq("a" -> "1"))))
+
     def partCopy(upload: String, number: Int, key: String): Future[PartInfo] =
       backend.uploadPartCopy(UploadPartCopyRequest(Always, Always, Bucket, "up", upload, number,
         CopySource(Bucket, key)))
@@ -197,6 +200,8 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
         get <- f.readsOf(b.getObject(GetObjectRequest(Always, Bucket, "large")))
         head <- f.readsOf(b.headObject(HeadObjectRequest(Always, Bucket, "large")))
         headBucket <- f.readsOf(b.headBucket(HeadBucketRequest(Always, Bucket)))
+        tag <- f.readsOf(f.putTags(Always, "large"))
+        tagAgain <- f.readsOf(f.putTags(Always, "large"))
         list <- f.readsOf(b.listObjects(ListObjectsRequest(Always, Bucket)))
         (upload, create) <- f.reading(f.createUpload())
         (stored, part) <- f.reading(f.part(Always, upload, 1, Small))
@@ -216,6 +221,8 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
       yield
         (small.size, large.size) shouldBe (2, 2)
         (get.size, head.size, headBucket.size, list.size) shouldBe (1, 1, 1, 1)
+        // The second finds the tags there, and commits nothing
+        (tag.size, tagAgain.size) shouldBe (2, 1)
         (create.size, part.size, largePart.size, partCopy.size) shouldBe (1, 2, 2, 4)
         (listParts.size, listUploads.size) shouldBe (1, 1)
         (complete.size, assembled.size, abort.size) shouldBe (2, 2, 1)
@@ -275,6 +282,8 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
           id <- f.createUpload()
           part <- f.part(Always, id, 1, Large)
         yield () => f.complete(write, id, part)),
+      "a PutObjectTagging" -> (f =>
+        f.put(Always, "k", Small).map(_ => () => f.putTags(by(Grantee, S3Action.PutObjectTagging), "k"))),
       "a CopyObject within the bucket" -> (f =>
         f.put(Always, "source", Large).map(_ => () => f.copyObject(write, read, Bucket -> "source", Bucket -> "k"))),
       "a CopyObject from another bucket" -> (f =>

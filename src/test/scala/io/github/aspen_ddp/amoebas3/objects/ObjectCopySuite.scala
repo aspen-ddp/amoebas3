@@ -796,6 +796,87 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         yield
           succeed
 
+  // Tags
+
+  private val Tags = ObjectTags.of(Seq("a" -> "1", "b" -> "")).toOption.get
+  private val OtherTags = ObjectTags.of(Seq("c" -> "3")).toOption.get
+
+  for kind <- Seq(Kind.Inline, Kind.OneSegment, Kind.Rooted, Kind.OnePart); to <- Seq("copy", "src") do
+    atest(s"a copy of ${kind.name} to $to has the source's tags, or those it is given, made again too"):
+      audited: _ =>
+        for
+          f <- setup()
+          _ <- f.make(kind, A, "src")
+          _ <- each(for asked <- Seq(None, Some(OtherTags), Some(ObjectTags.Empty)); again <- Seq(false, true)
+              yield (asked, again)): (asked, again) =>
+            for
+              _ <- f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", Tags))
+              _ = f.store.prepares.set(0)
+              _ = f.store.onPrepared = once(if again then Future.failed(unknown()) else Future.unit)
+              info <- f.store.copy(request(A -> "src", A -> to, metadata = Some(Replacement)).copy(tags = asked))
+              held <- f.store.head(HeadObjectRequest(Authorize.Always, A, to))
+            yield
+              f.store.prepares.get shouldBe (if again then 2 else 1)
+              info.tags shouldBe asked.getOrElse(Tags)
+              info.metadata shouldBe Replacement
+              held shouldBe info
+        yield
+          succeed
+
+  for kind <- Seq(Kind.Inline, Kind.OneSegment, Kind.Rooted) do
+    atest(s"a copy of ${kind.name} made again, its source tagged anew meanwhile, has and answers the new tags"):
+      audited: _ =>
+        def tag(f: Fixture, tags: ObjectTags): Future[Unit] =
+          f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags))
+        val seen = ArrayBuffer.empty[ObjectTags]
+        for
+          f <- setup()
+          _ <- f.make(kind, A, "src")
+          _ <- tag(f, Tags)
+          // The first attempt is never sent. The second commits, reported Unknown
+          _ = f.store.onPrepared =
+            case 1 => tag(f, OtherTags).flatMap(_ => Future.failed(unknown()))
+            case _ => nextCommitReportedUnknown()
+          info <- f.store.copy(request(A -> "src", A -> "copy", selectSource = info =>
+            seen += info.tags
+            Right(())))
+          held <- f.store.head(HeadObjectRequest(Authorize.Always, A, "copy"))
+        yield
+          net.pendingUnknownCommits shouldBe 0
+          f.store.prepares.get shouldBe 2
+          seen.toList shouldBe List(Tags, OtherTags)
+          info.tags shouldBe OtherTags
+          held shouldBe info
+
+  atest("a copy whose first attempt committed late, its second of unknown outcome too, answers the tags of the first"):
+    audited: _ =>
+      def tag(f: Fixture, tags: ObjectTags): Future[Unit] =
+        f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags))
+      for
+        f <- setup()
+        _ <- f.make(Kind.Inline, A, "src")
+        _ <- tag(f, Tags)
+        recognitions = new AtomicInteger
+        store = new Store(f.gateway, f.buckets):
+          override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
+                                                      required: Option[ObjectRevision])
+              : Future[ObjectStore.PutRecognition] =
+            if recognitions.incrementAndGet() == 1 then
+              // As if the first had not committed yet. The attempts are told apart by their times
+              Thread.sleep(5)
+              tag(f, OtherTags).map(_ => ObjectStore.PutRecognition.NotCommitted)
+            else
+              super.recognisedPut(name, record, key, writeId, required)
+        _ = store.onPrepared =
+          case 1 => nextCommitReportedUnknown()
+          case _ => Future.failed(unknown())
+        info <- store.copy(request(A -> "src", A -> "copy"))
+        held <- f.store.head(HeadObjectRequest(Authorize.Always, A, "copy"))
+      yield
+        (recognitions.get, store.prepares.get) shouldBe (2, 2)
+        info.tags shouldBe Tags
+        held shouldBe info
+
   for kind <- Seq(Kind.OneSegment, Kind.Rooted); readable <- Seq(true, false) do
     atest(s"the bucket of ${kind.name} recreated under a copy: the source is shown again once authorized again, " +
       s"${if readable then "and copied" else "and refused"}"):

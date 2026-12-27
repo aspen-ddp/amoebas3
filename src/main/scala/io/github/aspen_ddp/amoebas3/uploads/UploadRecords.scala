@@ -31,7 +31,8 @@ object UploadRecords:
         case Some(ChecksumType.FullObject) => ChecksumKind.FULL_OBJECT
         case Some(ChecksumType.Composite) => ChecksumKind.COMPOSITE,
       acl = AclRecords.encode(info.acl.canned),
-      bucketOwnerFullControl = info.acl.bucketOwnerFullControl)))
+      bucketOwnerFullControl = info.acl.bucketOwnerFullControl,
+      tags = IndexEntries.tagsToProto(info.tags))))
 
   /** The tombstone of an upload ended by the Complete or Abort request `endId`. `taken` are the parts (1 to 10000)
     * whose segments the completed object took
@@ -58,7 +59,8 @@ object UploadRecords:
         case ChecksumKind.COMPOSITE => Some(ChecksumType.Composite)
         case _ => None,
       acl = ObjectAcl(AclRecords.decode(live.acl, s"upload ${UploadKeys.render(id)} of $key"),
-        live.bucketOwnerFullControl))
+        live.bucketOwnerFullControl),
+      tags = IndexEntries.tagsFromProto(live.tags))
 
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer value is never
     * "absent"

@@ -58,9 +58,10 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     * Onto itself, the new entry keeps the old one's data whatever it is: no count changes and nothing is queued to be
     * freed. The entry replaced must be the one read, or the attempt starts again.
     *
-    * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`). The count changes with the entry, so it is
-    * raised once if the copy committed, whatever this process learns of it. A tree found gone (HostEntryGone) is
-    * answered for the bucket whose tree it is (`BucketRegistry.answeringGone`)
+    * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`): the tags answered are those that the attempt
+    * which committed copied, as `selectSource` judged them, though the copy be tagged anew by then. The count changes
+    * with the entry, so it is raised once if the copy committed, whatever this process learns of it. A tree found gone
+    * (HostEntryGone) is answered for the bucket whose tree it is (`BucketRegistry.answeringGone`)
     */
   def run(request: CopyObjectRequest, writeId: UUID): Future[ObjectInfo] =
     val check = new AccessCheck(request.authorize)
@@ -71,7 +72,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         case ConditionFailed(err) => Future.failed(err)
 
   private def attempt(request: CopyObjectRequest, writeId: UUID, check: AccessCheck, sourceCheck: AccessCheck,
-                      staged: (BucketRecord, Option[ObjectRevision]) => Unit): Future[ObjectInfo] =
+                      staged: (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit): Future[ObjectInfo] =
     val from = request.source
     val ontoItself = from.bucket == request.bucket && from.key == request.key
     val held =
@@ -89,15 +90,16 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         for
           record <- buckets.prepareGuardLive(request.bucket, check)
           data <- dataOf(content, source, record)
-          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, writeId,
-            System.currentTimeMillis(), data)
+          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl,
+            request.tags, writeId, System.currentTimeMillis(), data)
+          info = IndexEntries.info(request.key, entry)
           held <- buckets.answeringGone(request.bucket, record):
             store.stageEntry(request.bucket, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
               request.precondition)
           _ =
             if ontoItself && !held.exists(_.revision == source.revision) then
               tx.abortAndThrow(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
-            staged(record, held.map(_.revision))
+            staged(record, held.map(_.revision), info)
           _ <- content match
             case Content.Shared(rootObject, root) =>
               RootObjects.prepareChangeCount(rootObject, root, 1)
@@ -109,7 +111,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           _ <- if ontoItself then Future.unit else store.prepareFreeReplaced(request.key, held)
           _ <- store.copyPrepared()
         yield
-          IndexEntries.info(request.key, entry)
+          info
       .recoverWith:
         // The target's insert split the leaf that also holds the source's key, which requires the leaf exactly as the
         // insert read it, and that read had the source's entry otherwise than the guard: one of the two was stale. Only

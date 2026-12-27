@@ -16,7 +16,8 @@ class PublicAccessRecordsSuite extends AnyFunSuite, Matchers:
     val read = Vector(KeyPattern("photos/", true), KeyPattern("één", false), KeyPattern("", true))
     val prefixes = Vector(KeyPattern("", false), KeyPattern("photos/", true))
     val each = List(PublicRules(read = read), PublicRules(listAll = true), PublicRules(listPrefixes = prefixes),
-      PublicRules(location = true), PublicRules(read, true, prefixes, true))
+      PublicRules(location = true), PublicRules(readTags = read), PublicRules(readAttributes = read),
+      PublicRules(read, true, prefixes, true, read.take(1), read.drop(1)))
     each.map(stored) shouldBe each
 
   // A round trip does not see two fields swapped in both directions
@@ -28,6 +29,9 @@ class PublicAccessRecordsSuite extends AnyFunSuite, Matchers:
     PublicAccessRecords.encode(PublicRules(listPrefixes = pattern)) shouldBe
       Some(codec.PublicRules(listPrefixes = encoded))
     PublicAccessRecords.encode(PublicRules(location = true)) shouldBe Some(codec.PublicRules(location = true))
+    PublicAccessRecords.encode(PublicRules(readTags = pattern)) shouldBe Some(codec.PublicRules(readTags = encoded))
+    PublicAccessRecords.encode(PublicRules(readAttributes = pattern)) shouldBe
+      Some(codec.PublicRules(readAttributes = encoded))
 
   test("each setting of a block is in its field"):
     PublicAccessRecords.encode(PublicAccessBlock(blockPublicAcls = true)) shouldBe

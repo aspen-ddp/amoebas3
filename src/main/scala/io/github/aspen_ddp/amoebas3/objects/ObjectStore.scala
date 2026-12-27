@@ -38,14 +38,15 @@ object ObjectStore:
     /** The state the attempt required: it did not commit, and the request tries again */
     case NotCommitted
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone. Also the entry the
-      * attempt was to replace, if its ACL was changed meanwhile (`putAcl`, which moves its revision)
+      * attempt was to replace, if its ACL or tags were changed meanwhile (`putAcl`, `putTags`, which move its
+      * revision)
       */
     case Unknowable
 
   /** What a delete's retry after TransactionOutcomeUnknown finds at its key */
   enum DeleteRecognition:
-    /** The object the attempt was to delete, whose ACL may have been changed since (`putAcl`, which keeps its write
-      * id): it did not commit, and the delete tries again
+    /** The object the attempt was to delete, whose ACL or tags may have been changed since (`putAcl`, `putTags`,
+      * which keep its write id): it did not commit, and the delete tries again
       */
     case NotCommitted
     /** A tombstone or an absent key: the object is gone, by this delete or another */
@@ -167,7 +168,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                      (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
       val name = request.bucket
       val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
-        request.acl, writeId, now, IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
+        request.acl, request.tags, writeId, now,
+        IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
       for
         held <- stageEntry(name, live, request.key, Value(IndexValue().withEntry(entry).toByteArray),
           request.precondition)
@@ -189,17 +191,18 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             for
               data <- content(record, bytes)
               entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
-                request.metadata, request.acl, writeId, System.currentTimeMillis(), data)
+                request.metadata, request.acl, request.tags, writeId, System.currentTimeMillis(), data)
+              info = IndexEntries.info(request.key, entry)
               held <- stageEntry(name, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
                 request.precondition)
               _ =
                 if held.isEmpty then
                   tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-                staged(record, held.map(_.revision))
+                staged(record, held.map(_.revision), info)
               _ <- prepareFreeReplaced(request.key, held)
               _ <- putPrepared()
             yield
-              IndexEntries.info(request.key, entry)
+              info
 
   /** Queues the data of the entry `held` at `key`, which the transaction replaces, to be freed after the gateway's
     * `dataGracePeriod`; nothing for an absent key, a tombstone or inline data
@@ -213,23 +216,29 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
 
   /** Runs `attempt`, one transaction that writes the entry marked `writeId` at `key` of the bucket `name`, until it
     * succeeds, under the client's retry strategy, its failures counted at `site`. The attempt calls the function it is
-    * given once its entry is staged, with the bucket's record and the key's revision its transaction requires (`None`:
-    * absent). After TransactionOutcomeUnknown the key is read before another attempt (`recognisedPut`): this write id
-    * is the commit, answered with its info; the state the attempt required means it did not commit; anything else
-    * fails InternalError. A bucket deleted since reads as an absent key, whatever the attempt did, so once an outcome
-    * was Unknown a refusal (AccessDenied, of the bucket recreated) is answered ServiceUnavailable
+    * given once its entry is staged, with the bucket's record, the key's revision its transaction requires (`None`:
+    * absent) and the info of its entry. After TransactionOutcomeUnknown the key is read before another attempt
+    * (`recognisedPut`): this write id is the commit, answered with the info of the entry as it is by then, but with the
+    * tags the commit wrote (the library judges those a copy answers); the state the attempt required means it did not
+    * commit; anything else fails InternalError. A bucket deleted since reads as an absent key, whatever the attempt
+    * did, so once an outcome was Unknown a refusal (AccessDenied, of the bucket recreated) is answered
+    * ServiceUnavailable
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
-                                 (attempt: ((BucketRecord, Option[ObjectRevision]) => Unit) => Future[ObjectInfo])
-      : Future[ObjectInfo] =
-    // The record and the key's revision the latest attempt required: what a retry recognises an uncommitted attempt by
-    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision])] = None
+                                 (attempt: ((BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
+                                   => Future[ObjectInfo]): Future[ObjectInfo] =
+    // The record and the key's revision the latest attempt required, what a retry recognises an uncommitted attempt by,
+    // and the info of the entry it staged
+    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision], ObjectInfo)] = None
+    // What the attempts that ended TransactionOutcomeUnknown staged, the latest first. Never cleared: one found
+    // uncommitted may still commit, and is told from the others by its time, which no change of an entry moves
+    @volatile var uncertain: List[ObjectInfo] = Nil
 
     // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
     // earlier attempt read: an attempt that fails before then never reaches its commit
     def freshAttempt(): Future[ObjectInfo] =
       attempted = None
-      attempt((record, required) => attempted = Some((record, required)))
+      attempt((record, required, info) => attempted = Some((record, required, info)))
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -238,6 +247,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     // Whether any attempt ended so: never cleared
     @volatile var everUncertain = false
 
+    def asWritten(info: ObjectInfo): ObjectInfo =
+      uncertain.find(_.lastModified == info.lastModified).fold(info)(written => info.copy(tags = written.tags))
+
     /** Aborts and Unknown outcomes try again; so does a write that found the key or the tree changed since its read,
       * or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the request
       */
@@ -245,6 +257,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       case _: TransactionOutcomeUnknown =>
         mayHaveCommitted = true
         everUncertain = true
+        uncertain = attempted.map(_._3).toList ::: uncertain
         Future.unit
       case _: TransactionAborted | _: StaleWritePath => Future.unit
       case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
@@ -253,9 +266,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     AccessCheck.unlessUncertain(everUncertain):
       client.retryStrategy.retryUntilSuccessful(RetryCounters.counting(site)(onFailure)):
         (mayHaveCommitted, attempted) match
-          case (true, Some((record, required))) =>
+          case (true, Some((record, required, _))) =>
             recognisedPut(name, record, key, writeId, required).flatMap:
-              case PutRecognition.Committed(info) => Future.successful(info)
+              case PutRecognition.Committed(info) => Future.successful(asWritten(info))
               case PutRecognition.NotCommitted =>
                 mayHaveCommitted = false
                 freshAttempt()
@@ -269,9 +282,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     refuseVersion(request.source.versionId):
       new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
 
-  /** Changes the ACL of the object `request` names, and nothing else of it, as `ObjectAcls.run` says */
+  /** Changes the ACL of the object `request` names, and nothing else of it, as `EntryChanges` says */
   def putAcl(request: PutObjectAclRequest): Future[Unit] =
-    new ObjectAcls(this, gateway, buckets).run(request)
+    new EntryChanges(this, gateway, buckets).putAcl(request)
+
+  /** Changes the tags of the object `request` names, and nothing else of it, as `EntryChanges` says */
+  def putTags(request: PutObjectTagsRequest): Future[Unit] =
+    new EntryChanges(this, gateway, buckets).putTags(request)
 
   /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
     * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
@@ -365,10 +382,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     */
   private[objects] def copyPrepared(): Future[Unit] = Future.unit
 
-  /** Called once a change of an ACL is staged, before its transaction is sent. A seam: tests change the entry or fail
-    * the attempt here
+  /** Called once a change of an ACL or of tags is staged, before its transaction is sent. A seam: tests change the
+    * entry or fail the attempt here
     */
-  private[objects] def aclPrepared(): Future[Unit] = Future.unit
+  private[objects] def changePrepared(): Future[Unit] = Future.unit
 
   /** Called in the prepare of each staged write's failure transaction (`StagedRoot.abandon`). A seam: tests fail
     * the transaction here
@@ -440,7 +457,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       val key = IndexEntries.indexKey(request.key)
       val check = new AccessCheck(request.authorize)
       // The record the latest attempt read and the write id of the entry it was to replace: what a retry recognises
-      // it by. Not the entry's revision, which a change of its ACL moves though the object is still there
+      // it by. Not the entry's revision, which a change of its ACL or tags moves though the object is still there
       @volatile var attempted: Option[(BucketRecord, UUID)] = None
 
       def attempt(): Future[DeleteResult] =

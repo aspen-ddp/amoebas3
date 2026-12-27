@@ -92,7 +92,8 @@ enum ObjectOwnership {
   OWNERSHIP_REMOVED = 4;
 }
 
-// What a bucket's policy gives everyone: reading objects, listing them and asking for the bucket's location
+// What a bucket's policy gives everyone: reading objects, their tags and their attributes, listing objects and asking
+// for the bucket's location
 message PublicRules {
   // Literal text, or everything that starts with it
   message Pattern {
@@ -105,6 +106,9 @@ message PublicRules {
   bool list_all = 2;
   repeated Pattern list_prefixes = 3;
   bool location = 4;
+  // The keys of the objects whose tags, and those whose attributes, everyone may read
+  repeated Pattern read_tags = 5;
+  repeated Pattern read_attributes = 6;
 }
 
 // The four settings of a bucket's public access block
@@ -165,6 +169,12 @@ message Metadata {
   }
   // In the order the request gave them
   repeated UserMeta user = 7;
+}
+
+// A tag of an object
+message Tag {
+  string key = 1;
+  string value = 2;
 }
 
 // What a root object holds under its count key
@@ -280,7 +290,9 @@ message IndexValue {
     CannedAcl acl = 13;
     // Whether the write asked for bucket-owner-full-control. It decides only who is shown as the owner
     bool bucket_owner_full_control = 14;
-    // 15 to 19 are left
+    // In the order of their keys' UTF-8 bytes
+    repeated Tag tags = 15;
+    // 16 to 19 are left
   }
 
   oneof value {
@@ -373,9 +385,10 @@ message UploadRecord {
     // The checksum algorithm's name, or empty
     string checksum_algorithm = 4;
     ChecksumKind checksum_type = 5;
-    // Both for the object it makes, as in ObjectEntry
+    // All three for the object it makes, as in ObjectEntry
     CannedAcl acl = 6;
     bool bucket_owner_full_control = 7;
+    repeated Tag tags = 8;
   }
   // The tombstone of a completed or aborted upload
   message Ended {
