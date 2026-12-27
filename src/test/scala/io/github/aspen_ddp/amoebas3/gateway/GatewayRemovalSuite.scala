@@ -217,7 +217,7 @@ class GatewayRemovalSuite extends CaretakingFixtures:
           err shouldBe expected
           unchanged shouldBe true
         GatewayHasWork(UUID.randomUUID(), GatewayWork(11, 12, 13, 14)).getMessage should
-          (include("11") and include("12") and include("13") and include("14"))
+          (include("11") and include("12") and include("13") and include("14") and include("start one if none runs"))
 
   atest("work added while the stamp settles refuses the removal, and a caretaker takes the gateway back"):
     ending: _ =>

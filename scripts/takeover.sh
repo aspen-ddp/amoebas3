@@ -10,11 +10,12 @@
 # - the kill came in time: the uploads were unfinished, the bucket was marked deleted but still there, its DeleteBucket
 #   unanswered, and the rewrite and the frees were still to be done
 # - within 5 minutes "validation" looks after "second" and has done its work: gateway-list shows a queue of 0 and no
-#   rewrite waiting, the bucket answers 404, the output of "validation" says that it retired the uploads, rewrote the
-#   object and freed the tree replaced. The objects completed through "second" read back the same, those deleted and
-#   those never completed answer 404
-# - "second", started again without --force, serves at once, still runs after 30 s, has no caretaker, and does its own
-#   work: a bucket deletion and the frees of what it is asked to delete
+#   rewrite waiting, the bucket answers 404, and the output of "validation" says that it retired the uploads. It also
+#   says that it rewrote the object and freed the tree replaced. The objects completed through "second" read back the
+#   same, those deleted and those never completed answer 404
+# - "second", started again without --force, answers GETs of those objects right after it listens, still runs
+#   after 30 s, has no caretaker then, and does its own work: a bucket deletion and the frees of what it is asked to
+#   delete
 # - gateway-remove refuses "second" while it runs, which goes on; killed again, and its work done by "validation", it is
 #   removed, gateway-list no longer shows it, and the objects still read back the same
 # Exits 77 when boto3 is not available (through uv, as async-s3-server's boto3 smoke test runs it).
@@ -392,15 +393,22 @@ def work_done():
     return row.caretaker == "validation" and row.queue == 0 and row.waiting == 0
 
 
+def retired():
+    """How many uploads of "second" the output of "validation" says that it retired."""
+    return len(survivor_logged(rf"Retired the abandoned in-flight entry of write \S+ of gateway {second_id}"))
+
+
 def all_done():
-    return work_done() and status_of(survivor.head_bucket, Bucket=DOOMED)[0] == 404
+    """Uploads not retired yet are not in gateway-list, and a first sweep may leave some to the next, a minute later."""
+    # Looked at before the queue, which holds what these leave to be freed
+    ended = retired() >= len(slow) and status_of(survivor.head_bucket, Bucket=DOOMED)[0] == 404
+    return work_done() and ended
 
 
-wait_for("validation looks after second and has done its work", killed + PATIENCE - time.time(), all_done)
+wait_for(f"validation looks after second, retired its {len(slow)} uploads and has done its work",
+         killed + PATIENCE - time.time(), all_done)
 say(f"validation had done the work of second {time.time() - killed:.0f} s after the kill")
-retired = survivor_logged(rf"Retired the abandoned in-flight entry of write \S+ of gateway {second_id}")
-say(f"validation: retired {len(retired)} uploads of second")
-check(len(retired) >= len(slow), f"validation did not retire all {len(slow)} uploads of second")
+say(f"validation: retired {retired()} uploads of second")
 rewritten = survivor_logged(r"Rewrote root object (\S+): (\d+) segments into (\d+)")
 check(len(rewritten) == 1 and rewritten[0][1:] == ("40", "25"), f"not one rewrite of 40 into 25: {rewritten}")
 check(survivor_logged(rf"Freed the tree replaced in root object {re.escape(rewritten[0][0])}"),
@@ -457,7 +465,9 @@ wait_for("validation has done the work of second again", PATIENCE, work_done)
 
 
 def removed():
-    """Tries the removal. gateway-list does not show in-flight tombstones, so there may be work left all the same."""
+    """Tries the removal. There may be work left that gateway-list does not show: tasks, and uploads not retired yet. A
+    tombstone of an upload is shown, by its purge in the queue
+    """
     code, out = admin("gateway-remove", "validation", "second")
     say(f"gateway-remove, once second is down, exited {code}: {last_line(out)}")
     check(code == 0 or "has work left" in out, f"gateway-remove failed: {out}")
@@ -466,6 +476,10 @@ def removed():
 
 wait_for("second is removed", 180, removed)
 check("second" not in gateways(), "gateway-list still shows second")
+# Without its name, a gateway would be listed by its id alone
+code, out = admin("gateway-list", "validation")
+check(code == 0 and "validation " in out, f"gateway-list exited {code}: {out}")
+check(second_id not in out, f"gateway-list still shows the id of second: {out}")
 check_objects(survivor, "validation")
 check(status_of(survivor.head_object, Bucket=BUCKET, Key="kept-2")[0] == 404, "kept-2 is there")
 print("PASS takeover")

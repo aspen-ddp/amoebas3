@@ -30,7 +30,7 @@ case class GatewayHasWork(id: UUID, work: GatewayWork)
   extends Exception(s"Gateway $id is not removed, as it has work left: ${work.queued} cleanup queue entries, " +
     s"${work.inFlight} in-flight entries, ${work.waiting} waiting rewrites and ${work.tasks} tasks. A running " +
     "gateway of the service will finish them, within about three data grace periods after a multipart upload (45 " +
-    "minutes by default). Then remove it again")
+    "minutes by default); start one if none runs. Then remove it again")
 
 /** The service has no gateway of this name or id */
 case class NoSuchGateway(nameOrId: String) extends Exception(s"No gateway $nameOrId")

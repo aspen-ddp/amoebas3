@@ -108,6 +108,31 @@ A take-over can wait for ever on a stamp that stops parsing
   it again without end. The gateway counts as looked after (`Caretaker.caretaken`) here, but its work is not done, and
   no other gateway takes it over either, as the stamp does not parse for them. A `serve --force` of it waits likewise.
 
+Take-overs log much while the storage does not answer
+  A take-over that cannot write its first stamp (`Liveness.start`) logs an error at each attempt, and waits one stamp
+  interval between attempts. A look that cannot read the gateway registry logs a warning with its stack trace, and the
+  next comes a quarter of `takeOverAfter` later. Possible fix: log at a limited rate, without the trace.
+
+gateway-list fails whole if a gateway is removed while it lists
+  `Gateway.describe` reads the registry first, then each gateway's objects, which the removal empties and frees. Running
+  it again works. A line for each gateway, with its error in place of its numbers (above), would do here too.
+
+A caretaker that lets a gateway go finishes what it had begun
+  The drainer and the repacker begin nothing more, but the cleanup handlers and rewrites under way run to their end,
+  beside the returned gateway's own. That is safe, but the same entries may be read and written twice.
+  Possible fix: have a rewrite, the longest of them, look between its steps whether its gateway was stopped.
+
+Much caretaken work might delay the caretaker's own stamp
+  The background work of every gateway looked after runs on the client's execution context, as the own gateway's
+  requests and stamps do, and its limits (`cleanupParallelism`, `repackParallelism`) hold for each gateway, not for all
+  together. With many large queues the own stamps might come too late, and the process exit. Not observed.
+  Possible fix: share the limits among all the gateways that a process runs.
+
+Tests missing around take-overs and gateway-remove
+  - A caretaken stamp lost by its deadline, at the level of `Caretaker` (only a stamp written by another process is)
+  - A gateway stopped while `BackgroundWork.start` runs
+  - gateway-remove's retry of `KeyNotAtRevision`, and its new watch after `StampMoved`
+
 Many failing rewrites make the repack loop read its waiting list over and over
   Repacker.readDue walks past every entry that is backed off or running, and a look follows the end of every rewrite,
   so many rewrites that fail (a full data pool) cost quadratically many settled reads in each backoff cycle.

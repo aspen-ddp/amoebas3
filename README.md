@@ -124,6 +124,10 @@ gateway to start.
 - The caretaker works with its own settings. `--data-grace-period` must be the same on every gateway of a service
 - A gateway that was only slow does no harm when it goes on: it finds its stamp replaced, and exits. Large uploads it
   was receiving then may fail with a 503
+- A very long `--take-over-after` turns caretaking off in that gateway. It also turns off the gateway's regular look for
+  bucket deletions of its own that no process runs, as one enrolled late by a process it took over from
+- A gateway of a version before this one, started again while a newer one looks after it, takes the caretaker for a
+  second process of its own and exits: it needs `--force`
 
 A caretaker stays one until the gateway returns, also with nothing left to do. To retire a gateway that will not return:
 
@@ -132,10 +136,15 @@ A caretaker stays one until the gateway returns, also with nothing left to do. T
 ```
 
 It takes about half a minute. It refuses a gateway that runs, and one with work left, whose counts it prints: let
-another gateway finish that, and try again. That can take up to three `--data-grace-period`s after a multipart upload
-(45 minutes by default), as an object may wait two for its rewrite and its old data one more. If it is interrupted, look
-at `gateway-list`, and if the gateway is still there, run it again. The removed gateway's name may be used again: a
-`serve` under it registers a new gateway.
+another gateway finish that, starting one if none runs, and try again. That can take up to three
+`--data-grace-period`s after a multipart upload (45 minutes by default), as an object may wait two for its rewrite and
+its old data one more. If it is interrupted, look at `gateway-list`, and if the gateway is still there, run it again.
+The removed gateway's name may be used again: a `serve` under it registers a new gateway.
+
+While it runs, `gateway-list` shows an id that is no gateway's as the caretaker, and so it does after an interrupted
+one, until a gateway takes over. Use it only once every gateway of the service runs this version: an older process of
+the removed gateway, still running or started before the removal, lacks the guards that keep it from stamping the
+gateway, or marking a bucket as being deleted, afterwards.
 
 ### Accounts and permissions
 
