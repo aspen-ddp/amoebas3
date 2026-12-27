@@ -26,7 +26,7 @@ private[objects] final class ObjectAcls(store: ObjectStore, gateway: Gateway, bu
   /** Gives the object `request` names its ACL. All else of the entry stays: with the write id, a PUT or copy whose
     * outcome was unknown still recognises its entry. No root object, count or cleanup entry is touched. Fails
     * NoSuchBucket, with `authorize`'s refusal before the key is read, NoSuchKey for an absent or deleted key,
-    * IllegalStateException for a damaged entry, and OperationAborted while the bucket is being deleted.
+    * IllegalStateException for an entry that HEAD cannot read, and OperationAborted while the bucket is being deleted.
     *
     * An entry that has the ACL is not written. Else one transaction holds the bucket the request was checked on live
     * (`BucketRegistry.prepareGuardSame`) and rewrites the entry at the revision a settled read found it at (the pin).
@@ -35,7 +35,9 @@ private[objects] final class ObjectAcls(store: ObjectStore, gateway: Gateway, bu
     * name is another one, and is not changed: NoSuchBucket, once `authorize` allows it.
     *
     * Once an attempt ended TransactionOutcomeUnknown, a later one goes by the rule of `RevisionRetry`: the ACL found
-    * as wanted is success, and an entry changed or gone since is ServiceUnavailable, as is a refusal
+    * as wanted is success, and an entry changed or gone since is ServiceUnavailable, as is a refusal. But a bucket
+    * gone since, or recreated, is NoSuchBucket even then, as for the changes of a bucket (`BucketPublicAccess`): the
+    * object is gone with it, whether or not its ACL was changed
     */
   def run(request: PutObjectAclRequest): Future[Unit] =
     val name = request.bucket
@@ -61,6 +63,8 @@ private[objects] final class ObjectAcls(store: ObjectStore, gateway: Gateway, bu
     AccessCheck.unlessUncertain(retry.mayHaveCommitted):
       client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.acl")(onFailure)):
         held().flatMap: found =>
+          // Fails as HEAD does on what it cannot read, or an ACL would be answered as set on a damaged object
+          IndexEntries.info(request.key, found.entry)
           // As stored, so that a private ACL is written over one that is not known, which reads as private
           val changed = found.entry.copy(acl = AclRecords.encode(request.acl))
           if changed == found.entry then

@@ -37,7 +37,9 @@ object ObjectStore:
     case Committed(info: ObjectInfo)
     /** The state the attempt required: it did not commit, and the request tries again */
     case NotCommitted
-    /** Anything else: the attempt may have committed and been overwritten, and must not be redone */
+    /** Anything else: the attempt may have committed and been overwritten, and must not be redone. Also the entry the
+      * attempt was to replace, if its ACL was changed meanwhile (`putAcl`, which moves its revision)
+      */
     case Unknowable
 
   /** What a delete's retry after TransactionOutcomeUnknown finds at its key */

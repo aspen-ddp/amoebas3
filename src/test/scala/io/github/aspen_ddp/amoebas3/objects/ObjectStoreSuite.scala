@@ -1324,6 +1324,52 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         lost.failed.get shouldBe a [S3Error.PreconditionFailed]
         lostRead shouldBe others
 
+  atest("a delete of a damaged entry, whose write id reads as zeros, is recognised after an unknown outcome"):
+    audited: _ =>
+      val garbage = Array[Byte](-1, -1)
+      val others = bytesOf(20, 2)
+
+      /** A delete of the damaged entry at `key` whose first attempt fails Unknown, never sent if `lost`, else
+        * committed; `beforeRecognition` runs before its retry's read. What it recognised, and how many attempts it made
+        */
+      def delete(f: Fixture, key: String, lost: Boolean)(beforeRecognition: => Future[Any])
+          : Future[(List[DeleteRecognition], Int)] =
+        val writes = new AtomicInteger
+        @volatile var recognised = List.empty[DeleteRecognition]
+        val store = new ObjectStore(f.gateway, f.buckets):
+          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                    (using Transaction) =
+            if writes.incrementAndGet() == 1 && lost then Future.failed(unknown())
+            else super.indexWrite(name, record, insert)
+          override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
+                                                         writeId: UUID) =
+            writeId shouldBe new UUID(0, 0)
+            beforeRecognition.flatMap(_ => super.recognisedDelete(name, record, key, writeId)).map: found =>
+              recognised = recognised :+ found
+              found
+        for
+          _ <- f.store.put(putRequest(key, bytesOf(10)))
+          _ <- f.rewrite(key, garbage)
+          _ <- if lost then Future.unit else nextCommitReportedUnknown()
+          _ <- store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key))
+        yield
+          net.pendingUnknownCommits shouldBe 0
+          (recognised, writes.get)
+
+      for
+        f <- setup()
+        committed <- delete(f, "committed", lost = false)(Future.unit)
+        _ <- tombstoneAt(f, "committed")
+        lost <- delete(f, "lost", lost = true)(Future.unit)
+        _ <- tombstoneAt(f, "lost")
+        replaced <- delete(f, "replaced", lost = true)(f.store.put(putRequest("replaced", others)))
+        (_, replacedRead) <- getBytes(f, "replaced")
+      yield
+        committed shouldBe (List(DeleteRecognition.Gone), 1)
+        lost shouldBe (List(DeleteRecognition.NotCommitted), 2)
+        replaced shouldBe (List(DeleteRecognition.Replaced), 1)
+        replacedRead shouldBe others
+
   atest("a bucket holding only tombstones deletes"):
     audited: _ =>
       for

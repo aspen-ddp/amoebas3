@@ -216,6 +216,26 @@ class ObjectAclsSuite extends AmoebaS3Suite, SettingsFixtures:
       err shouldBe an[IllegalStateException]
       left.get.value.bytes shouldBe Array[Byte](-1, -1, -1)
 
+  atest("an entry holding a checksum that cannot be read fails it, whether or not it has the ACL, and stays"):
+    for
+      f <- holding(Kind.Inline)
+      (entry, _) <- f.held()
+      damaged = entry.copy(checksum = Some(codec.Checksum(algorithm = "none")))
+      _ <- f.rewrite(IndexValue().withEntry(damaged).toByteArray)
+      (_, revision) <- f.held()
+      store = f.seamed()
+      head <- f.head().failed
+      changing <- f.setAcl(PublicRead, through = store).failed
+      same <- f.setAcl(Private, through = store).failed
+      (left, leftRevision) <- f.held()
+    yield
+      head shouldBe an[IllegalStateException]
+      changing shouldBe an[IllegalStateException]
+      same shouldBe an[IllegalStateException]
+      store.prepares.get shouldBe 0
+      left shouldBe damaged
+      leftRevision shouldBe revision
+
   // Raced by what else writes the entry, or requires it
 
   for kind <- Kind.values do
