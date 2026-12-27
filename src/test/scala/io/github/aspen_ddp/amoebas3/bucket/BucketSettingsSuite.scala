@@ -14,7 +14,7 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, CorsConfiguration, CorsRu
   DeleteBucketRequest, DeleteObjectRequest, GetBucketCorsRequest, PutBucketCorsRequest, PutObjectRequest}
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRevision}
 
 import com.google.protobuf.ByteString
 import org.scalatest.Assertion
@@ -81,8 +81,12 @@ trait SettingsFixtures extends GrantFixtures:
 
   /** Deletes the settings object of `Bucket`, which its record goes on naming */
   protected def deleteSettings(buckets: BucketRegistry): Future[Unit] =
+    stored(buckets).flatMap(settings => deleteObject(settings.pointer))
+
+  /** Deletes the object `pointer`, whatever names it */
+  protected def deleteObject(pointer: KeyValueObjectPointer): Future[Unit] =
     for
-      state <- stored(buckets)
+      state <- client.settledReader.read(pointer)
       _ <- client.transact: tx =>
         tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
         Future.unit

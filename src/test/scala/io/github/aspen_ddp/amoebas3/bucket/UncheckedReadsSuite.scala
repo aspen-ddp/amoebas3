@@ -3,9 +3,9 @@ package io.github.aspen_ddp.amoebas3.bucket
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-/** Keeps requests from taking a bucket's record without being checked. A request's way is `BucketRegistry.get`, with an
-  * `AccessCheck` of its own. Only the registry itself, the cleanup, which acts for no account, and the administrator's
-  * grants read a record unchecked
+/** Keeps requests from taking a bucket's record without being checked. A request's way is `BucketRegistry.get`, or
+  * `getRevised` if it changes the record, with an `AccessCheck` of its own. Only the registry itself, the cleanup,
+  * which acts for no account, and the administrator's grants read a record unchecked
   */
 class UncheckedReadsSuite extends AnyFunSuite with Matchers:
   private val main = os.pwd / "src" / "main" / "scala"
