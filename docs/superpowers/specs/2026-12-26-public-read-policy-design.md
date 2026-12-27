@@ -1,6 +1,7 @@
 # Public read access by bucket policy
 
-Date: 2026-12-26. Status: implemented. It is item 8 of Phase 2 (`Todo.txt`).
+Date: 2026-12-26. Status: implemented. It was item 8 of Phase 2 (`Todo.txt`). ACLs, which it leaves out, are
+now served: `2026-12-26-public-acls-design.md` ("the ACL design").
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided; "shown" what was proposed to
 the user, who did not object; "my call" a choice made while writing this, open to correction.
@@ -8,7 +9,8 @@ the user, who did not object; "my call" a choice made while writing this, open t
 ## Intent
 
 Match what AWS and Ceph offer for public reads: anyone, without a key, can read what a bucket's owner has deliberately
-made public. The route is the one AWS recommends, a bucket policy. ACLs, the older route, are item 14 (decided).
+made public. The route is the one AWS recommends, a bucket policy. ACLs, the older route, came
+after it (decided): the ACL design.
 
 ## Goals
 
@@ -20,8 +22,8 @@ made public. The route is the one AWS recommends, a bucket policy. ACLs, the old
 
 ## Non-goals
 
-- ACLs (item 14); anonymous writes; policies for named accounts, `Deny`, or conditions other than those below (Phase
-  3)
+- ACLs (the ACL design); anonymous writes; policies for named accounts, `Deny`, or conditions other than those below
+  (Phase 3)
 - An administrator's switch against public buckets: offered, and the user chose AWS's block, which the owner controls
 - An account-wide block (AWS's `s3control`)
 - Limiting the rate of unsigned requests: a proxy's work
@@ -140,8 +142,8 @@ CreateBucket sets all four (decided). What they do:
 - **BlockPublicPolicy**: PutBucketPolicy is refused. A policy already there stays, and stays in force
 - **RestrictPublicBuckets**: the policy gives nothing while this is on. Grants still hold: they are the administrator's,
   for named accounts (my call)
-- **BlockPublicAcls**, **IgnorePublicAcls**: kept and answered, without effect, as there are no public ACLs until item
-  14. A public ACL is refused as today, with `AccessControlListNotSupported`
+- **BlockPublicAcls**, **IgnorePublicAcls**: kept and answered. Without effect here, as there were no public ACLs
+  yet; the ACL design gives them theirs
 
 PutBucketPolicy and a change of the block may run at once. The policy must be judged against the block in the very
 record its transaction requires, on every attempt. `AccessCheck` does not do that by itself: it does not judge again an

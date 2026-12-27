@@ -1,6 +1,6 @@
 # Public reads by ACL, and Object Ownership
 
-Date: 2026-12-26. Status: approved. It is item 8b of Phase 2 (`Todo.txt`), and builds on
+Date: 2026-12-26. Status: implemented. It was item 8b of Phase 2 (`Todo.txt`), and builds on
 `2026-12-26-public-read-policy-design.md` ("the policy design").
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided; "shown" what was proposed to

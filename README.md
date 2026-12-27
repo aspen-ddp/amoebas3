@@ -42,6 +42,11 @@ Work in progress. Implemented so far:
   real host processes with the boto3 and mc smoke tests, the s3-tests of the library's Phase 1 and Phase 2 lists (11
   tests of policies and of the block among them) and, by hand, `grant-list`. `scripts/accounts.sh`, which makes no
   bucket public, was rerun to show that grants behave as before
+- Public ACLs and Object Ownership (see Public buckets below): `public-read` and `authenticated-read` on a bucket's
+  listing and on single objects. A new bucket has ACLs off and all four settings of the public access block on.
+  Validated on three real host processes with the boto3 smoke test (an object made public, read without a key, and
+  closed again), the mc smoke test, `scripts/accounts.sh` and the s3-tests of the library's Phase 1 and Phase 2 lists,
+  46 more of which pass than before
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -121,11 +126,11 @@ bucket:
   delete with `If-Match: *`, do not
 - a copy needs read where its source is and write where its target is
 - either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
-- deleting the bucket, and the ACL calls, stay the owner's alone
+- deleting the bucket, the ACL calls, and a write that asks for a public ACL stay the owner's alone
 
 Anything else is answered `403 AccessDenied`. The bucket's owner has every right on every object in it, whoever wrote
-it; having written an object gives no right to it. There are no users within accounts and no ACLs: a request that asks
-for a public or shared ACL is refused. The one policy a bucket takes lets everyone read (see Public buckets below).
+it; having written an object gives no right to it. There are no users within accounts, and no ACL or policy shares a
+bucket with a single account: both only open it to everyone, or to every account (see Public buckets below).
 
 A change of a grant holds for every request that starts after it, on every gateway; one that is under way finishes. A
 key disabled or removed works for up to `--credential-cache-ttl` (10 s by default) more. `grant` and `revoke` refuse the
@@ -140,14 +145,23 @@ if `key-list` shows it, remove it.
 
 A bucket's owner can let anyone read it without a key, over S3, with a bucket policy: all of it or the keys under a
 prefix, and listing it too if the policy says so. A new bucket has all four settings of AWS's public access block on,
-so its owner must lift that block first (`delete-public-access-block`). A bucket created before this version has no
-block, and takes a policy until its owner sets one.
+so its owner must lift that block first (`delete-public-access-block`). A bucket created before the block existed has
+none, and takes a policy until its owner sets one; it also has ACLs on, though nothing in it is public yet.
 [async-s3-server's README](../async-s3-server/README.md#public-reads) has the details: an example, which policies are
-taken, what can be asked for without a key, and how to close the bucket. Here:
+taken, what can be asked for without a key, and how to close the bucket.
 
-- An administrator sees what a bucket gives everyone, but cannot forbid it: policy and block are the owner's alone.
-  `grant-list` shows it after the grants, a line for each rule, which starts `(everyone, blocked)` while
-  `RestrictPublicBuckets` suspends the policy:
+ACLs are the older way, for single objects or the bucket's listing: `public-read` opens them to everyone,
+`authenticated-read` to every account. A new bucket also has ACLs off, as on AWS. Its owner turns them on with
+`put-bucket-ownership-controls` (`ObjectWriter` or `BucketOwnerPreferred`), and lifts the block. Then
+`put-object-acl --acl public-read`, or the header `x-amz-acl` on an upload or a copy, opens that object, and
+`put-bucket-acl` the listing. An object written without the header is private, an overwrite of a public one too.
+`IgnorePublicAcls=true`, or turning ACLs off again (which needs a private ACL on the bucket), closes everything that
+ACLs opened, objects included.
+[Its section on ACLs](../async-s3-server/README.md#acls) has the details, and what is refused. Here:
+
+- An administrator sees what a bucket gives everyone, but cannot forbid it: policy, ACLs and block are the owner's
+  alone. `grant-list` shows it after the grants, a line for each rule of the policy, which starts `(everyone, blocked)`
+  while `RestrictPublicBuckets` suspends it, then what the bucket's ACL gives, blocked likewise by `IgnorePublicAcls`:
 
   ```
   alice owner
@@ -155,16 +169,23 @@ taken, what can be asked for without a key, and how to close the bucket. Here:
   (everyone) read public/*
   (everyone) list public/*
   (everyone) location
+  (everyone) list, by ACL
+  object ACLs are in force: single objects may be public
   ```
 
+  The last line is there whenever ACLs are on and not ignored: which objects are public it does not tell.
   Characters in a pattern that could forge or hide a line are shown as `\uXXXX`, and a backslash is doubled
-- What a policy allows, it allows every account too, granted or not, and `revoke` does not take it away
-- A change of either holds for every request that starts after it, on every gateway. Requests make no more reads for it
+- What a policy or a `public-read` ACL allows, it allows every account too, granted or not, and `revoke` does not take
+  it away
+- A change of policy, ACL, ownership or block holds for every request that starts after it, on every gateway. Requests
+  make no more reads for it, but one: while ACLs are on and not ignored, a read of an object that is refused costs the
+  read of the object's entry too
 - A policy's rules share the room of the bucket's record with its grants: a policy whose rules do not fit
   is refused with `InvalidRequest`, and one with many rules leaves room for fewer grants
 - If the policy's text is damaged or lost, `get-bucket-policy` fails but its rules stay in force. Putting or deleting
   the policy mends that, unless the bucket's whole settings object is lost: then `RestrictPublicBuckets=true` still
-  closes the bucket. An owner can also close a bucket whose state is damaged or lost, but not give it a new policy
+  ends what the policy gives. An owner can also close a bucket whose state is damaged or lost, but not open it further
+- An ACL that is damaged counts as private, and a damaged ownership as ACLs off
 
 ### Presigned URLs and virtual-hosted addressing
 
