@@ -15,11 +15,11 @@ import scala.concurrent.{ExecutionContext, Future}
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are
   * kept by BucketSettings, and read anew for every request that needs them; its policy, public access block, Object
-  * Ownership and ACL by BucketPublicAccess; PUT, CopyObject, GET, HEAD, DELETE and DeleteObjects of objects go to an
-  * ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
-  * ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and `uploadPart`: a part
-  * copied is staged, committed and freed as one uploaded, and a source whose data is freed under a copy (one longer
-  * than `dataGracePeriod`) fails it. Futures run on the client's context.
+  * Ownership and ACL by BucketPublicAccess; PUT, CopyObject, PutObjectAcl, GET, HEAD, DELETE and DeleteObjects of
+  * objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload,
+  * ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and
+  * `uploadPart`: a part copied is staged, committed and freed as one uploaded, and a source whose data is freed under a
+  * copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
   * record it starts with, before anything else of the bucket is read or its body is. The other exception is the lookup
@@ -117,6 +117,8 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 
   override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
+
+  override def putObjectAcl(request: PutObjectAclRequest): Future[Unit] = answer(objects.putAcl(request))
 
   def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
 

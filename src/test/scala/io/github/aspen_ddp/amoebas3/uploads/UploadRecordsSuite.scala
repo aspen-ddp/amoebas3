@@ -3,10 +3,12 @@ package io.github.aspen_ddp.amoebas3.uploads
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.objects.PartTables
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
-import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, ObjectMetadata, PartInfo, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, ObjectAcl, ObjectMetadata, PartInfo,
+  UploadInfo}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import org.scalatest.funsuite.AnyFunSuite
@@ -65,6 +67,16 @@ class UploadRecordsSuite extends AnyFunSuite:
     for size <- Seq(0, 31, 33) do
       val info = UploadRecords.info("k", id, live.withOwner(ByteString.copyFrom(Array.fill[Byte](size)(1))))
       assert(info.owner == AccountIds.Unknown)
+
+  test("a live upload record keeps its ACL, and one that is not known is private"):
+    val id = UploadKeys.newUploadId()
+    for canned <- CannedAcl.values; full <- Seq(false, true) do
+      val info = UploadInfo("k", UploadKeys.render(id), Instant.EPOCH, Owner, acl = ObjectAcl(canned, full))
+      assert(UploadRecords.info("k", id, UploadRecords.parse(UploadRecords.live(info).toByteArray).getLive) == info)
+    val live = UploadRecords.live(UploadInfo("k", UploadKeys.render(id), Instant.EPOCH, Owner)).getLive
+    for number <- List(-1, 3, 1000) do
+      val stored = UploadRecord().withLive(live.copy(acl = codec.CannedAcl.fromValue(number))).toByteArray
+      assert(UploadRecords.info("k", id, UploadRecords.parse(stored).getLive).acl == ObjectAcl())
 
   test("an ended record, a part record and bad bytes"):
     val end = UUID.randomUUID()

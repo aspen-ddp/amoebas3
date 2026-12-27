@@ -39,10 +39,13 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     * target's bucket, then the source's, each on a settled read of its record (one read for both, within a bucket), so
     * a caller refused the target learns nothing of the source. It goes on from a settled read of the source's entry,
     * which `selectSource` judges once and which is what the attempt copies, so a source missing or refused is answered
-    * as such, before anything is said of the target's key. Then the source's segment or root object is read, and one
-    * transaction holds the target's bucket live (`BucketRegistry.prepareGuardLive`, which checks a bucket recreated
-    * since), stages the target's entry with the request's precondition (`ObjectStore.stageEntry`) and queues the data
-    * it replaces to be freed. By the source's data:
+    * as such, before anything is said of the target's key. An attempt never goes on to commit once `sourceCheck` was
+    * applied again after `selectSource`: `authorizeSource` may have passed another incarnation of the bucket, leaving
+    * the read to the object's ACL, which only `selectSource` shows (`contentOf` fails the attempt). Then the source's
+    * segment or root object is read, and one transaction holds the target's bucket live
+    * (`BucketRegistry.prepareGuardLive`, which checks a bucket recreated since), stages the target's entry with the
+    * request's precondition (`ObjectStore.stageEntry`) and queues the data it replaces to be freed. By the source's
+    * data:
     *  - a root object: the new entry names it, and its count is raised by one under the count key's revision as read
     *    (the pin). The source's entry is guarded at the revision read, shared, so the reference it holds is still
     *    there at the commit, and the root object with it
@@ -86,7 +89,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         for
           record <- buckets.prepareGuardLive(request.bucket, check)
           data <- dataOf(content, source, record)
-          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, writeId,
+          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, writeId,
             System.currentTimeMillis(), data)
           held <- buckets.answeringGone(request.bucket, record):
             store.stageEntry(request.bucket, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
@@ -119,7 +122,8 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
 
   /** What the copy takes from `source`, another object than the target. Data found freed means that the source was
     * replaced or deleted since its entry was read, and that the grace period passed: KeyNotAtRevision, so the attempt
-    * starts again. If the entry is still the one read, the object is damaged and the read's failure stands
+    * starts again. If the entry is still the one read, the object is damaged and the read's failure stands. Either way
+    * the attempt fails once `sourceCheck` was applied, which `run` relies on
     */
   private def contentOf(request: CopyObjectRequest, source: HeldEntry, sourceCheck: AccessCheck): Future[Content] =
     val read = source.entry.data match

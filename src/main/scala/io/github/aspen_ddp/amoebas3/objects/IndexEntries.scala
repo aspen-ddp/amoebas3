@@ -2,10 +2,12 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.bucket.AclRecords
 import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
-import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectInfo, ObjectMetadata, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectAcl, ObjectInfo, ObjectMetadata,
+  UploadInfo}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
@@ -30,7 +32,7 @@ object IndexEntries:
   def indexKey(key: String): Key = Key(key.getBytes(UTF_8))
 
   def objectEntry(key: String, size: Long, digests: BodyDigests, owner: AccountId, metadata: ObjectMetadata,
-                  writeId: UUID, lastModifiedMillis: Long, data: IndexValue.ObjectEntry.Data)
+                  acl: ObjectAcl, writeId: UUID, lastModifiedMillis: Long, data: IndexValue.ObjectEntry.Data)
       : IndexValue.ObjectEntry =
     val checksum = digests.checksum.map: (alg, digest) =>
       PbChecksum(alg.name, ByteString.copyFrom(digest), composite = false)
@@ -42,7 +44,9 @@ object IndexEntries:
       lastModifiedMillis = lastModifiedMillis,
       owner = AccountIds.encode(owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
-      data = data)
+      data = data,
+      acl = AclRecords.encode(acl.canned),
+      bucketOwnerFullControl = acl.bucketOwnerFullControl)
 
   /** The entry of the object the completion `c` of `upload` makes: `md5` is the MD5 of the parts' MD5s (the digits of
     * `c.etag` before its `-`) and `data` its content (as `objectEntry`'s). Without a root object, which would name a
@@ -64,24 +68,31 @@ object IndexEntries:
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data,
       partsCount = c.parts.size,
-      partChecksum = partChecksum.map(checksumToProto))
+      partChecksum = partChecksum.map(checksumToProto),
+      acl = AclRecords.encode(upload.acl.canned),
+      bucketOwnerFullControl = upload.acl.bucketOwnerFullControl)
 
   /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
-    * count are the source's, its metadata `metadata` or, with `None`, the source's
+    * count are the source's, its metadata `metadata` or, with `None`, the source's. Its ACL is `acl`, never the
+    * source's: a copy of a public object would otherwise be public unasked
     */
-  def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], writeId: UUID,
-                millis: Long, data: IndexValue.ObjectEntry.Data): IndexValue.ObjectEntry =
+  def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], acl: ObjectAcl,
+                writeId: UUID, millis: Long, data: IndexValue.ObjectEntry.Data): IndexValue.ObjectEntry =
     source.copy(
       metadata = metadata.map(toProto).orElse(source.metadata),
       lastModifiedMillis = millis,
       owner = AccountIds.encode(owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
-      data = data)
+      data = data,
+      acl = AclRecords.encode(acl.canned),
+      bucketOwnerFullControl = acl.bucketOwnerFullControl)
 
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
 
-  /** What S3 reports of `entry`, stored under `key`. A malformed owner is shown as `AccountIds.Unknown` */
+  /** What S3 reports of `entry`, stored under `key`. A malformed owner is shown as `AccountIds.Unknown`, and an ACL
+    * that is not known as private
+    */
   def info(key: String, entry: IndexValue.ObjectEntry): ObjectInfo =
     val hex = entry.md5.toByteArray.map(b => f"${b & 0xFF}%02x").mkString
     ObjectInfo(
@@ -92,7 +103,8 @@ object IndexEntries:
       lastModified = Instant.ofEpochMilli(entry.lastModifiedMillis),
       owner = AccountIds.decode(entry.owner, s"object $key's owner"),
       metadata = entry.metadata.fold(ObjectMetadata())(fromProto),
-      checksum = entry.checksum.map(fromProto))
+      checksum = entry.checksum.map(fromProto),
+      acl = ObjectAcl(AclRecords.decode(entry.acl, s"object $key"), entry.bucketOwnerFullControl))
 
   def tombstone(deleteId: UUID, millis: Long): IndexValue =
     IndexValue(IndexValue.Value.Tombstone(
@@ -110,8 +122,8 @@ object IndexEntries:
       throw new IllegalStateException("An index value has no case set")
     value
 
-  /** What a damaged index value counts as where a write replaces it, a delete removes it or a listing meets it: an
-    * empty object of no known time. Its ETag is one no content has, its write id one no request has
+  /** What a damaged index value counts as where a write replaces it, a delete removes it or a listing meets it: a
+    * private empty object of no known time. Its ETag is one no content has, its write id one no request has
     */
   private val Damaged: IndexValue =
     val zeros = ByteString.copyFrom(new Array[Byte](16))

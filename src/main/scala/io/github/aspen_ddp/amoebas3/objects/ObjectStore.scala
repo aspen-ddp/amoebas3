@@ -42,11 +42,13 @@ object ObjectStore:
 
   /** What a delete's retry after TransactionOutcomeUnknown finds at its key */
   enum DeleteRecognition:
-    /** The entry the attempt required: it did not commit, and the delete tries again */
+    /** The object the attempt was to delete, whose ACL may have been changed since (`putAcl`, which keeps its write
+      * id): it did not commit, and the delete tries again
+      */
     case NotCommitted
     /** A tombstone or an absent key: the object is gone, by this delete or another */
     case Gone
-    /** Another entry: the attempt may or may not have committed before it was written */
+    /** Another object: the attempt may or may not have committed before it was written */
     case Replaced
 
   /** A write's precondition is false on settled state. `error` is what the request answers unless its caller knows
@@ -163,7 +165,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                      (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
       val name = request.bucket
       val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
-        writeId, now, IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
+        request.acl, writeId, now, IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
       for
         held <- stageEntry(name, live, request.key, Value(IndexValue().withEntry(entry).toByteArray),
           request.precondition)
@@ -185,7 +187,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             for
               data <- content(record, bytes)
               entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
-                request.metadata, writeId, System.currentTimeMillis(), data)
+                request.metadata, request.acl, writeId, System.currentTimeMillis(), data)
               held <- stageEntry(name, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
                 request.precondition)
               _ =
@@ -264,6 +266,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   def copy(request: CopyObjectRequest): Future[ObjectInfo] =
     refuseVersion(request.source.versionId):
       new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
+
+  /** Changes the ACL of the object `request` names, and nothing else of it, as `ObjectAcls.run` says */
+  def putAcl(request: PutObjectAclRequest): Future[Unit] =
+    new ObjectAcls(this, gateway, buckets).run(request)
 
   /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
     * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
@@ -357,6 +363,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     */
   private[objects] def copyPrepared(): Future[Unit] = Future.unit
 
+  /** Called once a change of an ACL is staged, before its transaction is sent. A seam: tests change the entry or fail
+    * the attempt here
+    */
+  private[objects] def aclPrepared(): Future[Unit] = Future.unit
+
   /** Called in the prepare of each staged write's failure transaction (`StagedRoot.abandon`). A seam: tests fail
     * the transaction here
     */
@@ -412,13 +423,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * segment (due after the gateway's `dataGracePeriod`). The condition is judged on that same read, so on the entry
     * the transaction requires; an entry changed since is read and judged again. No bucket guard: a delete adds nothing,
     * and a tombstone does not make a bucket being deleted non-empty. After TransactionOutcomeUnknown the retry reads
-    * the key (`recognisedDelete`): the entry the attempt required, at its revision, means it did not commit, and the
-    * delete tries again; a tombstone or an absent key is success, as the object is gone. Another entry is success
-    * without a condition, the client's view being that of this delete followed by another request's PUT; with one it
-    * fails InternalError, never the condition's error, as whether the object the condition held on was deleted is
-    * unknown. That retry reads through the record the attempt read: should the bucket have been deleted meanwhile, its
-    * tree reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt may
-    * have committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
+    * the key (`recognisedDelete`): the object the attempt was to delete, told by its write id, means it did not commit,
+    * and the delete tries again; a tombstone or an absent key is success, as the object is gone. Another object is
+    * success without a condition, the client's view being that of this delete followed by another request's PUT; with
+    * one it fails InternalError, never the condition's error, as whether the object the condition held on was deleted
+    * is unknown. That retry reads through the record the attempt read: should the bucket have been deleted meanwhile,
+    * its tree reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt
+    * may have committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
     * answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
@@ -426,8 +437,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       val name = request.bucket
       val key = IndexEntries.indexKey(request.key)
       val check = new AccessCheck(request.authorize)
-      // The record and the entry's revision the latest attempt required: what a retry recognises it by
-      @volatile var attempted: Option[(BucketRecord, ObjectRevision)] = None
+      // The record the latest attempt read and the write id of the entry it was to replace: what a retry recognises
+      // it by. Not the entry's revision, which a change of its ACL moves though the object is still there
+      @volatile var attempted: Option[(BucketRecord, UUID)] = None
 
       def attempt(): Future[DeleteResult] =
         buckets.get(name, check).flatMap: record =>
@@ -438,7 +450,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
                   request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
                     case Some(Left(err)) => Future.failed(err)
                     case _ =>
-                      attempted = Some((record, revision))
+                      attempted = Some((record, IndexEntries.writeId(entry)))
                       tombstone(name, record, request.key, entry, revision, deleteId)
                 case _ => Future.unit
           deleted.map(_ => DeleteResult())
@@ -461,8 +473,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
       AccessCheck.unlessUncertain(everUncertain):
         client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
           (mayHaveCommitted, attempted) match
-            case (true, Some((record, required))) =>
-              recognisedDelete(name, record, request.key, required).flatMap:
+            case (true, Some((record, writeId))) =>
+              recognisedDelete(name, record, request.key, writeId).flatMap:
                 case DeleteRecognition.NotCommitted =>
                   mayHaveCommitted = false
                   attempt()
@@ -494,15 +506,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         _ <- gateway.prepareQueueAll(cleanup)
       yield ()
 
-  /** What a retry of a delete that required the entry at `required` finds at `key` of the bucket `record` describes (a
+  /** What a retry of a delete of the object that `writeId` marks finds at `key` of the bucket `record` describes (a
     * settled read)
     */
   private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
-                                        required: ObjectRevision): Future[DeleteRecognition] =
-    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map:
-      case Some(vs) if vs.revision == required => DeleteRecognition.NotCommitted
-      case Some(vs) if IndexEntries.parseOrDamaged(key, vs.value.bytes).value.isEntry => DeleteRecognition.Replaced
-      case _ => DeleteRecognition.Gone
+                                        writeId: UUID): Future[DeleteRecognition] =
+    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
+      held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry) match
+        case Some(entry) if IndexEntries.writeId(entry) == writeId => DeleteRecognition.NotCommitted
+        case Some(_) => DeleteRecognition.Replaced
+        case None => DeleteRecognition.Gone
 
   /** Deletes each object `request` names, as `delete` under the identifier's condition, at most `DeleteConcurrency` at
     * once, answering one result per identifier in order, a key's failure (a refusal or a false condition included) as
@@ -640,11 +653,14 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * NoSuchBucket, with `check`'s refusal before the key is read, and NoSuchKey for an absent or deleted key
     */
   private[objects] def readHeld(bucket: String, key: String, check: AccessCheck): Future[HeldEntry] =
-    buckets.get(bucket, check).flatMap: record =>
-      buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key)).map:
-        _.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
-          case Some((IndexValue.Value.Entry(entry), revision)) => HeldEntry(record, entry, revision)
-          case _ => throw S3Error.NoSuchKey(key)
+    buckets.get(bucket, check).flatMap(readHeld(bucket, _, key))
+
+  /** `readHeld` in the bucket `record` describes, which the request was checked on: a settled read of the key */
+  private[objects] def readHeld(bucket: String, record: BucketRecord, key: String): Future[HeldEntry] =
+    buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key)).map:
+      _.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
+        case Some((IndexValue.Value.Entry(entry), revision)) => HeldEntry(record, entry, revision)
+        case _ => throw S3Error.NoSuchKey(key)
 
   private def within(range: ByteRange, size: Long): ByteRange =
     if range.first < 0 || range.first > range.last || range.last >= size then

@@ -1259,9 +1259,9 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         val recognitions = new AtomicInteger
         val store = new ObjectStore(f.gateway, f.buckets):
           override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
-                                                         required: ObjectRevision) =
+                                                         writeId: UUID) =
             recognitions.incrementAndGet()
-            beforeRecognition.flatMap(_ => super.recognisedDelete(name, record, key, required))
+            beforeRecognition.flatMap(_ => super.recognisedDelete(name, record, key, writeId))
         for
           _ <- f.store.put(putRequest(key, old))
           _ <- nextCommitReportedUnknown()
@@ -1303,8 +1303,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
             if writes.incrementAndGet() == 1 then Future.failed(unknown())
             else super.indexWrite(name, record, insert)
           override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
-                                                         required: ObjectRevision) =
-            super.recognisedDelete(name, record, key, required).flatMap: found =>
+                                                         writeId: UUID) =
+            super.recognisedDelete(name, record, key, writeId).flatMap: found =>
               found shouldBe DeleteRecognition.NotCommitted
               afterRecognition.map(_ => found)
         for

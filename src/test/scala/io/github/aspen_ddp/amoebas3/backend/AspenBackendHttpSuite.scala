@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.backend
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings}
-import io.github.aspen_ddp.amoebas3.codec.IndexValue
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
@@ -16,7 +16,7 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, CorsConfiguration, CorsRu
   PutBucketCorsRequest}
 import io.github.aspen_ddp.aspen.{LaggingStores, TestNetwork}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
 import java.net.{URI, URLEncoder}
@@ -460,14 +460,19 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     val value = response.headers().firstValue(AllowOrigin)
     Option.when(value.isPresent)(value.get)
 
-  /** The settled reads that a backend's requests make of bucket records and of settings objects */
+  /** The settled reads that a backend's requests make of bucket records, of settings objects and of object indexes */
   private class Reads:
     val records = new AtomicInteger
     val settings = new AtomicInteger
+    val indexes = new AtomicInteger
 
     def backend(gateway: Gateway): AspenBackend =
       val buckets = new BucketRegistry(gateway.service):
         override private[amoebas3] def recordRead(name: String): Unit = records.incrementAndGet()
+        override def indexTree(name: String, record: BucketRecord, settled: Boolean,
+                               deadlinePerRead: Boolean): TieredKeyValueList =
+          if settled then indexes.incrementAndGet()
+          super.indexTree(name, record, settled, deadlinePerRead)
       val counted = new BucketSettings(gateway.service, buckets):
         override private[amoebas3] def settingsRead(bucket: String): Unit = settings.incrementAndGet()
       new AspenBackend(gateway, buckets, new ObjectStore(gateway, buckets), counted)
@@ -477,6 +482,11 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       records.set(0)
       settings.set(0)
       f.map(_ -> (records.get, settings.get))
+
+    /** What `f` answers, and all the settled reads it made */
+    def allOf[T](f: => Future[T]): Future[(T, Int)] =
+      indexes.set(0)
+      of(f).map { case (answer, (ofRecords, ofSettings)) => (answer, ofRecords + ofSettings + indexes.get) }
 
   /** `/shared/key`, in a bucket whose rules allow `Page`, and the reads made by a GET of it with the headers `extra` */
   private def readsOfGet(extra: (String, String)*): Future[(HttpResponse[Array[Byte]], (Int, Int))] =
@@ -631,3 +641,66 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         seen <- rounds(port, other, credentials, 20, Vector.empty)
       yield
         seen shouldBe Vector.fill(20)((204, 200, 204, 403))
+
+  // Objects read by their ACL
+
+  /** Sends `method path` with `body`, and fails unless the answer is `status` */
+  private def expect(status: Int, port: Int, credentials: Credentials, method: String, path: String,
+                     query: String = "", body: String = "", extra: Seq[(String, String)] = Nil): Future[String] =
+    sendBytes(port, method, path, credentials, Option.when(body.nonEmpty)(body.getBytes(UTF_8)), extra = extra,
+      query = query).map: answer =>
+        val text = new String(answer.body(), UTF_8)
+        withClue(s"$method $path?$query: $text ")(answer.statusCode() shouldBe status)
+        text
+
+  private val PublicRead = Seq("x-amz-acl" -> "public-read")
+
+  private def setOwnership(port: Int, credentials: Credentials, ownership: String): Future[Any] =
+    expect(200, port, credentials, "PUT", "/public", "ownershipControls", "<OwnershipControls><Rule>" +
+      s"<ObjectOwnership>$ownership</ObjectOwnership></Rule></OwnershipControls>")
+
+  private def ignorePublicAcls(port: Int, credentials: Credentials): Future[Any] =
+    expect(200, port, credentials, "PUT", "/public", "publicAccessBlock", "<PublicAccessBlockConfiguration>" +
+      "<IgnorePublicAcls>true</IgnorePublicAcls></PublicAccessBlockConfiguration>")
+
+  atest("a private object costs an unsigned GET the entry's read only while its ACL could allow it"):
+    val reads = new Reads
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(reads.backend)
+        _ <- createPublic(port, credentials)
+        get = () => reads.allOf(unsigned(port, "GET", "/public/closed/key"))
+        (off, byOff) <- get()
+        _ <- setOwnership(port, credentials, "ObjectWriter")
+        (on, byOn) <- get()
+        (absent, byAbsent) <- reads.allOf(unsigned(port, "GET", "/public/closed/absent"))
+        _ <- expect(200, port, credentials, "PUT", "/public/closed/key", "acl", extra = PublicRead)
+        (public, byPublic) <- get()
+        _ <- ignorePublicAcls(port, credentials)
+        (ignored, byIgnored) <- get()
+      yield
+        (off.statusCode(), byOff) shouldBe (403, 1)
+        (on.statusCode(), byOn) shouldBe (403, 2)
+        (absent.statusCode(), byAbsent) shouldBe (403, 2)
+        (public.statusCode(), public.body(), byPublic) shouldBe (200, "content", 2)
+        (ignored.statusCode(), byIgnored) shouldBe (403, 1)
+
+  atest("an upload begun public and completed once ACLs are off is public only when they are on again"):
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- createPublic(port, credentials)
+        _ <- setOwnership(port, credentials, "ObjectWriter")
+        begun <- expect(200, port, credentials, "POST", "/public/parts", "uploads", extra = PublicRead)
+        id = "<UploadId>(.*)</UploadId>".r.findFirstMatchIn(begun).map(_.group(1)).getOrElse(fail(begun))
+        _ <- expect(200, port, credentials, "PUT", "/public/parts", s"partNumber=1&uploadId=$id", "content")
+        _ <- setOwnership(port, credentials, "BucketOwnerEnforced")
+        etag = MessageDigest.getInstance("MD5").digest("content".getBytes(UTF_8)).map(b => f"${b & 0xFF}%02x").mkString
+        _ <- expect(200, port, credentials, "POST", "/public/parts", s"uploadId=$id", "<CompleteMultipartUpload>" +
+          s"<Part><PartNumber>1</PartNumber><ETag>$etag</ETag></Part></CompleteMultipartUpload>")
+        off <- unsigned(port, "GET", "/public/parts")
+        _ <- setOwnership(port, credentials, "ObjectWriter")
+        on <- unsigned(port, "GET", "/public/parts")
+      yield
+        off.statusCode() shouldBe 403
+        (on.statusCode(), on.body()) shouldBe (200, "content")

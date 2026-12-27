@@ -2,10 +2,11 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.bucket.AclRecords
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
-import io.github.aspen_ddp.asyncs3.storage.{ChecksumType, ObjectMetadata, PartInfo, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{ChecksumType, ObjectAcl, ObjectMetadata, PartInfo, UploadInfo}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, ObjectRevision}
@@ -28,7 +29,9 @@ object UploadRecords:
       checksumType = info.checksumType match
         case None => ChecksumKind.CHECKSUM_KIND_UNSET
         case Some(ChecksumType.FullObject) => ChecksumKind.FULL_OBJECT
-        case Some(ChecksumType.Composite) => ChecksumKind.COMPOSITE)))
+        case Some(ChecksumType.Composite) => ChecksumKind.COMPOSITE,
+      acl = AclRecords.encode(info.acl.canned),
+      bucketOwnerFullControl = info.acl.bucketOwnerFullControl)))
 
   /** The tombstone of an upload ended by the Complete or Abort request `endId`. `taken` are the parts (1 to 10000)
     * whose segments the completed object took
@@ -37,7 +40,7 @@ object UploadRecords:
     UploadRecord(UploadRecord.Value.Ended(UploadRecord.Ended(millis, ByteString.copyFrom(uuid2byte(endId)), completed,
       takenBitmap(taken))))
 
-  /** What S3 reports of the live upload `id` of `key` */
+  /** What S3 reports of the live upload `id` of `key`. An ACL that is not known is private */
   def info(key: String, id: UUID, live: UploadRecord.Live): UploadInfo =
     UploadInfo(
       key = key,
@@ -53,7 +56,9 @@ object UploadRecords:
       checksumType = live.checksumType match
         case ChecksumKind.FULL_OBJECT => Some(ChecksumType.FullObject)
         case ChecksumKind.COMPOSITE => Some(ChecksumType.Composite)
-        case _ => None)
+        case _ => None,
+      acl = ObjectAcl(AclRecords.decode(live.acl, s"upload ${UploadKeys.render(id)} of $key"),
+        live.bucketOwnerFullControl))
 
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer value is never
     * "absent"

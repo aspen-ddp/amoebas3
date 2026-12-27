@@ -2,11 +2,13 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
-import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectMetadata, PartInfo, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, Completion, ObjectAcl, ObjectMetadata,
+  PartInfo, UploadInfo}
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -26,7 +28,7 @@ class IndexEntriesSuite extends AnyFunSuite:
       contentLanguage = Some("en"), cacheControl = Some("no-cache"), expires = Some("Thu, 01 Dec 2033 16:00:00 GMT"),
       user = Vector("b" -> "2", "a" -> "1"))
     val writeId = UUID.randomUUID()
-    val entry = IndexEntries.objectEntry("k", 5, digests, Owner, metadata, writeId, 1234567L, inline)
+    val entry = IndexEntries.objectEntry("k", 5, digests, Owner, metadata, ObjectAcl(), writeId, 1234567L, inline)
     val parsed = IndexEntries.parse(IndexValue(IndexValue.Value.Entry(entry)).toByteArray) match
       case IndexValue(IndexValue.Value.Entry(e), _) => e
       case other => fail(s"not an entry: $other")
@@ -44,7 +46,7 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   test("an entry without a checksum has none"):
     val digests = BodyDigests(0, md5, None)
-    val entry = IndexEntries.objectEntry("k", 0, digests, Owner, ObjectMetadata(), UUID.randomUUID(), 1L,
+    val entry = IndexEntries.objectEntry("k", 0, digests, Owner, ObjectMetadata(), ObjectAcl(), UUID.randomUUID(), 1L,
       IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY))
     val info = IndexEntries.info("k", entry)
     assert(info.checksum.isEmpty)
@@ -79,7 +81,7 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   private val digests = BodyDigests(5, md5, None)
   private def entryWith(data: IndexValue.ObjectEntry.Data) =
-    IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), UUID.randomUUID(), 1L, data)
+    IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), ObjectAcl(), UUID.randomUUID(), 1L, data)
   private def kvPointer(n: Long) =
     new KeyValueObjectPointer(ObjectId(new UUID(1, n)), PoolId(new UUID(2, 0)), new Array[Byte](40))
 
@@ -149,3 +151,32 @@ class IndexEntriesSuite extends AnyFunSuite:
     IndexEntries.dataCleanup(multipart(2, rootData)).map(_.entry) match
       case List(CleanupEntry.Entry.FreeObject(fo)) => assert(fo.rootObject == rootData.value)
       case other => fail(s"not one FreeObject: $other")
+
+  private val acls = for canned <- CannedAcl.values.toList; full <- List(false, true) yield ObjectAcl(canned, full)
+
+  private def reread(entry: IndexValue.ObjectEntry): IndexValue.ObjectEntry =
+    IndexEntries.parse(IndexValue().withEntry(entry).toByteArray).getEntry
+
+  test("each kind of entry keeps the ACL it is made with, and a copy never its source's"):
+    val source = entryWith(inline)
+    val completion = Completion(Vector.empty, 0, s"${"00" * 16}-1", None)
+    for acl <- acls do
+      val put = IndexEntries.objectEntry("k", 5, digests, Owner, ObjectMetadata(), acl, UUID.randomUUID(), 1L, inline)
+      assert(IndexEntries.info("k", reread(put)).acl == acl)
+      val upload = UploadInfo("k", "id", Instant.EPOCH, Owner, acl = acl)
+      val completed = IndexEntries.multipartEntry("k", completion, upload, UUID.randomUUID(), 1L, inline)
+      assert(IndexEntries.info("k", reread(completed)).acl == acl)
+      for asked <- acls do
+        val copy = IndexEntries.copyEntry(put, Stranger, None, asked, UUID.randomUUID(), 2L, inline)
+        assert(IndexEntries.info("k", reread(copy)).acl == asked)
+    assert(IndexEntries.info("k", source).acl == ObjectAcl())
+
+  test("an ACL that is not known is private, and its entry is not damaged"):
+    for number <- List(-1, 3, 1000) do
+      val entry = entryWith(inline).copy(acl = codec.CannedAcl.fromValue(number))
+      assert(IndexEntries.info("k", reread(entry)).acl == ObjectAcl())
+      val value = IndexValue().withEntry(entry)
+      assert(IndexEntries.parseOrDamaged("k", value.toByteArray) == value)
+
+  test("a damaged entry is private"):
+    assert(IndexEntries.info("k", IndexEntries.parseOrDamaged("k", Array.emptyByteArray).getEntry).acl == ObjectAcl())

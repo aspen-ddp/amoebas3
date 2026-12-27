@@ -274,7 +274,11 @@ message IndexValue {
     // The checksum of the one part of a multipart object without a root object. One with a root object has a part
     // table, which the root object names
     optional Checksum part_checksum = 12;
-    // 13 to 19 are left
+    // Counts only while the bucket's ownership leaves ACLs on. A value not known is private
+    CannedAcl acl = 13;
+    // Whether the write asked for bucket-owner-full-control. It decides only who is shown as the owner
+    bool bucket_owner_full_control = 14;
+    // 15 to 19 are left
   }
 
   oneof value {
@@ -367,6 +371,9 @@ message UploadRecord {
     // The checksum algorithm's name, or empty
     string checksum_algorithm = 4;
     ChecksumKind checksum_type = 5;
+    // Both for the object it makes, as in ObjectEntry
+    CannedAcl acl = 6;
+    bool bucket_owner_full_control = 7;
   }
   // The tombstone of a completed or aborted upload
   message Ended {

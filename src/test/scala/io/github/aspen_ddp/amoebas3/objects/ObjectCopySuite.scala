@@ -775,6 +775,61 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
           err shouldBe a [ConflictingRequirements]
           f.store.prepares.get shouldBe 1
 
+  // ACLs
+
+  for kind <- Seq(Kind.Inline, Kind.OneSegment, Kind.Rooted, Kind.OnePart); to <- Seq("copy", "src") do
+    atest(s"a copy of ${kind.name} to $to has the ACL it asks for, and without one is private"):
+      audited: _ =>
+        val public = ObjectAcl(CannedAcl.PublicRead, bucketOwnerFullControl = true)
+        val asked = ObjectAcl(CannedAcl.AuthenticatedRead)
+        for
+          f <- setup()
+          _ <- f.make(kind, A, "src")
+          _ <- each(Seq(asked, ObjectAcl(), public, ObjectAcl())): acl =>
+            for
+              _ <- f.store.putAcl(PutObjectAclRequest(Authorize.Always, A, "src", CannedAcl.PublicRead))
+              info <- f.store.copy(request(A -> "src", A -> to, metadata = Some(Replacement)).copy(acl = acl))
+              held <- f.store.head(HeadObjectRequest(Authorize.Always, A, to))
+            yield
+              info.acl shouldBe acl
+              held shouldBe info
+        yield
+          succeed
+
+  for kind <- Seq(Kind.OneSegment, Kind.Rooted); readable <- Seq(true, false) do
+    atest(s"the bucket of ${kind.name} recreated under a copy: the source is shown again once authorized again, " +
+      s"${if readable then "and copied" else "and refused"}"):
+      audited: _ =>
+        val calls = ArrayBuffer.empty[String]
+        for
+          f <- setup()
+          old <- f.make(kind, A, "src")
+          _ = f.store.onRead = once:
+            for
+              _ <- f.delete(A, "src")
+              // The data is freed, so that the copy reads the source's bucket again in the attempt under way
+              _ <- drain(f)
+              _ <- f.buckets.delete(A, f.gateway, Authorize.Always)
+              _ <- f.buckets.create(A, Owner)
+              _ <- f.make(kind, A, "src", seed = 2)
+            yield ()
+          select = (info: ObjectInfo) =>
+            calls += info.etag
+            Either.cond(readable || info.etag == old.etag, (), S3Error.AccessDenied())
+          outcome <- f.store.copy(request(A -> "src", B -> "copy", selectSource = select)
+            .copy(authorizeSource = _ => { calls += "authorized"; Right(()) })).map(Right(_)).recover(Left(_))
+          source <- f.store.head(HeadObjectRequest(Authorize.Always, A, "src"))
+          _ <- if readable then Future.unit else f.absent(B, "copy")
+        yield
+          calls.toList shouldBe List("authorized", old.etag, "authorized", source.etag)
+          outcome match
+            case Right(info) =>
+              readable shouldBe true
+              info.etag shouldBe source.etag
+            case Left(err) =>
+              readable shouldBe false
+              err shouldBe a [S3Error.AccessDenied]
+
   // Unknown outcomes
 
   private val outcomes = Seq(Kind.Inline, Kind.OneSegment, Kind.Rooted)

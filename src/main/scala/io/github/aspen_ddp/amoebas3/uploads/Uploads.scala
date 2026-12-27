@@ -70,8 +70,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Starts an upload of `r.key`: see `create(r, id)` */
   def create(r: CreateUploadRequest): Future[UploadInfo] = create(r, UploadKeys.newUploadId())
 
-  /** Starts the upload `id` of `r.key`, holding the request's metadata and checksum settings. Fails NoSuchBucket, with
-    * `authorize`'s refusal, and OperationAborted while the bucket is being deleted.
+  /** Starts the upload `id` of `r.key`, holding the request's metadata, checksum settings and ACL. Fails NoSuchBucket,
+    * with `authorize`'s refusal, and OperationAborted while the bucket is being deleted.
     *
     * One transaction holds the bucket live (`prepareGuardLive`) and inserts the `Live` record under DoesNotExist,
     * replay safe because a key is absent only once the replay window of whatever removed it has closed (upload records
@@ -82,7 +82,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val name = r.bucket
     val key = UploadKeys.uploadKey(r.key, id)
     val info = UploadInfo(r.key, UploadKeys.render(id), Instant.ofEpochMilli(System.currentTimeMillis()), r.owner,
-      r.metadata, r.checksumAlgorithm, r.checksumType)
+      r.metadata, r.checksumAlgorithm, r.checksumType, r.acl)
     val value = Value(UploadRecords.live(info).toByteArray)
     val check = new AccessCheck(r.authorize)
     // The record the latest attempt wrote through: what a retry reads the key through
