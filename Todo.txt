@@ -20,6 +20,21 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
+8b. Public ACLs, for full parity with AWS and Ceph on public reads (not in the outline)
+   L: `public-read` on buckets (anyone may list) and on objects (anyone may read that object), by header and by
+      PutBucketAcl and PutObjectAcl; GetAcl answers what is set; the Object Ownership setting of a bucket, which turns
+      its ACLs on or off; the s3-tests that set public ACLs, CORS's among them
+   A: an ACL in each index entry, so each copy has its own; Object Ownership is a setting of the bucket
+   Builds on public reads by bucket policy (docs/superpowers/specs/2026-12-26-public-read-policy-design.md): unsigned
+   requests are served and judged by L's `Authorization`; a bucket's record holds what everyone may do; the public
+   access block is kept, and its `BlockPublicAcls` and `IgnorePublicAcls`, today without effect, get theirs
+   To settle in the design:
+   - Whether ACLs are off in a new bucket, as on AWS, or on, as in Ceph and as the s3-tests expect
+   - Reads are then judged after the object's entry is found, where today the bucket's record decides before it: a
+     refused caller must still not learn whether a key exists (403, unless it may list the bucket)
+   - The other canned ACLs (`public-read-write`, `authenticated-read`) and grants to single accounts
+
+
 9. Object tagging and GetObjectAttributes
    L: `x-amz-tagging` on PUT, CreateMultipartUpload and CopyObject (with the tagging directive); Get, Put and
       DeleteObjectTagging; the tag count on GET and HEAD; GetObjectAttributes, with its parts listing
@@ -64,20 +79,6 @@ Rules for every item
    To settle in the design:
    - Each object keeps its own result and its own condition: one that fails must not fail the others
    - Recognising what was committed after an unknown outcome
-
-14. Public ACLs, for full parity with AWS and Ceph on public reads (not in the outline)
-   L: `public-read` on buckets (anyone may list) and on objects (anyone may read that object), by header and by
-      PutBucketAcl and PutObjectAcl; GetAcl answers what is set; the Object Ownership setting of a bucket, which turns
-      its ACLs on or off; the s3-tests that set public ACLs, CORS's among them
-   A: an ACL in each index entry, so each copy has its own; Object Ownership is a setting of the bucket
-   Builds on public reads by bucket policy (docs/superpowers/specs/2026-12-26-public-read-policy-design.md): unsigned
-   requests are served and judged by L's `Authorization`; a bucket's record holds what everyone may do; the public
-   access block is kept, and its `BlockPublicAcls` and `IgnorePublicAcls`, today without effect, get theirs
-   To settle in the design:
-   - Whether ACLs are off in a new bucket, as on AWS, or on, as in Ceph and as the s3-tests expect
-   - Reads are then judged after the object's entry is found, where today the bucket's record decides before it: a
-     refused caller must still not learn whether a key exists (403, unless it may list the bucket)
-   - The other canned ACLs (`public-read-write`, `authenticated-read`) and grants to single accounts
 
 
 Not in Phase 2
