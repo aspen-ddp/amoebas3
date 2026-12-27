@@ -1,6 +1,6 @@
 # Public reads by ACL, and Object Ownership
 
-Date: 2026-12-26. Status: proposed. It is item 8b of Phase 2 (`Todo.txt`), and builds on
+Date: 2026-12-26. Status: approved. It is item 8b of Phase 2 (`Todo.txt`), and builds on
 `2026-12-26-public-read-policy-design.md` ("the policy design").
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided; "shown" what was proposed to
@@ -75,8 +75,8 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
   public when they are turned on (my call)
 - The owner shown (GetObjectAcl, listings with owners, ListMultipartUploads and ListParts) is worked out by L from the
   setting as it is now, the writer, and whether the write carried `bucket-owner-full-control`, a fact stored beside the
-  ACL that PutObjectAcl never changes (my call: on AWS `BucketOwnerPreferred` decides once, at the write). No right depends on it. An upload's `Initiator` stays the account that began it. For objects written by
-  another account this changes what a default bucket shows today, the writer
+  ACL that PutObjectAcl never changes (my call: on AWS `BucketOwnerPreferred` decides once, at the write). No right
+  depends on it. An upload's `Initiator` stays the account that began it. For objects written by another account this changes what a default bucket shows today, the writer
 
 ## ACLs
 
@@ -98,7 +98,8 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
   back. Malformed bodies stay `MalformedACLError`
 - **GetAcl** answers the group's `READ` first, then the owner's `FULL_CONTROL` (Ceph's order, which its tests rely on).
   There is always exactly one `FULL_CONTROL`, of the owner shown; that the bucket's owner has it too is not listed when
-  another account is shown (my call). While ACLs are off it answers the bucket's owner with `FULL_CONTROL` alone. `IgnorePublicAcls` does not change the answer
+  another account is shown (my call). While ACLs are off it answers the bucket's owner with `FULL_CONTROL` alone.
+  `IgnorePublicAcls` does not change the answer
 - PutObjectAcl changes the ACL alone: data, ETag, metadata and last-modified stay
 
 ### Who may set them
