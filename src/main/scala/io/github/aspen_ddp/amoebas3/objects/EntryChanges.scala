@@ -86,8 +86,8 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
             Future.failed(S3Error.ServiceUnavailable())
           else
             val value = encoded(changed)
-            EntryRoom.checkIn(client, found.record.indexRoot, IndexEntries.indexKey(key), value,
-                Some(encoded(found.entry))) match
+            EntryRoom.checkIn(client, found.record.indexRoot, EntryRoom.IndexKeyBytes, IndexEntries.indexKey(key),
+                value, Some(encoded(found.entry))) match
               case Left(tooLarge) => Future.failed(tooLarge)
               case Right(()) =>
                 retry.requiring(found.revision)

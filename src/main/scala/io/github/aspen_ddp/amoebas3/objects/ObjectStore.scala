@@ -316,7 +316,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     * A value too large for the index (`EntryRoom`) aborts the transaction with InvalidRequest, unless it is no larger
     * than the one it replaces. That too is judged on settled values only, after the precondition. Only such a value
     * has the key read before the leaf as well: Aspen refuses one larger than a node as it is staged, and that failure
-    * (NodeSizeExceeded) says nothing of what the key holds
+    * (NodeSizeExceeded) says nothing of what the key holds. Like the precondition's, this refusal may follow an attempt
+    * of unknown outcome that recognition did not find committed, but that committed since and was overwritten: it says
+    * that this attempt writes nothing, not that no earlier one did
     */
   private[amoebas3] def stageEntry(name: String, record: BucketRecord, key: String, value: Value,
                                    precondition: Option[WritePrecondition] = None)
@@ -324,7 +326,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     val indexKey = IndexEntries.indexKey(key)
 
     def room(replaced: Option[ValueState]): Either[S3Error, Unit] =
-      EntryRoom.checkIn(client, record.indexRoot, indexKey, value.bytes, replaced.map(_.value.bytes))
+      EntryRoom.checkIn(client, record.indexRoot, EntryRoom.IndexKeyBytes, indexKey, value.bytes,
+        replaced.map(_.value.bytes))
 
     def refuse(held: Option[ValueState]): Unit =
       judge(key, held, precondition).foreach(failed => tx.abortAndThrow(failed))

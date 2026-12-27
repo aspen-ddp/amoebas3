@@ -94,7 +94,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     def attempt(): Future[UploadInfo] = client.transact: tx =>
       given Transaction = tx
       buckets.prepareGuardLive(name, check).flatMap: record =>
-        EntryRoom.checkIn(client, record.uploadsRoot, key, value.bytes, None)
+        EntryRoom.checkIn(client, record.uploadsRoot, EntryRoom.UploadKeyBytes, key, value.bytes, None)
           .left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
         attempted = Some(record)
         tx.replaySafe("tombstones: a key is absent only after its replay window closed")
@@ -309,7 +309,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
     *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
     *    DoesNotExist (the upload record's pin makes the transaction safe to replay). The request's precondition false
-    *    there aborts the transaction with ConditionFailed
+    *    there aborts the transaction with ConditionFailed, and an entry too large for the index with InvalidRequest
     *
     * Answers the object's info, the part table, the rewrite and the cleanups for the caller's one
     * `prepareQueueAll`: the `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the

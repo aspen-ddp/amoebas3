@@ -14,35 +14,42 @@ import scala.util.Try
   * of a bucket's trees must fit a node of its own between the longest bounds
   */
 private[amoebas3] object EntryRoom:
-  /** The longest S3 key, and what surrounds it in an upload record's key (which doubles each NUL of the S3 key, not
-    * counted here)
-    */
-  val MaxKeyBytes: Int = 1024 + 19
+  /** The longest key of a bucket's index: an S3 key's */
+  val IndexKeyBytes: Int = 1024
 
-  /** What a node's two bounds and its pointer to the next node, which repeats a bound, can take, and its own fields.
-    * Those, with the entry's revision, timestamp and lengths, are at most 76 bytes
+  /** The longest key of a bucket's uploads tree: an upload record's, which doubles each NUL of the S3 key and puts 19
+    * bytes around it (`UploadKeys.uploadKey`)
     */
-  val BoundsBytes: Int = 3 * MaxKeyBytes + 512
+  val UploadKeyBytes: Int = 2 * IndexKeyBytes + 19
 
-  /** The most bytes of key and value in a tree of `nodeSize`-byte nodes. Under 7 KiB the bounds would leave too little
-    * for nearly any entry, so an entry of half a node is taken, which may still block a split
+  /** What a node's two bounds and its pointer to the next node, which repeats a bound, can take in a tree of keys of up
+    * to `longestKey` bytes, and its own fields. Those, with the entry's revision, timestamp and lengths, are at most 76
+    * bytes
     */
-  def most(nodeSize: Int): Int = math.max(nodeSize - BoundsBytes, nodeSize / 2)
+  def boundsBytes(longestKey: Int): Int = 3 * longestKey + 512
+
+  /** The most bytes of key and value in a tree of `nodeSize`-byte nodes and keys of up to `longestKey` bytes. In small
+    * nodes the bounds would leave too little for nearly any entry, so an entry of half a node is taken, which may still
+    * block a split
+    */
+  def most(nodeSize: Int, longestKey: Int): Int = math.max(nodeSize - boundsBytes(longestKey), nodeSize / 2)
 
   /** InvalidRequest if `key` and `value` take more than `most`, and more than `replaced`, the value there now, did */
-  def check(nodeSize: Int, key: Key, value: Array[Byte], replaced: Option[Array[Byte]]): Either[S3Error, Unit] =
+  def check(nodeSize: Int, longestKey: Int, key: Key, value: Array[Byte],
+            replaced: Option[Array[Byte]]): Either[S3Error, Unit] =
     val size = key.bytes.length + value.length
-    if size <= most(nodeSize) || replaced.exists(_.length >= value.length) then
+    val limit = most(nodeSize, longestKey)
+    if size <= limit || replaced.exists(_.length >= value.length) then
       Right(())
     else
-      Left(S3Error.InvalidRequest("The object's headers, metadata and tags are too large together: " +
-        s"$size bytes, of at most ${most(nodeSize)}"))
+      Left(S3Error.InvalidRequest(
+        s"The object's headers, metadata and tags are too large together: $size bytes, of at most $limit"))
 
   /** `check` in the tree whose encoded root is `root`, a field of the bucket's record. A root that does not decode
     * passes: the write itself then fails, as every use of the tree does
     */
-  def checkIn(client: AspenClient, root: ByteString, key: Key, value: Array[Byte],
+  def checkIn(client: AspenClient, root: ByteString, longestKey: Int, key: Key, value: Array[Byte],
               replaced: Option[Array[Byte]]): Either[S3Error, Unit] =
     Try(Root(client, root.toByteArray).nodeAllocator.getMaxNodeSize(0)).toOption match
-      case Some(nodeSize) => check(nodeSize, key, value, replaced)
+      case Some(nodeSize) => check(nodeSize, longestKey, key, value, replaced)
       case None => Right(())

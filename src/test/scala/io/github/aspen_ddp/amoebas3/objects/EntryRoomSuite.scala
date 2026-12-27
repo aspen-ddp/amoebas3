@@ -5,17 +5,21 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CannedAcl as StoredAcl, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.InFlightEntries
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
-import io.github.aspen_ddp.amoebas3.uploads.Uploads
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.tkvl.Root
+import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root}
 import io.github.aspen_ddp.aspen.common.objects.Key
+
+import com.google.protobuf.ByteString
 
 import org.scalatest.Assertion
 
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.util.Random
 
@@ -26,7 +30,8 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
   import EntryFixtures.Segment
 
   private val NodeSize = 16 * 1024
-  private val Most = EntryRoom.most(NodeSize)
+  private val Most = EntryRoom.most(NodeSize, EntryRoom.IndexKeyBytes)
+  private val MostUpload = EntryRoom.most(NodeSize, EntryRoom.UploadKeyBytes)
 
   // The most the limits allow
   private val Inline = IndexEntries.InlineLimit
@@ -54,19 +59,19 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
     through.getOrElse(f.store).put(PutObjectRequest(Authorize.Always, Bucket, key, size, ByteStream(bytes),
       digestsOf(bytes), Owner, metadata, tags = tags, precondition = precondition))
 
-  private def isTooLarge(err: Throwable): Assertion = err match
+  private def isTooLarge(err: Throwable, most: Int = Most): Assertion = err match
     case S3Error.InvalidRequest(message) =>
       message should fullyMatch regex
-        s"The object's headers, metadata and tags are too large together: \\d+ bytes, of at most $Most"
+        s"The object's headers, metadata and tags are too large together: \\d+ bytes, of at most $most"
     case other => fail(s"not InvalidRequest: $other")
 
-  /** The Content-Disposition with which `write` makes an entry of exactly `Most` bytes, from its refusal of a longer */
-  private def fitting(write: Int => Future[Any]): Future[Int] =
+  /** The Content-Disposition with which `write` makes an entry of exactly `most` bytes, from its refusal of a longer */
+  private def fitting(most: Int)(write: Int => Future[Any]): Future[Int] =
     val tooLong = 16000
     write(tooLong).failed.map: err =>
-      isTooLarge(err)
+      isTooLarge(err, most)
       val size = "(\\d+) bytes".r.findFirstMatchIn(err.getMessage).get.group(1).toInt
-      tooLong - (size - Most)
+      tooLong - (size - most)
 
   /** The index's keys, tombstones included */
   private def indexKeys(f: Fixture): Future[Set[Key]] =
@@ -100,16 +105,26 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
     f.buckets.getUnchecked(Bucket).map(_.get).map: record =>
       Set(record.indexRoot, record.uploadsRoot).map(r => Root(client, r.toByteArray).nodeAllocator.getMaxNodeSize(0))
 
+  /** `record` with empty trees of `nodeSize`-byte nodes */
+  private def withNodes(record: BucketRecord, nodeSize: Int): BucketRecord =
+    def small(root: ByteString): ByteString =
+      val decoded = Root(client, root.toByteArray)
+      val nodes = new NodeAllocator(client, List(decoded.nodeAllocator.tiers.head._1 -> nodeSize))
+      ByteString.copyFrom(decoded.copy(nodeAllocator = nodes).encode())
+    record.copy(indexRoot = small(record.indexRoot), uploadsRoot = small(record.uploadsRoot))
+
   test("the most is the node less its bounds, or half of a small node"):
-    EntryRoom.BoundsBytes shouldBe 3641
-    EntryRoom.most(NodeSize) shouldBe 12743
-    EntryRoom.most(2 * 3641) shouldBe 3641
-    EntryRoom.most(1000) shouldBe 500
+    Most shouldBe 12800
+    MostUpload shouldBe 9671
+    EntryRoom.most(2 * 3584, EntryRoom.IndexKeyBytes) shouldBe 3584
+    EntryRoom.most(1000, EntryRoom.IndexKeyBytes) shouldBe 500
+    EntryRoom.most(1000, EntryRoom.UploadKeyBytes) shouldBe 500
 
   test("an entry is checked with its key, and passes at the most, or if no larger than what it replaces"):
     val key = Key(new Array[Byte](43))
     def refused(size: Int, replaced: Option[Int]): Boolean =
-      EntryRoom.check(NodeSize, key, new Array[Byte](size), replaced.map(new Array[Byte](_))).isLeft
+      EntryRoom.check(NodeSize, EntryRoom.IndexKeyBytes, key, new Array[Byte](size),
+        replaced.map(new Array[Byte](_))).isLeft
     val most = Most - 43
     refused(most, None) shouldBe false
     refused(most + 1, None) shouldBe true
@@ -143,8 +158,8 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
         uploads = new Uploads(f.gateway, f.buckets, f.store)
         create = (key: String, n: Int) =>
           uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner, disposed(n)))
-        inEntry <- fitting(n => store(f, keys.head, 0, disposed(n)))
-        inRecord <- fitting(create(keys.head, _))
+        inEntry <- fitting(Most)(n => store(f, keys.head, 0, disposed(n)))
+        inRecord <- fitting(MostUpload)(create(keys.head, _))
         _ <- inTurn(keys)(store(f, _, 0, disposed(inEntry)))
         _ <- inTurn(keys)(create(_, inRecord))
         entry <- store(f, "y" * 1024, 0, disposed(inEntry + 1)).failed
@@ -153,9 +168,32 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
         count <- uploadCount(f)
       yield
         isTooLarge(entry)
-        isTooLarge(record)
+        isTooLarge(record, MostUpload)
         stored shouldBe keys.map(IndexEntries.indexKey).toSet
         count shouldBe keys.size
+
+  atest("uploads of keys of NULs, which their records' keys double, are neighbours at just the most"):
+    audited: _ =>
+      // Of 2061 bytes in the tree, and between them the longest there is, of 2067
+      val keys = new Random(1).shuffle((0 until 10).map(i => "\u0000" * 1018 + f"$i%06d").toVector)
+      val longest = "\u0000" * 1024
+      for
+        f <- start()
+        uploads = new Uploads(f.gateway, f.buckets, f.store)
+        create = (key: String, n: Int) =>
+          uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner, disposed(n)))
+        inRecord <- fitting(MostUpload)(create(keys.head, _))
+        inLongest <- fitting(MostUpload)(create(longest, _))
+        _ <- inTurn(keys): key =>
+          create(key, inRecord).flatMap(_ => create(longest, inLongest))
+        refused <- create(longest, inLongest + 1).failed
+        count <- uploadCount(f)
+        listed <- uploads.listUploads(ListUploadsRequest(Authorize.Always, Bucket))
+      yield
+        UploadKeys.uploadKey(longest, UUID.randomUUID()).bytes.length shouldBe EntryRoom.UploadKeyBytes
+        isTooLarge(refused, MostUpload)
+        count shouldBe 2 * keys.size
+        listed.uploads.map(_.key) shouldBe Vector.fill(keys.size)(longest) ++ keys.sorted
 
   atest("a PUT whose entry is too large is refused, and stores nothing"):
     audited: _ =>
@@ -170,7 +208,7 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
         stored <- indexKeys(f)
         queue <- f.queue()
       yield
-        List(whole, within, segment).foreach(isTooLarge)
+        List(whole, within, segment).foreach(isTooLarge(_))
         stored shouldBe empty
         queue shouldBe empty
 
@@ -243,7 +281,7 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
           uploads.create(CreateUploadRequest(Authorize.Always, Bucket, "k", Owner, disposed(n))).failed)
         count <- uploadCount(f)
       yield
-        refused.foreach(isTooLarge)
+        refused.foreach(isTooLarge(_, MostUpload))
         count shouldBe 0
 
   // One part of one segment, whose segment the entry names, and one of a tree, for which Complete assembles another
@@ -251,14 +289,18 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
     atest(s"Complete is refused if the object's entry is too large, of $what: the upload stays, and aborts"):
       audited: _ =>
         val bytes = content(size)
-        val key = longKeys(1).head
+        val key = "k"
+        // In nodes this small both trees take entries of half a node. In large ones a record that is taken leaves its
+        // object's entry room
+        val most = 2048
         for
           f <- start()
+          _ <- change(f.service)(withNodes(_, 2 * most))
           uploads = new Uploads(f.gateway, f.buckets, f.store)
           create = (n: Int) =>
             uploads.create(CreateUploadRequest(Authorize.Always, Bucket, key, Owner, disposed(n)))
           // The object's entry has its size, MD5, write id and data as well
-          n <- fitting(create)
+          n <- fitting(most)(create)
           upload <- create(n)
           part <- uploads.uploadPart(UploadPartRequest(Authorize.Always, Bucket, key, upload.uploadId, 1, size,
             ByteStream(bytes), digestsOf(bytes)))
@@ -273,8 +315,8 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
           _ <- uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, key, upload.uploadId))
           gone <- uploads.listParts(ListPartsRequest(Authorize.Always, Bucket, key, upload.uploadId)).failed
         yield
-          isTooLarge(first)
-          isTooLarge(second)
+          isTooLarge(first, most)
+          isTooLarge(second, most)
           stored shouldBe empty
           parts.parts shouldBe Vector(part)
           running shouldBe 0
@@ -347,3 +389,65 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
       yield
         isTooLarge(refused)
         gone shouldBe S3Error.NoSuchKey("k")
+
+  atest("a condition and the size that both fail only once the leaf is read: the condition is told"):
+    audited: _ =>
+      for
+        f <- holding(EntryFixtures.Kind.Inline)
+        _ <- overfill(f)
+        before <- f.head()
+        seamed = f.seamed()
+        writes = new AtomicInteger
+        _ = seamed.beforeIndexWrite = () =>
+          writes.incrementAndGet()
+          f.put(EntryFixtures.Kind.Inline, seed = 2).flatMap(_ => waitForTransactionsToComplete())
+        refused <- store(f, "k", 0, disposed(Most - 10), through = Some(seamed),
+          precondition = Some(WritePrecondition.IfMatch(before.etag))).failed
+        now <- f.head()
+      yield
+        // Both passed on the entry read first
+        writes.get shouldBe 1
+        refused shouldBe a[S3Error.PreconditionFailed]
+        now.etag should not be before.etag
+        now.size shouldBe EntryFixtures.Kind.Inline.size
+
+  // A replacement over the most, taken as it is no larger than what it replaces, whose first attempt ends Unknown
+  for (what, committed) <- List("committed is recognised" -> true, "did not commit is made again" -> false) do
+    def store1(f: Fixture): Seamed =
+      f.seamed(if committed then PartialFunction.empty else { case 1 => Future.failed(unknown()) })
+
+    def reported(): Future[Unit] = if committed then nextCommitReportedUnknown() else Future.unit
+
+    val attempts = if committed then 1 else 2
+
+    atest(s"a PUT over the most, of unknown outcome, that $what"):
+      audited: _ =>
+        for
+          f <- holding(EntryFixtures.Kind.Inline)
+          _ <- overfill(f)
+          seamed = store1(f)
+          _ <- reported()
+          put <- store(f, "k", 0, disposed(Most - 10), through = Some(seamed))
+          now <- f.head()
+          fresh <- store(f, "new", 0, disposed(Most - 10)).failed
+        yield
+          net.pendingUnknownCommits shouldBe 0
+          seamed.prepares.get shouldBe attempts
+          now shouldBe put
+          now.metadata shouldBe disposed(Most - 10)
+          isTooLarge(fresh)
+
+    atest(s"a change of an entry over the most, of unknown outcome, that $what"):
+      audited: _ =>
+        for
+          f <- start()
+          _ <- f.put(EntryFixtures.Kind.Inline, acl = ObjectAcl(CannedAcl.PublicRead))
+          over <- overfill(f)
+          seamed = store1(f)
+          _ <- reported()
+          _ <- f.setAcl(CannedAcl.AuthenticatedRead, through = seamed)
+          (now, _) <- f.held()
+        yield
+          net.pendingUnknownCommits shouldBe 0
+          seamed.prepares.get shouldBe attempts
+          now shouldBe over.copy(acl = StoredAcl.ACL_AUTHENTICATED_READ)
