@@ -473,8 +473,8 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       noBucket.getMessage should include("bucket-b")
       toOwner.getMessage should include("bucket-a")
 
-  atest("listGateways shows a named gateway's name, id, stamp age, queue length and waiting rewrites, " +
-    "and '-' for an unnamed one"):
+  atest("listGateways shows a named gateway's name, id, stamp age, caretaker, queue length and waiting rewrites, " +
+    "'-' for an unnamed one and for no caretaker, and the id of a caretaker without a name"):
     for
       service <- newService()
       empty <- Admin.listGateways(client, ServiceName)
@@ -483,6 +483,13 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       unnamedId = UUID.randomUUID()
       unnamed <- Gateway.start(client, GatewayConfig(ServiceName, unnamedId), resume = false)
       _ <- StampFixtures.foreignStamp(named, 5.seconds)
+      lookedAfterId = UUID.randomUUID()
+      lookedAfter <- Gateway.start(client, GatewayConfig(ServiceName, lookedAfterId), resume = false)
+      _ <- StampFixtures.foreignStamp(lookedAfter, 5.seconds, Some(namedId))
+      orphanedId = UUID.randomUUID()
+      orphaned <- Gateway.start(client, GatewayConfig(ServiceName, orphanedId), resume = false)
+      goneId = UUID.randomUUID()
+      _ <- StampFixtures.foreignStamp(orphaned, 5.seconds, Some(goneId))
       _ <- client.transact: tx =>
         given Transaction = tx
         tx.replaySafe("test: a queued purge")
@@ -499,11 +506,15 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
     yield
       named.stop()
       unnamed.stop()
+      lookedAfter.stop()
+      orphaned.stop()
       empty shouldBe ""
       val lines = listed.linesIterator.toList
-      lines.size shouldBe 2
-      lines should contain(s"- $unnamedId never 0 0")
-      lines.count(_.matches(s"gw-a $namedId \\d+s 2 3")) shouldBe 1
+      lines.size shouldBe 4
+      lines should contain(s"- $unnamedId never - 0 0")
+      lines.count(_.matches(s"gw-a $namedId \\d+s - 2 3")) shouldBe 1
+      lines.count(_.matches(s"- $lookedAfterId \\d+s gw-a 0 0")) shouldBe 1
+      lines.count(_.matches(s"- $orphanedId \\d+s $goneId 0 0")) shouldBe 1
       val byId = summaries.map(s => s.id -> s).toMap
       byId(namedId).name shouldBe Some("gw-a")
       byId(namedId).stampAgeMillis.get should be >= 60000L
