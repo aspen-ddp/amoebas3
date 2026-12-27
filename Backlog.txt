@@ -128,12 +128,13 @@ An unknown ACL number of an object keeps its bucket_owner_full_control
   The library's contract asks for `ObjectAcl()` for an unknown value. The object is private either way: the flag decides
   only the owner shown.
 
-About 1000 tiny metadata headers together with ten full tags are refused
-  S3's limit of 2048 bytes counts the names and values of user metadata. About 1000 headers of a 2-byte name and no
-  value are within it, but take about 6 KB stored. Alone they are accepted. Ten full tags take 3.9 KB more: with
-  4 KiB of inline data too that is about 14 KB, over the 12,800 bytes of an index entry (EntryRoom), and in an upload's
-  record about 10 KB, over its 9,671. Either is 400 InvalidRequest, whatever the key's length. No client is known to
-  send such a request.
+Several hundred tiny metadata headers together with ten full tags may be refused
+  S3's limit of 2048 bytes counts the names and values of user metadata, but each header takes some bytes more stored.
+  By calculation, 500 headers of a 2-byte name and a 2-byte value, 4 KiB of inline data and ten full tags make an entry
+  of about 13.1 KB, over the 12,800 bytes of an index entry (EntryRoom): 400 InvalidRequest, here for PutObjectTagging,
+  as so many headers and the tags may not fit one request. With 380 headers it depends on the key's length. About 1000
+  headers never get there: the server takes 16 KiB of request headers, and answers 431. No client is known to send
+  such requests.
 
 A large PUT whose entry is too large is refused only at its commit
   Its headers, metadata and tags are known before the body, but EntryRoom judges the entry as it is written, so the

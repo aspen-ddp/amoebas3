@@ -208,9 +208,9 @@ what, and what a policy may open to everyone. Here:
   HEAD and listings make no more reads for any of this
 - An object's headers, metadata and tags must fit its index entry, 12,800 bytes with the key and any inline data in a
   metadata pool of 16 KiB nodes, and a multipart upload's record 9,671 bytes. More is refused with `InvalidRequest`.
-  S3's own limits on metadata and tags fit, but for about 1,000 tiny metadata headers together with ten full tags: those
-  headers take about 6 KB stored, which leaves too little for the tags beside 4 KiB of inline data, or in an upload's
-  record
+  S3's own limits on metadata and tags fit, but for several hundred tiny metadata headers together with ten full tags
+  and about 4 KiB of inline data, fewer with a long key. About 1,000 such headers exceed the 16 KiB of headers the
+  server takes: `431`
 
 ### Presigned URLs and virtual-hosted addressing
 
