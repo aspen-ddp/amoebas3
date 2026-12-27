@@ -141,10 +141,10 @@ another gateway finish that, starting one if none runs, and try again. That can 
 its old data one more. If it is interrupted, look at `gateway-list`, and if the gateway is still there, run it again.
 The removed gateway's name may be used again: a `serve` under it registers a new gateway.
 
-While `gateway-remove` runs, `gateway-list` shows an id that is no gateway's as the caretaker, and so it does after an interrupted
-one, until a gateway takes over. Use it only once every gateway of the service runs this version: an older process of
-the removed gateway, still running or started before the removal, lacks the guards that keep it from stamping the
-gateway, or marking a bucket as being deleted, afterwards.
+While `gateway-remove` runs, `gateway-list` shows an id that is no gateway's as the caretaker, and so it does after an
+interrupted one, until a gateway takes over. Use it only once every gateway of the service runs this version: an older
+process of the removed gateway, still running or started before the removal, lacks the guards that keep it from stamping
+the gateway, or marking a bucket as being deleted, afterwards.
 
 ### Accounts and permissions
 
