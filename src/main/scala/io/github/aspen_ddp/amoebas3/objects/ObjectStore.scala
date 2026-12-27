@@ -627,11 +627,17 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
               case ((size, checksum), i) => ObjectPart(i + 1, size, checksum)
             ListObjectPartsResult(info, page, truncated = following.size > page.size)
 
-  /** Each part's size and checksum, in order, of `entry`, an object uploaded in parts */
+  /** Each part's size and checksum, in order, of `entry`, an object uploaded in parts: IllegalStateException if they
+    * are not as many as the entry counts, as a listing of them would be short of the object
+    */
   private def partsOf(entry: IndexValue.ObjectEntry): Future[Vector[(Long, Option[Checksum])]] =
-    rootOf(entry).flatMap:
+    val parts = rootOf(entry).flatMap:
       case Some((_, root)) => partTable(root)
       case None => Future.successful(Vector(entry.size -> IndexEntries.partChecksum(entry)))
+    parts.map: all =>
+      if all.size != entry.partsCount then
+        throw new IllegalStateException(s"An object of ${entry.partsCount} parts has ${all.size} listed")
+      all
 
   /** The part table of the multipart object whose root object is `root`: IllegalStateException if it names none */
   private def partTable(root: RootInfo): Future[Vector[(Long, Option[Checksum])]] =

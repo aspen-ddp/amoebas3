@@ -731,7 +731,8 @@ class RepackSuite extends RepackFixtures:
         ofGet <- beforeRoot(f)(gone("got"))
           .get(GetObjectRequest(Authorize.Always, Bucket, "got", partNumber = Some(1))).failed
       yield
-        ofList.getClass shouldBe ofGet.getClass
+        ofList shouldBe an [InvalidObject]
+        ofGet shouldBe an [InvalidObject]
 
   atest("an unreadable segment fails the rewrite, which stays listed; deleting the object cancels it"):
     audited: _ =>

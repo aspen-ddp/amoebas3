@@ -16,7 +16,7 @@ import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ReadTimeout, Transacti
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription,
@@ -1421,3 +1421,25 @@ class CompleteSuite extends AmoebaS3Suite:
         err <- listParts(f.objects, "k").failed
       yield
         err shouldBe an[IllegalStateException]
+
+  for (table, change) <- List[(String, Vector[PartInfo] => Vector[PartInfo])](
+    "fewer" -> (_.init), "more" -> (parts => parts :+ parts.last)
+  ) do
+    atest(s"a listing of a multipart object whose part table has $table parts than its entry counts fails " +
+      "IllegalStateException"):
+      audited: _ =>
+        for
+          f <- setup()
+          (_, parts, _) <- completedWithChecksums(f, "k", MiB5, 100)
+          root <- f.entry("k").flatMap(stored => rootInfoOf(rootObjectOf(stored)))
+          pointer = root.partTable.getOrElse(fail("no part table"))
+          state <- client.read(pointer)
+          _ <- client.transact: tx =>
+            given Transaction = tx
+            tx.overwrite(pointer, state.revision, DataBuffer(PartTables.encode(change(parts))))
+            Future.unit
+          first <- listParts(f.objects, "k", maxParts = 1).failed
+          rest <- listParts(f.objects, "k", afterPart = 1).failed
+        yield
+          first shouldBe an[IllegalStateException]
+          rest shouldBe an[IllegalStateException]
