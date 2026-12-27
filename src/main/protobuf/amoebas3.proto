@@ -27,7 +27,8 @@ message AccountRecord {
   bool no_buckets = 4;
 }
 
-// A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway
+// A gateway's liveness stamp, in its state object: rewritten every interval by the process running the gateway,
+// or by another gateway's process that looks after it while it is down
 message GatewayStamp {
   // The process that wrote it (16 UUID bytes), chosen at each start
   bytes process_id = 1;
@@ -35,6 +36,8 @@ message GatewayStamp {
   int64 interval_millis = 2;
   // When it was written, by the writer's clock
   int64 written_millis = 3;
+  // The gateway whose process looks after this one (16 UUID bytes). Empty in the stamp of the gateway's own process
+  bytes caretaker = 4;
 }
 
 // A bucket, under its name in the service's bucket registry

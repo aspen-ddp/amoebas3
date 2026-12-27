@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.codec.GatewayStamp
-import io.github.aspen_ddp.aspen.common.objects.{Insert, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
@@ -12,20 +12,32 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
 
 object StampFixtures:
-  /** Writes a stamp of another process (a new id) with `interval` over the gateway's current stamp, or none.
-    * Answers the stamp key's new revision
+  /** Writes a stamp of another process (a new id) with `interval` over the gateway's current stamp, or none: the
+    * gateway's own, or that of the gateway `caretaker`, whose process looks after it. Answers the stamp key's new
+    * revision
     */
-  def foreignStamp(gateway: Gateway, interval: FiniteDuration): Future[ObjectRevision] =
+  def foreignStamp(gateway: Gateway, interval: FiniteDuration,
+                   caretaker: Option[UUID] = None): Future[ObjectRevision] =
     val client = gateway.service.client
     given ExecutionContext = client.clientContext
     Liveness.read(gateway.service, gateway.stateObject).flatMap: found =>
       client.transact: tx =>
         val stamp = GatewayStamp(ByteString.copyFrom(uuid2byte(UUID.randomUUID())), interval.toMillis,
-          System.currentTimeMillis())
+          System.currentTimeMillis(), caretaker.fold(ByteString.EMPTY)(id => ByteString.copyFrom(uuid2byte(id))))
         val required = found match
           case Some((_, revision)) => KeyValueUpdate.KeyRevision(Gateway.StampKey, revision)
           case None =>
-            tx.replaySafe("a stamp key, once written, is never deleted")
+            tx.replaySafe("no test deletes a stamp key while this may be replayed")
             KeyValueUpdate.DoesNotExist(Gateway.StampKey)
         tx.update(gateway.stateObject, None, None, List(required), List(Insert(Gateway.StampKey, stamp.toByteArray)))
         Future.successful(tx.revision)
+
+  /** Deletes the id key of the gateway's state object, as its removal does. Its other keys stay */
+  def removeId(gateway: Gateway): Future[Unit] =
+    val client = gateway.service.client
+    given ExecutionContext = client.clientContext
+    client.settledReader.read(gateway.stateObject).flatMap: kvos =>
+      val required = KeyValueUpdate.KeyRevision(Gateway.IdKey, kvos.contents(Gateway.IdKey).revision)
+      client.transact: tx =>
+        tx.update(gateway.stateObject, None, None, List(required), List(Delete(Gateway.IdKey)))
+        Future.unit

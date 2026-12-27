@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, Liveness}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, Liveness, StampRole}
 import io.github.aspen_ddp.aspen.client.AspenClient
 
 import java.util.UUID
@@ -49,7 +49,7 @@ final class BenchGateways(client: AspenClient, serviceName: String, count: Int, 
       val settled = Promise[Unit]()
       settling.add(settled)
       exit.get().foreach(reason => settled.tryFailure(BenchGatewayExited(reason)))
-      val liveness = new Liveness(gateway, force = true, exited).start: () =>
+      val liveness = new Liveness(gateway, StampRole.Own(force = true), exited).start: () =>
         settled.tryComplete(Try:
           gateway.executor.resumeTasks()
           if drainer then

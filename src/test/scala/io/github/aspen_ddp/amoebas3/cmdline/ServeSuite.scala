@@ -6,8 +6,8 @@ import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.credentials.AccessKeys
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, GatewayRunning, InFlightEntries,
-  Liveness, OtherProcess}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNames, GatewayRemoved, GatewayRunning,
+  InFlightEntries, Liveness, OtherProcess, StampFixtures}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.service.NoSuchService
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
@@ -365,6 +365,27 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       aExits.calls.get shouldBe 0
       // B never stamped, so the stamp still moving is A's
       after.map(_._2) should not be before.map(_._2)
+
+  atest("a start of a gateway removed since it was loaded exits once"):
+    val exits = Exits()
+    for
+      _ <- newService()
+      removed = (config: GatewayConfig) =>
+        for
+          g <- Gateway.start(client, config, resume = false)
+          _ <- StampFixtures.removeId(g)
+        yield
+          g
+      serving <- serve(options(300.millis), exits, startGateway = Some(removed))
+      err <- serving.liveness.failed
+      (_, message) <- exits.first.future
+      _ <- sleep(300)
+    yield
+      err shouldBe GatewayRemoved(serving.gateway.id)
+      message should include("removed")
+      message should include(Name)
+      exits.calls.get shouldBe 1
+      serving.settled.isCompleted shouldBe false
 
   atest("a restart over a still stamp serves at once"):
     val exits = Exits()

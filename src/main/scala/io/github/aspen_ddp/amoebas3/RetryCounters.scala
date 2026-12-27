@@ -21,7 +21,8 @@ import scala.jdk.CollectionConverters.*
   * `gateway.register`, `service.create`, `keys.add`, `keys.update`, `keys.remove`, `accounts.create`,
   * `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`, `accounts.remove`;
   * `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's 25
-  * ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other)
+  * ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other); `caretaker.exit` (the
+  * same of another gateway's stamp, held as its caretaker, Other)
   */
 object RetryCounters:
   enum Kind:

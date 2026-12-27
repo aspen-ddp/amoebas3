@@ -4,7 +4,8 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries, Liveness, StampFixtures}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries, Liveness, StampFixtures,
+  StampRole}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, SmallTreeStore}
 import io.github.aspen_ddp.amoebas3.uploads.{HeldCommitUploads, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
@@ -362,7 +363,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
     audited: _ =>
       for
         f <- setup()
-        _ <- Liveness(f.gateway, force = false, _ => ()).start(() => ())
+        _ <- Liveness(f.gateway, StampRole.Own(force = false), _ => ()).start(() => ())
         key <- abandoned(f, "k")
         retired <- InFlightSweep(f.gateway).sweepOnce()
         entry <- f.inFlightAt(key)
@@ -376,7 +377,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
   atest("a sweep of a taken-over process retires nothing"):
     for
       f <- setup()
-      _ <- Liveness(f.gateway, force = false, _ => ()).start(() => ())
+      _ <- Liveness(f.gateway, StampRole.Own(force = false), _ => ()).start(() => ())
       first <- abandoned(f, "k1")
       second <- abandoned(f, "k2")
       _ <- StampFixtures.foreignStamp(f.gateway, 5.seconds)
@@ -410,7 +411,7 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
               TKVLInsert(InFlightEntries.key(UUID.randomUUID()),
                 Value(InFlightEntries.objectUpload(f.gateway.stateObject).toByteArray), requireDoesNotExist = true)
             f.gateway.inFlight(settled = false).prepareUpdates(inserts, Nil)
-      _ <- Liveness(f.gateway, force = false, _ => exits.incrementAndGet()).start(() => ())
+      _ <- Liveness(f.gateway, StampRole.Own(force = false), _ => exits.incrementAndGet()).start(() => ())
       sweep = InFlightSweep(f.gateway)
       t0 = System.nanoTime()
       first <- sweep.sweepOnce()

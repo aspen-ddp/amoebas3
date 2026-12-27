@@ -1,9 +1,12 @@
 package io.github.aspen_ddp.amoebas3.gateway
 
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.aspen.common.util.byte2uuid
+import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
+import io.github.aspen_ddp.amoebas3.codec.GatewayStamp
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.github.benmanes.caffeine.cache.Ticker
+import com.google.protobuf.ByteString
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -63,13 +66,26 @@ class LivenessSuite extends AmoebaS3Suite:
   private def storedProcess(gateway: Gateway): Future[Option[UUID]] =
     Liveness.read(gateway.service, gateway.stateObject).map(_.map(s => byte2uuid(s._1.processId.toByteArray)))
 
+  /** The caretaker the gateway's stamp names; None also if it has no stamp */
+  private def storedCaretaker(gateway: Gateway): Future[Option[UUID]] =
+    Liveness.read(gateway.service, gateway.stateObject).map(_.flatMap(s => Liveness.caretakerOf(s._1)))
+
+  private def caretakerExits(): Long =
+    RetryCounters.snapshot().getOrElse(("caretaker.exit", RetryCounters.Kind.Other), 0L)
+
+  /** Has `f` run once, before the first stamp transaction of `liveness` is sent */
+  private def beforeFirstStamp(liveness: Liveness)(f: => Future[Any]): Unit =
+    val stamps = new AtomicInteger(0)
+    liveness.beforeStamp = () =>
+      if stamps.incrementAndGet() == 1 then f.map(_ => ()) else Future.unit
+
   atest("a first start stamps at once and settles after three intervals"):
     ending:
       val exits = Exits()
       val settled = Promise[Long]()
       for
         gateway <- started(400.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         t0 = System.nanoTime()
         _ <- liveness.start(() => settled.trySuccess(System.nanoTime()))
         startedIn = millisSince(t0)
@@ -93,7 +109,7 @@ class LivenessSuite extends AmoebaS3Suite:
       for
         gateway <- started(200.millis)
         _ <- StampFixtures.foreignStamp(gateway, 200.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         t0 = System.nanoTime()
         _ <- liveness.start(() => ())
         startedIn = millisSince(t0)
@@ -110,7 +126,7 @@ class LivenessSuite extends AmoebaS3Suite:
       for
         gateway <- started(200.millis)
         _ <- StampFixtures.foreignStamp(gateway, 200.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         // The first read, and the first read after the watch's wait, fail
         _ = liveness.beforeWatchRead = () =>
           val n = reads.incrementAndGet()
@@ -129,9 +145,9 @@ class LivenessSuite extends AmoebaS3Suite:
       val starterSettled = Promise[Unit]()
       for
         gateway <- started(200.millis)
-        holding = Liveness(gateway, force = false, holderExits)
+        holding = Liveness(gateway, StampRole.Own(force = false), holderExits)
         _ <- holding.start(() => ())
-        starter = Liveness(sibling(gateway, 200.millis), force = false, starterExits)
+        starter = Liveness(sibling(gateway, 200.millis), StampRole.Own(force = false), starterExits)
         err <- starter.start(() => starterSettled.success(())).failed
         _ <- sleep(400)
         stamped <- storedProcess(gateway)
@@ -150,10 +166,10 @@ class LivenessSuite extends AmoebaS3Suite:
       val starterExits = Exits()
       for
         gateway <- started(400.millis)
-        holding = Liveness(gateway, force = false, Exits())
+        holding = Liveness(gateway, StampRole.Own(force = false), Exits())
         // Just stamped: its next stamp comes an interval (400 ms) later, after a watch on the starter's own interval
         _ <- holding.start(() => ())
-        starter = Liveness(sibling(gateway, 100.millis), force = false, starterExits)
+        starter = Liveness(sibling(gateway, 100.millis), StampRole.Own(force = false), starterExits)
         t0 = System.nanoTime()
         err <- starter.start(() => ()).failed
         watched = millisSince(t0)
@@ -169,11 +185,11 @@ class LivenessSuite extends AmoebaS3Suite:
       val settled = Promise[Long]()
       for
         gateway <- started(1600.millis)
-        holding = Liveness(gateway, force = false, holderExits)
+        holding = Liveness(gateway, StampRole.Own(force = false), holderExits)
         _ <- holding.start(() => ())
         // The holder's next stamp is then about 1200 ms after the forced start: 400 ms of margin for its exit
         _ <- sleep(400)
-        forced = Liveness(sibling(gateway, 400.millis), force = true, forcedExits)
+        forced = Liveness(sibling(gateway, 400.millis), StampRole.Own(force = true), forcedExits)
         t0 = System.nanoTime()
         _ <- forced.start(() => settled.success(System.nanoTime()))
         startedIn = millisSince(t0)
@@ -196,7 +212,7 @@ class LivenessSuite extends AmoebaS3Suite:
       val stamps = new AtomicInteger(0)
       for
         gateway <- started(200.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         _ = liveness.beforeStamp = () =>
           if stamps.incrementAndGet() == 1 then Future.unit
           else Future.failed(new IllegalStateException("the stamp cannot commit"))
@@ -225,7 +241,7 @@ class LivenessSuite extends AmoebaS3Suite:
       @volatile var lastAllowed = 0L
       for
         gateway <- started(500.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         _ = liveness.beforeStamp = () =>
           if stamps.incrementAndGet() <= committing then
             lastAllowed = System.nanoTime()
@@ -252,7 +268,7 @@ class LivenessSuite extends AmoebaS3Suite:
       val attempts = new AtomicInteger(0)
       for
         gateway <- started(400.millis)
-        liveness = Liveness(gateway, force = false, exits)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         // After the first stamp, two attempts of every three fail: a holder waiting for its next tick to try again
         // would miss two stamps in a row, and exit
         _ = liveness.beforeStamp = () =>
@@ -273,11 +289,275 @@ class LivenessSuite extends AmoebaS3Suite:
         gateway <- started(100.millis)
         n <- audited: audit =>
           for
-            _ <- Liveness(gateway, force = false, Exits()).start(() => ())
+            _ <- Liveness(gateway, StampRole.Own(force = false), Exits()).start(() => ())
             _ <- sleep(350)
-            _ <- Liveness(sibling(gateway, 100.millis), force = true, Exits()).start(() => ())
+            _ <- Liveness(sibling(gateway, 100.millis), StampRole.Own(force = true), Exits()).start(() => ())
             _ <- sleep(250)
           yield
             audit.touching(gateway.stateObject).size
       yield
         n should be >= 4
+
+  atest("a start over a caretaker's stamp takes it at once, and settles three intervals later"):
+    ending:
+      val exits = Exits()
+      val settled = Promise[Long]()
+      for
+        gateway <- started(400.millis)
+        _ <- StampFixtures.foreignStamp(gateway, 400.millis, Some(UUID.randomUUID()))
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
+        t0 = System.nanoTime()
+        _ <- liveness.start(() => settled.success(System.nanoTime()))
+        startedIn = millisSince(t0)
+        at <- settled.future
+        stamped <- storedProcess(gateway)
+        caretaker <- storedCaretaker(gateway)
+      yield
+        // A watch would take 800 ms
+        startedIn should be < 800L
+        millisBetween(t0, at) should be >= 1200L
+        stamped shouldBe Some(liveness.processId)
+        caretaker shouldBe None
+        exits.calls.get shouldBe 0
+
+  atest("a caretaker's stamp written during the watch is taken, not refused"):
+    ending:
+      val exits = Exits()
+      for
+        gateway <- started(200.millis)
+        _ <- StampFixtures.foreignStamp(gateway, 200.millis)
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
+        reads = new AtomicInteger(0)
+        // The caretaker stamps just before the read that ends the watch
+        _ = liveness.beforeWatchRead = () =>
+          if reads.incrementAndGet() == 2 then
+            StampFixtures.foreignStamp(gateway, 200.millis, Some(UUID.randomUUID())).map(_ => ())
+          else
+            Future.unit
+        _ <- liveness.start(() => ())
+        stamped <- storedProcess(gateway)
+        caretaker <- storedCaretaker(gateway)
+      yield
+        reads.get shouldBe 2
+        stamped shouldBe Some(liveness.processId)
+        caretaker shouldBe None
+        exits.calls.get shouldBe 0
+
+  atest("a caretaker that stamps between the read and the first stamp does not refuse the start"):
+    ending:
+      val exits = Exits()
+      val settled = Promise[Long]()
+      for
+        gateway <- started(200.millis)
+        by = UUID.randomUUID()
+        _ <- StampFixtures.foreignStamp(gateway, 200.millis, Some(by))
+        liveness = Liveness(gateway, StampRole.Own(force = false), exits)
+        _ = beforeFirstStamp(liveness)(StampFixtures.foreignStamp(gateway, 600.millis, Some(by)))
+        t0 = System.nanoTime()
+        _ <- liveness.start(() => settled.success(System.nanoTime()))
+        stamped <- storedProcess(gateway)
+        at <- settled.future
+      yield
+        stamped shouldBe Some(liveness.processId)
+        // The longer interval, of the caretaker's second stamp, counts
+        millisBetween(t0, at) should be >= 1800L
+        exits.calls.get shouldBe 0
+
+  atest("of two starts over a caretaker's stamp one runs and the other is refused"):
+    ending:
+      val exits = List(Exits(), Exits())
+      for
+        gateway <- started(200.millis)
+        _ <- StampFixtures.foreignStamp(gateway, 200.millis, Some(UUID.randomUUID()))
+        both = List(gateway, sibling(gateway, 200.millis)).zip(exits).map: (g, e) =>
+          Liveness(g, StampRole.Own(force = false), e)
+        // Neither writes its first stamp before both have read the caretaker's
+        reached = List.fill(2)(Promise[Unit]())
+        _ = both.zip(reached).foreach: (l, r) =>
+          l.beforeStamp = () =>
+            r.trySuccess(())
+            Future.sequence(reached.map(_.future)).map(_ => ())
+        outcomes <- Future.traverse(both)(_.start(() => ()).transform(o => scala.util.Success(o)))
+        stamped <- storedProcess(gateway)
+      yield
+        outcomes.count(_.isSuccess) shouldBe 1
+        val winner = outcomes.indexWhere(_.isSuccess)
+        outcomes(1 - winner).failed.get shouldBe GatewayRunning(gateway.id)
+        stamped shouldBe Some(both(winner).processId)
+        exits(winner).calls.get shouldBe 0
+        exits(1 - winner).calls.get shouldBe 1
+
+  atest("a caretaker stamps at once with its id, and its exit is called when the gateway returns"):
+    ending:
+      val caretakerExit = Exits()
+      val ownExits = Exits()
+      val by = UUID.randomUUID()
+      for
+        gateway <- started(400.millis)
+        over <- StampFixtures.foreignStamp(gateway, 400.millis)
+        caretaken = sibling(gateway, 400.millis)
+        caretaker = Liveness(caretaken, StampRole.Caretaker(by, Some(over)), caretakerExit)
+        t0 = System.nanoTime()
+        _ <- caretaker.start(() => ())
+        startedIn = millisSince(t0)
+        // Past its second stamp, which names the caretaker too
+        _ <- sleep(600)
+        named <- storedCaretaker(gateway)
+        stamped <- storedProcess(gateway)
+        exitsBefore = caretakerExits()
+        own = Liveness(gateway, StampRole.Own(force = false), ownExits)
+        t1 = System.nanoTime()
+        _ <- own.start(() => ())
+        (exitedAt, _) <- caretakerExit.first.future
+        returned <- storedProcess(gateway)
+      yield
+        // A watch would take 800 ms
+        startedIn should be < 800L
+        named shouldBe Some(by)
+        stamped shouldBe Some(caretaker.processId)
+        caretaken.stampGuard should not be None
+        millisBetween(t1, exitedAt) should be <= 800L
+        caretakerExit.calls.get shouldBe 1
+        caretakerExits() should be > exitsBefore
+        returned shouldBe Some(own.processId)
+        ownExits.calls.get shouldBe 0
+
+  atest("a caretaker whose stamp moved before its first stamp fails StampMoved without exit"):
+    ending:
+      val exits = Exits()
+      for
+        gateway <- started(200.millis)
+        // Before its read: a stamp where it saw none, then a later one than it saw
+        first <- StampFixtures.foreignStamp(gateway, 200.millis)
+        sawNone <- Liveness(sibling(gateway, 200.millis), StampRole.Caretaker(UUID.randomUUID(), None), exits)
+          .start(() => ()).failed
+        second <- StampFixtures.foreignStamp(gateway, 200.millis)
+        sawFirst <- Liveness(sibling(gateway, 200.millis), StampRole.Caretaker(UUID.randomUUID(), Some(first)), exits)
+          .start(() => ()).failed
+        // Between its read and its write, by another caretaker
+        raced = Liveness(sibling(gateway, 200.millis), StampRole.Caretaker(UUID.randomUUID(), Some(second)), exits)
+        written = Promise[ObjectRevision]()
+        _ = beforeFirstStamp(raced):
+          val stamping = StampFixtures.foreignStamp(gateway, 200.millis, Some(UUID.randomUUID()))
+          written.completeWith(stamping)
+          stamping
+        sawSecond <- raced.start(() => ()).failed
+        third <- written.future
+        _ <- sleep(500)
+        stored <- Liveness.read(gateway.service, gateway.stateObject)
+      yield
+        List(sawNone, sawFirst, sawSecond) shouldBe List.fill(3)(StampMoved(gateway.id))
+        stored.map(_._2) shouldBe Some(third)
+        exits.calls.get shouldBe 0
+
+  atest("a caretaker whose first stamp fails while the stamp is unmoved tries again an interval later"):
+    ending:
+      val exits = Exits()
+      for
+        gateway <- started(200.millis)
+        over <- StampFixtures.foreignStamp(gateway, 200.millis)
+        liveness = Liveness(gateway, StampRole.Caretaker(UUID.randomUUID(), Some(over)), exits)
+        _ = beforeFirstStamp(liveness)(Future.failed(new IllegalStateException("the stamp cannot commit")))
+        t0 = System.nanoTime()
+        _ <- liveness.start(() => ())
+        startedIn = millisSince(t0)
+        stamped <- storedProcess(gateway)
+      yield
+        startedIn should be >= 200L
+        stamped shouldBe Some(liveness.processId)
+        exits.calls.get shouldBe 0
+
+  atest("a caretaker whose stamps cannot commit exits after two intervals"):
+    ending:
+      val exits = Exits()
+      val stamps = new AtomicInteger(0)
+      for
+        gateway <- started(200.millis)
+        liveness = Liveness(gateway, StampRole.Caretaker(UUID.randomUUID(), None), exits)
+        _ = liveness.beforeStamp = () =>
+          if stamps.incrementAndGet() == 1 then Future.unit
+          else Future.failed(new IllegalStateException("the stamp cannot commit"))
+        t0 = System.nanoTime()
+        _ <- liveness.start(() => ())
+        (exitedAt, message) <- exits.first.future
+      yield
+        millisBetween(t0, exitedAt) should (be >= 400L and be <= 800L)
+        message should include("no stamp")
+        exits.calls.get shouldBe 1
+
+  atest("a first stamp over a state object without its id fails GatewayRemoved, also with --force"):
+    ending:
+      // `duringStart`: the id goes between the start's read and its first stamp, which only the guard can notice
+      def removedUnder(role: StampRole, duringStart: Boolean): Future[(Throwable, Exits, Boolean)] =
+        val exits = Exits()
+        for
+          gateway <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID(), stampInterval = 200.millis))
+          _ = gateways.add(gateway)
+          liveness = Liveness(gateway, role, exits)
+          _ <-
+            if duringStart then
+              beforeFirstStamp(liveness)(StampFixtures.removeId(gateway))
+              Future.unit
+            else
+              StampFixtures.removeId(gateway)
+          err <- liveness.start(() => ()).failed
+          stored <- Liveness.read(gateway.service, gateway.stateObject)
+        yield
+          err shouldBe GatewayRemoved(gateway.id)
+          (err, exits, stored.isDefined)
+      for
+        _ <- newService()
+        own <- removedUnder(StampRole.Own(force = false), duringStart = false)
+        ownRaced <- removedUnder(StampRole.Own(force = false), duringStart = true)
+        forced <- removedUnder(StampRole.Own(force = true), duringStart = false)
+        forcedRaced <- removedUnder(StampRole.Own(force = true), duringStart = true)
+        caretaker <- removedUnder(StampRole.Caretaker(UUID.randomUUID(), None), duringStart = false)
+        caretakerRaced <- removedUnder(StampRole.Caretaker(UUID.randomUUID(), None), duringStart = true)
+        messages <- Future.traverse(List(own, ownRaced, forced, forcedRaced))(_._2.first.future.map(_._2))
+      yield
+        val owns = List(own, ownRaced, forced, forcedRaced)
+        val caretakers = List(caretaker, caretakerRaced)
+        (owns ++ caretakers).map(_._3) should contain only false
+        owns.map(_._2.calls.get) should contain only 1
+        messages.foreach(_ should include("removed"))
+        caretakers.map(_._2.calls.get) should contain only 0
+
+  atest("a first stamp over a deleted state object fails GatewayRemoved"):
+    ending:
+      val exits = Exits()
+      for
+        gateway <- started(200.millis)
+        state <- client.settledReader.read(gateway.stateObject)
+        _ <- client.transact: tx =>
+          tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
+          Future.unit
+        _ <- waitForTransactionsToComplete()
+        err <- Liveness(gateway, StampRole.Own(force = false), exits).start(() => ()).failed
+        (_, message) <- exits.first.future
+      yield
+        err shouldBe GatewayRemoved(gateway.id)
+        message should include("removed")
+        exits.calls.get shouldBe 1
+
+  atest("a caretaker's stamps, and the gateway's over them, pass PinAudit"):
+    ending:
+      for
+        gateway <- started(100.millis)
+        n <- audited: audit =>
+          for
+            _ <- Liveness(sibling(gateway, 100.millis), StampRole.Caretaker(UUID.randomUUID(), None), Exits())
+              .start(() => ())
+            _ <- sleep(250)
+            _ <- Liveness(gateway, StampRole.Own(force = false), Exits()).start(() => ())
+            _ <- sleep(250)
+          yield
+            audit.touching(gateway.stateObject).size
+      yield
+        n should be >= 4
+
+  atest("a stamp's caretaker is read from 16 bytes only"):
+    val by = UUID.randomUUID()
+    Liveness.caretakerOf(GatewayStamp(caretaker = ByteString.copyFrom(uuid2byte(by)))) shouldBe Some(by)
+    Liveness.caretakerOf(GatewayStamp()) shouldBe None
+    Liveness.caretakerOf(GatewayStamp(caretaker = ByteString.copyFrom(Array[Byte](1, 2, 3)))) shouldBe None
+    Future.successful(succeed)

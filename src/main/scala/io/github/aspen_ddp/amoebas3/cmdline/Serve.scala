@@ -4,8 +4,8 @@ import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNameTaken, GatewayNames, GatewayRunning,
-  Liveness}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNameTaken, GatewayNames, GatewayRemoved,
+  GatewayRunning, Liveness, StampRole}
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.repack.Repacker
 import io.github.aspen_ddp.asyncs3.netty.{NettyServer, NettyServerConfig}
@@ -34,8 +34,9 @@ final case class ServeOptions(serviceName: String,
                               gateway: GatewayConfig => GatewayConfig = identity)
 
 /** A started `serve`: its gateway and listener. `liveness` completes when this process's first stamp commits, and
-  * fails GatewayRunning (once `exit` was called) when another process runs the gateway. `settled` completes once the
-  * settle period is over and the gateway's tasks, cleanup drainer and repacker have started
+  * fails, once `exit` was called, GatewayRunning when another process runs the gateway and GatewayRemoved when the
+  * gateway was removed. `settled` completes once the settle period is over and the gateway's tasks, cleanup drainer and
+  * repacker have started
   */
 final class Serving(val gateway: Gateway,
                     val server: NettyServer,
@@ -45,12 +46,12 @@ final class Serving(val gateway: Gateway,
 object Serve:
   /** Starts `serve`: resolves the gateway's name, starts the gateway, binds its S3 listener and prints
     * `listening on host:port` (the bound port) to `out`. Then, in the background, its `Liveness` takes the stamp
-    * (watching it first, unless `options.force`) and, after the settle period, starts the gateway's tasks, its cleanup
-    * drainer (whose loop runs the in-flight sweep) and its repacker: the only background work, which could harm
-    * another process running the gateway, starts only there. `exit` is how the process ends when it must stop (`halt`
-    * in production). A failure before the listener binds fails the future, the gateway, if started, stopped: nothing
-    * was stamped, and no background work ran. Once it listens, a stamp that cannot be taken (other than a refusal,
-    * which exits itself) or background work that fails to start calls `exit` too
+    * (watching it first, unless `options.force` or a caretaker holds it) and, after the settle period, starts the
+    * gateway's tasks, its cleanup drainer (whose loop runs the in-flight sweep) and its repacker: the only background
+    * work, which could harm another process running the gateway, starts only there. `exit` is how the process ends when
+    * it must stop (`halt` in production). A failure before the listener binds fails the future, the gateway, if
+    * started, stopped: nothing was stamped, and no background work ran. Once it listens, a stamp that cannot be taken
+    * (other than a refusal, which exits itself) or background work that fails to start calls `exit` too
     */
   def start(client: AspenClient, options: ServeOptions, out: PrintStream, exit: String => Unit): Future[Serving] =
     start(client, options, out, exit, config => Gateway.start(client, config, resume = false))
@@ -98,7 +99,7 @@ object Serve:
           out.println(s"listening on ${options.host}:${server.port}")
           out.flush()
           val settled = Promise[Unit]()
-          val liveness = new Liveness(gateway, options.force, exit).start: () =>
+          val liveness = new Liveness(gateway, StampRole.Own(options.force), exit).start: () =>
             settled.complete(Try(background(gateway, buckets)))
           watch(gateway, liveness, settled.future, exit)
           Serving(gateway, server, liveness, settled.future)
@@ -108,12 +109,12 @@ object Serve:
           throw err
 
   /** Has a process that cannot hold the stamp, or could not start its background work, exit: it would serve on with
-    * neither. A refusal (GatewayRunning) has called `exit` already
+    * neither. A refusal (GatewayRunning, GatewayRemoved) has called `exit` already
     */
   private def watch(gateway: Gateway, liveness: Future[Unit], settled: Future[Unit], exit: String => Unit)
                    (using ExecutionContext): Unit =
     liveness.failed.foreach:
-      case _: GatewayRunning =>
+      case _: GatewayRunning | _: GatewayRemoved =>
       case err => exit(s"Gateway ${gateway.id} could not take its liveness stamp, so it exits: $err")
     settled.failed.foreach: err =>
       exit(s"Gateway ${gateway.id} could not start its background work (tasks, cleanup, repack), so it exits: $err")
