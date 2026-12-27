@@ -49,6 +49,9 @@ Work in progress. Implemented so far:
   which name 47 more tests than before
 - Object tagging and GetObjectAttributes (see Tags and attributes below). Validated on three real host processes with
   the boto3 and AWS CLI smoke tests, `scripts/accounts.sh` and the s3-tests of the library's Phase 1 and Phase 2 lists
+- Take-over of dead gateways: the other gateways of a service finish the background work of one that is down, and
+  `gateway-remove` retires one for good (see When a gateway is down below). Validated on three real host processes with
+  `scripts/takeover.sh`
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -70,8 +73,8 @@ lists the commands, `./amoebas3 <command> --help` their options.
 ./amoebas3 key-create my-service alice               # prints a generated access key id and secret
 ./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
 ./amoebas3 gateway-list my-service                   # in another terminal: name, id, age of the stamp,
-                                                     # cleanup queue length, objects waiting to be rewritten
-                                                     # (repack)
+                                                     # caretaker, cleanup queue length, objects waiting to be
+                                                     # rewritten (repack)
 ```
 
 `account-list`, `account-rename` and `account-remove` manage a service's accounts. A command takes an account by name or
@@ -87,19 +90,52 @@ one must be created, under another name.
 
 A gateway is named on its first `serve`, which registers the name; later starts load it.
 
-A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`,
-5 s by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded
-interval: if it changes, the gateway runs elsewhere and `serve` exits. It then takes the stamp and waits a settle
-period (three times the longer of the intervals) before starting the gateway's background work (task resumption,
-cleanup, the in-flight sweep, repack), so a restarted gateway never treats the writes of the process it replaces as
-abandoned. It answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps
-committed for two intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the
-crashed process's stamp stays still through the watch.
+A gateway's background work runs in one process at a time. Each process writes a liveness stamp (`--stamp-interval`, 5 s
+by default), and a starting `serve` first watches the stamp for twice the longer of its own and the recorded interval:
+if it changes, the gateway runs elsewhere and `serve` exits. A stamp that another gateway wrote, looking after this one
+(see When a gateway is down below), it takes at once instead. It then takes the stamp and waits a settle period (three
+times the longer of the intervals) before starting the gateway's background work (task resumption, cleanup, the
+in-flight sweep, repack), so a restarted gateway never treats the writes of the process it replaces as abandoned. It
+answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps committed for two
+intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the crashed process's
+stamp stays still through the watch, or is a caretaker's by then.
 
 `--force` takes a running gateway over: the new process stamps at once, without the watch, and the old one, finding
 its stamp replaced, exits within one of its intervals. The new process's background work still waits for the settle
 period, and the in-flight sweep retires entries only under its own stamp, so the overlap does no harm: at worst a
 large write running while both processes are up fails with a 503, losing no data, and its client tries again.
+
+### When a gateway is down
+
+A gateway that is down leaves background work behind: data to free, bucket deletions under way, objects to rewrite. The
+other gateways of the service watch its liveness stamp, and once it has stood still for `--take-over-after` (1 minute by
+default, or three of the stamp intervals it records if that is longer), one of them does that work in its own process,
+after the settle period. It becomes the gateway's caretaker: `gateway-list` names it after the age of the stamp, and
+shows `-` for a gateway that looks after itself or that nobody looks after yet. This needs no operator, but one other
+gateway that runs. If the caretaker dies too, a third takes over both. If none is left, the work waits for the next
+gateway to start.
+
+- The caretaker does not serve the absent gateway's requests: a load balancer or DNS must send clients elsewhere
+- Requests that the gateway was serving fail, and what an unfinished upload stored is freed. A multipart upload keeps
+  its finished parts, and goes on through any other gateway. A bucket the gateway was deleting refuses writes, and other
+  gateways answer its DeleteBucket `409 OperationAborted`, until the caretaker has finished the deletion
+- The gateway keeps its identity. Start it again with a plain `serve`, however long it was away: it serves at once,
+  takes its stamp back without a watch, and after the settle period does its own work again. The caretaker then stops
+- The caretaker works with its own settings. `--data-grace-period` must be the same on every gateway of a service
+- A gateway that was only slow does no harm when it goes on: it finds its stamp replaced, and exits. Large uploads it
+  was receiving then may fail with a 503
+
+A caretaker stays one until the gateway returns, also with nothing left to do. To retire a gateway that will not return:
+
+```
+./amoebas3 gateway-remove my-service gw-2            # by name, or by the id gateway-list shows
+```
+
+It takes about half a minute. It refuses a gateway that runs, and one with work left, whose counts it prints: let
+another gateway finish that, and try again. That can take up to three `--data-grace-period`s after a multipart upload
+(45 minutes by default), as an object may wait two for its rewrite and its old data one more. If it is interrupted, look
+at `gateway-list`, and if the gateway is still there, run it again. The removed gateway's name may be used again: a
+`serve` under it registers a new gateway.
 
 ### Accounts and permissions
 
@@ -269,11 +305,11 @@ not give, preflights, the headers, and what browsers cache. Here:
 
 A multipart object is made of its parts' own segments, so parts that are not a multiple of the segment size (8 MiB as a
 rule) leave partly filled ones, and each takes a whole slot on an FSIF pool: 5 MiB parts (rclone's default) and 10 MiB
-parts (s3fs's) waste 37.5% of an object's slots. The gateway that completes such an upload rewrites the object into full
-segments in the background, once for all its copies, twice `--data-grace-period` (so 30 minutes by default) after the
-upload. Clients see no change: ETag, checksums, part numbers and last-modified stay, and downloads in progress go on. An
-object deleted or overwritten within one `--data-grace-period` of its upload, and not copied, is freed before its
-rewrite is due. Two options of `serve`:
+parts (s3fs's) waste 37.5% of an object's slots. The gateway that completes such an upload, or its caretaker, rewrites
+the object into full segments in the background, once for all its copies, twice `--data-grace-period` (so 30 minutes by
+default) after the upload. Clients see no change: ETag, checksums, part numbers and last-modified stay, and downloads in
+progress go on. An object deleted or overwritten within one `--data-grace-period` of its upload, and not copied, is
+freed before its rewrite is due. Two options of `serve`:
 
 - `--repack-min-savings <percent>` (default 10): the least share of an object's slots that a rewrite must save. It is
   judged when the upload completes, so a change affects later uploads only. Set it to 100, which turns repack off, if
@@ -284,8 +320,9 @@ rewrite is due. Two options of `serve`:
 
 While an object is rewritten, and for a further `--data-grace-period`, its old and new data exist together: leave room
 in the data pool for a second copy of what was uploaded recently. The last column of `gateway-list` is how many objects
-wait to be rewritten, those being rewritten included. A gateway rewrites only what it has put in its own list: those of
-a gateway that is gone for good keep their data as uploaded.
+wait to be rewritten, those being rewritten included. A gateway rewrites what is in its own list, and in that of a
+gateway it looks after while that one is down. Without another gateway to do so, they wait, readable as uploaded, until
+it returns.
 
 ## Deploying: amoebas3's jar on the Aspen hosts
 
@@ -312,11 +349,15 @@ scripts/cluster.sh up --key my-id:my-secret   # three hosts, metadata and FSIF d
                                               # prints S3_ENDPOINT=...; --segment-count N sets the FSIF pool's
                                               # slots per store (default 65536: one segment each)
 scripts/cluster.sh status
-scripts/cluster.sh down                       # kills the gateway and the hosts; the next "up" wipes target/cluster
+scripts/cluster.sh gateway-start second       # one more gateway of the service; prints its S3_ENDPOINT
+scripts/cluster.sh gateway-kill second        # kills it with -9; gateway-start starts it again
+scripts/cluster.sh down                       # kills the gateways and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
 scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
 scripts/accounts.sh                           # two accounts, and grants between them (needs uv)
 scripts/repack.sh                             # an object rewritten into full segments while it is read (needs uv)
+scripts/takeover.sh                           # a gateway killed amid its work, which another finishes; its return,
+                                              # and its removal (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 

@@ -1,6 +1,6 @@
 # Take-over of dead gateways, and removing a gateway
 
-Date: 2026-12-27. Status: approved. It is item 10 of Phase 2 (`Todo.txt`).
+Date: 2026-12-27. Status: implemented. It was item 10 of Phase 2 (`Todo.txt`).
 
 "Decided" marks what the user decided; "shown" what was proposed to the user, who did not object; "my call" a choice made
 while writing this, open to correction.

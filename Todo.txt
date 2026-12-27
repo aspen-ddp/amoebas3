@@ -20,16 +20,7 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-10. Take-over of dead gateways (from Backlog.txt, which has the background)
-   A: live gateways notice, by its liveness stamp, that a gateway is gone, and adopt its cleanup queue, in-flight tree,
-      durable tasks and waiting list (the objects it was to rewrite into full segments: the repack design)
-   To settle in the design:
-   - A gateway that is slow, not dead: every step must be safe while both run
-   - Which gateway takes over, and what happens if it dies too
-   - A gateway that comes back after being taken over
-   Test: kill a gateway with uploads, deletes and a bucket deletion in progress; another one finishes the cleanup
-
-11. Lifecycle rules (needs 10)
+11. Lifecycle rules
    L: Get, Put and DeleteBucketLifecycleConfiguration; the expiration header on GET, HEAD and PUT. Transitions between
       storage classes are refused
    A: a periodic durable task applying expiration (by age or date, filtered by prefix, tags and size) and

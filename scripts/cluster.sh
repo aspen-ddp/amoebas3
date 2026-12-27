@@ -12,19 +12,27 @@
 #                                                 prints S3_ENDPOINT=http://127.0.0.1:<port> on stdout.
 #                                                 An ID must be a valid account name: 1 to 64 letters, digits, ".",
 #                                                 "_" and "-", and not of the form of an account id (64 hex digits)
-#   scripts/cluster.sh status                     which processes run, and the endpoint
-#   scripts/cluster.sh down                       kill the gateway and the hosts (crash-only), keeping their directories
+#   scripts/cluster.sh gateway-start <name>       start one more gateway of the service, or one that was killed, and
+#                                                 print its S3_ENDPOINT. The name: 1 to 64 letters, digits, ".", "_"
+#                                                 and "-"
+#   scripts/cluster.sh gateway-kill <name>        kill -9 that gateway, which must run
+#   scripts/cluster.sh status                     which processes run, and the endpoints
+#   scripts/cluster.sh down                       kill every gateway and the hosts (crash-only), keeping their
+#                                                 directories
 #
-# A failure anywhere in "up" kills what it started and exits non-zero. Progress goes to stderr.
+# A failure anywhere in "up" kills what it started and exits non-zero, and one in "gateway-start" kills that gateway.
+# Progress goes to stderr.
 #
 # Environment: AMOEBAS3_CLUSTER_DIR (default target/cluster), ASPEN_DIR (default ../aspen), AMOEBAS3_HOST_HEAP (each
 # host's -Xmx, default 2g), AMOEBAS3_HOST_CACHE_MB (each host's object cache, default a quarter of its heap),
-# AMOEBAS3_SERVE_ARGS (more options for the gateway's "serve", split at spaces, default none: for example
-# "--data-grace-period 20s"). Under the cluster directory: host-X/ (each host's directory, logs in
-# host-X/logs/host.log), host-X.out and gateway.out (process output), host-X.hprof or gateway.hprof (a heap dump, on
-# OutOfMemoryError), build.log and commands.log (the setup's output), *.pid, endpoint, and aspen-client-config.yaml
-# (the client config for ./amoebas3 and Aspen's commands: --config target/cluster/aspen-client-config.yaml). "up" first
-# copies the last run's logs and heap dumps, not its storage, to <cluster directory>.prev.
+# AMOEBAS3_SERVE_ARGS (more options for the "serve" of the gateway that "up" or "gateway-start" starts, split at
+# spaces, default none: for example "--data-grace-period 20s"). Under the cluster directory: host-X/ (each host's
+# directory, logs in host-X/logs/host.log), host-X.out and gateway.out (process output), host-X.hprof or gateway.hprof
+# (a heap dump, on OutOfMemoryError), build.log and commands.log (the setup's output), *.pid, endpoint, and
+# aspen-client-config.yaml (the client config for ./amoebas3 and Aspen's commands: --config
+# target/cluster/aspen-client-config.yaml). Those of a gateway other than "validation" are gateway-<name>.out, .hprof,
+# .pid and .endpoint. A gateway started again keeps the output of its last run in gateway[-<name>].before.out. "up"
+# first copies the last run's logs and heap dumps, not its storage, to <cluster directory>.prev.
 #
 # The hosts run Aspen from the classpath its ./aspen launcher caches (from $ASPEN_DIR's compiled classes); amoebas3's
 # jars reach them through --load-jars. Ports: the hosts use 7750-7752, 7760-7762 and 7770-7772.
@@ -105,15 +113,37 @@ kill_process() {
   rm -f "$(pidfile "$name")"
 }
 
+# The process name of gateway $1, which its files are named after
+gateway_process() {
+  if [[ $1 == "$gateway" ]]; then echo gateway; else echo "gateway-$1"; fi
+}
+
+endpoint_file() {
+  if [[ $1 == "$gateway" ]]; then echo "$dir/endpoint"; else echo "$dir/gateway-$1.endpoint"; fi
+}
+
+# The names of the gateways other than "validation" that have a pid file: those started and not killed by this script
+other_gateways() {
+  local pf
+  for pf in "$dir"/gateway-*.pid; do
+    [[ -f $pf ]] || continue
+    pf=$(basename "$pf" .pid)
+    echo "${pf#gateway-}"
+  done
+}
+
 cmd_down() {
   kill_process gateway
+  local g
+  for g in $(other_gateways); do kill_process "gateway-$g"; done
   local h
   for h in "${hosts[@]}"; do kill_process "$h"; done
 }
 
 cmd_status() {
-  local name pid all=0
-  for name in "${hosts[@]}" gateway; do
+  local name pid all=0 others
+  others=$(other_gateways)
+  for name in "${hosts[@]}" gateway ${others:+$(printf 'gateway-%s ' $others)}; do
     if pid=$(cluster_pid "$name"); then
       echo "$name: running (pid $pid)"
     else
@@ -125,6 +155,11 @@ cmd_status() {
   if cluster_pid gateway > /dev/null && [[ -f $dir/endpoint ]]; then
     echo "S3_ENDPOINT=$(cat "$dir/endpoint")"
   fi
+  for name in $others; do
+    if cluster_pid "gateway-$name" > /dev/null && [[ -f $(endpoint_file "$name") ]]; then
+      echo "gateway-$name: S3_ENDPOINT=$(cat "$(endpoint_file "$name")")"
+    fi
+  done
   return $all
 }
 
@@ -182,28 +217,64 @@ host_ports() {
   echo --data-port "$p" --http-port $(( p + 1 )) --store-transfer-port $(( p + 2 ))
 }
 
+# Starts gateway $1, and returns once it listens, its endpoint in its endpoint file
 start_gateway() {
+  local name=$1 process out
+  process=$(gateway_process "$name")
+  out="$dir/$process.out"
+  rm -f "$(endpoint_file "$name")"
+  [[ ! -f $out ]] || mv "$out" "$dir/$process.before.out"
   local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
   "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g \
-    -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/gateway.hprof" -cp "$cp" \
+    -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/$process.hprof" -cp "$cp" \
     io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 \
     --base-domain localhost "${serve_args[@]}" \
-    "$service" "$gateway" > "$dir/gateway.out" 2>&1 &
-  echo $! > "$(pidfile gateway)"
+    "$service" "$name" > "$out" 2>&1 &
+  echo $! > "$(pidfile "$process")"
   disown
-  log "started gateway $gateway (pid $!)"
+  log "started gateway $name (pid $!)"
 
   local i line
   for i in $(seq 1 600); do
-    line=$(grep -m1 -E '^listening on .+:[0-9]+$' "$dir/gateway.out" || true)
+    line=$(grep -m1 -E '^listening on .+:[0-9]+$' "$out" || true)
     if [[ -n $line ]]; then
-      echo "http://127.0.0.1:${line##*:}" > "$dir/endpoint"
+      echo "http://127.0.0.1:${line##*:}" > "$(endpoint_file "$name")"
       return 0
     fi
-    alive gateway || die "the gateway exited before listening; see $dir/gateway.out"
+    alive "$process" || die "gateway $name exited before listening; see $out"
     sleep 0.2
   done
-  die "the gateway is not listening after 120 s; see $dir/gateway.out"
+  die "gateway $name is not listening after 120 s; see $out"
+}
+
+# Whether a gateway may be named $1 (GatewayNames.validate)
+valid_gateway_name() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+}
+
+started_process=
+gateway_cleanup() {
+  [[ -z $started_process ]] || kill_process "$started_process"
+}
+
+cmd_gateway_start() {
+  (( $# == 1 )) && valid_gateway_name "$1" || die "gateway-start needs a gateway's name"
+  local process; process=$(gateway_process "$1")
+  [[ -f $client && -s $repo_root/target/amoebas3-classpath ]] || die "no cluster in $dir: run \"$0 up\" first"
+  ! cluster_pid "$process" > /dev/null || die "gateway $1 already runs"
+  trap gateway_cleanup EXIT
+  started_process=$process
+  start_gateway "$1"
+  started_process=
+  echo "S3_ENDPOINT=$(cat "$(endpoint_file "$1")")"
+}
+
+cmd_gateway_kill() {
+  (( $# == 1 )) && valid_gateway_name "$1" || die "gateway-kill needs a gateway's name"
+  local process; process=$(gateway_process "$1")
+  cluster_pid "$process" > /dev/null || die "gateway $1 does not run"
+  kill_process "$process"
 }
 
 # The last run's logs and heap dumps, without its storage, go to $dir.prev before "up" wipes $dir: a chained run
@@ -324,7 +395,7 @@ cmd_up() {
   done
   (( ${#keys[@]} == 0 )) || log "added accounts and keys: $(for k in "${keys[@]}"; do printf '%s ' "${k%%:*}"; done)"
 
-  start_gateway
+  start_gateway "$gateway"
   up_done=1
   log "cluster is up; gateway output in $dir/gateway.out"
   echo "S3_ENDPOINT=$(cat "$dir/endpoint")"
@@ -335,6 +406,12 @@ shift || true
 case $cmd in
   up) cmd_up "$@" ;;
   down) cmd_down ;;
+  gateway-start) cmd_gateway_start "$@" ;;
+  gateway-kill) cmd_gateway_kill "$@" ;;
   status) cmd_status ;;
-  *) echo "usage: $0 up [--segment-count N] [--key ID:SECRET ...] | status | down" >&2; exit 2 ;;
+  *)
+    echo "usage: $0 up [--segment-count N] [--key ID:SECRET ...] | gateway-start <name> | gateway-kill <name> |" \
+      "status | down" >&2
+    exit 2
+    ;;
 esac

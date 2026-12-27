@@ -4,6 +4,9 @@
 # down on exit however it ends. Arguments are those of `amoebas3 bench` (see ./amoebas3 bench --help), without --service
 # and --config. Output also goes to target/bench/bench.log; the command's own files go where its --out says.
 #
+# The cluster's own gateway is started with --take-over-after 30d: the bench leaves a finished gateway behind after each
+# point, and doing their background work would disturb the points after it.
+#
 #   scripts/bench.sh rising-keys --concurrency 1,4 --duration 5s --warmup 2s --repeat 1
 #   scripts/bench.sh all --gateways 2
 set -euo pipefail
@@ -39,6 +42,7 @@ step() {
   return $status
 }
 
+export AMOEBAS3_SERVE_ARGS="--take-over-after 30d ${AMOEBAS3_SERVE_ARGS:-}"
 step "$repo_root/scripts/cluster.sh" up > /dev/null
 
 # The launcher execs java: the child is the bench's JVM. Its output goes through the tee
