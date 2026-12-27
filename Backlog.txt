@@ -67,7 +67,7 @@ A damaged length in an object pointer can exhaust the heap (Aspen)
 Six more tests fail now and then
   - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work
   - LivenessSuite "a start over a moving stamp is refused": once in a full run on 2026-12-26 under load, then passed 3
-    of 3 alone
+    of 3 alone; again on 2026-12-27
   - LivenessSuite "--force takes over at once and the old holder exits within one interval": timed out (120 s) once in a
     full run on 2026-12-26, then passed alone
   - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
@@ -118,12 +118,21 @@ BucketSettings.checkRoom restates how Aspen's stores size a KV entry
 BucketSettingsSuite "content writes and changes of settings do not collide" does not show that they overlapped
   The puts and the changes are only started together. Start the changes from a PUT's seam.
 
-A small PUT or a copy of unknown outcome over an object whose ACL was changed meanwhile can answer InternalError
-  PutObjectAcl moves the revision of the object's index entry. If the attempt did not commit, the retry then finds
-  neither its own entry nor the revision it required (PutRecognition.Unknowable). Rare, loses nothing, and the client
-  can try again.
+A small PUT or a copy of unknown outcome over an object whose ACL or tags changed can answer InternalError
+  PutObjectAcl, PutObjectTagging and DeleteObjectTagging move the revision of the object's index entry. If the attempt
+  did not commit, the retry then finds neither its own entry nor the revision it required (PutRecognition.Unknowable).
+  Rare, loses nothing, and the client can try again.
   Possible fix: recognise the entry to be replaced by its write id too, as recognisedDelete does.
 
 An unknown ACL number of an object keeps its bucket_owner_full_control
   The library's contract asks for `ObjectAcl()` for an unknown value. The object is private either way: the flag decides
   only the owner shown.
+
+About 1000 tiny metadata headers are refused
+  S3's limit of 2048 bytes counts the names and values of user metadata. About 1000 headers of a 2-byte name and no
+  value are within it, but take about 15 KB stored, more than an index or uploads entry may (EntryRoom): 400
+  InvalidRequest, and from about 9.7 KB already at CreateMultipartUpload. No client is known to send such a request.
+
+A large PUT whose entry is too large is refused only at its commit
+  Its headers, metadata and tags are known before the body, but EntryRoom judges the entry as it is written, so the
+  whole body is received and staged, then freed.

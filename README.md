@@ -47,6 +47,8 @@ Work in progress. Implemented so far:
   Validated on three real host processes with the boto3 smoke test (an object made public, read without a key, and
   closed again), the mc smoke test, `scripts/accounts.sh` and the s3-tests of the library's Phase 1 and Phase 2 lists,
   which name 47 more tests than before
+- Object tagging and GetObjectAttributes (see Tags and attributes below). Validated on three real host processes with
+  the boto3 and AWS CLI smoke tests, `scripts/accounts.sh` and the s3-tests of the library's Phase 1 and Phase 2 lists
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -120,10 +122,10 @@ The bucket is created over S3, with any client, while the gateway of the steps a
 `grant` sets what the account may do in the bucket, in place of what it could do before. A grant holds for the whole
 bucket:
 
-- `read`: GET and HEAD of objects, listing them, and HeadBucket
-- `write`: PUT, multipart uploads and DELETE. It does not include read. As on AWS, a write with
-  `If-Match` needs read too, and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and a
-  delete with `If-Match: *`, do not
+- `read`: GET and HEAD of objects, their tags and attributes, listing them, and HeadBucket
+- `write`: PUT, multipart uploads, DELETE, and setting and removing tags. It does not include read. As on AWS, a write
+  with `If-Match` needs read too, and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and
+  a delete with `If-Match: *`, do not
 - a copy needs read where its source is and write where its target is
 - either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
 - deleting the bucket, the ACL calls, and a write that asks for a public ACL stay the owner's alone
@@ -173,8 +175,9 @@ ACLs opened, objects included.
   object ACLs are in force: single objects may be public
   ```
 
-  The last line is there whenever ACLs are on and not ignored: which objects are public it does not tell.
-  Characters in a pattern that could forge or hide a line are shown as `\uXXXX`, and a backslash is doubled
+  A policy that lets everyone read tags or attributes adds `read-tags` and `read-attributes` lines. The last line is
+  there whenever ACLs are on and not ignored: which objects are public it does not tell. Characters in a pattern that
+  could forge or hide a line are shown as `\uXXXX`, and a backslash is doubled
 - What a policy or a `public-read` ACL allows, it allows every account too, granted or not, and `revoke` does not take
   it away. Nor does it take away what an `authenticated-read` ACL allows, which is for every account
 - A change of policy, ACL, ownership or block holds for every request that starts after it, on every gateway. Requests
@@ -190,6 +193,22 @@ ACLs opened, objects included.
   that the bucket already has take effect again
 - An ACL or an ownership with a value this version does not know counts as private, and as ACLs off. So does a
   missing one. Only `delete-bucket-ownership-controls`, `ObjectWriter` or `BucketOwnerPreferred` turns ACLs on
+
+### Tags and attributes
+
+PUT, multipart uploads and CopyObject set an object's tags; GetObjectTagging, PutObjectTagging and DeleteObjectTagging
+read, replace and remove them; GET and HEAD say how many there are to a caller who may read them. GetObjectAttributes
+answers the size, ETag, checksum and parts of an object without its data.
+[async-s3-server's README](../async-s3-server/README.md#tags-and-attributes) has the details: the limits, who may do
+what, and what a policy may open to everyone. Here:
+
+- The tags are in the object's index entry, so each copy has its own. A change of them leaves data, ETag, metadata,
+  ACL and last-modified alone, and copies no data
+- A GetObjectAttributes that asks for the parts makes the reads of a GET of a part. GET, HEAD and listings make no more
+  reads for any of this
+- An object's headers, metadata and tags must fit its index entry, 12,800 bytes with the key and any inline data in a
+  metadata pool of 16 KiB nodes, and a multipart upload's record 9,671 bytes. More is refused with `InvalidRequest`.
+  S3's own limits on metadata and tags fit, but for about 1,000 tiny metadata headers
 
 ### Presigned URLs and virtual-hosted addressing
 

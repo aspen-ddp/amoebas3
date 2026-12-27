@@ -20,12 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-9. Object tagging and GetObjectAttributes
-   L: `x-amz-tagging` on PUT, CreateMultipartUpload and CopyObject (with the tagging directive); Get, Put and
-      DeleteObjectTagging; the tag count on GET and HEAD; GetObjectAttributes, with its parts listing
-   A: tags in the index entry, so each copy has its own; changing them leaves data, ETag and last-modified alone
-   The other half of this bullet of the outline, the full set of checksum algorithms, is already in L
-
 10. Take-over of dead gateways (from Backlog.txt, which has the background)
    A: live gateways notice, by its liveness stamp, that a gateway is gone, and adopt its cleanup queue, in-flight tree,
       durable tasks and waiting list (the objects it was to rewrite into full segments: the repack design)
@@ -35,7 +29,7 @@ Rules for every item
    - A gateway that comes back after being taken over
    Test: kill a gateway with uploads, deletes and a bucket deletion in progress; another one finishes the cleanup
 
-11. Lifecycle rules (needs 9 and 10)
+11. Lifecycle rules (needs 10)
    L: Get, Put and DeleteBucketLifecycleConfiguration; the expiration header on GET, HEAD and PUT. Transitions between
       storage classes are refused
    A: a periodic durable task applying expiration (by age or date, filtered by prefix, tags and size) and
@@ -77,3 +71,5 @@ For bucket and user policies:
   policy can refuse them, so CreateBucket and ListBuckets must then ask
 - Tests cannot tell apart actions that the same rights allow today (`s3:PutObject` and `s3:DeleteObject`, say), so an
   operation that asks for the wrong one of them passes. Policies tell them apart: test then which action each asks for
+- A CopyObject that takes over its source's tags does not ask for `s3:PutObjectTagging` on the target, as they are not
+  known when the target is checked. Today no caller can tell, as whoever may write may tag

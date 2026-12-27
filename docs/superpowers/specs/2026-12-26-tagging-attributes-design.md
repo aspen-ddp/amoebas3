@@ -1,6 +1,6 @@
 # Object tagging and GetObjectAttributes
 
-Date: 2026-12-26. Status: draft. It is item 9 of Phase 2 (`Todo.txt`).
+Date: 2026-12-26. Status: implemented. It is item 9 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided; "shown" what was proposed to
 the user, who did not object; "my call" a choice made while writing this, open to correction.
