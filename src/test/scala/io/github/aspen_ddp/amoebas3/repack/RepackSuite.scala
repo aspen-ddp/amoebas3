@@ -3,9 +3,9 @@ package io.github.aspen_ddp.amoebas3.repack
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish, Frees, QueueEntry, RacingHandlers, Walked}
-import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, OtherProcess}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, TreeSlot}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore, TreeSlot}
 import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -693,6 +693,45 @@ class RepackSuite extends RepackFixtures:
       yield
         gone should contain only true
         (head ++ rest).sameElements(SmallContent) shouldBe true
+
+  /** A store that runs `before` once a request's entry is read and before its root object is */
+  private def beforeRoot(f: RepackFixture)(before: () => Future[Any]): SmallTreeStore =
+    new SmallTreeStore(f.gateway, f.buckets, f.segment, 256):
+      override private[amoebas3] def rootOf(entry: IndexValue.ObjectEntry) =
+        before().flatMap(_ => super.rootOf(entry))
+
+  private def listedAfter(f: RepackFixture)(before: () => Future[Any]): Future[ListObjectPartsResult] =
+    beforeRoot(f)(before).listParts(ListObjectPartsRequest(Authorize.Always, Bucket, "k"))
+
+  atest("an object lists the same parts before its rewrite, after it and when it is rewritten during the call"):
+    audited: _ =>
+      for
+        f <- setup(SmallSegment)
+        info <- f.upload("k", Small*)
+        before <- listedAfter(f)(() => Future.unit)
+        during <- listedAfter(f)(() => rewrite(f).flatMap(_ => drainAll(f)))
+        rewritten <- f.rootInfo("k").map(_.live)
+        after <- listedAfter(f)(() => Future.unit)
+      yield
+        before.info shouldBe info
+        before.parts.map(p => p.partNumber -> p.size) shouldBe Vector(1 -> 5L * MiB, 2 -> 1000L)
+        rewritten shouldBe TreeSlot.Second
+        during shouldBe before
+        after shouldBe before
+
+  atest("a listing whose object is deleted and freed before its root object is read fails as a GET of a part does"):
+    audited: _ =>
+      for
+        f <- setup(SmallSegment)
+        _ <- f.upload("listed", Small*)
+        _ <- f.upload("got", Small*)
+        gone = (key: String) => () => f.delete(key).flatMap(_ => drainAll(f))
+        ofList <- beforeRoot(f)(gone("listed"))
+          .listParts(ListObjectPartsRequest(Authorize.Always, Bucket, "listed")).failed
+        ofGet <- beforeRoot(f)(gone("got"))
+          .get(GetObjectRequest(Authorize.Always, Bucket, "got", partNumber = Some(1))).failed
+      yield
+        ofList.getClass shouldBe ofGet.getClass
 
   atest("an unreadable segment fails the rewrite, which stays listed; deleting the object cancels it"):
     audited: _ =>

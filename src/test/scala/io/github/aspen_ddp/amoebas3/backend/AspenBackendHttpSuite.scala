@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketS
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.ObjectStore
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.http.Headers
@@ -460,11 +460,14 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     val value = response.headers().firstValue(AllowOrigin)
     Option.when(value.isPresent)(value.get)
 
-  /** The settled reads that a backend's requests make of bucket records, of settings objects and of object indexes */
+  /** The settled reads that a backend's requests make of bucket records, of settings objects, of object indexes and
+    * of root objects
+    */
   private class Reads:
     val records = new AtomicInteger
     val settings = new AtomicInteger
     val indexes = new AtomicInteger
+    val roots = new AtomicInteger
 
     def backend(gateway: Gateway): AspenBackend =
       val buckets = new BucketRegistry(gateway.service):
@@ -475,7 +478,11 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
           super.indexTree(name, record, settled, deadlinePerRead)
       val counted = new BucketSettings(gateway.service, buckets):
         override private[amoebas3] def settingsRead(bucket: String): Unit = settings.incrementAndGet()
-      new AspenBackend(gateway, buckets, new ObjectStore(gateway, buckets), counted)
+      val objects = new ObjectStore(gateway, buckets):
+        override private[amoebas3] def rootOf(entry: IndexValue.ObjectEntry) =
+          if IndexEntries.rootObject(entry).isDefined then roots.incrementAndGet()
+          super.rootOf(entry)
+      new AspenBackend(gateway, buckets, objects, counted)
 
     /** What `f` answers, and the reads it made of records and of settings */
     def of[T](f: => Future[T]): Future[(T, (Int, Int))] =
@@ -486,7 +493,9 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
     /** What `f` answers, and all the settled reads it made */
     def allOf[T](f: => Future[T]): Future[(T, Int)] =
       indexes.set(0)
-      of(f).map { case (answer, (ofRecords, ofSettings)) => (answer, ofRecords + ofSettings + indexes.get) }
+      roots.set(0)
+      of(f).map:
+        case (answer, (ofRecords, ofSettings)) => (answer, ofRecords + ofSettings + indexes.get + roots.get)
 
   /** `/shared/key`, in a bucket whose rules allow `Page`, and the reads made by a GET of it with the headers `extra` */
   private def readsOfGet(extra: (String, String)*): Future[(HttpResponse[Array[Byte]], (Int, Int))] =
@@ -665,6 +674,41 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         List(plainHead, plainGet, head, get).map(count) shouldBe List(None, None, Some("2"), Some("2"))
         tags.body() should include("<Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value>2</Value></Tag>")
         List(byPlainHead, byPlainGet, byHead, byGet, byTags) shouldBe List.fill(5)(2)
+
+  // Attributes
+
+  atest("GetObjectAttributes reads as a HEAD does, and with ObjectParts the root object too"):
+    val reads = new Reads
+    val uploadIdIn = "<UploadId>(.*)</UploadId>".r
+    audited: _ =>
+      def attributes(port: Int, credentials: Credentials, wanted: String) =
+        reads.allOf(sendBytes(port, "GET", "/attributes/key", credentials, query = "attributes",
+          extra = Seq("x-amz-object-attributes" -> wanted)))
+      for
+        (port, credentials, _) <- serve(reads.backend)
+        _ <- expect(200, port, credentials, "PUT", "/attributes")
+        created <- send(port, "POST", "/attributes/key", credentials, query = "uploads")
+        uploadId = uploadIdIn.findFirstMatchIn(created.body()).map(_.group(1)).getOrElse(fail(created.body()))
+        parts <- Seq(5 << 20, 100).zipWithIndex.foldLeft(Future.successful(Vector.empty[String])):
+          case (done, (size, i)) =>
+            for
+              etags <- done
+              sent <- send(port, "PUT", "/attributes/key", credentials, new Array[Byte](size),
+                query = s"partNumber=${i + 1}&uploadId=$uploadId")
+            yield etags :+ s"<Part><PartNumber>${i + 1}</PartNumber><ETag>${sent.headers().firstValue("ETag")
+              .orElse("")}</ETag></Part>"
+        completed <- send(port, "POST", "/attributes/key", credentials,
+          parts.mkString("<CompleteMultipartUpload>", "", "</CompleteMultipartUpload>").getBytes(UTF_8),
+          query = s"uploadId=$uploadId")
+        (head, byHead) <- reads.allOf(send(port, "HEAD", "/attributes/key", credentials))
+        (without, byWithout) <- attributes(port, credentials, "ETag,ObjectSize,Checksum,StorageClass")
+        (withParts, byWithParts) <- attributes(port, credentials, "ObjectSize,ObjectParts")
+      yield
+        withClue(completed.body())(completed.statusCode() shouldBe 200)
+        List(head.statusCode(), without.statusCode(), withParts.statusCode()) shouldBe List(200, 200, 200)
+        new String(withParts.body(), UTF_8) should (include("<PartsCount>2</PartsCount>") and
+          include("<PartNumber>2</PartNumber>") and include("<Size>100</Size>"))
+        List(byHead, byWithout, byWithParts) shouldBe List(2, 2, 3)
 
   // Objects read by their ACL
 

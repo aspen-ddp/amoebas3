@@ -1491,6 +1491,21 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         wholeBytes shouldBe bytes
         reads.toArray.toList shouldBe List((1000, 1000, segmentSize), (0, segmentSize, segmentSize))
 
+  atest("a plain object, inline, of one segment or of a tree, lists no parts"):
+    audited: _ =>
+      for
+        f <- setup()
+        segmentSize <- f.record.flatMap(f.store.segmentSize)
+        listed <- List(0, 10, 4097, segmentSize + 1).foldLeft(Future.successful(List.empty[Any])): (done, n) =>
+          for
+            acc <- done
+            info <- f.store.put(putRequest(s"object-$n", bytesOf(n)))
+            page <- f.store.listParts(ListObjectPartsRequest(Authorize.Always, Bucket, s"object-$n"))
+          yield
+            acc :+ (page == ListObjectPartsResult(info, Vector.empty, truncated = false))
+      yield
+        listed shouldBe List.fill(4)(true)
+
   atest("a damaged entry is deleted and overwritten like an object, its data left; a read of it fails"):
     audited: _ =>
       val small = bytesOf(10)

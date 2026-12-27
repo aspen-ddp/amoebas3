@@ -126,6 +126,9 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
 
+  override def listObjectParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
+    answer(objects.listParts(request))
+
   def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
 
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =

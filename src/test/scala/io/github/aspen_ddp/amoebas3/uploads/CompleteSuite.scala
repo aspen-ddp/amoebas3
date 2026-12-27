@@ -18,7 +18,7 @@ import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription,
   TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
@@ -1321,3 +1321,103 @@ class CompleteSuite extends AmoebaS3Suite:
         readsAtCancel should be <= 2
         f.segmentReads.get shouldBe readsAtCancel
         err shouldBe a [StreamAborted]
+
+  // The parts listing
+
+  private def listParts(store: ObjectStore, key: String, afterPart: Int = 0, maxParts: Int = 1000,
+                        select: ObjectInfo => Either[S3Error, Unit] = _ => Right(())): Future[ListObjectPartsResult] =
+    store.listParts(ListObjectPartsRequest(Authorize.Always, Bucket, key, select, afterPart, maxParts))
+
+  /** The parts of `uploaded`, as a listing shows them */
+  private def asListed(uploaded: Vector[PartInfo]): Vector[ObjectPart] =
+    uploaded.zipWithIndex.map((p, i) => ObjectPart(i + 1, p.size, p.checksum))
+
+  /** An ObjectStore that runs `before` each read of a root object, and counts them */
+  private class RootSeam(f: Fixture, before: () => Future[Any] = () => Future.unit)
+      extends ObjectStore(f.gateway, f.buckets):
+    val roots = new AtomicInteger
+    override private[amoebas3] def rootOf(entry: IndexValue.ObjectEntry) =
+      roots.incrementAndGet()
+      before().flatMap(_ => super.rootOf(entry))
+
+  atest("the listing of an object's parts has each part's size and checksum, by pages, and of its copy too"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, parts, _) <- completedWithChecksums(f, "k", MiB5, MiB5 + 1000, 1000)
+        whole <- listParts(f.objects, "k")
+        first <- listParts(f.objects, "k", maxParts = 2)
+        rest <- listParts(f.objects, "k", afterPart = 2, maxParts = 2)
+        copied <- f.objects.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, "copy",
+          CopySource(Bucket, "k"), Owner, None, _ => Right(()), None))
+        ofCopy <- listParts(f.objects, "copy")
+      yield
+        val listed = asListed(parts)
+        listed.map(_.size) shouldBe Vector(MiB5.toLong, MiB5 + 1000L, 1000L)
+        all(listed.map(_.checksum.isDefined)) shouldBe true
+        whole shouldBe ListObjectPartsResult(done, listed, truncated = false)
+        first shouldBe ListObjectPartsResult(done, listed.take(2), truncated = true)
+        rest shouldBe ListObjectPartsResult(done, listed.drop(2), truncated = false)
+        ofCopy shouldBe ListObjectPartsResult(copied, listed, truncated = false)
+
+  atest("an object of one part without a root object lists that part, from its entry"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, parts, _) <- completedWithChecksums(f, "k", 10000)
+        store = new RootSeam(f)
+        listed <- listParts(store, "k")
+        entry <- f.entry("k").map(_.get.value.entry.get)
+      yield
+        IndexEntries.rootObject(entry) shouldBe None
+        listed shouldBe ListObjectPartsResult(done, asListed(parts), truncated = false)
+        listed.parts.map(_.checksum.isDefined) shouldBe Vector(true)
+
+  atest("a listing that select refuses, of no parts or past the last reads no root object"):
+    audited: _ =>
+      for
+        f <- setup()
+        (done, _, _) <- completedWithChecksums(f, "k", MiB5, 100)
+        store = new RootSeam(f)
+        refused <- listParts(store, "k", select = _ => Left(S3Error.PreconditionFailed("If-Match"))).failed
+        none <- listParts(store, "k", maxParts = 0)
+        past <- listParts(store, "k", afterPart = 2)
+      yield
+        refused shouldBe a[S3Error.PreconditionFailed]
+        none shouldBe ListObjectPartsResult(done, Vector.empty, truncated = false)
+        past shouldBe ListObjectPartsResult(done, Vector.empty, truncated = false)
+        store.roots.get shouldBe 0
+
+  for change <- Seq("overwritten by a PUT", "overwritten by another upload", "deleted") do
+    atest(s"the parts listed are those of the info, though the key is $change before the root object is read"):
+      audited: _ =>
+        for
+          f <- setup()
+          (done, parts, _) <- completedWithChecksums(f, "k", MiB5, 100)
+          store = new RootSeam(f, () =>
+            change match
+              case "deleted" => f.objects.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
+              case "overwritten by a PUT" => f.objects.put(putRequest("k", bytesOf(10)))
+              case _ => completedWithChecksums(f, "k", MiB5, MiB5, 7))
+          listed <- listParts(store, "k")
+        yield
+          store.roots.get shouldBe 1
+          listed shouldBe ListObjectPartsResult(done, asListed(parts), truncated = false)
+
+  atest("a listing of a multipart object whose root object names no part table fails IllegalStateException"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- completedWithChecksums(f, "k", MiB5, 100)
+        rootObject <- f.entry("k").map(rootObjectOf)
+        state <- client.settledReader.read(rootObject)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          val revision = state.contents(RootObjects.PartTableKey).revision
+          tx.update(rootObject, None, None,
+            List(KeyValueUpdate.KeyRevision(RootObjects.PartTableKey, revision)),
+            List(Delete(RootObjects.PartTableKey)))
+          Future.unit
+        err <- listParts(f.objects, "k").failed
+      yield
+        err shouldBe an[IllegalStateException]

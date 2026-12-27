@@ -587,8 +587,42 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             yield
               ObjectData(info, range, body, partChecksum)
 
+  /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
+    * those of the entry the info is read from, its own or in the part table of the root object it names, which no
+    * overwrite, copy or rewrite of the data changes. One settled read of the root object, as `get`'s, and none for an
+    * empty page or a refusal by `select`. Fails NoSuchBucket, with `authorize`'s refusal, NoSuchKey for an absent or
+    * deleted key, with `select`'s error, and as `get` if the root object was freed since the entry was read
+    */
+  def listParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
+    readEntry(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: entry =>
+      val info = IndexEntries.info(request.key, entry)
+      request.select(info) match
+        case Left(err) => Future.failed(err)
+        case Right(()) =>
+          val parts =
+            if request.maxParts > 0 && entry.partsCount > math.max(request.afterPart, 0) then partsOf(entry)
+            else Future.successful(Vector.empty)
+          parts.map: all =>
+            val following = all.zipWithIndex.drop(request.afterPart)
+            val page = following.take(request.maxParts).map:
+              case ((size, checksum), i) => ObjectPart(i + 1, size, checksum)
+            ListObjectPartsResult(info, page, truncated = following.size > page.size)
+
+  /** Each part's size and checksum, in order, of `entry`, an object uploaded in parts */
+  private def partsOf(entry: IndexValue.ObjectEntry): Future[Vector[(Long, Option[Checksum])]] =
+    rootOf(entry).flatMap:
+      case Some((_, root)) => partTable(root)
+      case None => Future.successful(Vector(entry.size -> IndexEntries.partChecksum(entry)))
+
+  /** The part table of the multipart object whose root object is `root`: IllegalStateException if it names none */
+  private def partTable(root: RootInfo): Future[Vector[(Long, Option[Checksum])]] =
+    val pointer = root.partTable.getOrElse:
+      throw new IllegalStateException("The root object of a multipart object names no part table")
+    // Written once at Complete: an ordinary read
+    client.read(pointer).map(state => PartTables.decode(state.data.getByteArray))
+
   /** The root object of a segmented object and what it says of the object (a settled read); `None` of any other */
-  private[objects] def rootOf(entry: IndexValue.ObjectEntry): Future[Option[(KeyValueObjectPointer, RootInfo)]] =
+  private[amoebas3] def rootOf(entry: IndexValue.ObjectEntry): Future[Option[(KeyValueObjectPointer, RootInfo)]] =
     IndexEntries.rootObject(entry) match
       case None => Future.successful(None)
       case Some(rootObject) =>
@@ -612,11 +646,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
           val range = Option.when(entry.partsCount > 0)(ByteRange(0, entry.size - 1))
           Future.successful((range, IndexEntries.partChecksum(entry)))
       case Some(multipart) =>
-        val pointer = multipart.partTable.getOrElse:
-          throw new IllegalStateException("The root object of a multipart object names no part table")
-        // Written once at Complete: an ordinary read
-        client.read(pointer).map: state =>
-          val parts = PartTables.decode(state.data.getByteArray)
+        partTable(multipart).map: parts =>
           if n < 1 || n > parts.size then
             throw S3Error.InvalidPart()
           val first = parts.take(n - 1).map(_._1).sum
