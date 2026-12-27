@@ -20,7 +20,7 @@ made public. The route is the one AWS recommends, a bucket policy. ACLs, the old
 
 ## Non-goals
 
-- ACLs (item 14); anonymous writes; policies for named accounts, `Deny`, or conditions other than the one below (Phase
+- ACLs (item 14); anonymous writes; policies for named accounts, `Deny`, or conditions other than those below (Phase
   3)
 - An administrator's switch against public buckets: offered, and the user chose AWS's block, which the owner controls
 - An account-wide block (AWS's `s3control`)
