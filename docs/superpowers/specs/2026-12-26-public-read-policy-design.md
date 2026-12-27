@@ -79,11 +79,15 @@ JSON of at most 20 KB (AWS's limit): an object with `Statement` (an object or an
 | `Principal` | `"*"`, `{"AWS": "*"}` or `{"AWS": ["*"]}` |
 | `Action` | one or an array of `s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation`, in any case |
 | `Resource` | one or an array of `arn:aws:s3:::bucket` and `arn:aws:s3:::bucket/keys`, of this bucket |
-| `Condition` | optional, only if the sole action is `s3:ListBucket`: `{"StringLike": {"s3:prefix": pattern or patterns}}` |
+| `Condition` | optional, only if the sole action is `s3:ListBucket`: `{"StringLike": {"s3:prefix": pattern or patterns}}` or `{"StringEquals": {"s3:prefix": text or texts}}`, not both |
 
 `keys` and the patterns are literal text, with at most one `*`, at the end. `s3:GetObject` applies to the resources with
 keys, the other two to the bucket itself. A resource that no action of its statement applies to gives nothing, as on AWS
 (clients list both forms for one action). An action that no resource of its statement applies to is an error.
+
+`StringEquals` is what `mc anonymous set download` sends for a prefix (decided: accepted). Its texts are literal: only a
+listing whose `prefix` is exactly that is allowed. One with `*` or `?` is refused, as people, and readers of
+`grant-list`, would take it for a wildcard.
 
 Everything else is refused, and the policy stays as it was:
 
@@ -91,7 +95,7 @@ Everything else is refused, and the policy stays as it was:
 |---|---|
 | Not JSON, a name twice in one object, over 20 KB, an unknown element, a wrong type, a missing element | `400` `MalformedPolicy` |
 | Another bucket's resource; an action without a resource it applies to; `NotPrincipal` with `Allow` | `400` `MalformedPolicy` |
-| Valid on AWS but not served: `Deny`, other principals, actions (`s3:*`, `s3:Get*`) or conditions, `NotAction`, `NotResource`, `?` or another `*` in a pattern, `${` | `501` `NotImplemented`, naming it |
+| Valid on AWS but not served: `Deny`, other principals, actions (`s3:*`, `s3:Get*`) or conditions, `NotAction`, `NotResource`, `?` or another `*` in a pattern, any `*` or `?` in a text of `StringEquals`, both operators in one `Condition`, `${` | `501` `NotImplemented`, naming it |
 | Accepted, but the bucket blocks public policies | `403` `AccessDenied`, naming the setting |
 | More rules than the bucket's record has room for | `400` `InvalidRequest` |
 
@@ -221,10 +225,9 @@ of the bucket's record, which is what finding out takes.
   `test_block_public_policy`, `test_block_public_restrict_public_buckets`, and any other that passes for the right
   reason
 - **Smoke, on three hosts**: with boto3, a bucket opened, read with plain `curl`, and closed again; with `mc`,
-  `anonymous set download` on a bucket, refused while blocked and working after, then `set private`. On a prefix it is
-  refused as `NotImplemented` even then: `mc` sends `StringEquals` on `s3:prefix`, which "What is accepted" does not
-  take, so the test opens a prefix with `mc anonymous set-json`. **Open, for the user**: whether to accept
-  `StringEquals`
+  `anonymous set download` on a bucket, refused while blocked; after that on a prefix, where only its keys are read, and
+  on the bucket, each followed by `set private`. The prefix is closed by itself, as `set private` on the bucket leaves
+  what was opened by prefix
 
 ## Order of work
 
