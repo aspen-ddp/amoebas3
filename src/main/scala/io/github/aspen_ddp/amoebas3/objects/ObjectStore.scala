@@ -183,7 +183,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
   private def write(request: PutObjectRequest, check: AccessCheck, bytes: Array[Byte], digests: BodyDigests,
                     writeId: UUID): Future[ObjectInfo] =
     val name = request.bucket
-    retriedPut("object.put", name, request.key, writeId): staged =>
+    retriedPut("object.put", name, request.key, writeId): (now, staged) =>
       client.transact: tx =>
         given Transaction = tx
         buckets.prepareGuardLive(name, check).flatMap: record =>
@@ -191,7 +191,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
             for
               data <- content(record, bytes)
               entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
-                request.metadata, request.acl, request.tags, writeId, System.currentTimeMillis(), data)
+                request.metadata, request.acl, request.tags, writeId, now, data)
               info = IndexEntries.info(request.key, entry)
               held <- stageEntry(name, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
                 request.precondition)
@@ -215,17 +215,17 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
         gateway.prepareQueueAll(cleanups.map(_ -> due))
 
   /** Runs `attempt`, one transaction that writes the entry marked `writeId` at `key` of the bucket `name`, until it
-    * succeeds, under the client's retry strategy, its failures counted at `site`. The attempt calls the function it is
-    * given once its entry is staged, with the bucket's record, the key's revision its transaction requires (`None`:
-    * absent) and the info of its entry. After TransactionOutcomeUnknown the key is read before another attempt
-    * (`recognisedPut`): this write id is the commit, answered with the info of the entry as it is by then, but with the
-    * tags the commit wrote (the library judges those a copy answers); the state the attempt required means it did not
-    * commit; anything else fails InternalError. A bucket deleted since reads as an absent key, whatever the attempt
-    * did, so once an outcome was Unknown a refusal (AccessDenied, of the bucket recreated) is answered
-    * ServiceUnavailable
+    * succeeds, under the client's retry strategy, its failures counted at `site`. The attempt is given the time of
+    * its entry, later than that of any attempt before it, and calls the function it is given once its entry is
+    * staged, with the bucket's record, the key's revision its transaction requires (`None`: absent) and the info of its
+    * entry. After TransactionOutcomeUnknown the key is read before another attempt (`recognisedPut`): this write id is
+    * the commit, answered with the info of the entry as it is by then, but with the tags the commit wrote (the library
+    * judges those a copy answers); the state the attempt required means it did not commit; anything else fails
+    * InternalError. A bucket deleted since reads as an absent key, whatever the attempt did, so once an outcome was
+    * Unknown a refusal (AccessDenied, of the bucket recreated) is answered ServiceUnavailable
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
-                                 (attempt: ((BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
+                                 (attempt: (Long, (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
                                    => Future[ObjectInfo]): Future[ObjectInfo] =
     // The record and the key's revision the latest attempt required, what a retry recognises an uncommitted attempt by,
     // and the info of the entry it staged
@@ -233,12 +233,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry):
     // What the attempts that ended TransactionOutcomeUnknown staged, the latest first. Never cleared: one found
     // uncommitted may still commit, and is told from the others by its time, which no change of an entry moves
     @volatile var uncertain: List[ObjectInfo] = Nil
+    // The time given to the latest attempt
+    @volatile var latest = 0L
 
     // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
     // earlier attempt read: an attempt that fails before then never reaches its commit
     def freshAttempt(): Future[ObjectInfo] =
       attempted = None
-      attempt((record, required, info) => attempted = Some((record, required, info)))
+      // No two alike, even if the clock steps back
+      latest = math.max(System.currentTimeMillis(), latest + 1)
+      attempt(latest, (record, required, info) => attempted = Some((record, required, info)))
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are

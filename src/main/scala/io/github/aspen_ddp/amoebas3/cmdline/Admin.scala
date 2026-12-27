@@ -228,8 +228,8 @@ object Admin:
       else
         rules.listPrefixes.map(p => s"list ${shown(p)}")
     val reading = rules.read.map(p => s"read ${shown(p)}") ++
-      rules.readTags.map(p => s"read tags of ${shown(p)}") ++
-      rules.readAttributes.map(p => s"read attributes of ${shown(p)}")
+      rules.readTags.map(p => s"read-tags ${shown(p)}") ++
+      rules.readAttributes.map(p => s"read-attributes ${shown(p)}")
     val rights = reading ++ listing ++ Option.when(rules.location)("location")
     val who = if access.block.exists(_.restrictPublicBuckets) then "(everyone, blocked)" else "(everyone)"
     rights.map(right => s"$who $right").toList

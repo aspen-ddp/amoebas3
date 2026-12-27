@@ -862,8 +862,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
                                                       required: Option[ObjectRevision])
               : Future[ObjectStore.PutRecognition] =
             if recognitions.incrementAndGet() == 1 then
-              // As if the first had not committed yet. The attempts are told apart by their times
-              Thread.sleep(5)
+              // As if the first had not committed yet
               tag(f, OtherTags).map(_ => ObjectStore.PutRecognition.NotCommitted)
             else
               super.recognisedPut(name, record, key, writeId, required)

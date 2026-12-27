@@ -67,12 +67,13 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     val check = new AccessCheck(request.authorize)
     val sourceCheck = new AccessCheck(request.authorizeSource)
     store.retriedPut("object.copy", request.bucket, request.key, writeId)(
-        attempt(request, writeId, check, sourceCheck, _))
+        attempt(request, writeId, check, sourceCheck, _, _))
       .recoverWith:
         case ConditionFailed(err) => Future.failed(err)
 
   private def attempt(request: CopyObjectRequest, writeId: UUID, check: AccessCheck, sourceCheck: AccessCheck,
-                      staged: (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit): Future[ObjectInfo] =
+                      now: Long, staged: (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
+      : Future[ObjectInfo] =
     val from = request.source
     val ontoItself = from.bucket == request.bucket && from.key == request.key
     val held =
@@ -90,8 +91,8 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         for
           record <- buckets.prepareGuardLive(request.bucket, check)
           data <- dataOf(content, source, record)
-          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl,
-            request.tags, writeId, System.currentTimeMillis(), data)
+          entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, request.tags,
+            writeId, now, data)
           info = IndexEntries.info(request.key, entry)
           held <- buckets.answeringGone(request.bucket, record):
             store.stageEntry(request.bucket, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),

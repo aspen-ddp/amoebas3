@@ -341,16 +341,20 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       all <- shown(service, PublicRules(Vector(KeyPattern("", true)), listAll = true), Some(PublicAccessBlock()))
       others <- shown(service, byPrefix, Some(PublicAccessBlock.All.copy(restrictPublicBuckets = false)))
       blocked <- shown(service, byPrefix, Some(PublicAccessBlock(restrictPublicBuckets = true)))
+      // Keys that could be taken for a rule on tags
+      alike <- shown(service, PublicRules(Vector(KeyPattern("tags of x", true)),
+        readTags = Vector(KeyPattern("x", true))), None)
     yield
       val accounts = "owner owner\nstranger read"
-      val everyone = List("(everyone) read photos/*", "(everyone) read one", "(everyone) read tags of photos/*",
-        "(everyone) read tags of one", "(everyone) read attributes of *", "(everyone) list photos/*",
+      val everyone = List("(everyone) read photos/*", "(everyone) read one", "(everyone) read-tags photos/*",
+        "(everyone) read-tags one", "(everyone) read-attributes *", "(everyone) list photos/*",
         "(everyone) location")
       without shouldBe accounts
       prefixes shouldBe (accounts :: everyone).mkString("\n")
       all shouldBe s"$accounts\n(everyone) read *\n(everyone) list"
       others shouldBe prefixes
       blocked shouldBe (accounts :: everyone.map(_.replace("(everyone)", "(everyone, blocked)"))).mkString("\n")
+      alike shouldBe s"$accounts\n(everyone) read tags of x*\n(everyone) read-tags x*"
 
   atest("listGrants shows what the ACLs give"):
     import CannedAcl.{AuthenticatedRead, Private, PublicRead}

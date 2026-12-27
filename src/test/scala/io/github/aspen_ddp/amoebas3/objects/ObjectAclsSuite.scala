@@ -16,6 +16,7 @@ import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -125,8 +126,17 @@ trait EntryFixtures extends SettingsFixtures:
       _ <- f.put(kind, acl, tags = tags)
     yield f
 
-  protected def nextCommitReportedUnknown(): Future[Unit] =
-    waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(_ => true))
+  /** Reports the next transaction Unknown though it commits, or, if `staged`, the commit of the next segmented PUT:
+    * only that transaction requires the Staging key's revision
+    */
+  protected def nextCommitReportedUnknown(staged: Boolean = false): Future[Unit] =
+    def matches(txd: TransactionDescription): Boolean =
+      !staged || txd.requirements.exists:
+        case update: KeyValueUpdate => update.requirements.exists:
+          case KeyValueUpdate.KeyRevision(key, _) => key == RootObjects.StagingKey
+          case _ => false
+        case _ => false
+    waitForTransactionsToComplete().map(_ => net.reportCommitAsUnknown(matches))
 
 /** `ObjectStore.putAcl`, alone and against what else writes the entry */
 class ObjectAclsSuite extends AmoebaS3Suite, EntryFixtures:

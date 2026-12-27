@@ -290,14 +290,15 @@ class ObjectTaggingSuite extends AmoebaS3Suite, EntryFixtures:
       audited: _ =>
         for
           f <- holding(kind, tags = Ab)
-          _ <- nextCommitReportedUnknown()
+          _ <- nextCommitReportedUnknown(staged = kind == Kind.Tree)
           put <- f.put(kind, seed = 2, tags = C)
+          pending = net.pendingUnknownCommits
           tagged <- f.head()
-          _ <- nextCommitReportedUnknown()
+          _ <- nextCommitReportedUnknown(staged = kind == Kind.Tree)
           _ <- f.put(kind, seed = 3)
           untagged <- f.head()
         yield
-          net.pendingUnknownCommits shouldBe 0
+          (pending, net.pendingUnknownCommits) shouldBe (0, 0)
           put.tags shouldBe C
           tagged shouldBe put
           untagged.tags shouldBe Untagged
