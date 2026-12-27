@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.gateway
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.GatewayStamp
 import io.github.aspen_ddp.amoebas3.service.Service
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid, uuid2byte}
@@ -65,12 +65,13 @@ object Liveness:
     def longerInterval(millis: Long): Long = stamp.fold(millis)(s => math.max(millis, s._1.intervalMillis))
 
   /** The revision of the id key of `stateObject`, by a settled read; None for a removed gateway's: the key absent, or
-    * the object proven deleted
+    * the object proven deleted. The stamp is not looked at, so one that does not parse does not fail this
     */
   private[gateway] def readIdRevision(service: Service, stateObject: KeyValueObjectPointer)
       : Future[Option[ObjectRevision]] =
     given ExecutionContext = service.client.clientContext
-    readStateOrRemoved(service, stateObject).map(_.idRevision)
+    readContents(service, stateObject).map(idRevisionIn).recover:
+      case err: InvalidObject if err.provesDeletion => None
 
   /** `readState`, but nothing, as a removed gateway's, if the object is proven deleted */
   private def readStateOrRemoved(service: Service, stateObject: KeyValueObjectPointer): Future[Found] =
@@ -81,10 +82,16 @@ object Liveness:
   /** What `stateObject` holds, by a settled read */
   private def readState(service: Service, stateObject: KeyValueObjectPointer): Future[Found] =
     given ExecutionContext = service.client.clientContext
-    service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject).map: kvos =>
+    readContents(service, stateObject).map: kvos =>
       val stamp = kvos.contents.get(Gateway.StampKey)
         .map(vs => (GatewayStamp.parseFrom(vs.value.bytes), vs.revision))
-      Found(stamp, kvos.contents.get(Gateway.IdKey).map(_.revision))
+      Found(stamp, idRevisionIn(kvos))
+
+  private def readContents(service: Service, stateObject: KeyValueObjectPointer): Future[KeyValueObjectState] =
+    service.client.settledReaderBy(service.readDeadline.fromNow).read(stateObject)
+
+  private def idRevisionIn(kvos: KeyValueObjectState): Option[ObjectRevision] =
+    kvos.contents.get(Gateway.IdKey).map(_.revision)
 
 /** The liveness stamp of `gateway` in this process, which a random id names: held for the gateway itself, or by the
   * process of another gateway that looks after it (`role`). `start` takes the stamp as the role says, then rewrites it

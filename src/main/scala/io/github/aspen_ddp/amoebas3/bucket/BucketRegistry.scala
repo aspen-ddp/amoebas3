@@ -152,9 +152,9 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * completes with the task, or fails ServiceUnavailable once it has waited `deleteBucketWait`, leaving the task
     * running. The mark comes before any step removes the record: the bucket guard covers only the state key. A mark
     * reported TransactionOutcomeUnknown is settled by the executor, which re-reads the task object and runs the task if
-    * the transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark. If that re-read fails, the retry
-    * may find this request's own mark: the task is enrolled and runs when the gateway next resumes its tasks, and the
-    * request fails ServiceUnavailable.
+    * the transaction enrolled it, and otherwise fails the task's future as the commit failed, which retries the mark.
+    * If that re-read fails, the retry may find this request's own mark: the task is enrolled and runs when the gateway
+    * next resumes its tasks, and the request fails ServiceUnavailable.
     *
     * A retry of a request answered ServiceUnavailable finds either the mark of a deletion running in `gateway`, and
     * waits for it as the request did, or no record: it succeeds if `gateway` deleted the bucket within

@@ -58,16 +58,6 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
     yield
       (gateway, new BucketRegistry(service))
 
-  /** Deletes the gateway's state object */
-  private def deleteStateObject(gateway: Gateway): Future[Unit] =
-    for
-      state <- client.settledReader.read(gateway.stateObject)
-      _ <- client.transact: tx =>
-        tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
-        Future.unit
-      _ <- waitForTransactionsToComplete()
-    yield ()
-
   /** A clock that moves only when a test advances it */
   private class ManualTicker extends Ticker:
     private val nanos = new AtomicLong(0)
@@ -478,7 +468,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
 
   for (what, remove) <- List[(String, Gateway => Future[Unit])](
       "without its id" -> StampFixtures.removeId,
-      "deleted" -> deleteStateObject) do
+      "deleted" -> (g => StampFixtures.deleteStateObject(g).flatMap(_ => waitForTransactionsToComplete()))) do
     atest(s"a DeleteBucket through a removed gateway, its state object $what, answers ServiceUnavailable and " +
         "leaves the bucket live"):
       val data = "abc".getBytes(UTF_8)

@@ -32,6 +32,17 @@ object StampFixtures:
         tx.update(gateway.stateObject, None, None, List(required), List(Insert(Gateway.StampKey, stamp.toByteArray)))
         Future.successful(tx.revision)
 
+  /** Overwrites the gateway's stamp, which must exist, with bytes that do not parse */
+  def damageStamp(gateway: Gateway): Future[Unit] =
+    val client = gateway.service.client
+    given ExecutionContext = client.clientContext
+    client.settledReader.read(gateway.stateObject).flatMap: kvos =>
+      val required = KeyValueUpdate.KeyRevision(Gateway.StampKey, kvos.contents(Gateway.StampKey).revision)
+      client.transact: tx =>
+        tx.update(gateway.stateObject, None, None, List(required),
+          List(Insert(Gateway.StampKey, Array[Byte](-1, -1))))
+        Future.unit
+
   /** Deletes the id key of the gateway's state object, as its removal does. Its other keys stay */
   def removeId(gateway: Gateway): Future[Unit] =
     val client = gateway.service.client
@@ -40,4 +51,13 @@ object StampFixtures:
       val required = KeyValueUpdate.KeyRevision(Gateway.IdKey, kvos.contents(Gateway.IdKey).revision)
       client.transact: tx =>
         tx.update(gateway.stateObject, None, None, List(required), List(Delete(Gateway.IdKey)))
+        Future.unit
+
+  /** Deletes the gateway's state object. Reads prove it deleted once the transaction is complete */
+  def deleteStateObject(gateway: Gateway): Future[Unit] =
+    val client = gateway.service.client
+    given ExecutionContext = client.clientContext
+    client.settledReader.read(gateway.stateObject).flatMap: state =>
+      client.transact: tx =>
+        tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
         Future.unit

@@ -10,7 +10,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TKVLInsert, Tiered
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
-import com.google.protobuf.ByteString
+import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -125,6 +125,22 @@ class GatewaySuite extends AmoebaS3Suite:
       gateway.stop()
       aborted shouldBe a[io.github.aspen_ddp.aspen.client.TransactionAborted]
       after shouldBe GatewayRemoved(cfg.gatewayId)
+
+  atest("a gateway whose stamp does not parse is still guarded as registered"):
+    audited: _ =>
+      val cfg = config()
+      for
+        _ <- newService()
+        gateway <- Gateway.start(client, cfg)
+        _ <- StampFixtures.foreignStamp(gateway, 1.second)
+        _ <- StampFixtures.damageStamp(gateway)
+        unparsable <- Liveness.read(gateway.service, gateway.stateObject).failed
+        tx = client.newTransaction()
+        _ <- gateway.prepareGuardRegistered()(using tx)
+        _ = tx.abort(new Exception("test: not sent"))
+      yield
+        gateway.stop()
+        unparsable shouldBe a[InvalidProtocolBufferException]
 
   atest("a restart loads the same state object and executor"):
     val cfg = config()

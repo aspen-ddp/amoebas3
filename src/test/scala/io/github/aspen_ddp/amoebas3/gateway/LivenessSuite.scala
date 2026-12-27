@@ -527,10 +527,7 @@ class LivenessSuite extends AmoebaS3Suite:
       val exits = Exits()
       for
         gateway <- started(200.millis)
-        state <- client.settledReader.read(gateway.stateObject)
-        _ <- client.transact: tx =>
-          tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
-          Future.unit
+        _ <- StampFixtures.deleteStateObject(gateway)
         _ <- waitForTransactionsToComplete()
         err <- Liveness(gateway, StampRole.Own(force = false), exits).start(() => ()).failed
         (_, message) <- exits.first.future
