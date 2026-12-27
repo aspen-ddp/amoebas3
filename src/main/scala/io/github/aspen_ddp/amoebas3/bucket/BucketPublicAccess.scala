@@ -1,0 +1,157 @@
+package io.github.aspen_ddp.amoebas3.bucket
+
+import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.codec.BucketRecord
+import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
+import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Error}
+import io.github.aspen_ddp.asyncs3.storage.{BucketPolicy, PublicAccessBlock, PublicRules}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+
+import com.google.protobuf.ByteString
+
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.Arrays
+import scala.concurrent.{ExecutionContext, Future}
+
+/** The policy's text of `bucket` is missing, though its record holds the policy's rules */
+private[amoebas3] case class PolicyTextLost(bucket: String)
+  extends Exception(s"The text of the policy of bucket $bucket is lost. The policy is still in force")
+
+/** Reads and changes a bucket's policy and its public access block. What the policy gives everyone, and the block, are
+  * in the bucket's record, on which every request is judged (`Buckets.access`), so a change decides every request that
+  * starts after it. The policy's text is a setting (`BucketSetting.Policy`), written by the transaction that writes its
+  * rules, so the two never differ.
+  *
+  * A text that is damaged or lost fails `policy` alone: the rules stay in force, and `setPolicy` writes over it. A lost
+  * settings object fails `setPolicy` too, but not `setBlock`, which can still end the public access
+  */
+class BucketPublicAccess(service: Service, buckets: BucketRegistry, settings: BucketSettings):
+
+  private val client = service.client
+
+  private given ExecutionContext = client.clientContext
+
+  /** The text of the policy of `bucket`, `None` if it has none. Two settled reads, as `BucketSettings.read`, which it
+    * fails as. Fails, logged, if the text is not UTF-8, or its key is missing while the record holds rules. (A change
+    * between the two reads cannot look so: every change leaves the key there.)
+    */
+  def policy(bucket: String, check: AccessCheck): Future[Option[String]] =
+    for
+      record <- buckets.get(bucket, check)
+      held <- settings.readObject(bucket, record, BucketSetting.Policy)
+    yield
+      held.contents.get(BucketSetting.Policy.key).map(_.value.bytes) match
+        case Some(bytes) =>
+          try Option.when(bytes.nonEmpty)(UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
+          catch case err: CharacterCodingException =>
+            scribe.error(s"The setting ${BucketSetting.Policy} of bucket $bucket is damaged: $err")
+            throw err
+        case None if record.publicRules.isDefined => throw PolicyTextLost(bucket)
+        case None => None
+
+  /** Gives `bucket` the policy `policy` in place of the one it has, or none. A policy that is already so, rules and
+    * text, is left alone. Fails as `BucketRegistry.get`, OperationAborted while the bucket is being deleted, for a put
+    * AccessDenied if the bucket's block refuses policies, and InvalidRequest if the bucket's record has no room for its
+    * rules, or the settings object none for its text.
+    *
+    * One transaction guards the bucket live and rewrites the record and the text's key, each at the revision a settled
+    * read found it at: its pins. The record is rewritten even if only the text changes, so its revision tells of every
+    * change. The block is judged at every attempt, on the very record the transaction requires, which `check` does not
+    * do: it does not judge again a bucket it passed. The rest is as `retrying` says
+    */
+  def setPolicy(bucket: String, check: AccessCheck, policy: Option[BucketPolicy]): Future[Unit] =
+    val rules = policy.fold(PublicRules.None)(_.rules)
+    val text = policy.fold(Array.emptyByteArray)(_.text.getBytes(UTF_8))
+
+    retrying("bucket.policy", bucket, check): (record, revision, retry) =>
+      settings.readObject(bucket, record, BucketSetting.Policy).flatMap: held =>
+        val heldText = held.contents.get(BucketSetting.Policy.key).map(_.value.bytes)
+        if PublicAccessRecords.decode(record.publicRules) == rules && heldText.exists(Arrays.equals(_, text)) then
+          Future.unit
+        else if retry.isOvertaken(revision) then
+          Future.failed(S3Error.ServiceUnavailable())
+        else
+          val changed = record.copy(publicRules = PublicAccessRecords.encode(rules))
+          for
+            _ <-
+              if policy.isDefined then
+                Future.fromTry(Authorization.takesPolicy(Buckets.access(bucket, record)).toTry)
+              else
+                Future.unit
+            _ <- checkRoom(record, changed)
+            _ <- settings.checkRoom(held, BucketSetting.Policy, text)
+            _ = retry.requiring(revision)
+            _ <- client.transact: tx =>
+              given Transaction = tx
+              for
+                _ <- buckets.prepareGuardSame(bucket, record)
+                _ <- buckets.prepareRewrite(bucket, changed, revision)
+                _ = settings.prepareSet(held, BucketSetting.Policy, text)
+                _ <- prepared()
+              yield ()
+          yield ()
+
+  /** The public access block of `bucket`, `None` if it has none. One settled read. Fails as `BucketRegistry.get` */
+  def block(bucket: String, check: AccessCheck): Future[Option[PublicAccessBlock]] =
+    buckets.get(bucket, check).map(_.publicAccessBlock.map(PublicAccessRecords.decode))
+
+  /** Gives `bucket` the public access block `block` in place of the one it has, or none. As `setPolicy`, but the
+    * settings object is neither read nor written, and the record always has room: the few bytes a block takes must not
+    * keep an owner from closing a bucket whose policy fills it
+    */
+  def setBlock(bucket: String, check: AccessCheck, block: Option[PublicAccessBlock]): Future[Unit] =
+    retrying("bucket.block", bucket, check): (record, revision, retry) =>
+      if record.publicAccessBlock.map(PublicAccessRecords.decode) == block then
+        Future.unit
+      else if retry.isOvertaken(revision) then
+        Future.failed(S3Error.ServiceUnavailable())
+      else
+        retry.requiring(revision)
+        client.transact: tx =>
+          given Transaction = tx
+          for
+            _ <- buckets.prepareGuardSame(bucket, record)
+            _ <- buckets.prepareRewrite(bucket,
+              record.copy(publicAccessBlock = block.map(PublicAccessRecords.encode)), revision)
+            _ <- prepared()
+          yield ()
+
+  /** Called when a change is prepared, before its transaction commits: a seam for tests */
+  private[bucket] def prepared(): Future[Unit] = Future.unit
+
+  /** Makes `attempt` on the record of `bucket`, which `check` passed, and its revision, until it succeeds. It collides
+    * with other changes of the record (grants, splits of the roots of the bucket's trees), and is then made again on
+    * what they wrote, but never with content writes. A bucket recreated under the name is another one, and is not
+    * changed: NoSuchBucket.
+    *
+    * Once an attempt ended TransactionOutcomeUnknown, a later one goes by the rule of `RevisionRetry`: what is wanted
+    * is success, and a record changed since is ServiceUnavailable, as is a refusal
+    */
+  private def retrying(site: String, bucket: String, check: AccessCheck)
+                      (attempt: (BucketRecord, ObjectRevision, RevisionRetry) => Future[Unit]): Future[Unit] =
+    val retry = new RevisionRetry
+    // The creation id of the bucket the first attempt found
+    @volatile var incarnation: Option[ByteString] = None
+
+    AccessCheck.unlessUncertain(retry.mayHaveCommitted):
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting(site)(retry.onFailure)):
+        buckets.getRevised(bucket, check).flatMap: (record, revision) =>
+          if incarnation.exists(_ != record.creationId) then
+            Future.failed(S3Error.NoSuchBucket(bucket))
+          else
+            incarnation = Some(record.creationId)
+            attempt(record, revision, retry)
+
+  /** Fails InvalidRequest if `changed`, which replaces `record`, is larger and the registry has no room for it */
+  private def checkRoom(record: BucketRecord, changed: BucketRecord): Future[Unit] =
+    if changed.serializedSize <= record.serializedSize then
+      Future.unit
+    else
+      buckets.fitsRecord(changed).map: fits =>
+        if !fits then
+          throw S3Error.InvalidRequest("The policy has more rules, or longer ones, than there is room for beside the " +
+            "bucket's grants")

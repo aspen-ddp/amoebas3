@@ -8,8 +8,7 @@ import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, Permission}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import com.google.protobuf.ByteString
 
@@ -137,8 +136,7 @@ class BucketGrants(service: Service):
         given Transaction = tx
         for
           _ <- prepareGuardLive(bucket, record)
-          _ <- service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(List(TKVLInsert(
-            Buckets.registryKey(bucket), Value(changed.toByteArray), requiredRevision = Some(revision))), Nil)
+          _ <- buckets.prepareRewrite(bucket, changed, revision)
           _ <- prepared()
         yield ()
     yield

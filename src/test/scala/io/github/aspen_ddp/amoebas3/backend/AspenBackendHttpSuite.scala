@@ -41,16 +41,16 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
   // LaggingStores's undecided changes need the client to forget what it committed
   override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
 
-  private var server: Option[NettyServer] = None
-  private var gateway: Option[Gateway] = None
+  private var servers: List[NettyServer] = Nil
+  private var gateways: List[Gateway] = Nil
   private var http: Option[HttpClient] = None
 
   // Each close returns once its threads are done
   override def subFixtureTeardown(): Unit =
-    server.foreach(_.close())
-    server = None
-    gateway.foreach(_.stop())
-    gateway = None
+    servers.foreach(_.close())
+    servers = Nil
+    gateways.foreach(_.stop())
+    gateways = Nil
     http.foreach(_.close())
     http = None
 
@@ -66,16 +66,23 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
                     keysThrough: Service => Service = identity): Future[(Int, Credentials, Gateway)] =
     for
       service <- newService()
-      started <- Gateway.start(client, GatewayConfig("s3-test", UUID.randomUUID()))
+      (port, started) <- listen(service, backendOf, keysThrough)
       credentials <- new AccessKeys(service).create(Owner)
     yield
-      gateway = Some(started)
+      (port, credentials, started)
+
+  /** A gateway of `service`, and the port of its server, both as `serve`'s */
+  private def listen(service: Service, backendOf: Gateway => AspenBackend,
+                     keysThrough: Service => Service = identity): Future[(Int, Gateway)] =
+    for started <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
+    yield
+      gateways = started :: gateways
       val provider = new AspenCredentialProvider(new AccessKeys(keysThrough(service)))
       val handler = new S3Handler(S3Config(region = Region), provider, backendOf(started))(
         using executionContext)
       val listening = NettyServer.start(handler)(using executionContext)
-      server = Some(listening)
-      (listening.port, credentials, started)
+      servers = listening :: servers
+      (listening.port, started)
 
   /** Sends `method path` signed as an SDK signs it, with `body` (empty by default) */
   /** `query` is the raw query string, already URL-encoded, without its `?` */
@@ -547,3 +554,80 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       allowedOrigin(got) shouldBe None
       asked.statusCode() shouldBe 503
       allowedOrigin(later) shouldBe Some(Page)
+
+  // Public access
+
+  private val PublicPolicy: Array[Byte] =
+    """{"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+      |  "Resource": "arn:aws:s3:::public/open/*"}]}""".stripMargin.getBytes(UTF_8)
+
+  /** Sends `method path` without a signature */
+  private def unsigned(port: Int, method: String, path: String,
+                       body: Array[Byte] = Array.emptyByteArray): Future[HttpResponse[String]] =
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path"))
+      .method(method,
+        if body.isEmpty then HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
+      .build()
+    // A test sends a signed request first, which makes the client
+    http.get.sendAsync(request, HttpResponse.BodyHandlers.ofString()).asScala
+
+  private def putPolicy(port: Int, credentials: Credentials): Future[HttpResponse[String]] =
+    send(port, "PUT", "/public", credentials, PublicPolicy, query = "policy")
+
+  /** The bucket `public`, not blocked, holding `open/key` and `closed/key` */
+  private def createPublic(port: Int, credentials: Credentials): Future[Unit] =
+    for
+      _ <- send(port, "PUT", "/public", credentials)
+      lifted <- send(port, "DELETE", "/public", credentials, query = "publicAccessBlock")
+      _ <- send(port, "PUT", "/public/open/key", credentials, "content".getBytes(UTF_8))
+      _ <- send(port, "PUT", "/public/closed/key", credentials, "content".getBytes(UTF_8))
+    yield
+      withClue(lifted.body())(lifted.statusCode() shouldBe 204)
+      ()
+
+  atest("an unsigned GET reads no more than a signed one"):
+    val reads = new Reads
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(reads.backend)
+        _ <- createPublic(port, credentials)
+        put <- putPolicy(port, credentials)
+        (signed, bySigned) <- reads.of(send(port, "GET", "/public/open/key", credentials))
+        (got, byGot) <- reads.of(unsigned(port, "GET", "/public/open/key"))
+        (refused, byRefused) <- reads.of(unsigned(port, "GET", "/public/closed/key"))
+        (written, byWritten) <- reads.of(unsigned(port, "PUT", "/public/open/key", "other".getBytes(UTF_8)))
+        text <- send(port, "GET", "/public", credentials, query = "policy")
+      yield
+        withClue(put.body())(put.statusCode() shouldBe 204)
+        signed.statusCode() shouldBe 200
+        bySigned shouldBe (1, 0)
+        (got.statusCode(), got.body()) shouldBe (200, "content")
+        byGot shouldBe (1, 0)
+        refused.statusCode() shouldBe 403
+        byRefused shouldBe (1, 0)
+        written.statusCode() shouldBe 403
+        byWritten shouldBe (0, 0)
+        text.body() shouldBe new String(PublicPolicy, UTF_8)
+
+  atest("a change counts at once on another gateway"):
+    audited: _ =>
+      def rounds(port: Int, other: Int, credentials: Credentials, left: Int, seen: Vector[(Int, Int, Int, Int)])
+          : Future[Vector[(Int, Int, Int, Int)]] =
+        if left == 0 then
+          Future.successful(seen)
+        else
+          for
+            put <- putPolicy(port, credentials)
+            allowed <- unsigned(other, "GET", "/public/open/key")
+            deleted <- send(port, "DELETE", "/public", credentials, query = "policy")
+            refused <- unsigned(other, "GET", "/public/open/key")
+            all <- rounds(port, other, credentials, left - 1,
+              seen :+ (put.statusCode(), allowed.statusCode(), deleted.statusCode(), refused.statusCode()))
+          yield all
+      for
+        (port, credentials, started) <- serve(new AspenBackend(_))
+        (other, _) <- listen(started.service, new AspenBackend(_))
+        _ <- createPublic(port, credentials)
+        seen <- rounds(port, other, credentials, 20, Vector.empty)
+      yield
+        seen shouldBe Vector.fill(20)((204, 200, 204, 403))

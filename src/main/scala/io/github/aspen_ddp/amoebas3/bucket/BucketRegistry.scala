@@ -10,7 +10,7 @@ import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, PublicAccessBlock}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
-import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -43,8 +43,9 @@ case class BucketNotDamaged(name: String)
   * A bucket exists while its registry key does: get and list ignore the state. Content writes guard the state key
   * (`prepareGuardLive`), which DeleteBucket rewrites before it removes the record.
   *
-  * A request takes a record only through its `AccessCheck` (`get`, `prepareGuardLive`), so none uses a bucket it was
-  * not checked against; background work, and an administrator's `BucketGrants`, read it unchecked (`getUnchecked`).
+  * A request takes a record only through its `AccessCheck` (`get`, `getRevised`, `prepareGuardLive`), so none uses a
+  * bucket it was not checked against; background work, and an administrator's `BucketGrants`, read it unchecked
+  * (`getUnchecked`).
   *
   * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
   */
@@ -231,12 +232,15 @@ class BucketRegistry(service: Service, accounts: Accounts):
   /** The record of the bucket `name`, from a settled read, once `check` passed it: a request's way to a bucket. Fails
     * NoSuchBucket if there is none, and with the check's refusal
     */
-  def get(name: String, check: AccessCheck): Future[BucketRecord] =
-    getUnchecked(name).map:
+  def get(name: String, check: AccessCheck): Future[BucketRecord] = getRevised(name, check).map(_._1)
+
+  /** `get`, with the record's revision: for a request that changes the record (`prepareRewrite`) */
+  def getRevised(name: String, check: AccessCheck): Future[(BucketRecord, ObjectRevision)] =
+    readRecord(name).map:
       case None => throw S3Error.NoSuchBucket(name)
-      case Some(record) =>
+      case Some((record, revision)) =>
         check(name, record)
-        record
+        (record, revision)
 
   /** Called with a bucket's name at each settled read of its record. A seam: tests count them */
   private[amoebas3] def recordRead(name: String): Unit = ()
@@ -244,10 +248,20 @@ class BucketRegistry(service: Service, accounts: Accounts):
   /** The record of the bucket `name`, from a settled read, unchecked: for background work and an
     * administrator's grants, never for a request (`UncheckedReadsSuite`)
     */
-  def getUnchecked(name: String): Future[Option[BucketRecord]] =
+  def getUnchecked(name: String): Future[Option[BucketRecord]] = readRecord(name).map(_.map(_._1))
+
+  /** The record of the bucket `name` and its revision, from a settled read */
+  private def readRecord(name: String): Future[Option[(BucketRecord, ObjectRevision)]] =
     recordRead(name)
     service.tree(ServiceTree.Buckets).get(registryKey(name)).map:
-      _.map(vs => BucketRecord.parseFrom(vs.value.bytes))
+      _.map(vs => (BucketRecord.parseFrom(vs.value.bytes), vs.revision))
+
+  /** Writes `record` in place of the record of the bucket `name`, requiring that one at `revision`: a pin, and any
+    * other change of the record aborts the transaction
+    */
+  def prepareRewrite(name: String, record: BucketRecord, revision: ObjectRevision)(using Transaction): Future[Unit] =
+    service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(
+      List(TKVLInsert(registryKey(name), Value(record.toByteArray), requiredRevision = Some(revision))), Nil)
 
   /** Whether the registry has room for `record`: half a node, which its grants and its policy's rules share */
   private[bucket] def fitsRecord(record: BucketRecord): Future[Boolean] =

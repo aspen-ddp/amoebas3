@@ -19,6 +19,26 @@ class PublicAccessRecordsSuite extends AnyFunSuite, Matchers:
       PublicRules(location = true), PublicRules(read, true, prefixes, true))
     each.map(stored) shouldBe each
 
+  // A round trip does not see two fields swapped in both directions
+  test("each rule is in its field"):
+    val pattern = Vector(KeyPattern("photos/", true))
+    val encoded = Seq(codec.PublicRules.Pattern(text = "photos/", prefix = true))
+    PublicAccessRecords.encode(PublicRules(read = pattern)) shouldBe Some(codec.PublicRules(read = encoded))
+    PublicAccessRecords.encode(PublicRules(listAll = true)) shouldBe Some(codec.PublicRules(listAll = true))
+    PublicAccessRecords.encode(PublicRules(listPrefixes = pattern)) shouldBe
+      Some(codec.PublicRules(listPrefixes = encoded))
+    PublicAccessRecords.encode(PublicRules(location = true)) shouldBe Some(codec.PublicRules(location = true))
+
+  test("each setting of a block is in its field"):
+    PublicAccessRecords.encode(PublicAccessBlock(blockPublicAcls = true)) shouldBe
+      codec.PublicAccessBlock(blockPublicAcls = true)
+    PublicAccessRecords.encode(PublicAccessBlock(ignorePublicAcls = true)) shouldBe
+      codec.PublicAccessBlock(ignorePublicAcls = true)
+    PublicAccessRecords.encode(PublicAccessBlock(blockPublicPolicy = true)) shouldBe
+      codec.PublicAccessBlock(blockPublicPolicy = true)
+    PublicAccessRecords.encode(PublicAccessBlock(restrictPublicBuckets = true)) shouldBe
+      codec.PublicAccessBlock(restrictPublicBuckets = true)
+
   test("empty rules are absent"):
     PublicAccessRecords.encode(PublicRules.None) shouldBe None
     stored(PublicRules.None) shouldBe PublicRules.None

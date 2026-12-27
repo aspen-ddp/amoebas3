@@ -61,6 +61,34 @@ trait GrantFixtures extends AccountFixtures, CleanupFixtures:
   protected def inTurn[A](items: Iterable[A])(f: A => Future[Any]): Future[Unit] =
     items.foldLeft(Future.unit)((prev, item) => prev.flatMap(_ => f(item)).map(_ => ()))
 
+  protected def objectKey(i: Int): Key = Key(f"key-$i%03d".getBytes(UTF_8))
+
+  /** Inserts keys `from` until `until`, of 500 bytes each, into the tree of `field` of `Bucket` */
+  protected def fill(buckets: BucketRegistry, field: RootField, from: Int, until: Int): Future[Unit] =
+    inTurn((from until until).grouped(10).toList): group =>
+      buckets.getUnchecked(Bucket).flatMap: record =>
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: inserts of keys nothing else writes")
+          treeOf(buckets, field, record.get, settled = false)
+            .prepareUpdates(group.toList.map(i => TKVLInsert(objectKey(i), Value(new Array[Byte](500)))), Nil)
+
+  protected def treeOf(buckets: BucketRegistry, field: RootField, record: BucketRecord, settled: Boolean)
+      : TieredKeyValueList =
+    field match
+      case RootField.BucketIndex => buckets.indexTree(Bucket, record, settled)
+      case RootField.BucketUploads => buckets.uploadsTree(Bucket, record, settled)
+
+  /** The tier of the root of that tree, and how many keys it holds */
+  protected def shape(buckets: BucketRegistry, field: RootField): Future[(Int, Int)] =
+    for
+      record <- buckets.getUnchecked(Bucket).map(_.get)
+      tree = treeOf(buckets, field, record, settled = true)
+      root <- tree.rootManager.getRoot()
+      count <- tree.foldLeft(0)((n, contents) => n + contents.size)
+    yield
+      (root.tier, count)
+
 class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
 
   private var gateways: List[Gateway] = Nil
@@ -211,34 +239,6 @@ class BucketGrantsSuite extends AmoebaS3Suite, GrantFixtures:
       List(set, revoke, list) shouldBe List.fill(3)(NoBucketRecord("missing"))
 
   // Collisions
-
-  private def objectKey(i: Int): Key = Key(f"key-$i%03d".getBytes(UTF_8))
-
-  /** Inserts keys `from` until `until`, of 500 bytes each, into the tree of `field` of `Bucket` */
-  private def fill(buckets: BucketRegistry, field: RootField, from: Int, until: Int): Future[Unit] =
-    inTurn((from until until).grouped(10).toList): group =>
-      buckets.getUnchecked(Bucket).flatMap: record =>
-        client.transact: tx =>
-          given Transaction = tx
-          tx.replaySafe("test: inserts of keys nothing else writes")
-          treeOf(buckets, field, record.get, settled = false)
-            .prepareUpdates(group.toList.map(i => TKVLInsert(objectKey(i), Value(new Array[Byte](500)))), Nil)
-
-  private def treeOf(buckets: BucketRegistry, field: RootField, record: BucketRecord, settled: Boolean)
-      : TieredKeyValueList =
-    field match
-      case RootField.BucketIndex => buckets.indexTree(Bucket, record, settled)
-      case RootField.BucketUploads => buckets.uploadsTree(Bucket, record, settled)
-
-  /** The tier of the root of that tree, and how many keys it holds */
-  private def shape(buckets: BucketRegistry, field: RootField): Future[(Int, Int)] =
-    for
-      record <- buckets.getUnchecked(Bucket).map(_.get)
-      tree = treeOf(buckets, field, record, settled = true)
-      root <- tree.rootManager.getRoot()
-      count <- tree.foldLeft(0)((n, contents) => n + contents.size)
-    yield
-      (root.tier, count)
 
   for (what, field) <- List("index" -> RootField.BucketIndex, "uploads" -> RootField.BucketUploads) do
     atest(s"a set colliding with a split of the root of the $what tree: both are kept"):

@@ -14,6 +14,7 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, CorsConfiguration, CorsRu
   DeleteBucketRequest, DeleteObjectRequest, GetBucketCorsRequest, PutBucketCorsRequest, PutObjectRequest}
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import com.google.protobuf.ByteString
 import org.scalatest.Assertion
@@ -58,8 +59,8 @@ trait SettingsFixtures extends GrantFixtures:
       extends BucketRegistry(service):
     val gets = new AtomicInteger
     val guards = new AtomicInteger
-    override def get(name: String, check: AccessCheck): Future[BucketRecord] =
-      atGet.applyOrElse(gets.incrementAndGet(), _ => Future.unit).flatMap(_ => super.get(name, check))
+    override def getRevised(name: String, check: AccessCheck): Future[(BucketRecord, ObjectRevision)] =
+      atGet.applyOrElse(gets.incrementAndGet(), _ => Future.unit).flatMap(_ => super.getRevised(name, check))
     override def prepareGuardLive(name: String, check: AccessCheck)(using Transaction): Future[BucketRecord] =
       guards.incrementAndGet()
       super.prepareGuardLive(name, check)
@@ -77,6 +78,27 @@ trait SettingsFixtures extends GrantFixtures:
   /** The settings object of `Bucket` as it is */
   protected def stored(buckets: BucketRegistry): Future[KeyValueObjectState] =
     buckets.getUnchecked(Bucket).flatMap(record => client.settledReader.read(Buckets.settingsObject(record.get)))
+
+  /** Deletes the settings object of `Bucket`, which its record goes on naming */
+  protected def deleteSettings(buckets: BucketRegistry): Future[Unit] =
+    for
+      state <- stored(buckets)
+      _ <- client.transact: tx =>
+        tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
+        Future.unit
+      _ <- waitForTransactionsToComplete()
+      deleted <- provenDeleted(client, state.pointer)
+    yield
+      deleted shouldBe true
+      ()
+
+  /** Deletes `Bucket`, and creates it for `owner` */
+  protected def recreate(service: Service, gateway: Gateway, owner: AccountId = Owner): Future[Unit] =
+    val buckets = new BucketRegistry(service)
+    for
+      _ <- buckets.delete(Bucket, gateway, Authorize.Always)
+      _ <- buckets.create(Bucket, owner)
+    yield ()
 
   protected def putObject(backend: AspenBackend, key: String): Future[Any] =
     val data = bytes(s"content of $key")
@@ -204,15 +226,6 @@ class BucketSettingsSuite extends AmoebaS3Suite, SettingsFixtures:
         values should contain(last)
 
   // Deletion
-
-  /** Deletes `Bucket`, and creates it for `owner` */
-  private def recreate(service: Service, gateway: Gateway, owner: AccountId = Owner)
-      : Future[Unit] =
-    val buckets = new BucketRegistry(service)
-    for
-      _ <- buckets.delete(Bucket, gateway, Authorize.Always)
-      _ <- buckets.create(Bucket, owner)
-    yield ()
 
   atest("a change while the bucket is being deleted is OperationAborted"):
     val scanning = Promise[Unit]()
@@ -443,17 +456,7 @@ class BucketSettingsSuite extends AmoebaS3Suite, SettingsFixtures:
       held shouldBe "one"
 
   private val losses = List[(String, (Service, BucketRegistry) => Future[Unit])](
-    "settings object that is gone" -> ((_, buckets) =>
-      for
-        state <- stored(buckets)
-        _ <- client.transact: tx =>
-          tx.setRefcount(state.pointer, state.refcount, state.refcount.decrement())
-          Future.unit
-        _ <- waitForTransactionsToComplete()
-        deleted <- provenDeleted(client, state.pointer)
-      yield
-        deleted shouldBe true
-        ()),
+    "settings object that is gone" -> ((_, buckets) => deleteSettings(buckets)),
     "settings pointer that is damaged" -> ((service, _) =>
       change(service)(_.withSettingsObject(ByteString.copyFrom(Array[Byte](1, 2, 3))))))
 

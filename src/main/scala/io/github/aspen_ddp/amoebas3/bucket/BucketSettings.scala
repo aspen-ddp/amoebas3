@@ -35,8 +35,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
   def read(bucket: String, check: AccessCheck, setting: BucketSetting): Future[Array[Byte]] =
     for
       record <- buckets.get(bucket, check)
-      pointer <- settingsObject(bucket, record, setting)
-      settings <- readSettings(bucket, pointer, setting)
+      settings <- readObject(bucket, record, setting)
     yield
       settings.contents.get(setting.key).fold(Array.emptyByteArray)(_.value.bytes)
 
@@ -63,13 +62,9 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
           Future.failed(S3Error.NoSuchBucket(bucket))
         else
           incarnation = Some(record.creationId)
-          for
-            pointer <- settingsObject(bucket, record, setting)
-            settings <- readSettings(bucket, pointer, setting)
-            _ <- change(record, pointer, settings)
-          yield ()
+          readObject(bucket, record, setting).flatMap(change(record, _))
 
-    def change(record: BucketRecord, pointer: KeyValueObjectPointer, settings: KeyValueObjectState): Future[Unit] =
+    def change(record: BucketRecord, settings: KeyValueObjectState): Future[Unit] =
       val held = settings.contents.get(setting.key)
       val revision = held.fold(settings.revision)(_.revision)
       if held.exists(vs => Arrays.equals(vs.value.bytes, value)) then
@@ -83,12 +78,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
             given Transaction = tx
             for
               _ <- buckets.prepareGuardSame(bucket, record)
-              _ =
-                val insert = List(new Insert(setting.key, value))
-                if held.isDefined then
-                  tx.update(pointer, None, None, List(KeyRevision(setting.key, revision)), insert)
-                else
-                  tx.update(pointer, Some(revision), None, List(DoesNotExist(setting.key)), insert)
+              _ = prepareSet(settings, setting, value)
               _ <- prepared()
             yield ()
 
@@ -101,14 +91,28 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit
 
-  /** The pointer of the settings object of `bucket`. Fails, logged, if the record's does not decode */
-  private def settingsObject(bucket: String, record: BucketRecord,
-                             setting: BucketSetting): Future[KeyValueObjectPointer] =
+  /** The settings object of `bucket`, which `record` describes, from a settled read for `setting`. Fails, logged, if it
+    * is lost, or the record's pointer of it does not decode; a missing key of `setting` is logged
+    */
+  private[bucket] def readObject(bucket: String, record: BucketRecord,
+                                 setting: BucketSetting): Future[KeyValueObjectState] =
     Try(Buckets.settingsObject(record)) match
-      case Success(pointer) => Future.successful(pointer)
+      case Success(pointer) => readSettings(bucket, pointer, setting)
       case Failure(err) =>
         scribe.error(s"The setting $setting of bucket $bucket is lost: the pointer of its settings is damaged: $err")
         Future.failed(err)
+
+  /** Writes `value` under the key of `setting` in the settings object, as `settings` was read: at the key's revision,
+    * or a missing key at the object's. A pin
+    */
+  private[bucket] def prepareSet(settings: KeyValueObjectState, setting: BucketSetting, value: Array[Byte])
+                                (using tx: Transaction): Unit =
+    val insert = List(new Insert(setting.key, value))
+    settings.contents.get(setting.key) match
+      case Some(held) =>
+        tx.update(settings.pointer, None, None, List(KeyRevision(setting.key, held.revision)), insert)
+      case None =>
+        tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(setting.key)), insert)
 
   /** The settings object of `bucket`, from a settled read for `setting`, whose loss is logged */
   private def readSettings(bucket: String, pointer: KeyValueObjectPointer,
@@ -117,7 +121,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
     client.settledReaderBy(service.readDeadline.fromNow).read(pointer).transform:
       case Success(settings) =>
         if !settings.contents.contains(setting.key) then
-          scribe.error(s"The setting $setting of bucket $bucket is missing, and taken as not set")
+          scribe.error(s"The setting $setting of bucket $bucket is missing from its settings")
         Success(settings)
       case Failure(err) =>
         // A timeout says nothing of the object
@@ -129,7 +133,8 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
     * object grow. They refuse such an update as they do one that collides, so the change would be tried for ever.
     * One that does not grow the object they always take
     */
-  private def checkRoom(settings: KeyValueObjectState, setting: BucketSetting, value: Array[Byte]): Future[Unit] =
+  private[bucket] def checkRoom(settings: KeyValueObjectState, setting: BucketSetting,
+                                value: Array[Byte]): Future[Unit] =
     // An entry in a store's slice: a revision, a timestamp, the key and its part of the value, each with its length (of
     // at most 5 bytes)
     def entrySize(key: Int, value: Int): Long =

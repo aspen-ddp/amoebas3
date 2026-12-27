@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSetting, BucketSettings, Buckets,
-  CorsRecords}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketPublicAccess, BucketRegistry, BucketSetting,
+  BucketSettings, Buckets, CorsRecords}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
@@ -13,12 +13,13 @@ import com.google.protobuf.InvalidProtocolBufferException
 import scala.concurrent.{ExecutionContext, Future}
 
 /** The library's StorageBackend over a service in Aspen, served by `gateway`: its bucket operations work on the
-  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are kept
-  * by BucketSettings, and read anew for every request that needs them; PUT, CopyObject, GET, HEAD, DELETE and
-  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
-  * AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over
-  * `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and a source whose data
-  * is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's context.
+  * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are
+  * kept by BucketSettings, and read anew for every request that needs them; its policy and its public access block by
+  * BucketPublicAccess; PUT, CopyObject, GET, HEAD, DELETE and DeleteObjects of objects go to an ObjectStore;
+  * CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
+  * ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and `uploadPart`: a part
+  * copied is staged, committed and freed as one uploaded, and a source whose data is freed under a copy (one longer
+  * than `dataGracePeriod`) fails it. Futures run on the client's context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
   * record it starts with, before anything else of the bucket is read or its body is. The other exception is the lookup
@@ -41,6 +42,8 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   private given ExecutionContext = gateway.service.client.clientContext
 
   private val uploads = new Uploads(gateway, buckets, objects)
+
+  private val publicAccess = new BucketPublicAccess(gateway.service, buckets, settings)
 
   /** `f`, its failure mapped to the S3 error it is answered with */
   private def answer[T](f: => Future[T]): Future[T] =
@@ -77,6 +80,26 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def deleteBucketCors(request: DeleteBucketCorsRequest): Future[Unit] =
     answer:
       settings.write(request.bucket, new AccessCheck(request.authorize), BucketSetting.Cors, Array.emptyByteArray)
+
+  /** A text that is damaged or lost fails it, logged, until a put or a delete writes over it */
+  override def getBucketPolicy(request: GetBucketPolicyRequest)(using ExecutionContext): Future[Option[String]] =
+    answer(publicAccess.policy(request.bucket, new AccessCheck(request.authorize)))
+
+  override def putBucketPolicy(request: PutBucketPolicyRequest): Future[Unit] =
+    answer(publicAccess.setPolicy(request.bucket, new AccessCheck(request.authorize), Some(request.policy)))
+
+  override def deleteBucketPolicy(request: DeleteBucketPolicyRequest): Future[Unit] =
+    answer(publicAccess.setPolicy(request.bucket, new AccessCheck(request.authorize), None))
+
+  override def getPublicAccessBlock(request: GetPublicAccessBlockRequest)
+                                   (using ExecutionContext): Future[Option[PublicAccessBlock]] =
+    answer(publicAccess.block(request.bucket, new AccessCheck(request.authorize)))
+
+  override def putPublicAccessBlock(request: PutPublicAccessBlockRequest): Future[Unit] =
+    answer(publicAccess.setBlock(request.bucket, new AccessCheck(request.authorize), Some(request.block)))
+
+  override def deletePublicAccessBlock(request: DeletePublicAccessBlockRequest): Future[Unit] =
+    answer(publicAccess.setBlock(request.bucket, new AccessCheck(request.authorize), None))
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 
