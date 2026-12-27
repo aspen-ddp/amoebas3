@@ -139,7 +139,7 @@ def delete_objects(s3, bucket, key):
 small, large = os.urandom(1000), os.urandom(6 * MIB)
 first.create_bucket(Bucket=BUCKET)
 second.create_bucket(Bucket=OTHERS)
-first.put_object(Bucket=BUCKET, Key="small", Body=small)
+first.put_object(Bucket=BUCKET, Key="small", Body=small, Tagging="kept=1")
 upload(first, BUCKET, "large", large)
 open_upload = {"Bucket": BUCKET, "Key": "open"}
 open_upload["UploadId"] = first.create_multipart_upload(**open_upload)["UploadId"]
@@ -154,6 +154,7 @@ reads = {
     "GetObject": lambda: second.get_object(**at),
     "HeadObject": lambda: second.head_object(**at),
     "GetObjectTagging": lambda: second.get_object_tagging(**at),
+    "GetObjectAttributes": lambda: second.get_object_attributes(**at, ObjectAttributes=["ETag", "ObjectSize"]),
     "HeadBucket": lambda: second.head_bucket(Bucket=BUCKET),
     "ListObjects": lambda: second.list_objects(Bucket=BUCKET),
     "ListObjectsV2": lambda: second.list_objects_v2(Bucket=BUCKET),
@@ -175,6 +176,9 @@ writes = {
     "CompleteMultipartUpload": lambda: second.complete_multipart_upload(
         **open_upload, MultipartUpload={"Parts": [part]}),
     "AbortMultipartUpload": lambda: second.abort_multipart_upload(**open_upload),
+    "PutObjectTagging": lambda: second.put_object_tagging(
+        **at, Tagging={"TagSet": [{"Key": "theirs", "Value": "1"}]}),
+    "DeleteObjectTagging": lambda: second.delete_object_tagging(**at),
     "DeleteObject": lambda: second.delete_object(**at),
     "DeleteObjects": lambda: delete_objects(second, BUCKET, "small"),
 }
@@ -190,6 +194,8 @@ owners = {
 def check_unchanged(when):
     check(keys(first, BUCKET) == ["large", "small"] and content(first, BUCKET, "small") == small,
           f"{when}, a refused call changed the bucket's objects")
+    check(first.get_object_tagging(**at)["TagSet"] == [{"Key": "kept", "Value": "1"}],
+          f"{when}, a refused call changed the object's tags")
     check([(p["PartNumber"], p["ETag"]) for p in first.list_parts(**open_upload)["Parts"]] == [(1, part["ETag"])],
           f"{when}, a refused call changed the upload in progress")
     check(keys(second, OTHERS) == ["mine"] and not second.list_parts(**own_upload).get("Parts"),

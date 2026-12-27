@@ -43,7 +43,8 @@ private[amoebas3] object EntryRoom:
       Right(())
     else
       Left(S3Error.InvalidRequest(
-        s"The object's headers, metadata and tags are too large together: $size bytes, of at most $limit"))
+        s"The object's key, headers, metadata, tags and small content are too large together: $size bytes, " +
+          s"of at most $limit"))
 
   /** `check` in the tree whose encoded root is `root`, a field of the bucket's record. A root that does not decode
     * passes: the write itself then fails, as every use of the tree does

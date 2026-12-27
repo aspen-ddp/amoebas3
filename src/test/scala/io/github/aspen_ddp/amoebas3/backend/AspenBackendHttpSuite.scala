@@ -687,7 +687,7 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         val body = new String(refused.body(), UTF_8)
         withClue(body)(refused.statusCode() shouldBe 400)
         body should include("<Code>InvalidRequest</Code>")
-        body should include("headers, metadata and tags are too large together")
+        body should include("key, headers, metadata, tags and small content are too large together")
         absent.statusCode() shouldBe 404
 
   // Attributes

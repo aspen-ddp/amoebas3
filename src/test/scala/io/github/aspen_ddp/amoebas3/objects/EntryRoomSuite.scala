@@ -62,7 +62,8 @@ class EntryRoomSuite extends AmoebaS3Suite, EntryFixtures:
   private def isTooLarge(err: Throwable, most: Int = Most): Assertion = err match
     case S3Error.InvalidRequest(message) =>
       message should fullyMatch regex
-        s"The object's headers, metadata and tags are too large together: \\d+ bytes, of at most $most"
+        s"The object's key, headers, metadata, tags and small content are too large together: \\d+ bytes, " +
+          s"of at most $most"
     case other => fail(s"not InvalidRequest: $other")
 
   /** The Content-Disposition with which `write` makes an entry of exactly `most` bytes, from its refusal of a longer */
