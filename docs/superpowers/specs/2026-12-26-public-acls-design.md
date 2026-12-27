@@ -70,10 +70,12 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
   one `Rule` holding exactly one `ObjectOwnership`, else `MalformedXML`. DELETE: `204`, also when there is none. GET
   when there is none: `404` `OwnershipControlsNotFoundError`
 - `BucketOwnerEnforced` is refused while the bucket's ACL is not private: `400` `InvalidBucketAclWithObjectOwnership`
-- Turning ACLs off keeps the ACLs of objects, without effect. They hold again once ACLs are turned on, as on AWS
+- Turning ACLs off keeps the ACLs of objects, without effect. They hold again once ACLs are turned on, as on AWS. A
+  `private` put on an object meanwhile is stored, not just answered: an object closed while ACLs were off must not be
+  public when they are turned on (my call)
 - The owner shown (GetObjectAcl, listings with owners, ListMultipartUploads and ListParts) is worked out by L from the
-  setting as it is now, the writer and the stored ACL (my call: on AWS `BucketOwnerPreferred` decides once, at the
-  write). No right depends on it. An upload's `Initiator` stays the account that began it. For objects written by
+  setting as it is now, the writer, and whether the write carried `bucket-owner-full-control`, a fact stored beside the
+  ACL that PutObjectAcl never changes (my call: on AWS `BucketOwnerPreferred` decides once, at the write). No right depends on it. An upload's `Initiator` stays the account that began it. For objects written by
   another account this changes what a default bucket shows today, the writer
 
 ## ACLs
@@ -84,7 +86,7 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
 |---|---|---|
 | `private` | yes, the default | yes, the default |
 | `public-read`, `authenticated-read` | yes | yes |
-| `bucket-owner-full-control` | no | yes; it gives nobody more rights |
+| `bucket-owner-full-control` | no | yes: the same as `private`, as the bucket's owner has full control anyway |
 | any other | no | no |
 
 - `x-amz-acl` on PutObject, CopyObject and CreateMultipartUpload sets the object's ACL. Without it the object is
@@ -93,10 +95,10 @@ design), so ACLs that were on would be refused anyway. The s3-tests runner turns
 - PutBucketAcl and PutObjectAcl take `x-amz-acl` or a body, not both
 - **A body** must be `FULL_CONTROL` for the owner shown, plus at most one `READ` for the group `AllUsers`
   (`public-read`) or `AuthenticatedUsers` (`authenticated-read`), in any order. What GetAcl answers can always be put
-  back, a `bucket-owner-full-control` by another writer included. Malformed bodies stay `MalformedACLError`
-- **GetAcl** answers the group's `READ` first, then the owner's `FULL_CONTROL` (Ceph's order, which its tests rely on),
-  and for `bucket-owner-full-control` by another writer both accounts' `FULL_CONTROL`. While ACLs are off it answers the
-  bucket's owner with `FULL_CONTROL` alone. `IgnorePublicAcls` does not change the answer
+  back. Malformed bodies stay `MalformedACLError`
+- **GetAcl** answers the group's `READ` first, then the owner's `FULL_CONTROL` (Ceph's order, which its tests rely on).
+  There is always exactly one `FULL_CONTROL`, of the owner shown; that the bucket's owner has it too is not listed when
+  another account is shown (my call). While ACLs are off it answers the bucket's owner with `FULL_CONTROL` alone. `IgnorePublicAcls` does not change the answer
 - PutObjectAcl changes the ACL alone: data, ETag, metadata and last-modified stay
 
 ### Who may set them
@@ -148,8 +150,8 @@ Besides what the owner, grants and the policy give, while ACLs are on and `Ignor
 
 ## Judging a read of an object (L)
 
-- `BucketAccess` gains the bucket's ACL and its ownership setting; `ObjectInfo` gains the object's ACL. `Authorization`
-  alone decides from them
+- `BucketAccess` gains the bucket's ACL and its ownership setting; `ObjectInfo` gains the object's ACL
+  and whether its write carried `bucket-owner-full-control`. `Authorization` alone decides from them
 - For `s3:GetObject`, `Authorization` has three answers: allowed, refused, or *the object's ACL decides*. The third only
   if neither owner, grant nor policy allows it, ACLs are on and `IgnorePublicAcls` is off
 - Only `JudgedRead` may turn the third into a pass to the backend, and it then must see the object's info. For every
@@ -170,7 +172,7 @@ ACLs on and not ignored pay it.
 - CreateBucket takes the ownership. New calls: get, put and delete of the ownership setting, put of a bucket's ACL and
   put of an object's ACL, each with `authorize`. Reading ACLs needs no new call: they are in the access and the info
 - Defaults: the get answers none after checking through `headBucket`; the others are `NotImplemented`
-- PutObject, CopyObject and CreateMultipartUpload carry the object's ACL
+- PutObject, CopyObject and CreateMultipartUpload carry the object's ACL and that fact
 - A change of a bucket's ACL, or of its ownership, is judged against the other settings on the very access it
   replaces, on every attempt, as `takesPolicy` is
 - A change of the block or ownership does not stop writes under way: a write allowed to set a public ACL finishes with
@@ -182,7 +184,8 @@ ACLs on and not ignored pay it.
 
 - `BucketRecord` gains the bucket's ACL and the ownership setting. They are not in the settings object, as `Todo.txt`
   had it: every request reads the record anyway, and is judged on it
-- The index's `ObjectEntry` and the upload's `Live` record gain the ACL
+- The index's `ObjectEntry` and the upload's `Live` record gain the ACL, and whether the write carried
+  `bucket-owner-full-control`
 - **Damage never reads as public**: an ACL value not known is private, and an ownership value not known is
   `BucketOwnerEnforced`. Ownership absent means none is set, so CreateBucket always writes one
 - **A change of a bucket's ACL or ownership** rewrites the record at the revision of its settled read, by the rules of a
@@ -219,7 +222,7 @@ ACLs on and not ignored pay it.
   answers). Expected on the Phase 2 list: those that set `public-read` or `authenticated-read`, CORS's among them,
   `test_ignore_public_acls`, `test_block_public_object_canned_acls`, the two policy status tests on ACLs,
   `test_create_bucket_no_ownership_controls`, `test_bucket_create_delete_bucket_ownership`, and any other that passes
-  for the right reason. The other seven ownership tests need a policy that lets everyone write
+  for the right reason. The other six ownership tests need a policy that lets everyone write
 - **Smoke, on three hosts**, with boto3 and plain `curl`: ACLs turned on and the block lifted, an object made public,
   read unsigned, its private neighbour refused, and closed again by `IgnorePublicAcls`
 
