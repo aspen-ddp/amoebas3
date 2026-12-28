@@ -61,6 +61,8 @@ the bottleneck.
 | Drain of 80,000 tombstones, 1 run | about 220, then stuck: 3 of 800 purges had not committed 15 minutes on |
 | Rerun, 80,000 neighbouring keys, 180 s window: deletes, then drain | 906, then 259, with no purge stuck |
 | Rerun, 80,000 scattered keys, 180 s window: deletes, then drain | 412, then 45: 74,200 tombstones in 1,634 s |
+| With failed purges split, 80,000 neighbouring keys, 2 runs: deletes, then drain | 949, then 230; 996, then 266 |
+| The same, scattered keys, 180 s window: deletes, then drain | 218, then 575 (39,499 tombstones); 530, then 622 |
 
 No drainer ran beside the deletes. The drain was timed after them, with every purge due at once and the drainer's
 default of 4 entries at a time. The deletes are far above the 115 a second that 10 million a day take, but the drain is
@@ -73,8 +75,15 @@ two tail removals on the hosts were retried without end.
 In the rerun 7 purges of scattered keys failed for up to 25 minutes, until repair caught up. The cause: under load,
 neighbouring leaves of the index can each have one stale copy, on different stores. A transaction over one such leaf
 commits; one over both gets one vote of three, and aborts until Aspen's repair has reached a leaf. A purge of up to 100
-keys spans several leaves. Since these runs, a purge that fails is split (see "Deleting in bulk (A)"); that is not
-measured yet.
+keys spans several leaves. A purge that fails is therefore split since (see "Deleting in bulk (A)").
+
+With the split, the scattered 80,000 drained in 129 s, where 74,200 had taken 1,634 s: one run before, two since, and
+how many leaves go stale differs from run to run. The handling of a purge was split 58 and 99 times in the drains of
+scattered keys, 126 and 117 times in those of neighbouring ones. No purge failed more than twice; the longest took under
+6 minutes from its first failure. Neighbouring keys drain no faster than before (309 s before, 348 and 301 s now). In
+the first of the two runs the scattered deletes were slow, and one object could not be deleted in its five attempts. The
+hosts' logs suggest the same cause: one node was stale on one store, and just then another became so on a second. A
+lifecycle run leaves such an object to the next run.
 
 ## The rules in storage (A)
 
