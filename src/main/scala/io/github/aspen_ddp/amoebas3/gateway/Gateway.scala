@@ -23,6 +23,7 @@ import com.github.blemale.scaffeine.Scaffeine
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Duration, FiniteDuration}
@@ -47,7 +48,7 @@ case class GatewayNotStarted(id: UUID) extends Exception(s"Gateway $id is not st
 
 /** One gateway of a service as `Gateway.describe` reports it: its registered name, if any, its id, the age of its
   * liveness stamp by the caller's clock (none: it never stamped), its caretaker, the number of entries in its cleanup
-  * queue and the number of objects in its waiting list, whose data waits to be rewritten. The caretaker is the gateway
+  * queues and the number of objects in its waiting list, whose data waits to be rewritten. The caretaker is the gateway
   * that the stamp says looks after this one, by its registered name, or by its id if it has none; None for a stamp of
   * the gateway's own process, and for no stamp
   */
@@ -95,6 +96,25 @@ object Gateway:
     */
   private[amoebas3] def newKeyDue(dueMillis: Long): Key =
     Key(ByteBuffer.allocate(24).putLong(dueMillis).put(uuid2byte(UUID.randomUUID())).array())
+
+  /** How many entries `tree` holds, which is walked whole. By `foreach`, which goes on past a node that a drain removes
+    * under it, where `foldLeft` fails
+    */
+  private[gateway] def entriesIn(tree: TieredKeyValueList)(using ExecutionContext): Future[Long] =
+    val count = new AtomicLong(0)
+    tree.foreach: (_, _, _) =>
+      count.incrementAndGet()
+      Future.unit
+    .map(_ => count.get)
+
+  /** How many entries the cleanup queues of the gateway hold whose state object is `stateObject`, read through `reader`
+    */
+  private[gateway] def queuedEntries(client: AspenClient, stateObject: KeyValueObjectPointer, reader: ObjectReader)
+                                    (using ExecutionContext): Future[Long] =
+    Future.traverse((0 until CleanupQueues).toList): queue =>
+      entriesIn(new TieredKeyValueList(client,
+        new KVObjectRootManager(client, cleanupQueueKey(queue), stateObject, TierCache.default(), Some(reader))))
+    .map(_.sum)
 
   /** The gateway started in this process with this id */
   def lookup(id: UUID): Option[Gateway] = started.get(id)
@@ -148,24 +168,20 @@ object Gateway:
 
   /** Every gateway in the registry of `service`, in id order, with its name from `GatewayNames.list`, the age of its
     * stamp by `clock` (never negative), the caretaker the stamp names, by its name in that same list or else its id,
-    * and the lengths of its cleanup queue and its waiting list, which are walked whole. Read only: no gateway is
+    * the lengths of its cleanup queues in all and of its waiting list, which are walked whole. Read only: no gateway is
     * started, and none need be running in this process
     */
   def describe(service: Service, clock: () => Long): Future[List[GatewaySummary]] =
     given ExecutionContext = service.client.clientContext
     val client = service.client
-    val reader = Some(new PerReadSettledReader(client, service.readDeadline))
-
-    def length(tree: TieredKeyValueList): Future[Long] =
-      tree.foldLeft(0L)((count, contents) => count + contents.size)
+    val reader = new PerReadSettledReader(client, service.readDeadline)
 
     def summarize(names: Map[UUID, String])(id: UUID, stateObject: KeyValueObjectPointer): Future[GatewaySummary] =
       for
         stamp <- Liveness.read(service, stateObject)
         state <- load(service, id, stateObject)
-        queued <- length(new TieredKeyValueList(client,
-          new KVObjectRootManager(client, cleanupQueueKey(0), stateObject, TierCache.default(), reader)))
-        waiting <- length(WaitingList.tree(client, state.waitingList, reader))
+        queued <- queuedEntries(client, stateObject, reader)
+        waiting <- entriesIn(WaitingList.tree(client, state.waitingList, Some(reader)))
       yield
         val age = stamp.map(s => math.max(0L, clock() - s._1.writtenMillis))
         val caretaker = stamp.flatMap(s => Liveness.caretakerOf(s._1)).map(by => names.getOrElse(by, by.toString))

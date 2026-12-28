@@ -5,15 +5,18 @@ import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.client.{ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement, Root, TKVLInsert, TierCache,
+  TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 
+import java.lang.reflect.{InvocationHandler, Proxy}
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 import scala.util.Success
@@ -289,6 +292,56 @@ class GatewaySuite extends AmoebaS3Suite with CleanupFixtures:
     yield
       outcomes.foreach((err, expected) => err shouldBe expected)
       outcomes.size shouldBe 2
+
+  atest("a count of a queue's entries goes on past a node removed under it"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      // Some three entries to a node
+      _ <- (1 to 12).foldLeft(Future.unit): (done, i) =>
+        done.flatMap: _ =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("test: an entry under a fresh random key")
+            gateway.cleanupQueue(3, settled = false)
+              .prepareUpdates(List(TKVLInsert(Gateway.newKeyDue(i), Value(new Array[Byte](4000)))), Nil)
+      _ <- waitForTransactionsToComplete()
+      state <- client.settledReader.read(gateway.stateObject)
+      tree <- walk(client, Root(client, state.contents(Gateway.cleanupQueueKey(3)).value.bytes))
+      // The root, then the leaves in order. As the walk, which read the first leaf, comes to the second, the first is
+      // emptied: it takes over the second's entries, and the second is removed
+      second = tree.nodes(2)
+      held <- client.settledReader.read(KeyValueObjectPointer(tree.nodes(1).toArray))
+      removed = new AtomicBoolean(false)
+      reader = beforeReadOf(second): () =>
+        if removed.compareAndSet(false, true) then
+          client.transact: tx =>
+            given Transaction = tx
+            gateway.cleanupQueue(3, settled = false).prepareUpdates(Nil, Nil,
+              deletesAtRevision = held.contents.toList.map((key, vs) => key -> vs.revision))
+          .flatMap(_ => waitForTransactionsToComplete())
+        else Future.unit
+      count <- Gateway.entriesIn(new TieredKeyValueList(client,
+        new KVObjectRootManager(client, Gateway.cleanupQueueKey(3), gateway.stateObject, TierCache.default(),
+          Some(reader))))
+      gone <- provenDeleted(client, second)
+    yield
+      tree.tier shouldBe 1
+      held.contents should not be empty
+      removed.get shouldBe true
+      gone shouldBe true
+      count shouldBe 12
+
+  /** The client's settled reader, which does `f` before each read of `p` */
+  private def beforeReadOf(p: ObjectPointer)(f: () => Future[Unit]): ObjectReader =
+    val reader = client.settledReader
+    val handler: InvocationHandler = (_, method, args) =>
+      def call(): AnyRef = method.invoke(reader, args*)
+      Option(args).flatMap(_.headOption) match
+        case Some(q: ObjectPointer) if q.id == p.id => f().flatMap(_ => call().asInstanceOf[Future[AnyRef]])
+        case _ => call()
+    Proxy.newProxyInstance(classOf[ObjectReader].getClassLoader, Array(classOf[ObjectReader]), handler)
+      .asInstanceOf[ObjectReader]
 
   atest("within: f's value when f completes first, its timeout cancelled"):
     for

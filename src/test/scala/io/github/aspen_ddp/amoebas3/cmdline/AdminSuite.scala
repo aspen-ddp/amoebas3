@@ -497,6 +497,13 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
         named.prepareQueueAll(List(
           InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L,
           InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L))
+      // And one in each cleanup queue
+      _ <- Future.traverse((0 until 16).toList): queue =>
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a queued purge")
+          named.cleanupQueue(queue, settled = false)
+            .prepareUpdates(named.queueInserts(List(InFlightEntries.purge(namedId, UUID.randomUUID()) -> 0L)), Nil)
       _ <- client.transact: tx =>
         given Transaction = tx
         tx.replaySafe("test: waiting rewrites that are only counted")
@@ -513,7 +520,7 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       val lines = listed.linesIterator.toList
       lines.size shouldBe 4
       lines should contain(s"- $unnamedId never - 0 0")
-      lines.count(_.matches(s"gw-a $namedId \\d+s - 2 3")) shouldBe 1
+      lines.count(_.matches(s"gw-a $namedId \\d+s - 18 3")) shouldBe 1
       lines.count(_.matches(s"- $lookedAfterId \\d+s gw-a 0 0")) shouldBe 1
       lines.count(_.matches(s"- $orphanedId \\d+s $goneId 0 0")) shouldBe 1
       val byId = summaries.map(s => s.id -> s).toMap

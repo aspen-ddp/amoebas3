@@ -19,7 +19,7 @@ import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
-/** What a gateway has left to do: the entries of its cleanup queue, of its in-flight tree (tombstones included) and of
+/** What a gateway has left to do: the entries of its cleanup queues, of its in-flight tree (tombstones included) and of
   * its waiting list, and the tasks its executor object holds
   */
 final case class GatewayWork(queued: Long, inFlight: Long, waiting: Long, tasks: Long):
@@ -196,11 +196,11 @@ final class GatewayRemoval private[amoebas3] (service: Service,
         _ <- beforeInspect()
         loaded <- load(stateObject, registryRevision)
         waitingList <- settledReader.read(loaded.state.waitingList)
-        roots = List(rootIn(loaded.contents, Gateway.cleanupQueueKey(0)), rootIn(loaded.contents, Gateway.InFlightKey),
-          rootIn(waitingList, WaitingList.RootKey))
-        queued <- length(stateTree(stateObject, Gateway.cleanupQueueKey(0)))
-        inFlight <- length(stateTree(stateObject, Gateway.InFlightKey))
-        waiting <- length(WaitingList.tree(client, loaded.state.waitingList, Some(settledReader)))
+        roots = (0 until Gateway.CleanupQueues).toList.map(q => rootIn(loaded.contents, Gateway.cleanupQueueKey(q))) ++
+          List(rootIn(loaded.contents, Gateway.InFlightKey), rootIn(waitingList, WaitingList.RootKey))
+        queued <- Gateway.queuedEntries(client, stateObject, settledReader)
+        inFlight <- Gateway.entriesIn(stateTree(stateObject, Gateway.InFlightKey))
+        waiting <- Gateway.entriesIn(WaitingList.tree(client, loaded.state.waitingList, Some(settledReader)))
         executor <- settledReader.read(loaded.state.executorObject)
         tasks = decoded("its executor object"):
           executor.contents.values.map(vs => KeyValueObjectPointer(vs.value.bytes)).toList
@@ -215,9 +215,6 @@ final class GatewayRemoval private[amoebas3] (service: Service,
   private def stateTree(stateObject: KeyValueObjectPointer, key: Key): TieredKeyValueList =
     new TieredKeyValueList(client,
       new KVObjectRootManager(client, key, stateObject, TierCache.default(), Some(settledReader)))
-
-  private def length(tree: TieredKeyValueList): Future[Long] =
-    tree.foldLeft(0L)((count, contents) => count + contents.size)
 
   /** The encoded root that `holder` keeps under `key`, which must parse */
   private def rootIn(holder: KeyValueObjectState, key: Key): Array[Byte] =
@@ -292,7 +289,7 @@ final class GatewayRemoval private[amoebas3] (service: Service,
     * whose last stamp may still commit after it stopped stamping and move the stamp's revision, and GatewayHasWork if
     * there is work. The transaction then requires, and all of it is what the attempt found:
     *  - every key of the state object at its revision, and deletes them. The stamp is one of them, so no other process
-    *    has stamped, and these deletes are pins. The roots of the queue and the in-flight tree are too
+    *    has stamped, and these deletes are pins. The roots of the queues and the in-flight tree are too
     *  - the registry entry, which it deletes, and the name's, at their revisions
     *  - the executor object's revision, so no task object was added to it, and no task in any of its task objects
     *

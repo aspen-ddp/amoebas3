@@ -48,6 +48,13 @@ class GatewayRemovalSuite extends CaretakingFixtures:
     yield
       objects.map(o => o.pointer -> o.contents.contains(SimpleTaskExecutor.TaskTypeKey))
 
+  private val queueNumbers = (0 until Gateway.CleanupQueues).toList
+
+  /** Queues in the cleanup queue `queue` of `g` a purge of no entry, due at once */
+  private def queuePurgeIn(g: Gateway, queue: Int): Future[Unit] =
+    insert(g.cleanupQueue(queue, settled = false), Gateway.newKeyDue(System.currentTimeMillis()),
+      InFlightEntries.purge(g.id, UUID.randomUUID()).toByteArray)
+
   private def insert(tree: TieredKeyValueList, key: Key, value: Array[Byte]): Future[Unit] =
     client.transact: tx =>
       given Transaction = tx
@@ -72,9 +79,10 @@ class GatewayRemovalSuite extends CaretakingFixtures:
       _ <- f.buckets.create("bucket-used", Owner)
       _ <- f.buckets.delete("bucket-used", g, Authorize.Always)
       _ <- eventually("the task object is free")(tasks(g).map(ts => ts.nonEmpty && ts.forall(!_._2)))
+      _ <- Future.traverse(queueNumbers)(queue => insertAndDelete(g.cleanupQueue(queue, _)))
       _ <- insertAndDelete(g.inFlight(_))
       _ <- insertAndDelete(g.waiting(_))
-      _ <- eventually("the cleanup queue is empty"):
+      _ <- eventually("the cleanup queues are empty"):
         own.now += 1.day.toMillis
         own.drain().flatMap(_ => queued(g)).map(_.isEmpty)
     yield ()
@@ -86,8 +94,8 @@ class GatewayRemovalSuite extends CaretakingFixtures:
       state <- client.settledReader.read(g.stateObject)
       waiting <- client.settledReader.read(g.waitingList)
       taskObjects <- tasks(g).map(_.map(_._1))
-      roots = List(state.contents(Gateway.cleanupQueueKey(0)), state.contents(Gateway.InFlightKey),
-        waiting.contents(WaitingList.RootKey))
+      roots = queueNumbers.map(queue => state.contents(Gateway.cleanupQueueKey(queue))) ++
+        List(state.contents(Gateway.InFlightKey), waiting.contents(WaitingList.RootKey))
       trees <- Future.traverse(roots)(vs => walk(client, Root(client, vs.value.bytes)))
     yield
       all(trees.map(_.nodes)) should not be empty
@@ -191,7 +199,9 @@ class GatewayRemovalSuite extends CaretakingFixtures:
     ending: _ =>
       val tombstone = InFlightEntries.tombstone(0L, committed = true).toByteArray
       val kinds = List[(GatewayWork, (RepackFixture, Gateway) => Future[Unit])](
-        NoTasks.copy(queued = 1) -> ((_, g) => queuePurge(g)),
+        NoTasks.copy(queued = 1) -> ((_, g) => queuePurgeIn(g, 0)),
+        NoTasks.copy(queued = 1) -> ((_, g) => queuePurgeIn(g, 7)),
+        NoTasks.copy(queued = 1) -> ((_, g) => queuePurgeIn(g, Gateway.CleanupQueues - 1)),
         NoTasks.copy(inFlight = 1) ->
           ((_, g) => insert(g.inFlight(settled = false), InFlightEntries.key(UUID.randomUUID()), tombstone)),
         NoTasks.copy(waiting = 1) ->
@@ -227,7 +237,7 @@ class GatewayRemovalSuite extends CaretakingFixtures:
         before <- stampRevision(dead)
         removing = removal(dead).run()
         _ <- eventually("the removal holds the stamp")(stampRevision(dead).map(_ != before))
-        _ <- queuePurge(dead)
+        _ <- queuePurgeIn(dead, Gateway.CleanupQueues - 1)
         err <- removing.failed
         there <- registered(dead)
         here = Gateway.lookup(dead.id)
