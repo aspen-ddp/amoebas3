@@ -13,12 +13,16 @@ import io.github.aspen_ddp.asyncs3.s3.{Authorization, S3Action, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CopyObjectRequest, CopySource, DeleteBucketLifecycleRequest,
   GetBucketLifecycleRequest, GetObjectRequest, HeadObjectRequest, LifecycleConfiguration, LifecycleExpiration,
   LifecycleFilter, LifecycleRule, ObjectInfo, Permission, PutBucketLifecycleRequest}
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 
 import com.google.protobuf.ByteString
 
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 class LifecycleRulesSuite extends AmoebaS3Suite, SettingsFixtures:
 
@@ -135,6 +139,20 @@ class LifecycleRulesSuite extends AmoebaS3Suite, SettingsFixtures:
         after shouldBe before
         same.contents(BucketSetting.Lifecycle.key).revision shouldBe
           settings.contents(BucketSetting.Lifecycle.key).revision
+
+  atest("a put without rules is InvalidRequest, and changes nothing"):
+    audited: _ =>
+      for
+        (service, buckets, _) <- setup()
+        rules = new SeamRules(service, buckets)
+        _ <- put(rules, One)
+        before <- held(buckets)
+        err <- put(rules, LifecycleConfiguration(Vector.empty)).failed
+        after <- held(buckets)
+      yield
+        err shouldBe an[S3Error.InvalidRequest]
+        rules.prepares.get shouldBe 1
+        after shouldBe before
 
   atest("a refused check changes and reads nothing, and a missing bucket is NoSuchBucket"):
     def refused = new AccessCheck(Authorization.authorize(Stranger, S3Action.PutLifecycleConfiguration, Bucket, None))
@@ -368,14 +386,15 @@ class LifecycleRulesSuite extends AmoebaS3Suite, SettingsFixtures:
   // The expiration of answers
 
   /** A registry and settings that count their settled reads, and a store over them */
-  private class Reads(service: Service, gateway: Gateway):
+  private class Reads(service: Service, gateway: Gateway,
+                      damageKept: FiniteDuration = LifecycleRules.DamageKept):
     private val records = new AtomicInteger
     private val settingsReads = new AtomicInteger
     val buckets: BucketRegistry = new BucketRegistry(service):
       override private[amoebas3] def recordRead(name: String): Unit = records.incrementAndGet()
     private val settings = new BucketSettings(service, buckets):
       override private[amoebas3] def settingsRead(bucket: String): Unit = settingsReads.incrementAndGet()
-    val rules = new LifecycleRules(service, buckets, settings)
+    val rules = new LifecycleRules(service, buckets, settings, damageKept)
     val backend = new AspenBackend(gateway, buckets, new ObjectStore(gateway, buckets, rules), settings)
 
     /** What `f` answers, and its reads of records and of settings */
@@ -408,6 +427,67 @@ class LifecycleRulesSuite extends AmoebaS3Suite, SettingsFixtures:
         same shouldBe one
         expiring(two, Two) shouldBe true
         expiring(three, Three) shouldBe true
+
+  /** `f`, and the lines about `Bucket` that the lifecycle package logs meanwhile, warnings and errors */
+  private def logged[A](f: => Future[A]): Future[(A, List[String])] =
+    val lines = new ConcurrentLinkedQueue[String]()
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.lifecycle", handler)(f).map: result =>
+      (result, lines.asScala.toList.filter(_.contains(Bucket)))
+
+  atest("damaged rules are read and logged once in a while, not by every request, and new ones apply at once"):
+    for
+      (service, buckets, others) <- served()
+      gateway <- startGateway(service)
+      _ <- putRules(others, One)
+      _ <- damage(buckets, Some(Array[Byte](-1)))
+      reads = new Reads(service, gateway)
+      ((first, firstReads), firstLines) <- logged(reads.of(head(reads.backend)))
+      ((later, laterReads), laterLines) <- logged(reads.of(inTurn(1 to 3)(_ => head(reads.backend))))
+      _ <- putRules(others, Two)
+      (mended, mendedReads) <- reads.of(head(reads.backend))
+    yield
+      first.expiration shouldBe None
+      firstReads shouldBe (1, 1)
+      firstLines should have size 1
+      firstLines.head should include("not applied")
+      laterReads shouldBe (3, 0)
+      laterLines shouldBe empty
+      expiring(mended, Two) shouldBe true
+      mendedReads shouldBe (1, 1)
+
+  atest("damaged rules are read again once the time they are remembered for is over"):
+    for
+      (service, buckets, others) <- served()
+      gateway <- startGateway(service)
+      _ <- putRules(others, One)
+      _ <- damage(buckets, Some(Array[Byte](-1)))
+      reads = new Reads(service, gateway, damageKept = 100.millis)
+      _ <- head(reads.backend)
+      _ <- client.after(300.millis)
+      (_, again) <- reads.of(head(reads.backend))
+    yield
+      again shouldBe (1, 1)
+
+  // Nothing is known of the rules then
+  atest("a read of the rules that fails is not remembered"):
+    for
+      (service, buckets, others) <- served()
+      _ <- putRules(others, One)
+      record <- buckets.getUnchecked(Bucket).map(_.get)
+      info <- head(others).map(_.copy(expiration = None))
+      reads = new AtomicInteger
+      settings = new BucketSettings(service, buckets):
+        override private[amoebas3] def readObject(bucket: String, record: BucketRecord, setting: BucketSetting)
+            : Future[KeyValueObjectState] =
+          if reads.incrementAndGet() == 1 then Future.failed(new RuntimeException("a test's failure"))
+          else super.readObject(bucket, record, setting)
+      rules = new LifecycleRules(service, buckets, settings)
+      failed <- rules.withExpiration(Bucket, record, info)
+      next <- rules.withExpiration(Bucket, record, info)
+    yield
+      failed.expiration shouldBe None
+      expiring(next, One) shouldBe true
 
   atest("rules put since the record was read are the ones an answer goes by, and are then known"):
     audited: _ =>

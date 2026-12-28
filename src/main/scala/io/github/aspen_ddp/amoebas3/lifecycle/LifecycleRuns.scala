@@ -46,19 +46,20 @@ private[amoebas3] object LifecycleRuns:
 
   /** Begins a run of the rules of `bucket` in `gateway`, if `due` says so of the run key's state (`read`): true once
     * its task is enrolled. By default even one that is done for today is followed by another. False if another got
-    * there first, or the bucket is gone or not live. False too if it has no rules, or damaged ones, logged: then
-    * nothing may be deleted. A run under way is another's claim while its gateway is registered; one of a gateway that
-    * is not has no task left, and is logged and replaced. Fails GatewayRemoved if `gateway` was removed, and if a
-    * read fails, or the bucket's settings or state are lost.
+    * there first, or the bucket is gone or not live, or `gateway` has stopped, which each attempt asks. False too if
+    * the bucket has no rules, or damaged ones, logged: then nothing may be deleted. A run under way is another's claim
+    * while its gateway is registered; one of a gateway that is not has no task left, and is logged and replaced. Fails
+    * GatewayRemoved if `gateway` was removed, and if a read fails, or the bucket's settings or state are lost.
     *
     * One transaction guards the bucket live and the gateway registered, writes the run key at the revision a settled
-    * read found it at, its pin, and enrolls the task (`LifecycleTask.prepare`). It is tried again when it aborts, but
-    * only while the run key is at the revision that the first attempt found, of which `due` was asked: so one call
-    * never follows a run that it did not know of, though that may be over by now. A key that names this call's run, by
-    * its id, shows that an attempt of unknown outcome committed. One changed otherwise means
-    * another's run, and false. After an unknown outcome it may also mean that this call's run is over, so then it is
-    * true if the key says that a run of this day is done. The run counts as running in the
-    * gateway (`Gateway.lifecycleRunning`) from before the commit
+    * read found it at, its pin, and enrolls the task (`LifecycleTask.prepare`). The run counts as running in the
+    * gateway (`Gateway.lifecycleRunning`) from before the commit.
+    *
+    * It is tried again when it aborts, but only while the run key is at the revision that the first attempt found, of
+    * which `due` was asked: so one call never follows a run that it did not know of, though that may be over by now. A
+    * key that names this call's run, by its id, shows that an attempt of unknown outcome committed: true. A key changed
+    * in any other way was written by another claim, or by the end of a run: false. But after an unknown outcome the run
+    * that ended may be this call's own, so then it is true if the key says that a run of this day is done
     */
   def claim(gateway: Gateway, buckets: BucketRegistry, settings: BucketSettings, bucket: String,
             due: Option[LifecycleRun] => Boolean = _ => true): Future[Boolean] =
@@ -130,6 +131,8 @@ private[amoebas3] object LifecycleRuns:
             if run.contains(ours) then
               // An attempt of unknown outcome committed
               Future.successful(claimed())
+            else if gateway.isStopped then
+              Future.successful(false)
             else if first.exists(_ != revision) then
               Future.successful(overtaken(run))
             else if first.isEmpty && !due(run) then

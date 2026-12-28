@@ -46,7 +46,10 @@ object LifecycleScheduler:
   * A claim that takes longer than `LifecycleLimits.claimWithin` is abandoned: the scheduler goes on without it, and
   * leaves its bucket alone until it ends. It may still commit, and its run is then one as any other. So there may be
   * one run more than `lifecycleParallelism` for each abandoned claim, as its place may be taken by then; no further one
-  * begins until enough have ended. While an attempt of it is staged or commits it counts as a run, committed or not
+  * begins until enough have ended. While an attempt of it is staged or commits it counts as a run, committed or not.
+  * Known limit: a claim that hangs for good there, as the write paths read their trees without a deadline, keeps its
+  * place among the runs, and its bucket from this gateway, until the gateway restarts. Each look that skips such a
+  * bucket logs it
   *
   * Only for the gateway that this process serves. Those it looks after (`Caretaker`) finish the runs they have, and
   * begin none
@@ -76,7 +79,7 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
   /** The buckets whose claims are being made, abandoned ones included. Guarded by `this` */
   private var claiming = Set.empty[String]
 
-  /** The end of the last turn, which never fails. Guarded by `this` */
+  /** The end of the last turn, failed or not. Guarded by `this` */
   private var lastTurn: Future[Any] = Future.unit
 
   gateway.onStop(() => scheduler.shutdownNow())
@@ -107,9 +110,9 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
         scribe.warn(s"Gateway ${gateway.id} could not look for buckets whose lifecycle rules are due: $err", err)
         Vector.empty
 
-  /** Runs `f`, which must not fail, once every turn before it has ended */
-  private def turn[A](f: => Future[A]): Future[A] = synchronized:
-    val next = lastTurn.flatMap(_ => f)
+  /** Runs `f` once every turn before it has ended, however. Its failure is the caller's alone */
+  private[lifecycle] def turn[A](f: => Future[A]): Future[A] = synchronized:
+    val next = lastTurn.transformWith(_ => Future.delegate(f))
     lastTurn = next
     next
 
@@ -127,8 +130,8 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
         claimWaiting(if won then claimed :+ bucket else claimed)
     case _ => Future.successful(claimed)
 
-  /** `claimIfDue`, waited for up to `LifecycleLimits.claimWithin`: false after that, logged, and at once while an
-    * earlier claim of `bucket` goes on
+  /** `claimIfDue`, waited for up to `LifecycleLimits.claimWithin`: false after that, and at once while an earlier claim
+    * of `bucket` goes on, both logged
     */
   private def claimWithin(bucket: String): Future[Boolean] =
     val free = synchronized:
@@ -148,6 +151,8 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
             s"which has taken $limit. It may still begin the run")
       answer.future
     else
+      scribe.warn(s"Gateway ${gateway.id} passes over bucket $bucket, whose lifecycle rules may be due: its earlier " +
+        "claim of a run is still under way")
       Future.successful(false)
 
   /** Claims `bucket` if it is due. False if it is not, or another gateway was first, or this fails, logged */
@@ -170,8 +175,13 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
         def due(run: Option[LifecycleRun]): Boolean =
           !gateway.isStopped &&
             LifecycleScheduler.isDue(run, LifecycleRuns.today(gateway), stored.rulesId, registered)
+        val last = LifecycleRuns.read(held)
+        last.flatMap(_.state.done).filter(_.day > LifecycleRuns.today(gateway) + 1).foreach: done =>
+          scribe.warn(s"The last lifecycle run of bucket $bucket is dated day ${done.day} since the epoch, but it is " +
+            s"day ${LifecycleRuns.today(gateway)} by the clock of gateway ${gateway.id}: that clock is wrong, or " +
+            "that of the gateway which ran it. The bucket counts as due")
         // Asked again of the run key that the claim requires: another gateway's run may have ended since
-        if due(LifecycleRuns.read(held)) then LifecycleRuns.claim(gateway, buckets, settings, bucket, due)
+        if due(last) then LifecycleRuns.claim(gateway, buckets, settings, bucket, due)
         else Future.successful(false)
 
   /** Looks at once, and again a 96th of `lifecycleDay` (15 minutes), at least a second, after each look ends, give or

@@ -102,6 +102,47 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
 
   // The looks
 
+  /** `f`, given the lines that the scheduler has logged meanwhile so far, warnings and errors, about `about` */
+  private def logged[A](f: (String => List[String]) => Future[A]): Future[A] =
+    val lines = new ConcurrentLinkedQueue[String]()
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.lifecycle.LifecycleScheduler", handler):
+      f(about => lines.asScala.toList.filter(_.contains(about)))
+
+  atest("a turn that fails, or throws at once, fails its caller alone, and the next look claims"):
+    ending: _ =>
+      val broken = new RuntimeException("a test's failure")
+      for
+        f <- due(Names.take(1))()
+        scheduler = new LifecycleScheduler(f.gateway, f.buckets)
+        failed <- scheduler.turn(Future.failed(broken)).failed
+        thrown <- scheduler.turn(throw broken).failed
+        claimed <- scheduler.lookOnce()
+        _ <- ended(f.gateway)
+      yield
+        List(failed, thrown) shouldBe List(broken, broken)
+        claimed shouldBe Names.take(1)
+
+  atest("a run done later than tomorrow is logged, as a clock is wrong, and followed by another"):
+    ending: _ =>
+      logged: lines =>
+        for
+          f <- due(Names.take(2))()
+          today = LifecycleRuns.today(f.gateway)
+          _ <- Future.traverse(Names.take(2).zip(List(today + 2, today + 1))): (name, day) =>
+            for
+              record <- f.buckets.getUnchecked(name).map(_.get)
+              _ <- setKey(client, Buckets.settingsObject(record), BucketSettings.RunKey,
+                Some(done(day, record.lifecycleId).get.toByteArray))
+            yield ()
+          claimed <- new LifecycleScheduler(f.gateway, f.buckets).lookOnce()
+          _ <- ended(f.gateway)
+        yield
+          claimed shouldBe Names.take(1)
+          val about = lines(f.gateway.id.toString)
+          about should have size 1
+          about.head should (include(Names(0)) and include((today + 2).toString) and include("clock"))
+
   atest("a look claims due buckets while the gateway has room, and none once each had its run today"):
     ending: _ =>
       for
@@ -175,35 +216,38 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
     ending: _ =>
       val hanging = Names.head
       val others = Names.drop(1)
-      for
-        f <- due()(_.copy(lifecycleParallelism = 1))
-        _ = goOn(f.gateway)
-        _ = f.gateway.lifecycleLimits = LifecycleLimits(claimWithin = 300.millis)
-        reads = new AtomicInteger
-        release = Promise[Unit]()
-        // The scheduler reads the record first, then the claim
-        registry = new BucketRegistry(f.gateway.service):
-          override def getUnchecked(name: String): Future[Option[BucketRecord]] =
-            val before = if name == hanging && reads.incrementAndGet() == 2 then release.future else Future.unit
-            before.flatMap(_ => super.getUnchecked(name))
-        scheduler = new LifecycleScheduler(f.gateway, registry)
-        _ <- scheduler.lookOnce()
-        _ <- allDone(f, others)
-        first <- runOf(f, others.head)
-        _ <- eventuallySo("the claim hangs")(reads.get == 2)
-        // The next day every bucket is due again
-        _ = f.gateway.lifecycleClock = () => ThreeDaysOn() + 1.day.toMillis
-        _ <- scheduler.lookOnce()
-        _ <- eventually("the others run again"):
-          Future.traverse(others)(runOf(f, _)).map(_.forall(r => r.exists(_.state.isDone) && r != first))
-        hung <- runOf(f, hanging)
-        readsThen = reads.get
-        // The abandoned claim goes on, and its run is one as any other
-        _ = release.success(())
-        _ <- allDone(f, Seq(hanging))
-      yield
-        hung shouldBe None
-        readsThen shouldBe 2
+      logged: lines =>
+        for
+          f <- due()(_.copy(lifecycleParallelism = 1))
+          _ = goOn(f.gateway)
+          _ = f.gateway.lifecycleLimits = LifecycleLimits(claimWithin = 300.millis)
+          reads = new AtomicInteger
+          release = Promise[Unit]()
+          // The scheduler reads the record first, then the claim
+          registry = new BucketRegistry(f.gateway.service):
+            override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+              val before = if name == hanging && reads.incrementAndGet() == 2 then release.future else Future.unit
+              before.flatMap(_ => super.getUnchecked(name))
+          scheduler = new LifecycleScheduler(f.gateway, registry)
+          _ <- scheduler.lookOnce()
+          _ <- allDone(f, others)
+          first <- runOf(f, others.head)
+          _ <- eventuallySo("the claim hangs")(reads.get == 2)
+          // The next day every bucket is due again
+          _ = f.gateway.lifecycleClock = () => ThreeDaysOn() + 1.day.toMillis
+          _ <- scheduler.lookOnce()
+          _ <- eventually("the others run again"):
+            Future.traverse(others)(runOf(f, _)).map(_.forall(r => r.exists(_.state.isDone) && r != first))
+          _ <- eventuallySo("the look that skipped the bucket said so"):
+            lines(hanging).exists(_.contains("still under way"))
+          hung <- runOf(f, hanging)
+          readsThen = reads.get
+          // The abandoned claim goes on, and its run is one as any other
+          _ = release.success(())
+          _ <- allDone(f, Seq(hanging))
+        yield
+          hung shouldBe None
+          readsThen shouldBe 2
 
   atest("a gateway of lifecycleParallelism 0 claims nothing"):
     ending: _ =>

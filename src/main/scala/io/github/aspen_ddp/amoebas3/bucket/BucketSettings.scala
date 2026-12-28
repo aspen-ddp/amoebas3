@@ -146,7 +146,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
     * bytes, whatever it holds: a run could else not be claimed for want of room
     */
   private[amoebas3] def checkRoom(settings: KeyValueObjectState, setting: BucketSetting,
-                                    value: Array[Byte]): Future[Unit] =
+                                   value: Array[Byte]): Future[Unit] =
     // An entry in a store's slice: a revision, a timestamp, the key and its part of the value, each with its length (of
     // at most 5 bytes)
     def entrySize(key: Int, value: Int): Long =

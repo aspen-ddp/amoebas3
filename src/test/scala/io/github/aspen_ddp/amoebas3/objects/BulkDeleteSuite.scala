@@ -182,6 +182,36 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
         data.size should be > 5
         gone.distinct shouldBe Seq(true)
 
+  // S3's longest key is 1,024 bytes: the batch spans many leaves of the index, and its purges many entries of the queue
+  atest("a batch of 100 keys of 1,000 bytes goes in one transaction, and nothing of it is left once drained"):
+    audited: _ =>
+      val long = keys(100).map(_ + "x" * 996)
+      for
+        f <- setup()
+        _ <- f.putAll(long, size = 5000)
+        items <- f.items
+        data <- Future.traverse(items)(f.objectsOf).map(_.flatten)
+        _ <- f.drain()
+        bulk = new SeamDelete(f)
+        result <- run(bulk, f, items)
+        left <- f.objects
+        tombstones <- f.tombstones
+        purges <- f.purges
+        _ <- f.drain()
+        after <- f.index
+        gone <- freed(data)
+      yield
+        items.map(_.key) shouldBe long
+        result shouldBe Result(100, 0, Vector.empty, stopped = false)
+        bulk.attempts shouldBe List(long)
+        left shouldBe empty
+        tombstones.keySet shouldBe long.toSet
+        purges.flatMap(_.keys).map(_.toStringUtf8).sorted shouldBe long
+        purges.size should be > 1
+        after shouldBe empty
+        data should have size 100
+        gone.distinct shouldBe Seq(true)
+
   atest("an object overwritten since it was judged stays with its new content, and the others go"):
     audited: _ =>
       val content = Array[Byte](1, 2, 3)

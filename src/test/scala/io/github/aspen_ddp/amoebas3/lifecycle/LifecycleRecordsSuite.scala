@@ -1,12 +1,13 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
-import io.github.aspen_ddp.amoebas3.codec.LifecycleSettings
+import io.github.aspen_ddp.amoebas3.codec.{LifecycleSettings, Tag}
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, LifecycleExpiration, LifecycleFilter,
   LifecycleRule, NoncurrentExpiration}
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import scalapb.UnknownFieldSet
 
 import java.time.Instant
 
@@ -64,3 +65,33 @@ class LifecycleRecordsSuite extends AnyFunSuite with Matchers:
     val settings = LifecycleSettings.parseFrom(encode(Stored(Id, Full)))
     val damaged = settings.copy(rules = settings.rules.map(_.clearFilter))
     an[IllegalStateException] should be thrownBy decode(damaged.toByteArray)
+
+  // Such a field may be one whose tag was corrupted, without which the rule names more
+  test("a field that is not known is refused, in the settings and in every message within"):
+    import LifecycleSettings.Rule
+    val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
+    val settings = LifecycleSettings.parseFrom(encode(Stored(Id, Full)))
+    def inFirst(change: Rule => Rule): LifecycleSettings =
+      settings.copy(rules = change(settings.rules.head) +: settings.rules.tail)
+    def inFilter(change: Rule.Filter => Rule.Filter): LifecycleSettings =
+      inFirst(rule => rule.copy(filter = rule.filter.map(change)))
+    val damages = List(
+      "settings" -> settings.copy(unknownFields = unknown),
+      "rule" -> inFirst(_.copy(unknownFields = unknown)),
+      "filter" -> inFilter(_.copy(unknownFields = unknown)),
+      "tag" -> inFilter(f => f.copy(tags = f.tags.map((t: Tag) => t.copy(unknownFields = unknown)))),
+      "noncurrent expiration" -> inFirst(rule =>
+        rule.copy(noncurrentExpiration = rule.noncurrentExpiration.map(_.copy(unknownFields = unknown)))))
+    for (where, damaged) <- damages do
+      withClue(where):
+        an[IllegalStateException] should be thrownBy decode(damaged.toByteArray)
+
+  test("a prefix whose tag was corrupted is refused"):
+    val prefix = "logs/"
+    val bytes = encode(Stored(Id, LifecycleConfiguration(Vector(
+      LifecycleRule("rule", enabled = true, LifecycleFilter(Some(prefix)), Some(Days(1)))))))
+    // The prefix is field 1 of the filter, its length before it: as field 9 it would be gone, and the rule name every
+    // object
+    val at = bytes.indexOfSlice(prefix.getBytes("UTF-8")) - 2
+    bytes(at) shouldBe 0x0a
+    an[IllegalStateException] should be thrownBy decode(bytes.updated(at, 0x4a.toByte))

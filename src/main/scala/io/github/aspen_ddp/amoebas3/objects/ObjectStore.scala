@@ -617,7 +617,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
                 case None => Future.successful((selected.map(within(_, info.size)), None))
                 case Some(n) => partOf(entry, root.map(_._2), n)
               body <- served(entry, root, range)
-              // Last, as it never fails: nobody would cancel the body
+              // Last: the body is open by now, and if a later step failed, nobody would cancel it. This one never fails
               expiring <- lifecycle.withExpiration(request.bucket, held.record, info)
             yield
               ObjectData(expiring, range, body, partChecksum)

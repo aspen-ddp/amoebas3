@@ -354,15 +354,16 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
         credentials <- new AccessKeys(service).create(Owner)
         serving <- serve(o.copy(gateway = o.gateway.andThen(_.copy(lifecycleDay = 2.seconds))))
         port = serving.server.port
-        _ <- send(port, "PUT", s"/$Bucket", credentials)
+        created <- send(port, "PUT", s"/$Bucket", credentials)
         put <- send(port, "PUT", s"/$Bucket", credentials, rules, "lifecycle", Map("Content-MD5" -> md5))
-        _ <- send(port, "PUT", s"/$Bucket/tmp/k", credentials, "hello".getBytes(UTF_8))
-        _ <- send(port, "PUT", s"/$Bucket/k", credentials, "hello".getBytes(UTF_8))
+        // Else the 404 below would say nothing
+        expiring <- send(port, "PUT", s"/$Bucket/tmp/k", credentials, "hello".getBytes(UTF_8))
+        staying <- send(port, "PUT", s"/$Bucket/k", credentials, "hello".getBytes(UTF_8))
         _ <- eventually("the object expired", 30.seconds):
           send(port, "GET", s"/$Bucket/tmp/k", credentials).map(_.statusCode == 404)
         kept <- send(port, "GET", s"/$Bucket/k", credentials)
       yield
-        put.statusCode shouldBe 200
+        List(created, put, expiring, staying).map(_.statusCode) shouldBe List.fill(4)(200)
         kept.body shouldBe "hello"
         lines.asScala.count(l => l.contains(serving.gateway.id.toString) && l.contains("2 seconds")) shouldBe 1
 

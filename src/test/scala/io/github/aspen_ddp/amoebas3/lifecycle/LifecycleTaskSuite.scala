@@ -257,6 +257,27 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         f.gateway.lifecycleRunning shouldBe 0
         tasks shouldBe empty
 
+  atest("a claim whose gateway stopped since its first attempt makes no other"):
+    ending: audit =>
+      for
+        f <- lifecycleSetup(All)()
+        settings <- f.record.map(r => Buckets.settingsObject(r).id)
+        looks = new AtomicInteger
+        // The first attempt fails as its transaction looks at the bucket once more
+        failing = new BucketRegistry(f.gateway.service):
+          override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+            if looks.incrementAndGet() == 2 then
+              f.gateway.stop()
+              Future.failed(unknown())
+            else
+              super.getUnchecked(name)
+        claimed <- LifecycleRuns.claim(f.gateway, failing, f.settings, Bucket)
+        run <- f.runKey
+      yield
+        claimed shouldBe false
+        looks.get shouldBe 3
+        run shouldBe empty
+
   atest("a claim asks whether a run is due of the run key it found, and writes nothing if not"):
     ending: audit =>
       for

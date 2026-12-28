@@ -7,6 +7,7 @@ import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, LifecycleExp
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 
 import com.google.protobuf.ByteString
+import scalapb.UnknownFieldSet
 
 import java.time.Instant
 import scala.util.control.NonFatal
@@ -25,26 +26,40 @@ private[amoebas3] object LifecycleRecords:
     LifecycleSettings(stored.rulesId, stored.configuration.rules.map(encode)).toByteArray
 
   /** `None` for no bytes. Fails InvalidProtocolBufferException or IllegalStateException on damage, as rules that lost a
-    * part could delete what the bucket's owner never named
+    * part could delete what the bucket's owner never named: bytes that do not parse, an id of another length, no rule,
+    * a rule without its filter, a number of days below 1, and a field that is not known, in any message, as that may be
+    * a condition whose tag was corrupted. A field that is gone without a trace is not found
     */
   def decode(bytes: Array[Byte]): Option[Stored] =
     Option.when(bytes.nonEmpty):
       val settings = LifecycleSettings.parseFrom(bytes)
+      refuseUnknown(settings.unknownFields, "The settings of lifecycle rules")
       if settings.rulesId.size != IdBytes then
         throw new IllegalStateException(s"Lifecycle rules hold an id of ${settings.rulesId.size} bytes")
       if settings.rules.isEmpty then
         throw new IllegalStateException("Lifecycle rules hold an id, but no rule")
       Stored(settings.rulesId, LifecycleConfiguration(settings.rules.map(decode).toVector))
 
+  /** The rules in the settings object `held`, `None` if they are not set. Fails as `decode` */
+  def in(held: KeyValueObjectState): Option[Stored] =
+    decode(held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes))
+
   /** The rules in the settings object `held` of `bucket`, `None` if they are not set. Fails as `decode`, logged */
   def read(bucket: String, held: KeyValueObjectState): Option[Stored] =
-    try
-      decode(held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes))
+    try in(held)
     catch
       case NonFatal(err) =>
-        scribe.error(s"The lifecycle rules of bucket $bucket are damaged: nothing expires until they are " +
-          s"put again: $err")
+        logDamage(bucket, err)
         throw err
+
+  /** Logs that the rules of `bucket` do not decode, for `err` */
+  def logDamage(bucket: String, err: Throwable): Unit =
+    scribe.error(s"The lifecycle rules of bucket $bucket are damaged, and not applied: nothing expires until they " +
+      s"are put again: $err")
+
+  private def refuseUnknown(fields: UnknownFieldSet, what: String): Unit =
+    if fields.asMap.nonEmpty then
+      throw new IllegalStateException(s"$what hold fields that are not known: ${fields.asMap.keys.mkString(", ")}")
 
   private def encode(rule: LifecycleRule): Rule =
     Rule(
@@ -73,6 +88,10 @@ private[amoebas3] object LifecycleRecords:
     // Always written: without it the rule would name every object
     val filter = rule.filter.getOrElse:
       throw new IllegalStateException(s"Lifecycle rule ${rule.id} holds no filter")
+    // Every message within a rule
+    (List(rule.unknownFields, filter.unknownFields) ++ filter.tags.map(_.unknownFields) ++
+      rule.noncurrentExpiration.map(_.unknownFields))
+      .foreach(refuseUnknown(_, s"The parts of lifecycle rule ${rule.id}"))
     LifecycleRule(
       id = rule.id,
       enabled = rule.enabled,
