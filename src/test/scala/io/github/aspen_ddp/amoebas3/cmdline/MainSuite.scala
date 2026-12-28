@@ -165,7 +165,8 @@ class MainSuite extends AnyFunSuite with Matchers:
 
   test("bench parses its options"):
     val c = parse("bench", "rising-keys", "--service", "svc", "--gateways", "2", "--concurrency", "1,4,16",
-      "--duration", "10s", "--warmup", "2s", "--repeat", "5", "--keys", "500", "--out", "/tmp/b").get
+      "--duration", "10s", "--warmup", "2s", "--repeat", "5", "--keys", "500", "--out", "/tmp/b",
+      "--cleanup-parallelism", "8").get
     c.benchPattern shouldBe "rising-keys"
     c.service shouldBe "svc"
     c.bench.gateways shouldBe Some(2)
@@ -175,11 +176,14 @@ class MainSuite extends AnyFunSuite with Matchers:
     c.bench.repeat shouldBe 5
     c.bench.keys shouldBe 500
     c.bench.out shouldBe "/tmp/b"
+    c.bench.cleanupParallelism shouldBe Some(8)
+    parse("bench", "queue", "--service", "svc", "--cleanup-parallelism", "0") shouldBe None
     val d = parse("bench", "all", "--service", "svc").get
     d.bench.gateways shouldBe None
     d.bench.concurrency shouldBe List(1, 2, 4, 8, 16, 32, 64)
     d.bench.repeat shouldBe 3
     d.bench.keys shouldBe 20000
+    d.bench.cleanupParallelism shouldBe None
 
   test("bench rejects an unknown pattern"):
     parse("bench", "nonsense", "--service", "svc") shouldBe None

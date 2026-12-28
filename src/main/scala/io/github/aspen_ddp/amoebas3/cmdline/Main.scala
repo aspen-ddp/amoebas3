@@ -195,6 +195,10 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         s"Keys delete-objects, bulk-delete and delete-beside prefill for their batches. Default: ${d.keys}").
         validate(x => if x > 0 then success else failure("--keys must be positive")).
         action((x, c) => c.copy(bench = c.bench.copy(keys = x))),
+      opt[Int]("cleanup-parallelism").valueName("<count>").text("How many cleanup queue entries each of the bench's " +
+        "gateways handles at once. Default: as serve's").
+        validate(x => if x > 0 then success else failure("--cleanup-parallelism must be positive")).
+        action((x, c) => c.copy(bench = c.bench.copy(cleanupParallelism = Some(x)))),
       opt[String]("out").valueName("<dir>").text(s"Directory of the jsonl results. Default: ${d.out}").
         action((x, c) => c.copy(bench = c.bench.copy(out = x))),
       arg[String]("<pattern>").text(s"One of ${patterns.mkString(", ")}").
@@ -329,7 +333,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
     val counts = if c.benchPattern == "all" && o.gateways.isEmpty then Some(List(1, 2)) else None
     val settings = BenchSettings(o.concurrency, o.warmup, o.duration, o.repeat, o.gateways.getOrElse(1),
       os.Path(o.out, os.pwd))
-    val ran = Bench.run(client, c.service, patterns, settings, System.out, Sizes(keys = o.keys), counts)
+    val tuning = (g: GatewayConfig) => o.cleanupParallelism.fold(g)(n => g.copy(cleanupParallelism = n))
+    val ran = Bench.run(client, c.service, patterns, settings, System.out, Sizes(keys = o.keys), counts,
+      tuning)
     Try(Await.result(ran, Duration.Inf)) match
       case Success(code) => code
       case Failure(err) =>

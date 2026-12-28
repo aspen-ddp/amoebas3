@@ -1,15 +1,17 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RootCount}
-import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
 import io.github.aspen_ddp.amoebas3.objects.RootObjects
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Delete, Insert, Key, KeyValueObjectPointer,
   ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
+import java.util.UUID
+import scala.concurrent.duration.DurationInt
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A tree as `CleanupFixtures.walk` found it: its tier, every node of every tier, and its tier-0 entries.
@@ -64,6 +66,18 @@ trait CleanupFixtures:
   def queued(gateway: Gateway)(using ExecutionContext): Future[List[(Long, CleanupEntry)]] =
     allQueued(gateway).map: entries =>
       entries.map(_._2).sortBy(_.key)(using ByteArrayKeyOrdering).map(q => (q.due, CleanupEntry.parseFrom(q.bytes)))
+
+  /** Gives every cleanup queue of `gateway` its first node, for a test that counts what later transactions allocate, by
+    * an entry due in a year
+    */
+  def createQueueNodes(gateway: Gateway)(using ExecutionContext): Future[Unit] =
+    val entry = InFlightEntries.purge(gateway.id, UUID.randomUUID()) -> (System.currentTimeMillis() + 365.days.toMillis)
+    Future.traverse((0 until Gateway.CleanupQueues).toList): queue =>
+      gateway.service.client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a queue entry under a fresh random key")
+        gateway.cleanupQueue(queue, settled = false).prepareUpdates(gateway.queueInserts(List(entry)), Nil)
+    .map(_ => ())
 
   /** The end of an entry of `allQueued` */
   def remove(entry: (Int, QueueEntry)): Finish = Finish.Remove(entry._1, entry._2)

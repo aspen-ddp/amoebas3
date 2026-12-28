@@ -1090,17 +1090,18 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         freed.map(_._2) shouldBe List(Seq(segment))
         freed.head._1 should be >= before + f.gateway.config.dataGracePeriod.toMillis
 
-  atest("concurrent first DELETEs on a fresh gateway, its queue empty, all succeed"):
-    // Each queues its tombstone's purge: the first queueing transactions race to create the queue's first node
+  atest("concurrent first DELETEs on a fresh gateway, its queues empty, all succeed"):
+    // Each queues its tombstone's purge: two to a queue, which race to create its first node
     val keys = (0 until 32).map(i => s"k-$i").toList
     for
       f <- setup()
       _ <- keys.foldLeft(Future.unit): (acc, k) =>
         acc.flatMap(_ => f.store.put(putRequest(k, bytesOf(10))).map(_ => ()))
       before <- f.queued
-      // Started a millisecond apart, so some read the queue empty just before another's first node commits
+      // Those of one queue start a millisecond apart, so some read it empty just before the other's first node commits
       results <- Future.traverse(keys.zipWithIndex): (k, i) =>
-        client.after(i.millis).flatMap(_ => f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, k)))
+        client.after((i / Gateway.CleanupQueues).millis)
+          .flatMap(_ => f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, k)))
       queue <- f.queued
     yield
       before shouldBe empty

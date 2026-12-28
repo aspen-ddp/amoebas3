@@ -22,8 +22,9 @@ import com.github.blemale.scaffeine.Scaffeine
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor,
+  ThreadLocalRandom, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Duration, FiniteDuration}
@@ -556,11 +557,19 @@ final class Gateway private[gateway] (val service: Service,
   def prepareQueue(entry: CleanupEntry, dueMillis: Long)(using Transaction): Future[Unit] =
     prepareQueueAll(List(entry -> dueMillis))
 
-  /** Queues every entry with its due time, each under a new random key, in one `prepareUpdates`: a transaction
-    * updates the queue object once. The inserts' `DoesNotExist` is no pin: the caller's transaction must hold one
+  /** The number of the transaction that queues next, which picks its queue. It starts at random, so that gateways
+    * restarted often do not favour the first queues
+    */
+  private val turn = new AtomicInteger(ThreadLocalRandom.current().nextInt())
+
+  /** Queues every entry with its due time, each under a new random key, in one of the cleanup queues, which the calls
+    * take in turn: so writes at the same time seldom meet at one object. One `prepareUpdates`, as a transaction
+    * updates an object once: a transaction calls this once at most. The inserts' `DoesNotExist` is no pin: the
+    * caller's transaction must hold one
     */
   def prepareQueueAll(entries: List[(CleanupEntry, Long)])(using Transaction): Future[Unit] =
-    cleanupQueue(0, settled = false).prepareUpdates(queueInserts(entries), Nil)
+    val queue = Math.floorMod(turn.getAndIncrement(), Gateway.CleanupQueues)
+    cleanupQueue(queue, settled = false).prepareUpdates(queueInserts(entries), Nil)
 
   /** The inserts of `prepareQueueAll`, for a caller whose own `prepareUpdates` of the queue has more to change */
   private[amoebas3] def queueInserts(entries: List[(CleanupEntry, Long)]): List[TKVLInsert] =

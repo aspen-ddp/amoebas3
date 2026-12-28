@@ -638,8 +638,8 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         failed should (be >= 1 and be <= 5)
 
-  atest("an entry of a queue other than the first is handled again after an interruption, and ends removed by a commit " +
-    "of unknown outcome"):
+  atest("an entry of a queue other than the first is handled again after an interruption, and ends removed by a " +
+    "commit of unknown outcome"):
     audited: _ =>
       val handled = new ConcurrentLinkedQueue[CleanupEntry]()
       for
@@ -670,6 +670,42 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         left shouldBe empty
         handled.asScala.toList shouldBe List(entry, entry)
         drainer.skipped shouldBe empty
+
+  atest("concurrent first DELETEs on a fresh gateway, none of whose queues has a node, all succeed"):
+    audited: _ =>
+      val keys = (0 until 32).map(i => s"k$i").toList
+      for
+        f <- setup()
+        _ <- Future.traverse(keys)(put(f.store, _, bytesOf(10)))
+        // Nothing was queued yet: these are the first entries of every queue
+        before <- queueKeys(f.gateway)
+        _ <- Future.traverse(keys)(k => f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, k)))
+        entries <- allQueued(f.gateway)
+        _ = f.now = System.currentTimeMillis() + 1.day.toMillis
+        removed <- f.drainer().drainOnce()
+        record <- f.record
+        left <- f.buckets.indexTree(Bucket, record).foldLeft(0)((n, contents) => n + contents.size)
+      yield
+        before shouldBe empty
+        entries.size shouldBe 32
+        entries.map(_._1).toSet.size shouldBe Gateway.CleanupQueues
+        removed shouldBe 32
+        left shouldBe 0
+
+  atest("a gateway stopped with entries in every queue drains them all after a restart"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- queueEach(f.gateway, (0 until 16).map(queue => (queue, f.now, nothing(f.gateway))))
+        _ = f.gateway.stop()
+        again <- Gateway.start(client, f.gateway.config)
+        _ = gateway = Some(again)
+        restarted = Fixture(again, new BucketRegistry(again.service))
+        removed <- restarted.drainer().drainOnce()
+        left <- queueKeys(again)
+      yield
+        removed shouldBe 16
+        left shouldBe empty
 
   // How far the cleanup is behind
 

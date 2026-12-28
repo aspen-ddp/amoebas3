@@ -4,9 +4,12 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountFixtures, Accounts}
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
-import io.github.aspen_ddp.amoebas3.gateway.{GatewayConfig, InFlightEntries}
+import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, ListObjectsRequest, ListUploadsRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
+
+import com.google.protobuf.ByteString
 
 import java.util.UUID
 import scala.concurrent.Future
@@ -144,6 +147,29 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         entries.map(_._2) should contain(purge)
         entries.size should be >= 17
     run.transformWith(r => v.teardown().transform(_ => r))
+
+  atest("the bench sees the entries of every cleanup queue"):
+    for
+      _ <- newService(ServiceName)
+      g <- Gateway.start(client, BenchGateways.config(ServiceName, UUID.randomUUID()))
+      free = CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData()))
+      purge = CleanupEntry(CleanupEntry.Entry.PurgeTombstone(
+        CleanupEntry.PurgeTombstone(keys = Seq("a", "b").map(ByteString.copyFromUtf8))))
+      none <- BenchGateways.holdsTombstones(g)
+      _ <- Future.traverse(List(0, 15)): queue =>
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: queue entries under fresh random keys")
+          g.cleanupQueue(queue, settled = false)
+            .prepareUpdates(g.queueInserts(free -> 0L :: (if queue == 15 then List(purge -> 0L) else Nil)), Nil)
+      frees <- BenchGateways.dataEntries(g)
+      tombstones <- BenchGateways.queuedTombstones(g)
+      some <- BenchGateways.holdsTombstones(g)
+    yield
+      g.stop()
+      (none, some) shouldBe (false, true)
+      frees shouldBe 2
+      tombstones shouldBe 2
 
   atest("the queue control's teardown drains the data its point replaced"):
     val (_, control) = patterns("queue")

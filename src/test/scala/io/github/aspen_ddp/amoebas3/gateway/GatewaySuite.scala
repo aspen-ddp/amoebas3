@@ -293,6 +293,23 @@ class GatewaySuite extends AmoebaS3Suite with CleanupFixtures:
       outcomes.foreach((err, expected) => err shouldBe expected)
       outcomes.size shouldBe 2
 
+  atest("16 transactions in turn use 16 queues, and the entries of one are all in one queue"):
+    for
+      _ <- newService()
+      gateway <- Gateway.start(client, config())
+      _ <- (1 to 16).foldLeft(Future.unit): (done, i) =>
+        done.flatMap: _ =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("test: queue entries under fresh random keys")
+            gateway.prepareQueueAll(List.fill(3)(freeBucket -> i))
+      queued <- allQueued(gateway)
+    yield
+      val byQueue = queued.groupMap(_._1)(_._2.due)
+      byQueue.keySet shouldBe (0 until 16).toSet
+      byQueue.values.map(_.size) should contain only 3
+      byQueue.values.map(_.toSet.size) should contain only 1
+
   atest("a count of a queue's entries goes on past a node removed under it"):
     for
       _ <- newService()

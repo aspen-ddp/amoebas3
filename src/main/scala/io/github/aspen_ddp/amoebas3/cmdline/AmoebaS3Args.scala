@@ -6,14 +6,17 @@ import io.github.aspen_ddp.aspen.cmdline.{ClientArgs, ProgramArgs}
 
 import scala.concurrent.duration.*
 
-/** `bench`'s options. `gateways` is None when not given: `all` then runs the two-gateway patterns at 1 and at 2 */
+/** `bench`'s options. `gateways` is None when not given: `all` then runs the two-gateway patterns at 1 and at 2.
+  * Without `cleanupParallelism` the bench's gateways have the default one
+  */
 case class BenchOptions(gateways: Option[Int] = None,
                         concurrency: List[Int] = List(1, 2, 4, 8, 16, 32, 64),
                         duration: FiniteDuration = 30.seconds,
                         warmup: FiniteDuration = 5.seconds,
                         repeat: Int = 3,
                         keys: Int = 20000,
-                        out: String = "target/bench")
+                        out: String = "target/bench",
+                        cleanupParallelism: Option[Int] = None)
 
 /** The options of every `amoebas3` command. `gateway` accumulates `serve`'s settings of the gateway's configuration */
 case class AmoebaS3Args(mode: String = "",

@@ -643,24 +643,25 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         before shouldBe (Vector(ok, unavailable), 1, Vector("k001"))
         after shouldBe (Vector(unavailable, unavailable), 1, Vector("k001"))
 
-  atest("8 requests of 10 keys at once on a fresh gateway, its queue empty, all succeed"):
+  atest("20 requests of 4 keys at once on a fresh gateway, its queues empty, all succeed"):
     audited: _ =>
-      // The first attempt waits until a second is staged: both create the queue's first node, and one of them fails
-      val second = Promise[Unit]()
+      // The first attempts wait until all are staged. There are 16 queues, so at least four queues have two attempts
+      // that create their first node, and one of them fails
+      val staged = Promise[Unit]()
       for
         f <- setup()
         _ <- f.putAll(keys(80))
         before <- queued(f.gateway)
         store = new SeamBatches(f, (n, _) =>
-          if n > 1 then second.trySuccess(())
-          second.future)
-        results <- Future.traverse(keys(80).grouped(10).toVector)(some => deleteMany(store, named(some)))
+          if n >= 20 then staged.trySuccess(())
+          staged.future)
+        results <- Future.traverse(keys(80).grouped(4).toVector)(some => deleteMany(store, named(some)))
         left <- f.objects
         purges <- f.purges
       yield
         before shouldBe empty
-        results shouldBe Vector.fill(8)(Vector.fill(10)(ok))
-        store.attempts.size should be > 8
+        results shouldBe Vector.fill(20)(Vector.fill(4)(ok))
+        store.attempts.size should be > 20
         left shouldBe empty
         purges.flatMap(_.keys).map(_.toStringUtf8).sorted shouldBe keys(80)
 

@@ -1219,8 +1219,9 @@ class CompleteSuite extends AmoebaS3Suite:
     audited: audit =>
       for
         f <- setup()
-        // Creates the first nodes of the trees the next completion writes
+        // Creates the first nodes of the trees the next completion writes, of whichever cleanup queue it takes too
         _ <- completedWithChecksums(f, "first", 10000)
+        _ <- CleanupFixtures.createQueueNodes(f.gateway)
         before = audit.built.size
         (done, parts, bytes) <- completedWithChecksums(f, "k", 10000)
         commits = audit.built.drop(before).map(_.description).filter: txd =>
