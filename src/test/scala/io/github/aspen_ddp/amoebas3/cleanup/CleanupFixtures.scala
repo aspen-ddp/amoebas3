@@ -46,8 +46,13 @@ trait CleanupFixtures:
 
   /** `gateway`'s cleanup queue: its entries with their due times, in queue order */
   def queued(gateway: Gateway)(using ExecutionContext): Future[List[(Long, CleanupEntry)]] =
-    gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-      acc ++ contents.toList.map((k, vs) => (Gateway.dueOf(k), CleanupEntry.parseFrom(vs.value.bytes)))
+    // By `foreach`, which goes on past a node a drain removes under it. It only logs a failure of its callback, so the
+    // entries are parsed after it
+    val entries = List.newBuilder[(Key, Array[Byte])]
+    gateway.cleanupQueue().foreach: (_, key, vs) =>
+      entries += key -> vs.value.bytes
+      Future.unit
+    .map(_ => entries.result().map((k, bytes) => (Gateway.dueOf(k), CleanupEntry.parseFrom(bytes))))
 
   /** The tree `root` heads. Walks each tier from its leftmost node along the links, so it finds every node once the
     * tree's splits are finalized

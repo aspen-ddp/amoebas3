@@ -22,6 +22,13 @@ ServeSuite "a write of the first process survives a forced start of the second" 
   for a settling that never comes. Make the test fail at once when that gateway exits first, or give it a longer
   interval.
 
+gateway-list and gateway-remove may fail on a queue that is draining
+  Gateway.describe (gateway-list) and GatewayRemoval.length (gateway-remove) walk the cleanup queue with foldLeft,
+  which fails with InvalidObject if a node is removed under the walk, as the tail removals of a drain do. So either
+  command may fail, gateway-remove reporting GatewayDamaged, though nothing is lost and a retry should work. Reasoned
+  from the code, not seen.
+  Fix: walk with foreach, which goes on past a removed node.
+
 FreeBucket stalls on a part whose data cannot be read
   It frees the data of a deleted bucket's uploads never completed itself, so one part whose tree is damaged, or whose
   data cannot be read, fails the entry each time, and the rest of the bucket's trees and its state object are never

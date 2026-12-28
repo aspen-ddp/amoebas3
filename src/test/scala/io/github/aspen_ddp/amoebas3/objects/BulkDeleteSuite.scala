@@ -76,9 +76,14 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
 
     /** Every value of the index, in key order */
     def index: Future[Vector[(String, IndexValue, ObjectRevision)]] =
-      buckets.indexTree(Bucket, record).foldLeft(Vector.empty[(String, IndexValue, ObjectRevision)]): (acc, contents) =>
-        acc ++ contents.map((k, vs) => (new String(k.bytes, "UTF-8"), IndexEntries.parse(vs.value.bytes), vs.revision))
-      .map(_.sortBy(_._1))
+      // By `foreach`, as `queued` walks, parsing after it
+      val values = Vector.newBuilder[(Key, Array[Byte], ObjectRevision)]
+      buckets.indexTree(Bucket, record).foreach: (_, k, vs) =>
+        values += ((k, vs.value.bytes, vs.revision))
+        Future.unit
+      .map: _ =>
+        values.result().map((k, bytes, revision) => (new String(k.bytes, "UTF-8"), IndexEntries.parse(bytes), revision))
+          .sortBy(_._1)
 
     def items: Future[Vector[Item]] =
       index.map(_.collect { case (key, IndexValue(IndexValue.Value.Entry(e), _), revision) => Item(key, e, revision) })

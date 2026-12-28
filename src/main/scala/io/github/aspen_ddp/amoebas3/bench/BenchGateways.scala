@@ -121,8 +121,7 @@ object BenchGateways:
   /** The tombstones that the entries of `gateway`'s queue purge, by a settled walk */
   def queuedTombstones(gateway: Gateway): Future[Long] =
     given ExecutionContext = gateway.service.client.clientContext
-    gateway.cleanupQueue(deadlinePerRead = true).foldLeft(0L): (n, contents) =>
-      n + contents.valuesIterator.map(purged).sum
+    queueValues(gateway, deadlinePerRead = true).map(_.iterator.map(purged(_).toLong).sum)
 
   /** Whether an entry of `gateway`'s queue purges tombstones: a settled walk that ends at the first. While there are
     * some it reads little, and so hardly slows the drain it watches
@@ -142,8 +141,18 @@ object BenchGateways:
   /** The entries of `gateway`'s queue that free data, by a settled walk */
   def dataEntries(gateway: Gateway): Future[Long] =
     given ExecutionContext = gateway.service.client.clientContext
-    gateway.cleanupQueue().foldLeft(0L): (n, contents) =>
-      n + contents.valuesIterator.count(vs => freesData(CleanupEntry.parseFrom(vs.value.bytes)))
+    queueValues(gateway).map(_.count(vs => freesData(CleanupEntry.parseFrom(vs.value.bytes))).toLong)
+
+  /** The values of `gateway`'s queue, in queue order, by a settled walk that goes on past a node the drain removes
+    * under it. The walk only logs a failure of its callback, so callers parse the values after it
+    */
+  private def queueValues(gateway: Gateway, deadlinePerRead: Boolean = false): Future[Vector[ValueState]] =
+    given ExecutionContext = gateway.service.client.clientContext
+    val values = Vector.newBuilder[ValueState]
+    gateway.cleanupQueue(deadlinePerRead = deadlinePerRead).foreach: (_, _, vs) =>
+      values += vs
+      Future.unit
+    .map(_ => values.result())
 
   /** The gateways' configuration. They rewrite no object: a benchmark measures its own requests only */
   def config(serviceName: String, id: UUID): GatewayConfig =
