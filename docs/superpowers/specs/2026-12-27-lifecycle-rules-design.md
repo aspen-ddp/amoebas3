@@ -171,7 +171,8 @@ that the bucket is tried again the next day.
 A class of its own in `objects`, `BulkDelete`, takes entries of one bucket with the revisions they were read at.
 
 **One transaction** replaces up to 100 entries by tombstones, each requiring its revision (the pin), and queues their
-cleanup. All tombstones of a batch share one delete id. As for a single delete, the bucket is not guarded.
+cleanup. All tombstones of a batch share one delete id, except those of entries taken at a new revision after a failure
+(below), which get a new one. As for a single delete, the bucket is not guarded.
 
 The expiry adds a guard: the `Lifecycle` key of the settings object at the revision the rules were read at
 (`guardKeys`, shared, so runs and requests do not collide on it). A put or delete of the rules writes that key, so once
@@ -191,10 +192,11 @@ again at once.
 Purges fall due after `TombstonePurgeDelay` and frees after `dataGracePeriod`, as today.
 
 **When a batch fails.** An abort or an unknown outcome: its keys are read again and judged again, so what changed
-meanwhile is spared unless it has expired as it is now, and what was deleted is passed over. No recognition is needed,
-since each entry is only ever deleted at the revision it was judged at. After two failures the batch is halved, down to
-single entries; one that fails five times is logged and left to the next run. Attempts are spaced by the client's retry
-strategy. A read that fails skips nothing: see above.
+meanwhile is spared unless it has expired as it is now, and what was deleted is passed over. No entry is deleted twice,
+since each is only ever deleted at the revision it was judged at. A deletion whose outcome was unknown is recognised by
+the delete id of its tombstone, for the counts alone. After two failures the batch is halved, down to single entries;
+one that fails five times is logged and left to the next run. Attempts are spaced by the client's retry strategy. A read
+that fails skips nothing: see above.
 
 **Uploads** are aborted one at a time by the transaction of AbortMultipartUpload, requiring the record as judged, with
 the same guard on the rules. A Complete that came first wins.

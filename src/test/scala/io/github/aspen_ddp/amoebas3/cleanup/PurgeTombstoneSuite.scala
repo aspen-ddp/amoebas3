@@ -446,6 +446,23 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         left shouldBe empty
         queue shouldBe empty
 
+  atest("the halves of a failed purge are neighbours in the tree, whatever the order of the entry's keys"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- deletedTogether(f, Vector(5, 0, 7, 2, 4, 1, 6, 3).map(keys(8)))
+        purges <- f.purges
+        handlers = new SeamHandlers(f)
+        _ = handlers.bad = Set("k000")
+        _ = f.now = System.currentTimeMillis() + Delay
+        _ <- f.drainer(Some(handlers)).drainOnce()
+      yield
+        val named = purges.flatMap(_.keys.map(_.toStringUtf8))
+        named should not be named.sorted
+        val all = keys(8)
+        handlers.transactions shouldBe
+          List(all, all.take(4), all.drop(4), all.take(2), all.slice(2, 4), Seq("k000"), Seq("k001"))
+
   atest("past its time limit a handling tries no further group"):
     audited: _ =>
       for

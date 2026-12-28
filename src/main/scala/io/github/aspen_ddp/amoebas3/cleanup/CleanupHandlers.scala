@@ -12,8 +12,8 @@ import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, Root, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
-  ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Key, KeyValueObjectPointer,
+  ObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -50,9 +50,10 @@ object CleanupHandlers:
   /** How many part records `freeParts` deletes in one transaction */
   val PartsBatch: Int = 64
 
-  /** How long after its start one handling of a `PurgeTombstone` still begins a transaction over some of its keys, once
-    * one over all of them has failed. The last one begun ends later by its settled reads (each up to `readDeadline`) and
-    * its transaction (some 20 s until its outcome is unknown), which leaves much of the drainer's `HandlerLimit`
+  /** How long after its start one handling of a `PurgeTombstone` still begins a group of its keys, once a transaction
+    * over all of them has failed. Only looked at between groups. The last group begun may end much later: its keys are
+    * read leaf by leaf, each read with a deadline of its own (`readDeadline`), before its transaction (some 20 s
+    * until its outcome is unknown). That commonly leaves much of the drainer's `HandlerLimit`, but nothing ensures it
     */
   val PurgeLimit: FiniteDuration = 3.minutes
 
@@ -304,7 +305,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     def tree(record: BucketRecord, settled: Boolean) =
       if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled, deadlinePerRead = settled)
       else buckets.indexTree(purge.bucket, record, settled, deadlinePerRead = settled)
-    /** Those of `keys` that hold our tombstone, in the order given: neighbours in the tree stay together in `split` */
+    /** Those of `keys` that hold our tombstone, in the order given */
     def tombstones(record: BucketRecord, keys: Seq[Key]): Future[List[(Key, ObjectRevision)]] =
       BulkDelete.held(tree(record, settled = true), keys).map: held =>
         keys.toList.flatMap(key => held.get(key).filter(ours(key, _)).map(vs => key -> vs.revision))
@@ -339,7 +340,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         delete(record, found, finish).recoverWith:
           case err if found.nonEmpty && !err.isInstanceOf[HostEntryGone] =>
             RetryCounters.count("purge.split", err)
-            split(record, Queue.from(halves(found.map(_._1).toVector)), stuck = false, err)
+            // In the tree's order, so that the keys of a group are neighbours
+            val sorted = found.map(_._1).toVector.sorted(using ByteArrayKeyOrdering)
+            split(record, Queue.from(halves(sorted)), stuck = false, err)
 
   /** Called with the tombstones a purge's transaction is about to delete: a seam for tests */
   private[cleanup] def purging(keys: Seq[Key]): Future[Unit] = Future.unit
