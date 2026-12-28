@@ -136,7 +136,8 @@ objects fall due.
 
 **Claiming.** One transaction: the bucket guarded live, the gateway guarded registered
 (`Gateway.prepareGuardRegistered`), the run key set to `Running` at the revision read, and a `LifecycleTask` enrolled in
-the gateway's executor. Of two gateways one wins, and the other leaves the bucket. A gateway claims only while it runs
+the gateway's executor. Of two gateways one wins, and the other leaves the bucket. After an unknown outcome the claim is
+made again only while the run key is unchanged, as its run may be over by then. A gateway claims only while it runs
 fewer than `lifecycleParallelism` runs (default 2), and goes through the due buckets in random order, so that gateways
 share them.
 
@@ -145,8 +146,8 @@ refuses a gateway with tasks left. A run key that does not parse, or names a gat
 run, logged.
 
 **The task** is a `DurableTask` of its own, not a `SteppedDurableTask`, as it has no fixed number of steps. Its state:
-the gateway's id, the bucket's name and creation id, the run's id, the `rules_id` it goes by, and its position (which
-walk, and the last key done).
+the gateway's id, the bucket's name and creation id, the run's id, the `rules_id` it goes by, the day it began, and its
+position (which walk, and the last key done).
 1. It reads the bucket's record and its settings object. It ends, writing nothing, if the bucket is gone or another
    incarnation, or the run key no longer names this run. With other rules than its own, or none, it finishes, as its
    position means nothing for them

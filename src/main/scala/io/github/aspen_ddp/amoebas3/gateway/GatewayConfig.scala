@@ -38,6 +38,10 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
   *                      long the gateway's background work leaves a task that this process does not run before running
   *                      it: it looks every this long for such tasks, and runs one found by two looks in a row
   *                      (`BackgroundWork`)
+  * @param lifecycleParallelism how many lifecycle runs, each of one bucket, the gateway has under way at most when it
+  *                             begins another; 0: it begins none. Runs resumed after a restart count
+  * @param lifecycleDay how long a day of a lifecycle rule lasts: shorter than one day only for tests. The same on
+  *                     every gateway of a service
   */
 final case class GatewayConfig(serviceName: String,
                                gatewayId: UUID,
@@ -54,4 +58,18 @@ final case class GatewayConfig(serviceName: String,
                                stampInterval: FiniteDuration = 5.seconds,
                                repackMinSavings: Int = 10,
                                repackParallelism: Int = 2,
-                               takeOverAfter: FiniteDuration = 1.minute)
+                               takeOverAfter: FiniteDuration = 1.minute,
+                               lifecycleParallelism: Int = 2,
+                               lifecycleDay: FiniteDuration = 1.day)
+
+/** The limits of a lifecycle run (`LifecycleTask`), which only tests change.
+  *
+  * @param page how many entries of a bucket a run passes over between two saves of its position
+  * @param saveEvery how long after a save the position is saved again, though the page is not done
+  * @param maxLag a run pauses while the gateway's cleanup is further behind than this (`Gateway.cleanupLag`)
+  * @param giveUpAfter how long a run whose reads keep failing goes on trying
+  */
+final case class LifecycleLimits(page: Int = 1000,
+                                 saveEvery: FiniteDuration = 30.seconds,
+                                 maxLag: FiniteDuration = 1.minute,
+                                 giveUpAfter: FiniteDuration = 10.minutes)

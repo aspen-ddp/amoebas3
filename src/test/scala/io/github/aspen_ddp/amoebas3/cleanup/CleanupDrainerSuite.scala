@@ -25,7 +25,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 import scala.util.Random
 
 class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -517,3 +517,72 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         calls.get should be > 1
         freed shouldBe true
+
+  // How far the cleanup is behind
+
+  atest("the lag is how long the oldest entry has been due that is neither running nor backed off"):
+    audited: _ =>
+      val begun = Promise[Unit]()
+      val release = Promise[Unit]()
+      for
+        f <- setup(_.copy(cleanupParallelism = 1))
+        t = f.now
+        unset = f.gateway.cleanupLag()
+        failing = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            begun.trySuccess(())
+            release.future
+        drainer = f.drainer(handlers = Some(failing))
+        lag = () => f.gateway.cleanupLag()
+        _ <- drainer.drainOnce()
+        nothing = lag()
+        _ <- queueFreeData(f.gateway, List(t + 1000))
+        _ <- drainer.drainOnce()
+        early = lag()
+        _ = f.now = t + 1000 + 60000
+        due = lag()
+        pass = drainer.drainOnce()
+        _ <- begun.future
+        running = lag()
+        _ = release.failure(new Exception("test: a handler that fails"))
+        _ <- pass
+        backedOff = lag()
+        // It fails again and again: not even once its backoff has ended does it count
+        _ = f.now += CleanupDrainer.MaxBackoff.toMillis
+        ended = lag()
+      yield
+        List(unset, nothing, early) shouldBe List.fill(3)(Duration.Zero)
+        due shouldBe 1.minute
+        List(running, backedOff, ended) shouldBe List.fill(3)(Duration.Zero)
+
+  atest("entries that wait behind a running one count, those past the end of a read included"):
+    audited: _ =>
+      val begun = Promise[Unit]()
+      val second = Promise[Unit]()
+      val gates = List.fill(2)(Promise[Unit]())
+      val calls = new AtomicInteger(0)
+      for
+        f <- setup(_.copy(cleanupParallelism = 1, cleanupBatch = 2))
+        t = f.now
+        _ <- queueFreeData(f.gateway, List(t - 50000, t - 40000, t - 30000))
+        held = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            val call = calls.getAndIncrement()
+            if call == 0 then begun.trySuccess(())
+            if call == 1 then second.trySuccess(())
+            gates.lift(call).fold(Future.unit)(_.future).flatMap(_ => super.handle(entry, finish))
+        drainer = f.drainer(handlers = Some(held))
+        pass = drainer.drainOnce()
+        _ <- begun.future
+        first = f.gateway.cleanupLag()
+        _ = gates(0).success(())
+        _ <- second.future
+        // The third was not read yet: it is due since the second is, at most
+        beyond = f.gateway.cleanupLag()
+        _ = gates(1).success(())
+        _ <- pass
+        drained = f.gateway.cleanupLag()
+      yield
+        first shouldBe 40.seconds
+        beyond shouldBe 40.seconds
+        drained shouldBe Duration.Zero

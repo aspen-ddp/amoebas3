@@ -1,0 +1,493 @@
+package io.github.aspen_ddp.amoebas3.lifecycle
+
+import io.github.aspen_ddp.amoebas3.RetryCounters
+import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, BucketSetting, BucketSettings, Buckets}
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectExpiration}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
+import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
+import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment,
+  TaskExecutor, TaskStopped, TaskSuperseded}
+
+import com.google.protobuf.ByteString
+
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.{Deadline, DurationInt, FiniteDuration}
+import scala.util.{Failure, Success, Try}
+
+/** A run of a bucket's lifecycle rules, enrolled in its gateway's task executor by the claim (`LifecycleRuns.claim`):
+  * it deletes the objects that have expired and aborts the uploads that are to be given up. No `SteppedDurableTask`, as
+  * the number of its steps is not fixed. Its state, each part under a key of its own: the gateway's id, the bucket's
+  * name and creation id, the run's id, the id of the rules it goes by, the day it began, and its position, which alone
+  * changes.
+  *
+  * Hosts load the type with the rest of `StaticTypeRegistry` but never run it
+  */
+private[amoebas3] object LifecycleTask extends DurableTaskFactory:
+  val typeUUID: UUID = UUID.fromString("6d0c1f52-93f1-4a53-8f0e-2b7f0c9a4e17")
+
+  // The task's state keys, below DurableTask.ReservedFromKeyId
+  private val GatewayKey = Key(1)
+  private val BucketKey = Key(2)
+  private val CreationKey = Key(3)
+  private val RunKey = Key(4)
+  private val RulesKey = Key(5)
+  /** A `Position` */
+  private[lifecycle] val PositionKey = Key(6)
+  /** The day of the claim, 8 bytes: what the run key says once the run is done, however many days it took */
+  private val DayKey = Key(7)
+
+  /** How often a run that pauses looks whether it may go on */
+  private val PausePoll: FiniteDuration = 1.second
+
+  /** How many failures give an upload up, as many as for an object (`BulkDelete`) */
+  private val UploadAttempts = 5
+
+  /** The walks, in their order, by the number a position holds */
+  private val IndexWalk = 0
+  private val UploadsWalk = 1
+
+  /** Where a run is: everything up to `after` in the walk `walk` is done, and the walks before it. Its encoding: the
+    * walk in one byte, then the bytes of the key, if any
+    */
+  private final case class Position(walk: Int, after: Option[Key]):
+    def encode: Array[Byte] = walk.toByte +: after.fold(Array.emptyByteArray)(_.bytes)
+
+  private object Position:
+    val Start: Position = Position(IndexWalk, None)
+
+    def decode(bytes: Array[Byte]): Position =
+      Position(bytes(0).toInt, Option.when(bytes.length > 1)(Key(bytes.drop(1))))
+
+  /** The bucket and its settings object as one round read them, and the rules in force, which are the task's */
+  private final case class Round(record: BucketRecord, settings: KeyValueObjectState, rules: LifecycleConfiguration):
+    /** The revision of the rules' key, which every deletion guards */
+    def rulesRevision: ObjectRevision = settings.contents(BucketSetting.Lifecycle.key).revision
+
+  /** Something to delete in one call, after which everything up to `last` is done. Answers whether it was not stopped
+    */
+  private final case class Work(last: Key, run: () => Future[Boolean])
+
+  def createTask(client: AspenClient,
+                 pointer: DurableTaskPointer,
+                 revision: ObjectRevision,
+                 state: Map[Key, KeyValueObjectState.ValueState],
+                 taskExecutor: TaskExecutor): DurableTask =
+    val gatewayId = byte2uuid(state(GatewayKey).value.bytes)
+    Gateway.lookup(gatewayId) match
+      case Some(gateway) =>
+        val task = new LifecycleTask(pointer, gateway, state)
+        gateway.trackLifecycleRun(byte2uuid(state(RunKey).value.bytes), task.released)
+        task
+      case None => new BucketDeletionTask.NotStarted(pointer, gatewayId)
+
+  /** Enrolls the run `runId` of the bucket `bucket`, which `record` describes, by the rules `rulesId`, begun on
+    * `day`, in `gateway`'s executor. The inner future completes with the task
+    */
+  def prepare(gateway: Gateway, bucket: String, record: BucketRecord, runId: UUID, rulesId: ByteString,
+              day: Long)(using Transaction): Future[Future[Option[AnyRef]]] =
+    gateway.executor.prepareTask(LifecycleTask, List(
+      GatewayKey -> uuid2byte(gateway.id),
+      BucketKey -> bucket.getBytes(UTF_8),
+      CreationKey -> record.creationId.toByteArray,
+      RunKey -> uuid2byte(runId),
+      RulesKey -> rulesId.toByteArray,
+      PositionKey -> Position.Start.encode,
+      DayKey -> ByteBuffer.allocate(8).putLong(day).array()))
+
+/** The run in rounds, one after another. Each first pauses while the gateway's cleanup is behind, its position saved.
+  * Then it reads the bucket's record and settings (settled):
+  *  - the bucket is gone, or another incarnation, or its run key no longer names this run: the task ends, and writes
+  *    nothing
+  *  - the rules are not those it goes by, or none, or damaged: the run is over
+  *  - else it reads a page of the walk at hand, deletes what has expired in it, and saves its position; after the last
+  *    page of the last walk the run is over
+  *
+  * A run that is over writes `Done` under the run key, which ends the task.
+  *
+  * Every deletion requires the entry as it was judged, and guards the rules' key at the revision they were read at:
+  * once a change of the rules has committed, no deletion by the old ones can. So two processes may run the task at
+  * once, and lost progress does no harm. Between the calls that delete, the record and the settings are read again; the
+  * round ends if anything changed, if the gateway stops or if the cleanup is behind.
+  *
+  * A round that fails, as when a read does, is made again after a backoff as the drainer's (`CleanupDrainer`). Once
+  * rounds have failed for `giveUpAfter` with no progress between, the run is given up, logged, and is over: the next
+  * day's begins anew
+  */
+private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPointer, gateway: Gateway,
+                                               state: Map[Key, KeyValueObjectState.ValueState]) extends DurableTask:
+  import LifecycleTask.*
+
+  private val client = gateway.service.client
+
+  private given ExecutionContext = client.clientContext
+
+  private val bucket = new String(state(BucketKey).value.bytes, UTF_8)
+  private val creationId = ByteString.copyFrom(state(CreationKey).value.bytes)
+  private val runId = ByteString.copyFrom(state(RunKey).value.bytes)
+  private val rulesId = ByteString.copyFrom(state(RulesKey).value.bytes)
+  private val day = ByteBuffer.wrap(state(DayKey).value.bytes).getLong
+
+  private val enrollment = TaskEnrollment(client, taskPointer, state)
+  private val buckets = new BucketRegistry(gateway.service)
+  private val settings = new BucketSettings(gateway.service, buckets)
+  private val objects = new ObjectStore(gateway, buckets)
+  private val uploads = new Uploads(gateway, buckets, objects)
+  private val bulk = new BulkDelete(gateway, buckets, objects):
+    override private[amoebas3] def prepared(keys: Seq[String]): Future[Unit] = gateway.beforeLifecycleCommit(keys)
+
+  private val promise = Promise[Option[AnyRef]]()
+  private val release = Promise[Unit]()
+
+  def completed: Future[Option[AnyRef]] = promise.future
+
+  /** Completes once the run no longer counts as one of the gateway's: with the task, or before, if it was given up but
+    * cannot write that it is over
+    */
+  private def released: Future[Unit] = release.future
+
+  // The task's progress. One round runs at a time, and one step of it, so nothing guards these
+
+  @volatile private var position = Position.decode(state(PositionKey).value.bytes)
+
+  /** The position the task object holds, as far as is known, with its key's revision, and since when */
+  @volatile private var saved = (position, state(PositionKey).revision)
+  @volatile private var savedAt = Deadline.now
+
+  /** When the first of the failed rounds since the last progress failed, and how long the next one waits */
+  @volatile private var failingSince: Option[Deadline] = None
+  @volatile private var backoff = CleanupDrainer.FirstBackoff
+  @volatile private var givenUp = false
+  @volatile private var paused = false
+
+  // For the summary: what this process did, entries read again counted again
+  @volatile private var passed = 0L
+  @volatile private var deleted = 0L
+  @volatile private var spared = 0L
+  @volatile private var failed = 0L
+  @volatile private var aborted = 0L
+
+  private def limits = gateway.lifecycleLimits
+
+  /** The run, for logs */
+  private val what = s"The lifecycle run of bucket $bucket in gateway ${gateway.id}"
+
+  override def start(): Unit =
+    rounds().onComplete: outcome =>
+      outcome.failed.foreach:
+        case _: TaskStopped => summarize("stops here, with its gateway")
+        case _: TaskSuperseded => summarize("ends here, as another process finished it")
+        case err => scribe.error(s"$what ends here, unfinished", err)
+      release.trySuccess(())
+      promise.complete(outcome.map(_ => None))
+
+  private def rounds(): Future[Unit] =
+    Future.delegate(round()).transformWith:
+      case Success(true) => rounds()
+      case Success(false) => Future.unit
+      case Failure(err: (TaskStopped | TaskSuperseded)) => Future.failed(err)
+      case Failure(err) => afterFailure(err).flatMap(_ => rounds())
+
+  private def requireRunning(): Unit =
+    if isStopped then
+      throw new TaskStopped
+
+  private def isBehind: Boolean = gateway.cleanupLag() > limits.maxLag
+
+  /** One round. Answers whether another follows */
+  private def round(): Future[Boolean] =
+    requireRunning()
+    if isBehind && !givenUp then
+      pause()
+    else
+      current().flatMap:
+        case None =>
+          summarize("ended, as the bucket is gone or the run is no longer its own")
+          Future.successful(false)
+        case Some((record, held)) =>
+          rulesIn(record, held) match
+            case Some(rules) if !givenUp && position.walk <= UploadsWalk => page(Round(record, held, rules))
+            case found =>
+              finish().map: _ =>
+                summarize(
+                  if givenUp then "was given up"
+                  else if found.isEmpty then "is over, as the rules it went by are no longer in force"
+                  else "is over")
+                false
+
+  /** Waits a little, once the position is saved */
+  private def pause(): Future[Boolean] =
+    if !paused then
+      paused = true
+      scribe.info(s"$what pauses: the gateway's cleanup is behind")
+    // Rounds that failed before the pause must not count with those after it
+    failingSince = None
+    for
+      _ <- save()
+      _ <- client.after(PausePoll)
+    yield
+      if !isBehind then
+        paused = false
+      true
+
+  /** The bucket's record and its settings object, from settled reads, while the bucket is the one the run was claimed
+    * for and its run key names this run
+    */
+  private def current(): Future[Option[(BucketRecord, KeyValueObjectState)]] =
+    buckets.getUnchecked(bucket).flatMap:
+      // Without its settings object, whose pointer may be damaged, the bucket has no run key either
+      case Some(record) if record.creationId == creationId && Try(Buckets.settingsObject(record)).isSuccess =>
+        settings.readObject(bucket, record, BucketSetting.Lifecycle).map(held => Some((record, held))).recover:
+          case err: InvalidObject if err.provesDeletion => None
+      case _ => Future.successful(None)
+    .map(_.filter((_, held) => isThisRun(held)))
+
+  private def isThisRun(held: KeyValueObjectState): Boolean =
+    LifecycleRuns.read(held).flatMap(_.state.running).exists(_.runId == runId)
+
+  /** The rules in force, if they are those this run goes by */
+  private def rulesIn(record: BucketRecord, held: KeyValueObjectState): Option[LifecycleConfiguration] =
+    val bytes = held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes)
+    Try(LifecycleRecords.decode(bytes)) match
+      case Success(stored) =>
+        stored.filter(s => s.rulesId == rulesId && record.lifecycleId == rulesId).map(_.configuration)
+      case Failure(err) =>
+        scribe.error(s"The lifecycle rules of bucket $bucket are damaged: nothing expires until they are put again",
+          err)
+        None
+
+  /** A page of the walk at hand: what of it has expired is deleted, and the position saved */
+  private def page(round: Round): Future[Boolean] =
+    val prefixes = if position.walk == IndexWalk then round.rules.expiringPrefixes else round.rules.abortingPrefixes
+    if prefixes.isEmpty then
+      // Nothing to save: a walk without rules costs nothing to skip again
+      position = Position(position.walk + 1, None)
+      Future.successful(true)
+    else
+      for
+        _ <- gateway.beforeLifecyclePage(position.after)
+        (work, next, seen) <- if position.walk == IndexWalk then indexPage(round, prefixes)
+          else uploadsPage(round, prefixes)
+        _ = passed += seen
+        finished <- doAll(round, work)
+        _ <-
+          if finished then
+            advance(next)
+            save()
+          else
+            Future.unit
+      yield true
+
+  /** A page's work, the position once it is done, and how many entries it passed over */
+  private type Planned = (List[Work], Position, Int)
+
+  private def indexPage(round: Round, prefixes: Vector[String]): Future[Planned] =
+    val tree = buckets.indexTree(bucket, round.record, deadlinePerRead = true)
+    LifecycleWalk.index(tree, prefixes, position.after, limits.page).map: page =>
+      val expired = page.items.filter(item => isExpired(round.rules, item.key, item.entry))
+      val work = expired.grouped(BulkDelete.MaxBatch).toList.map: batch =>
+        Work(IndexEntries.indexKey(batch.last.key), () => deleteAll(round, batch))
+      (work, after(page), page.passed)
+
+  private def uploadsPage(round: Round, prefixes: Vector[String]): Future[Planned] =
+    val tree = buckets.uploadsTree(bucket, round.record, deadlinePerRead = true)
+    LifecycleWalk.uploads(tree, prefixes, position.after, limits.page).map: page =>
+      val expired = page.items.filter: (key, live, _) =>
+        hasCome(round.rules.abortOf(UploadKeys.uploadKeyParts(key)._1, Instant.ofEpochMilli(live.initiatedMillis),
+          gateway.config.lifecycleDay))
+      (expired.toList.map((key, _, revision) => Work(key, () => abort(round, key, revision))), after(page), page.passed)
+
+  private def after(page: LifecycleWalk.Page[?]): Position =
+    if page.done then Position(position.walk + 1, None) else Position(position.walk, page.last)
+
+  /** Whether the object `entry` at `key`, a sound entry, has expired by `rules`. One without a time never does */
+  private def isExpired(rules: LifecycleConfiguration, key: String, entry: IndexValue.ObjectEntry): Boolean =
+    entry.lastModifiedMillis > 0 &&
+      hasCome(rules.expirationOf(key, entry.size, IndexEntries.tagsFromProto(entry.tags),
+        Instant.ofEpochMilli(entry.lastModifiedMillis), gateway.config.lifecycleDay))
+
+  private def hasCome(expiration: Option[ObjectExpiration]): Boolean =
+    expiration.exists(_.at.toEpochMilli <= gateway.lifecycleClock())
+
+  /** Does `work` in order, the position moved after each and saved now and then. Answers false once the round must end,
+    * the position being where the work stopped
+    */
+  private def doAll(round: Round, work: List[Work]): Future[Boolean] = work match
+    case Nil => Future.successful(true)
+    case next :: others =>
+      for
+        may <- mayGoOn(round)
+        done <- if may then next.run() else Future.successful(false)
+        // Another process may have moved the position, and the page is then no longer the one at hand
+        ours <-
+          if done then
+            advance(Position(position.walk, Some(next.last)))
+            if (Deadline.now - savedAt) >= limits.saveEvery then save() else Future.successful(true)
+          else
+            Future.successful(false)
+        finished <- if ours then doAll(round, others) else Future.successful(false)
+      yield finished
+
+  /** Whether a further transaction may be made by what `round` read: from settled reads, whose failure this fails with
+    */
+  private def mayGoOn(round: Round): Future[Boolean] =
+    if isStopped || isBehind then
+      Future.successful(false)
+    else
+      current().map: now =>
+        !isStopped && now.exists: (record, held) =>
+          record.lifecycleId == rulesId &&
+            held.contents.get(BucketSetting.Lifecycle.key).exists(_.revision == round.rulesRevision)
+
+  /** Holds the rules as `round` read them until the transaction commits */
+  private def guardRules(round: Round)(using tx: Transaction): Unit =
+    tx.guardKeys(round.settings.pointer, None,
+      List(SharedKeyGuard.Item.Present(BucketSetting.Lifecycle.key, round.rulesRevision)))
+
+  /** Deletes `items`. What it gives up on is logged there, and passed over. Answers whether it was not stopped */
+  private def deleteAll(round: Round, items: Vector[BulkDelete.Item]): Future[Boolean] =
+    bulk.delete(bucket, round.record, items)(isExpired(round.rules, _, _), guardRules(round), () => mayGoOn(round)).map:
+      result =>
+        deleted += result.deleted
+        spared += result.spared
+        failed += result.failed.size
+        !result.stopped
+
+  /** Aborts the upload whose record is at `key`, unless that is no longer at `revision`. One that fails too often is
+    * logged and passed over. Answers whether it was not stopped
+    */
+  private def abort(round: Round, key: Key, revision: ObjectRevision): Future[Boolean] =
+    @volatile var failures = 0
+    // The answer, once a failure ends the attempts
+    @volatile var ended: Option[Boolean] = None
+
+    def onFailure(err: Throwable): Future[Unit] = err match
+      case gone: S3Error => Future.failed(StopRetrying(gone))
+      case _ =>
+        failures += 1
+        mayGoOn(round).transform:
+          case Failure(e) => Failure(StopRetrying(e))
+          case Success(false) =>
+            ended = Some(false)
+            Success(())
+          case Success(true) =>
+            if failures >= UploadAttempts then
+              val (objectKey, id) = UploadKeys.uploadKeyParts(key)
+              scribe.error(s"Upload $id of $objectKey in bucket $bucket could not be aborted in " +
+                s"$failures attempts", err)
+              failed += 1
+              ended = Some(true)
+            Success(())
+
+    client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("lifecycle.abort")(onFailure)):
+      ended match
+        case Some(answer) => Future.successful(answer)
+        case None =>
+          uploads.abortAt(bucket, round.record, key, revision)(guardRules(round)).map: done =>
+            if done then aborted += 1 else spared += 1
+            true
+
+  /** Moves the position, which is progress: what failed before is over */
+  private def advance(to: Position): Unit =
+    position = to
+    failingSince = None
+    backoff = CleanupDrainer.FirstBackoff
+
+  /** Saves the position, unless the task object holds it, in a transaction that requires the position's key at the
+    * revision last known, its pin. If that fails the task object is read (settled). It may hold another position, as
+    * the other process that runs this task saved it: this one goes on from there, and answers false. One that holds no
+    * longer this task ends it, TaskSuperseded. One unchanged is no matter: the next save tries again
+    */
+  private def save(): Future[Boolean] =
+    requireRunning()
+    val to = position
+    val (from, revision) = saved
+    if to == from then
+      Future.successful(true)
+    else
+      client.transact: tx =>
+        tx.update(taskPointer.kvPointer, None, None, List(KeyRevision(PositionKey, revision)),
+          List(Insert(PositionKey, to.encode)))
+        Future.successful(tx.revision)
+      .transformWith:
+        case Success(now) =>
+          saved = (to, now)
+          savedAt = Deadline.now
+          Future.successful(true)
+        case Failure(err) =>
+          RetryCounters.count("lifecycle.save", err)
+          readSaved().map: held =>
+            if held._2 != revision then
+              saved = held
+              savedAt = Deadline.now
+              position = held._1
+            position == to
+
+  /** The position in the task object and its key's revision, from a settled read. TaskSuperseded if it holds no longer
+    * this task
+    */
+  private def readSaved(): Future[(Position, ObjectRevision)] =
+    client.settledReaderBy(gateway.service.readDeadline.fromNow).read(taskPointer.kvPointer).transform:
+      case Success(kvos) if enrollment.isCurrent(kvos) =>
+        Try(kvos.contents(PositionKey)).map(vs => (Position.decode(vs.value.bytes), vs.revision))
+      case Success(_) => Failure(new TaskSuperseded)
+      case Failure(err: InvalidObject) if err.provesDeletion => Failure(new TaskSuperseded)
+      case Failure(err) => Failure(err)
+
+  /** Writes `Done` under the run key, at the revision a settled read finds it at, its pin, while it names this run. It
+    * no longer does once an attempt of unknown outcome committed, or the other process that runs this task was first
+    */
+  private def finish(): Future[Unit] =
+    client.retryStrategy.retryUntilSuccessful(
+        RetryCounters.counting("lifecycle.finish")(StopRetrying.unlessCollision)):
+      requireRunning()
+      current().flatMap:
+        case None => Future.unit
+        case Some((_, held)) =>
+          requireRunning()
+          client.transact: tx =>
+            given Transaction = tx
+            LifecycleRuns.prepareSet(held, LifecycleRun().withDone(LifecycleRun.Done(day, rulesId)))
+            Future.unit
+
+  /** Waits before the next round, or gives the run up. Once given up, all that is left is to write so. A run that
+    * cannot, as its settings object is lost, no longer counts as one of the gateway's, but goes on trying: the bucket
+    * would have no other run while its run key names this one
+    */
+  private def afterFailure(err: Throwable): Future[Unit] =
+    val since = failingSince.getOrElse(Deadline.now)
+    failingSince = Some(since)
+    val left = limits.giveUpAfter - (Deadline.now - since)
+    if givenUp then
+      release.trySuccess(())
+      waitAfter(err, CleanupDrainer.MaxBackoff)
+    else if left <= 0.seconds then
+      scribe.error(s"$what is given up after failing for ${limits.giveUpAfter}: what it has not reached waits for " +
+        "the next one", err)
+      givenUp = true
+      backoff = CleanupDrainer.FirstBackoff
+      Future.unit
+    else
+      waitAfter(err, left)
+
+  private def waitAfter(err: Throwable, atMost: FiniteDuration): Future[Unit] =
+    val delay = backoff.min(atMost)
+    backoff = (backoff * 2).min(CleanupDrainer.MaxBackoff)
+    scribe.warn(s"$what goes on in ${delay.toMillis} ms: $err", err)
+    client.after(delay)
+
+  private def summarize(how: String): Unit =
+    scribe.info(s"$what $how. Since it was last started: $passed entries passed over, " +
+      s"$deleted objects deleted, $spared entries spared, $failed failed, $aborted uploads aborted")

@@ -11,7 +11,7 @@ import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, 
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, DurationLong, FiniteDuration}
 import scala.util.{Failure, Success, Try}
 
 object CleanupDrainer:
@@ -44,6 +44,7 @@ object CleanupDrainer:
     val drainer = new CleanupDrainer(gateway, buckets, clock, handlers.getOrElse(new CleanupHandlers(gateway, buckets)),
       handlerLimit)
     gateway.onStop(() => drainer.stop())
+    gateway.cleanupLag = () => drainer.lag()
     drainer
 
 /** The in-process drainer of one gateway's cleanup queue. Each pass (`drainOnce`) reads the queue from its lowest key
@@ -59,6 +60,8 @@ object CleanupDrainer:
   * comes first, on a daemon thread of its own. It also runs the gateway's in-flight sweep (`InFlightSweep`) at once
   * and then every `inFlightSweepInterval`. A pass or a sweep that fails, even by throwing, is logged and the next one
   * scheduled
+  *
+  * Its gateway shows how far it is behind (`Gateway.cleanupLag`), as its reads of the queue tell.
   *
   * `stop` (and `Gateway.stop`) only stops the scheduler: handlers and a sweep already running keep going, which is
   * safe because every handler is idempotent and pinned.
@@ -93,6 +96,23 @@ final class CleanupDrainer private (gateway: Gateway,
 
   /** The earliest due time the last read of the queue saw past its end, if any */
   @volatile private var nextDue: Option[Long] = None
+
+  /** The entries read whose handling has not begun, with their due times. Those that failed before are left out: one
+    * that keeps failing would otherwise count each time its backoff ends
+    */
+  private val waiting = TrieMap.empty[Key, Long]
+
+  /** The due time of the last entry of the last read, if that ended for its size: the entries after it may be due too
+    */
+  @volatile private var unread: Option[Long] = None
+
+  /** How long the oldest due entry has been due that is neither running nor failed and backed off, as far as the reads
+    * of the queue tell: zero if there is none. An entry queued since the last read is not known
+    */
+  private[cleanup] def lag(): FiniteDuration =
+    (waiting.values ++ unread ++ nextDue).minOption match
+      case Some(due) => (clock() - due).max(0).millis
+      case None => Duration.Zero
 
   /** The keys skipped and their next attempt (for tests) */
   private[cleanup] def skipped: Map[Key, Long] = backoffs.view.mapValues(_._1).toMap
@@ -171,10 +191,14 @@ final class CleanupDrainer private (gateway: Gateway,
         Future.unit,
       () => done
     ).map: _ =>
+      val entries = found.result()
+      val fresh = entries.filter(q => q.due != Long.MinValue && !backoffs.contains(q.key))
+      fresh.foreach(q => waiting.put(q.key, q.due))
+      unread = if count >= batch then fresh.lastOption.map(_.due) else None
       nextDue = later
       if count < batch then
         backoffs.keys.filterNot(seen.contains).foreach(backoffs.remove)
-      found.result()
+      entries
 
   private def backedOff(key: Key, now: Long): Boolean = backoffs.get(key).exists((next, _) => next > now)
 
@@ -185,6 +209,7 @@ final class CleanupDrainer private (gateway: Gateway,
     */
   private def handleBounded(q: QueueEntry): Future[Boolean] =
     running.put(q.key, ())
+    waiting.remove(q.key)
     val givenUp = new AtomicBoolean(false)
     val handled = Future.delegate(handlers.handle(CleanupHandlers.parse(q.bytes), Finish.Remove(q)))
     handled.onComplete: outcome =>

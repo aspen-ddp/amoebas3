@@ -18,7 +18,8 @@ import scala.jdk.CollectionConverters.*
   * `staging.start`, `staging.step`, `staged.commit`, `staged.fail`, `upload.create`, `upload.complete`,
   * `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`, `bucket.create`, `bucket.delete`,
   * `bucket.removeDamaged`, `bucket.grant`, `bucket.setting`, `bucket.policy`, `bucket.block`,
-  * `bucket.acl`, `bucket.ownership`, `bucket.lifecycle`,
+  * `bucket.acl`, `bucket.ownership`, `bucket.lifecycle`, `lifecycle.claim`, `lifecycle.save`, `lifecycle.abort`,
+  * `lifecycle.finish`,
   * `frees.free`, `gateway.register`, `gateway.remove`, `service.create`, `keys.add`, `keys.update`, `keys.remove`,
   * `accounts.create`, `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`,
   * `accounts.remove`;

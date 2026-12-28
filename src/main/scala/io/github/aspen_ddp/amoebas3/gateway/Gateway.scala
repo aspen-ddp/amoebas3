@@ -25,7 +25,7 @@ import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit}
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 /** The gateway registry maps a gateway's id to a state object that belongs to another gateway */
 case class GatewayStateMismatch(id: UUID, stateObject: KeyValueObjectPointer)
@@ -309,6 +309,9 @@ final class Gateway private[gateway] (val service: Service,
   /** The write ids of the staged writes running here (`trackingWrite`) */
   private val live = TrieMap.empty[UUID, Unit]
 
+  /** The ends of the lifecycle runs under way here, by the run's id */
+  private val runs = TrieMap.empty[UUID, Future[Any]]
+
   /** The names of the buckets this gateway's deletions removed */
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
@@ -333,6 +336,25 @@ final class Gateway private[gateway] (val service: Service,
     * completes when the future it returns does
     */
   @volatile private[amoebas3] var beforeDeletionCompletes: String => Future[Unit] = _ => Future.unit
+
+  /** The clock that lifecycle runs judge by, in milliseconds since the epoch: a seam for tests */
+  @volatile private[amoebas3] var lifecycleClock: () => Long = () => System.currentTimeMillis()
+
+  /** The limits of this gateway's lifecycle runs: a seam for tests */
+  @volatile private[amoebas3] var lifecycleLimits: LifecycleLimits = LifecycleLimits()
+
+  /** How long the oldest due cleanup entry has been due that is neither running nor backed off; set by the drainer */
+  @volatile private[amoebas3] var cleanupLag: () => FiniteDuration = () => Duration.Zero
+
+  /** A test seam: called before each page of a lifecycle run of this gateway, with the last key passed over in the walk
+    * at hand. The run waits for the future it returns, whose failure counts as that of the page's read
+    */
+  @volatile private[amoebas3] var beforeLifecyclePage: Option[Key] => Future[Unit] = _ => Future.unit
+
+  /** A test seam: called with the keys of each batch of objects that a lifecycle run of this gateway has staged for
+    * deletion, whose commit waits for the future it returns, and fails if that does
+    */
+  @volatile private[amoebas3] var beforeLifecycleCommit: Seq[String] => Future[Unit] = _ => Future.unit
 
   /** The stamp key at the revision this process last wrote (`Liveness`), which the in-flight sweep's retirements
     * require; None until this process's first stamp commits
@@ -384,6 +406,16 @@ final class Gateway private[gateway] (val service: Service,
   private[amoebas3] def trackDeletion(requestId: UUID, completion: Future[Option[AnyRef]]): Unit =
     deletions.put(requestId, completion)
     completion.onComplete(_ => deletions.remove(requestId, completion))
+
+  /** Counts the lifecycle run `runId` in `lifecycleRunning` until `ended` completes: by its claim, before that commits,
+    * and by its task when the executor creates it. A later call replaces the entry
+    */
+  private[amoebas3] def trackLifecycleRun(runId: UUID, ended: Future[Any]): Unit =
+    runs.put(runId, ended)
+    ended.onComplete(_ => runs.remove(runId, ended))
+
+  /** How many lifecycle runs of this gateway are under way in this process, resumed ones included */
+  def lifecycleRunning: Int = runs.size
 
   /** Guards, in the caller's transaction, that this gateway is still registered: its state object holds its id key, at
     * the revision a settled read finds now. The gateway's removal deletes the key, so the transaction cannot commit

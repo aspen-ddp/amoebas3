@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3
 
 import io.github.aspen_ddp.amoebas3.bucket.BucketDeletionTask
+import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleTask
 import io.github.aspen_ddp.amoebas3.tree.EntryRootManager
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 
@@ -9,4 +10,4 @@ import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
   * run the durable tasks; hosts load their types with the rest and never run them
   */
 object StaticTypeRegistry:
-  val factories: List[RegisteredTypeFactory] = List(EntryRootManager, BucketDeletionTask)
+  val factories: List[RegisteredTypeFactory] = List(EntryRootManager, BucketDeletionTask, LifecycleTask)

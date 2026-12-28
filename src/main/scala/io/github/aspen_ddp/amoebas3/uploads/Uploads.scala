@@ -23,6 +23,7 @@ import com.google.protobuf.ByteString
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
 
 object Uploads:
   /** The highest part number S3 allows */
@@ -410,16 +411,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         liveUpload(name, record, r.key, r.uploadId).flatMap: (id, _, revision) =>
           client.transact: tx =>
             given Transaction = tx
-            val key = UploadKeys.uploadKey(r.key, id)
-            val now = System.currentTimeMillis()
-            val insert = TKVLInsert(key, Value(UploadRecords.ended(endId, now, completed = false).toByteArray),
-              requiredRevision = Some(revision))
-            val remainder = UploadRecords.remainder(name, record, id, Set.empty, key, endId)
-            buckets.answeringGone(name, record):
-              for
-                _ <- uploadsWrite(name, record, List(insert))
-                _ <- gateway.prepareQueue(remainder, now)
-              yield ()
+            prepareAbort(name, record, UploadKeys.uploadKey(r.key, id), id, revision, endId)
 
     def recognise(): Future[Option[Unit]] = (attempted, UploadKeys.parseId(r.uploadId)) match
       case (Some(record), Some(id)) =>
@@ -430,6 +422,43 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
       case _ => Future.successful(None)
 
     WriteRetries.retried(client, "upload.abort")(recognise)(attempt)
+
+  /** Stages the end, marked `endId`, of the upload `id` whose `Live` record is at `key`, at `revision`: see `abort` */
+  private def prepareAbort(name: String, record: BucketRecord, key: Key, id: UUID, revision: ObjectRevision,
+                           endId: UUID)(using Transaction): Future[Unit] =
+    val now = System.currentTimeMillis()
+    val insert = TKVLInsert(key, Value(UploadRecords.ended(endId, now, completed = false).toByteArray),
+      requiredRevision = Some(revision))
+    val remainder = UploadRecords.remainder(name, record, id, Set.empty, key, endId)
+    buckets.answeringGone(name, record):
+      for
+        _ <- uploadsWrite(name, record, List(insert))
+        _ <- gateway.prepareQueue(remainder, now)
+      yield ()
+
+  /** Aborts the upload at `key` if its record is still at `revision`; false if not. For background work: one
+    * transaction, that of `abort`, which must also hold what `guard` stages. It is not tried again here, as `guard` may
+    * never hold any more. After a failure a settled read of the record decides: ended by this call, the attempt
+    * committed; still at `revision`, this fails as the attempt did, and may be called again. Fails with
+    * `BucketRegistry.answeringGone`'s error if the bucket is gone
+    */
+  private[amoebas3] def abortAt(bucket: String, record: BucketRecord, key: Key, revision: ObjectRevision)
+                               (guard: Transaction ?=> Unit): Future[Boolean] =
+    val endId = UUID.randomUUID()
+
+    def isOurs(bytes: Array[Byte]): Boolean =
+      Try(UploadRecords.parse(bytes).value.ended.exists(e => byte2uuid(e.endId.toByteArray) == endId)).getOrElse(false)
+
+    client.transact: tx =>
+      given Transaction = tx
+      guard
+      prepareAbort(bucket, record, key, UploadKeys.uploadKeyParts(key)._2, revision, endId)
+    .map(_ => true)
+    .recoverWith:
+      case err if !err.isInstanceOf[S3Error] =>
+        buckets.uploadsTree(bucket, record).get(key).map:
+          case Some(vs) if vs.revision == revision => throw err
+          case held => held.exists(vs => isOurs(vs.value.bytes))
 
   /** Stores a part of an upload: see `uploadPart(r, writeId)` */
   def uploadPart(r: UploadPartRequest): Future[PartInfo] = uploadPart(r, UUID.randomUUID())

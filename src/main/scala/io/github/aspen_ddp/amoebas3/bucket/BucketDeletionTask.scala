@@ -119,9 +119,9 @@ object BucketDeletionTask extends DurableTaskFactory:
 
   /** A task of a gateway not started in this process: it runs nothing and stays enrolled for the gateway's next start,
     * which resumes it. Reached by a restart within one process (tests); a process starts its gateway before resuming
-    * the gateway's tasks
+    * the gateway's tasks. For tasks of every type
     */
-  private class NotStarted(val taskPointer: DurableTaskPointer, gatewayId: UUID) extends DurableTask:
+  private[amoebas3] class NotStarted(val taskPointer: DurableTaskPointer, gatewayId: UUID) extends DurableTask:
     val completed: Future[Option[AnyRef]] = Future.failed(GatewayNotStarted(gatewayId))
 
 /** A task of `gateway`, which tracks it while it runs and remembers the bucket `bucketName` as deleted: when the finish
