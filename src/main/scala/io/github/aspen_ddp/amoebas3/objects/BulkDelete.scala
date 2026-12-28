@@ -68,7 +68,9 @@ object BulkDelete:
       */
     case Failed(err: Throwable, uncertain: Boolean)
 
-  /** What a caller of the engine decides. Its methods are called for one batch at a time */
+  /** What a caller of the engine decides. Its methods are called for one batch at a time. Attempts are counted since
+    * the batch was last halved
+    */
   trait Policy:
     /** The site of `RetryCounters` that failed attempts count under */
     def site: String
@@ -80,12 +82,15 @@ object BulkDelete:
     def parse(key: String, bytes: Array[Byte]): IndexValue
 
     /** What to do with `key`, just read. `entry`: None if the key is absent or holds a tombstone; the decision is then
-      * ignored. `previous`: None if no attempt was made at the key
+      * ignored. `previous`: None if no attempt was made at the key. Not called for a key whose value `parse` refuses,
+      * or whose read failed under `setsAside`
       */
     def judge(record: BucketRecord, key: String, entry: Option[IndexValue.ObjectEntry],
               previous: Option[Previous]): Decision
 
-    /** Called once per key, unless the call was stopped */
+    /** Called once per key, unless the call was stopped. Must not throw. `Fate.SetAside` need not follow a
+      * `judge` of the key that answered it: a key that fails alone, or whose read failed, is set aside too
+      */
     def settled(key: String, fate: Fate): Unit
 
     /** Stages what every transaction must hold besides */
@@ -370,7 +375,13 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
         found.map:
           case (pending, Right(now)) => judgedAs(record, pending, now)
           case (pending, Left(err)) =>
-            Left(pending.key -> (if pending.uncertain.isDefined then pending.failed(err) else Fate.SetAside(None)))
+            Left(pending.key -> (
+              if proven(pending) then Fate.Deleted
+              else if pending.uncertain.isDefined then pending.failed(err)
+              else Fate.SetAside(None)))
+
+    /** Whether a tombstone read so far shows that an attempt at the key of `pending` committed */
+    private def proven(pending: Pending): Boolean = pending.deleteIds.exists(tombstonesSeen)
 
     /** What `tree` holds at `keys`, and the failures of those that could not be read, which fail it unless the policy
       * sets such keys aside. The keys are read in `readLanes` runs of neighbours at once
@@ -381,7 +392,10 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       val lanes = keys.sortBy(IndexEntries.indexKey)(using ByteArrayKeyOrdering).grouped(size).toVector
       Future.traverse(lanes): lane =>
         Future.delegate(read(tree, lane.map(IndexEntries.indexKey))).map((_, Map.empty[String, Throwable])).recover:
-          case err if policy.setsAside => (Map.empty[Key, ValueState], lane.map(_ -> err).toMap)
+          case err if policy.setsAside =>
+            scribe.warn(s"${lane.size} keys of bucket $bucket, from ${lane.head} on, could not be read: each " +
+              "is set aside, unless an earlier attempt at it settles it", err)
+            (Map.empty[Key, ValueState], lane.map(_ -> err).toMap)
       .map: reads =>
         (reads.flatMap(_._1).toMap, reads.flatMap(_._2).toMap)
 
@@ -402,15 +416,15 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
 
     private def judgedAs(record: BucketRecord, pending: Pending, now: Found): Either[(String, Fate), Pending] =
       val key = pending.key
-      val proven = pending.deleteIds.exists(tombstonesSeen)
+      val known = proven(pending)
 
       def decision(item: Option[Item]): Decision =
         val previous = pending.target.map: target =>
           Previous(target.record, target.writeId, unchanged = item.exists(_.revision == target.item.revision),
-            uncertain = pending.uncertain.isDefined, proven = proven)
+            uncertain = pending.uncertain.isDefined, proven = known)
         policy.judge(record, key, item.map(_.entry), previous)
 
-      def left(fate: Fate): Either[(String, Fate), Pending] = Left(key -> (if proven then Fate.Deleted else fate))
+      def left(fate: Fate): Either[(String, Fate), Pending] = Left(key -> (if known then Fate.Deleted else fate))
 
       now match
         case Found.Damaged => left(Fate.Spared)

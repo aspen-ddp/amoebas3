@@ -501,7 +501,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     delete(request, deleteId, new AccessCheck(request.authorize), None)
 
   /** `delete(request, deleteId)`, going on from an earlier attempt at it: `check` is the request's, and `uncertain`
-    * that attempt, if its outcome is unknown
+    * that attempt, if its outcome is unknown. A bucket created again since is then success, but for one that refuses
+    * the caller: that is ServiceUnavailable
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
                               uncertain: Option[UncertainDelete]): Future[DeleteResult] =

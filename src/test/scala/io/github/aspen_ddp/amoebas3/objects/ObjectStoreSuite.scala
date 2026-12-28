@@ -1287,22 +1287,23 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         plain shouldBe Success(DeleteResult())
         plainRead shouldBe others
 
-  /** Puts `old` at `key` and deletes it under `condition`, the first attempt failing Unknown, never sent;
-    * `afterRecognition` runs between that attempt's recognition as not committed and the next attempt
+  /** Puts `old` at `key` and deletes it under `condition`, the first `unsent` attempts failing Unknown, never sent;
+    * `afterRecognition` runs between the recognition of the last of them as not committed and the next attempt
     */
-  private def deleteUnsent(f: Fixture, key: String, old: Array[Byte], condition: Option[DeleteCondition])
+  private def deleteUnsent(f: Fixture, key: String, old: Array[Byte], condition: Option[DeleteCondition],
+                           unsent: Int = 1)
                           (afterRecognition: => Future[Any]): Future[Try[DeleteResult]] =
     val writes = new AtomicInteger
     val recognitions = new AtomicInteger
     val store = new ObjectStore(f.gateway, f.buckets):
       override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
                                                 (using Transaction) =
-        if writes.incrementAndGet() == 1 then Future.failed(unknown())
+        if writes.incrementAndGet() <= unsent then Future.failed(unknown())
         else super.indexWrite(name, record, insert)
       override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
                                                      writeId: UUID) =
         super.recognisedDelete(name, record, key, writeId).flatMap: found =>
-          if recognitions.incrementAndGet() == 1 then
+          if recognitions.incrementAndGet() == unsent then
             found shouldBe a [DeleteRecognition.NotCommitted]
             afterRecognition.map(_ => found)
           else
@@ -1354,6 +1355,20 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         plainRead shouldBe others
         conditional.failed.get shouldBe a [S3Error.InternalError]
         conditionalRead shouldBe others
+
+  atest("a DELETE with two attempts of unknown outcome, the first committing after the second recognition, leaves an " +
+    "object written since"):
+    audited: _ =>
+      val old = bytesOf(10, 1)
+      val others = bytesOf(20, 2)
+      for
+        f <- setup()
+        result <- deleteUnsent(f, "k", old, None, unsent = 2):
+          commitLate(f, "k").flatMap(_ => f.store.put(putRequest("k", others)))
+        (_, read) <- getBytes(f, "k")
+      yield
+        result shouldBe Success(DeleteResult())
+        read shouldBe others
 
   atest("a DELETE of unknown outcome whose bucket is deleted after its recognition succeeds"):
     audited: _ =>

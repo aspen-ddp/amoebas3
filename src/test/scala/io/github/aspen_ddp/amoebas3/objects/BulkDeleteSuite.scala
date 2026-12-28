@@ -12,6 +12,7 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
@@ -686,6 +687,30 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
         left.toSet shouldBe lane
         second.fates shouldBe fates(Fate.Failed(unreadable, uncertain = true))
         leftAfter.toSet shouldBe lane
+
+  atest("a key proven deleted is Deleted though its own read failed, and the failed read is logged once"):
+    audited: _ =>
+      val unreadable = new RuntimeException("unreadable")
+      val lines = new ConcurrentLinkedQueue[String]
+      val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
+      for
+        f <- setup()
+        _ <- f.putAll(keys(8))
+        _ <- waitForTransactionsToComplete()
+        _ = net.reportCommitAsUnknown(_ => true)
+        bulk = new SeamDelete(f):
+          override private[objects] def read(tree: TieredKeyValueList, keys: Seq[Key]) =
+            if attempts.nonEmpty && keys.contains(IndexEntries.indexKey("k000")) then Future.failed(unreadable)
+            else super.read(tree, keys)
+        policy = new NotingPolicy(f, setsAside = true, readLanes = 4)()
+        _ <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.objects.BulkDelete", handler):
+          bulk.deleteKeys(Bucket, keys(8), policy)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        policy.fates shouldBe keys(8).map(_ -> Fate.Deleted).toList
+        val ofLane = lines.asScala.toList.filter(_.contains("unreadable"))
+        ofLane should have size 1
+        ofLane.head should include ("k000")
 
   atest("a failed `record()` settles every key as Failed, and fails the call"):
     audited: _ =>
