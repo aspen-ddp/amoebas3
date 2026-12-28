@@ -196,7 +196,7 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         plain shouldBe (Vector.fill(5)(ok), attempts, Vector.empty)
         conditional shouldBe (Vector.fill(5)(ok).updated(2, wrongEtag), attempts, Vector("k002"))
 
-  atest("the mentions of a key set aside are finished in order, those answered before left alone"):
+  atest("the mentions of a key set aside are finished by one delete, those answered before left alone"):
     audited: _ =>
       for
         f <- setup()
@@ -210,8 +210,66 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         left <- f.objects
       yield
         results shouldBe Vector(wrongSize, wrongEtag, ok, ok, ok, ok)
-        store.handedOver shouldBe List("k001" -> None, "k001" -> None)
+        store.handedOver shouldBe List("k001" -> None)
         left shouldBe empty
+
+  /** Deletes `k001` by `mentions` of it, handed over as its tags change under the batch. `atAside`, given the number of
+    * the single delete, from 1, runs before it. The answers, how many single deletes were made, and what is left
+    */
+  private def handedOver(f: Fixture, mentions: Vector[ObjectIdentifier],
+                         authorize: ObjectIdentifier => Authorize = _ => Authorize.Always)
+                        (atAside: Int => Future[Any], afterwards: => Future[Any] = Future.unit)
+      : Future[(Vector[Answer], Int, Vector[String])] =
+    val deletes = new AtomicInteger
+    for
+      _ <- f.putAll(keys(2))
+      store = new SeamBatches(f, (n, _) => if n == 1 then f.tag("k001", "a" -> "b") else Future.unit,
+          atAside = _ => atAside(deletes.incrementAndGet())):
+        override private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
+                                             uncertain: Option[UncertainDelete]) =
+          super.delete(request, deleteId, check, uncertain).flatMap(done => afterwards.map(_ => done))
+      results <- deleteMany(store, ObjectIdentifier("k000") +: mentions, authorize)
+      left <- f.objects
+    yield
+      results.head shouldBe ok
+      (results.tail, deletes.get, left)
+
+  private val twice = Vector(ObjectIdentifier("k001"), ObjectIdentifier("k001", condition = otherSize))
+
+  atest("an object written after the first mention of a key set aside deleted it stays, and the later ones succeed"):
+    audited: _ =>
+      for
+        f <- setup()
+        outcome <- handedOver(f, twice)(_ => Future.unit, f.put("k001", Array[Byte](1, 2, 3)))
+      yield outcome shouldBe (Vector(ok, ok), 1, Vector("k001"))
+
+  atest("a later mention of a key set aside is refused though the first deleted it, or succeeds with its bucket gone"):
+    audited: _ =>
+      for
+        f <- setup()
+        refusal <- handedOver(f, twice, id => if id.condition.isDefined then refused else Authorize.Always):
+          _ => Future.unit
+        gone <- handedOver(f, twice)(_ => Future.unit, deleteBucket(f))
+      yield
+        refusal shouldBe (Vector(ok, denied), 1, Vector.empty)
+        gone shouldBe (Vector(ok, ok), 1, Vector.empty)
+
+  atest("a first mention of a key set aside that fails answers the later ones, and nothing more is deleted"):
+    audited: _ =>
+      for
+        f <- setup()
+        outcome <- handedOver(f, twice)(n => if n == 1 then Future.failed(failure()) else Future.unit)
+      yield outcome shouldBe (Vector(internalError, internalError), 1, Vector("k001"))
+
+  atest("a first mention handed over with a false condition does not stop the second"):
+    audited: _ =>
+      for
+        f <- setup()
+        // It holds on the object that the batch judged, no longer on the one that the single delete finds
+        ten = Some(DeleteCondition(size = Some(10)))
+        outcome <- handedOver(f, Vector(ObjectIdentifier("k001", condition = ten), ObjectIdentifier("k001"))): n =>
+          if n == 1 then f.put("k001", Array[Byte](1, 2, 3)) else Future.unit
+      yield outcome shouldBe (Vector(wrongSize, ok), 2, Vector.empty)
 
   atest("a key whose tags change under a batch is still deleted"):
     audited: _ =>
@@ -508,6 +566,49 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         // Its object went with its bucket; or that is not known, as it is only seen that the new bucket refuses
         before shouldBe ok
         after shouldBe Left(S3Error.ServiceUnavailable())
+
+  atest("two mentions of a key set aside as uncertain, its bucket created again and refusing: neither is " +
+    "AccessDenied, and the new bucket keeps its object"):
+    audited: _ =>
+      /** The answers to the two mentions of `k001`, how many single deletes were made, and the new bucket's objects.
+        * The bucket is created again before the single delete recognises what became of the key, or after
+        */
+      def refusedLater(f: Fixture, recognised: Boolean): Future[(Vector[Answer], Int, Vector[String])] =
+        val recreated = new AtomicBoolean
+        def again(): Future[Unit] =
+          for
+            now <- recreateBucket(f)
+            _ <- now.put("k001", Array[Byte](1, 2, 3))
+          yield recreated.set(true)
+        for
+          _ <- f.putAll(keys(2))
+          store = new SeamBatches(f, (n, _) =>
+              if n == 1 then f.tag("k001", "a" -> "b").flatMap(_ => Future.failed(unknown())) else Future.unit):
+            override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
+                                                           writeId: UUID) =
+              if recognised then
+                super.recognisedDelete(name, record, key, writeId).flatMap: found =>
+                  found shouldBe a [DeleteRecognition.NotCommitted]
+                  again().map(_ => found)
+              else
+                again().flatMap(_ => super.recognisedDelete(name, record, key, writeId))
+          results <- deleteMany(store, named(Seq("k000", "k001", "k001")),
+            _ => access => if recreated.get then refused(access) else Right(()))
+          record <- f.buckets.getUnchecked(Bucket).map(_.get)
+          left <- Fixture(f.gateway, f.buckets, record).objects
+        yield
+          results.head shouldBe ok
+          (results.tail, store.handedOver.size, left)
+      val unavailable: Answer = Left(S3Error.ServiceUnavailable())
+      for
+        f <- setup()
+        before <- refusedLater(f, recognised = false)
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
+        after <- refusedLater(Fixture(f.gateway, f.buckets, record), recognised = true)
+      yield
+        // The object went with its bucket, which only the first mention found before the new one refused the second
+        before shouldBe (Vector(ok, unavailable), 1, Vector("k001"))
+        after shouldBe (Vector(unavailable, unavailable), 1, Vector("k001"))
 
   atest("8 requests of 10 keys at once on a fresh gateway, its queue empty, all succeed"):
     audited: _ =>

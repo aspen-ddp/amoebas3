@@ -13,7 +13,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.annotation.tailrec
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Success, Try}
+import scala.util.{Failure, Success, Try}
 
 private[objects] object BatchDelete:
   private type Answer = Either[S3Error, DeleteResult]
@@ -41,15 +41,18 @@ private[objects] object BatchDelete:
     /** The failure of its condition on the object `info`, if it is false */
     def unmet(info: ObjectInfo): Option[S3Error] = id.condition.flatMap(_.check(info).left.toOption)
 
-    /** Deletes its key by the single delete, going on from `uncertain`, and answers it. Never fails */
+    /** Deletes its key by the single delete, going on from `uncertain`, and answers it: with what this yields. Never
+      * fails
+      */
     def deleteAlone(objects: ObjectStore, uncertain: Option[UncertainDelete])
-                   (using ExecutionContext): Future[Unit] =
+                   (using ExecutionContext): Future[Answer] =
       Future.delegate:
         objects.delete(DeleteObjectRequest(authorize, request.bucket, id.key, condition = id.condition),
           UUID.randomUUID(), check, uncertain)
       .transform: outcome =>
-        answer(outcome.toEither.left.map(S3Errors.toS3Error))
-        Success(())
+        val result = outcome.toEither.left.map(S3Errors.toS3Error)
+        answer(result)
+        Success(result)
 
 /** One DeleteObjects, whose keys `bulk` deletes in batches of up to `BulkDelete.MaxBatch` a transaction, in index order
   * and one batch after another. `record`: a settled read of the bucket's record that checks nothing, as each mention
@@ -60,10 +63,11 @@ private[objects] object BatchDelete:
   * object, and those after it find nothing. These two kinds stay undecided until it is known what became of the key.
   *
   * A key that a batch sets aside, as it was changed under it, could not be read, or fails alone, does not hold up the
-  * others: once all batches are done, `objects`' single delete finishes it, for each of its undecided mentions in
-  * order. If the outcome of an attempt at it is unknown, each goes on from that attempt. The one that passed is the
-  * first of them, as those before it whose condition was false are answered by then: so none of them is told by its
-  * condition that nothing happened to an object which it may have deleted
+  * others: once all batches are done, `objects`' single delete finishes it, for its undecided mentions in order, going
+  * on from the attempt at it whose outcome is unknown, if there is one. A refusal or a false condition is the answer of
+  * its mention alone. The first other outcome decides those after it, which delete nothing, as an object there now was
+  * written since: after a success each is only checked, on the bucket's record read once more, and after a failure they
+  * get the same error, as what became of the key is not known
   */
 private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, record: String => Future[BucketRecord])
                                   (using ExecutionContext):
@@ -158,7 +162,30 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
       def worker(): Future[Unit] = Option(aside.poll()) match
         case None => Future.unit
         case Some((key, uncertain)) =>
-          undecided(key).foldLeft(Future.unit): (done, mention) =>
-            done.flatMap(_ => mention.deleteAlone(objects, uncertain))
-          .flatMap(_ => worker())
+          finish(undecided(key).toList, uncertain).flatMap(_ => worker())
       Future.sequence(Vector.fill(math.min(ObjectStore.DeleteConcurrency, aside.size))(worker())).map(_ => ())
+
+    /** Answers `left`, the undecided mentions of a key set aside. Never fails */
+    private def finish(left: List[Mention], uncertain: Option[UncertainDelete]): Future[Unit] = left match
+      case Nil => Future.unit
+      case mention :: later =>
+        mention.deleteAlone(objects, uncertain).flatMap:
+          case Left(_: S3Error.AccessDenied | _: S3Error.PreconditionFailed) => finish(later, uncertain)
+          case Right(_) if later.nonEmpty => checkOnly(later, uncertain.isDefined)
+          case outcome =>
+            later.foreach(_.answer(outcome))
+            Future.unit
+
+    /** Answers `left`, whose key was deleted: each succeeds unless it is refused, which is ServiceUnavailable if an
+      * attempt that it was in may have committed (`uncertain`). Never fails
+      */
+    private def checkOnly(left: List[Mention], uncertain: Boolean): Future[Unit] =
+      Future.delegate(record()).transform: read =>
+        left.foreach: mention =>
+          mention.answer(read match
+            case Success(record) =>
+              mention.refusal(record).fold(Deleted): refusal =>
+                Left(if uncertain then S3Error.ServiceUnavailable() else refusal)
+            case Failure(_: S3Error.NoSuchBucket) => Deleted
+            case Failure(err) => Left(S3Errors.toS3Error(err)))
+        Success(())
