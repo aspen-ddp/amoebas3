@@ -14,7 +14,8 @@ import scala.jdk.CollectionConverters.*
   * observe: a counted handler returns what it did before. A benchmark reads them with `snapshot` and `delta` to see
   * which sites' transactions collide.
   *
-  * Sites: `object.put`, `object.copy`, `object.acl`, `object.tags`, `object.delete`, `object.bulkDelete`,
+  * Sites: `object.put`, `object.copy`, `object.acl`, `object.tags`, `object.delete` (also the keys that a batch of a
+  * DeleteObjects set aside), `object.deleteMany` (those batches), `object.bulkDelete` (those of lifecycle runs),
   * `staging.start`, `staging.step`, `staged.commit`, `staged.fail`, `upload.create`, `upload.complete`,
   * `upload.abort`, `upload.part`, `assembly.start`, `assembly.step`, `bucket.create`, `bucket.delete`,
   * `bucket.removeDamaged`, `bucket.grant`, `bucket.setting`, `bucket.policy`, `bucket.block`,

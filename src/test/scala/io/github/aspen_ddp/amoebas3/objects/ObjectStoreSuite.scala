@@ -1512,13 +1512,18 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         f <- setup()
         _ <- keys.foldLeft(Future.unit)((prev, key) => prev.flatMap(_ => f.store.put(putRequest(key, bytesOf(10))))
           .map(_ => ()))
-        // One key fails with an S3Error, one with another failure
+        // One key fails with an S3Error, one with another failure, in every batch and when it is set aside
         store = new ObjectStore(f.gateway, f.buckets):
-          override def delete(request: DeleteObjectRequest) = request.key match
-            case "refused" => Future.failed(S3Error.AccessDenied())
-            case "broken" => Future.failed(new IllegalStateException("broken"))
-            case _ => super.delete(request)
-        results <- store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, keys.map(ObjectIdentifier(_))))
+          override private[objects] def bulkDelete = new BulkDelete(f.gateway, f.buckets, this):
+            override private[amoebas3] def prepared(keys: Seq[String]) =
+              if keys.contains("broken") then Future.failed(new IllegalStateException("broken")) else Future.unit
+          override private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
+                                               uncertain: Option[UncertainDelete]) =
+            if request.key == "broken" then Future.failed(new IllegalStateException("broken"))
+            else super.delete(request, deleteId, check, uncertain)
+        authorize = (id: ObjectIdentifier) =>
+          if id.key == "refused" then (_: BucketAccess) => Left(S3Error.AccessDenied()) else Authorize.Always
+        results <- store.deleteMany(DeleteObjectsRequest(authorize, Bucket, keys.map(ObjectIdentifier(_))))
         tombstones <- Future.sequence(List("a", "b", "c").map(tombstoneAt(f, _)))
         kept <- Future.sequence(List("refused", "broken").map(f.entry))
       yield

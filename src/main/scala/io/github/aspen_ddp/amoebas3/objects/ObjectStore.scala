@@ -24,13 +24,14 @@ import com.google.protobuf.ByteString
 
 import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Success
 
 object ObjectStore:
-  /** How many keys of one DeleteObjects are deleted at once */
+  /** How many runs of neighbouring keys one DeleteObjects reads at once, and how many keys set aside by its batches it
+    * deletes at once
+    */
   val DeleteConcurrency = 16
 
   /** What a PUT's or a copy's retry after TransactionOutcomeUnknown finds at its key */
@@ -584,31 +585,26 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
         case Some(_) => DeleteRecognition.Replaced
         case None => DeleteRecognition.Gone
 
-  /** Deletes each object `request` names, as `delete` under the identifier's condition, at most `DeleteConcurrency` at
-    * once, answering one result per identifier in order, a key's failure (a refusal or a false condition included) as
-    * its `Left`. Each key has a check of its own, as S3 judges each: the bucket's own read refuses nobody. Fails the
-    * whole call, before deleting anything, NotImplemented if any identifier names a version, and NoSuchBucket
+  /** Deletes each object `request` names under the identifier's condition, answering one result per identifier in
+    * order, a key's failure (a refusal or a false condition included) as its `Left`. One identifier goes the way of
+    * `delete`, more go in batches (`BatchDelete`). Each has a check of its own, as S3 judges each: the reads of the
+    * bucket's record made here refuse nobody. Fails the whole call, before deleting anything, NotImplemented if any
+    * identifier names a version, and NoSuchBucket
     */
   def deleteMany(request: DeleteObjectsRequest)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    val ids = request.objects
-    refuseVersion(ids.flatMap(_.versionId).headOption):
-      buckets.get(request.bucket, new AccessCheck(Authorize.Always)).flatMap: _ =>
-        val results = new Array[Either[S3Error, DeleteResult]](ids.size)
-        val next = new AtomicInteger
-        def worker(): Future[Unit] =
-          val i = next.getAndIncrement()
-          if i >= ids.size then
-            Future.unit
-          else
-            delete(DeleteObjectRequest(request.authorize(ids(i)), request.bucket, ids(i).key,
-              condition = ids(i).condition))
-              .transform(outcome => Success(outcome.toEither.left.map(S3Errors.toS3Error)))
-              .flatMap: result =>
-                results(i) = result
-                worker()
-        Future.sequence(Vector.fill(math.min(DeleteConcurrency, ids.size))(worker())).map: _ =>
-          ids.zip(results)
+    def record(name: String): Future[BucketRecord] = buckets.get(name, new AccessCheck(Authorize.Always))
+    refuseVersion(request.objects.flatMap(_.versionId).headOption):
+      record(request.bucket).flatMap: _ =>
+        request.objects match
+          case Vector() => Future.successful(Vector.empty)
+          case Vector(id) =>
+            delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, condition = id.condition))
+              .transform(outcome => Success(Vector(id -> outcome.toEither.left.map(S3Errors.toS3Error))))
+          case _ => new BatchDelete(bulkDelete, this, record).delete(request)
+
+  /** What deletes the batches of `deleteMany`: a seam for tests */
+  private[objects] def bulkDelete: BulkDelete = new BulkDelete(gateway, buckets, this)
 
   /** The object, or the part or range `request` selects. A segmented object's root object is read once (settled),
     * before its first segment, for the layout and the part table. Fails NoSuchBucket, with `authorize`'s refusal,
