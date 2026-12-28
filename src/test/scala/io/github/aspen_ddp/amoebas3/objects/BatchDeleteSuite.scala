@@ -217,14 +217,15 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
     * the single delete, from 1, runs before it. The answers, how many single deletes were made, and what is left
     */
   private def handedOver(f: Fixture, mentions: Vector[ObjectIdentifier],
-                         authorize: ObjectIdentifier => Authorize = _ => Authorize.Always)
+                         authorize: ObjectIdentifier => Authorize = _ => Authorize.Always,
+                         registry: Option[BucketRegistry] = None)
                         (atAside: Int => Future[Any], afterwards: => Future[Any] = Future.unit)
       : Future[(Vector[Answer], Int, Vector[String])] =
     val deletes = new AtomicInteger
     for
       _ <- f.putAll(keys(2))
       store = new SeamBatches(f, (n, _) => if n == 1 then f.tag("k001", "a" -> "b") else Future.unit,
-          atAside = _ => atAside(deletes.incrementAndGet())):
+          atAside = _ => atAside(deletes.incrementAndGet()), registry = registry):
         override private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
                                              uncertain: Option[UncertainDelete]) =
           super.delete(request, deleteId, check, uncertain).flatMap(done => afterwards.map(_ => done))
@@ -243,7 +244,7 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         outcome <- handedOver(f, twice)(_ => Future.unit, f.put("k001", Array[Byte](1, 2, 3)))
       yield outcome shouldBe (Vector(ok, ok), 1, Vector("k001"))
 
-  atest("a later mention of a key set aside is refused though the first deleted it, or succeeds with its bucket gone"):
+  atest("a later mention that its batch refused stays refused, and one whose bucket is gone since succeeds"):
     audited: _ =>
       for
         f <- setup()
@@ -253,6 +254,38 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
       yield
         refusal shouldBe (Vector(ok, denied), 1, Vector.empty)
         gone shouldBe (Vector(ok, ok), 1, Vector.empty)
+
+  atest("a later mention that the bucket created again refuses is AccessDenied, though the first deleted the key"):
+    audited: _ =>
+      val recreated = new AtomicBoolean
+      for
+        f <- setup()
+        again = () =>
+          for
+            now <- recreateBucket(f)
+            _ <- now.put("k001", Array[Byte](1, 2, 3))
+          yield recreated.set(true)
+        (answers, deletes, _) <- handedOver(f, twice, _ => access =>
+          if recreated.get then refused(access) else Right(()))(_ => Future.unit, again())
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
+        left <- Fixture(f.gateway, f.buckets, record).objects
+      yield
+        answers shouldBe Vector(ok, denied)
+        deletes shouldBe 1
+        left shouldBe Vector("k001")
+
+  atest("later mentions whose read of the bucket's record fails get its error, and nothing more is deleted"):
+    audited: _ =>
+      val unreadable = new AtomicBoolean
+      for
+        f <- setup()
+        registry = new BucketRegistry(f.gateway.service):
+          override def get(name: String, check: AccessCheck) =
+            if unreadable.get then Future.failed(failure()) else super.get(name, check)
+        // `f` writes the new object through its own registry
+        outcome <- handedOver(f, twice, registry = Some(registry))(_ => Future.unit,
+          f.put("k001", Array[Byte](1, 2, 3)).map(_ => unreadable.set(true)))
+      yield outcome shouldBe (Vector(ok, internalError), 1, Vector("k001"))
 
   atest("a first mention of a key set aside that fails answers the later ones, and nothing more is deleted"):
     audited: _ =>
@@ -444,7 +477,7 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         left <- f.objects
       yield
         results shouldBe Vector(wrongSize, ok, ok, ok, ok, ok)
-        store.handedOver.map((key, uncertain) => (key, uncertain.map(_.writeId))).distinct shouldBe
+        store.handedOver.map((key, uncertain) => (key, uncertain.map(_.writeId))) shouldBe
           List("k001" -> Some(writeId))
         left shouldBe empty
 

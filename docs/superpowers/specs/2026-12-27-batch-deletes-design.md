@@ -145,7 +145,10 @@ get NoSuchBucket. Batches already done keep their results.
 Keys set aside are finished by the single DELETE's code, at most `DeleteConcurrency` (16) at once, each for as long as a
 single DELETE tries today. It takes over the mention's `AccessCheck` and, for an uncertain key, the record and write id
 of the attempt, so it recognises what that attempt did, and a later refusal is ServiceUnavailable and not AccessDenied
-(`AccessCheck.unlessUncertain`). For several mentions of the key, it works through the undecided ones in order.
+(`AccessCheck.unlessUncertain`). For several mentions of the key, it works through the undecided ones in order, until
+one gets an answer other than a refusal or a false condition. That decides the later ones, which delete nothing more:
+after a success they succeed unless the bucket's record, read once more, refuses them; after a failure they get the same
+error (my call).
 
 A failed read of the bucket's record gives every undecided key of the batch that error; the next batch reads it anew.
 
