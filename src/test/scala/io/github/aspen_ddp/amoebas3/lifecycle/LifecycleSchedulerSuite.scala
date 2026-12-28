@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.lifecycle
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, LifecycleRun}
-import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, LifecycleLimits}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.LogCapture
@@ -15,7 +15,7 @@ import com.google.protobuf.ByteString
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{Duration, DurationInt}
 import scala.jdk.CollectionConverters.*
 
@@ -26,6 +26,7 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
   private def idBytes(id: UUID): ByteString = ByteString.copyFrom(uuid2byte(id))
 
   private val Names = Vector.tabulate(5)(n => s"bucket-$n")
+  private val Seven = Vector.tabulate(7)(n => s"bucket-$n")
 
   /** Buckets `names` with rules, beside `Bucket`, which has none, and the gateway's cleanup behind: every run claimed
     * pauses until `goOn`
@@ -56,6 +57,11 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
   /** The gateways whose runs are under way in the buckets `names`, by the bucket */
   private def runners(f: LifecycleFixture, names: Seq[String] = Names): Future[Map[String, ByteString]] =
     Future.traverse(names)(n => runOf(f, n).map(_.flatMap(_.state.running).map(n -> _.gatewayId))).map(_.flatten.toMap)
+
+  /** Waits until the last run of each of the buckets `names` is over */
+  private def allDone(f: LifecycleFixture, names: Seq[String]): Future[Unit] =
+    eventually("every bucket had its run"):
+      Future.traverse(names)(runOf(f, _)).map(_.forall(_.exists(_.state.isDone)))
 
   private def ended(gateways: Gateway*): Future[Unit] =
     gateways.foreach(goOn)
@@ -96,7 +102,7 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
 
   // The looks
 
-  atest("a look claims due buckets while the gateway has room, and once their runs are done none of today's"):
+  atest("a look claims due buckets while the gateway has room, and none once each had its run today"):
     ending: _ =>
       for
         f <- due()()
@@ -104,21 +110,100 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
         first <- scheduler.lookOnce()
         runs <- runners(f)
         second <- scheduler.lookOnce()
-        _ <- ended(f.gateway)
-        _ = f.gateway.cleanupLag = () => 1.day
+        _ = goOn(f.gateway)
+        _ <- allDone(f, Names)
         third <- scheduler.lookOnce()
-        _ <- ended(f.gateway)
-        fourth <- scheduler.lookOnce()
-        _ <- ended(f.gateway)
-        fifth <- scheduler.lookOnce()
       yield
         first should have size 2
         runs shouldBe first.map(_ -> idBytes(f.gateway.id)).toMap
         second shouldBe empty
-        third should have size 2
-        fourth should have size 1
-        (first ++ third ++ fourth).sorted shouldBe Names
-        fifth shouldBe empty
+        third shouldBe empty
+
+  atest("one look has all due buckets run, one after another as runs end, never more at once than there is room for"):
+    ending: _ =>
+      val running = new ConcurrentLinkedQueue[Int]()
+      for
+        f <- due(Seven)()
+        count = () =>
+          running.add(f.gateway.lifecycleRunning)
+          Future.unit
+        _ = f.gateway.beforeLifecyclePage = _ => count()
+        _ = f.gateway.beforeLifecycleEnd = count
+        claimed <- new LifecycleScheduler(f.gateway, f.buckets).lookOnce()
+        _ = goOn(f.gateway)
+        _ <- allDone(f, Seven)
+      yield
+        claimed should have size 2
+        running.size should be >= 14
+        running.asScala.max shouldBe 2
+
+  atest("looks that coincide with the ends of runs begin no more runs than there is room for"):
+    ending: _ =>
+      val running = new ConcurrentLinkedQueue[Int]()
+      for
+        f <- due(Seven)()
+        scheduler = new LifecycleScheduler(f.gateway, f.buckets)
+        looks = new AtomicInteger
+        _ = f.gateway.beforeLifecyclePage = _ =>
+          running.add(f.gateway.lifecycleRunning)
+          Future.unit
+        // Not waited for: the look is under way as the run ends
+        _ = f.gateway.beforeLifecycleEnd = () =>
+          scheduler.lookOnce().foreach(_ => looks.incrementAndGet())
+          Future.unit
+        _ <- scheduler.lookOnce()
+        _ = goOn(f.gateway)
+        _ <- allDone(f, Seven)
+        _ <- eventuallySo("the looks have ended")(looks.get >= 7)
+      yield
+        running.asScala.max shouldBe 2
+
+  atest("once the gateway has stopped, none of the buckets left over is claimed"):
+    ending: _ =>
+      for
+        f <- due(Seven)()
+        claimed <- new LifecycleScheduler(f.gateway, f.buckets).lookOnce()
+        _ = f.gateway.stop()
+        _ <- eventuallySo("the runs have stopped")(f.gateway.lifecycleRunning == 0)
+        _ <- client.after(500.millis)
+        runs <- Future.traverse(Seven)(n => runOf(f, n).map(n -> _))
+      yield
+        claimed should have size 2
+        runs.collect { case (name, Some(_)) => name }.toSet shouldBe claimed.toSet
+
+  atest("a claim that does not end holds up neither the other buckets nor later looks, and is not made twice"):
+    ending: _ =>
+      val hanging = Names.head
+      val others = Names.drop(1)
+      for
+        f <- due()(_.copy(lifecycleParallelism = 1))
+        _ = goOn(f.gateway)
+        _ = f.gateway.lifecycleLimits = LifecycleLimits(claimWithin = 300.millis)
+        reads = new AtomicInteger
+        release = Promise[Unit]()
+        // The scheduler reads the record first, then the claim
+        registry = new BucketRegistry(f.gateway.service):
+          override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+            val before = if name == hanging && reads.incrementAndGet() == 2 then release.future else Future.unit
+            before.flatMap(_ => super.getUnchecked(name))
+        scheduler = new LifecycleScheduler(f.gateway, registry)
+        _ <- scheduler.lookOnce()
+        _ <- allDone(f, others)
+        first <- runOf(f, others.head)
+        _ <- eventuallySo("the claim hangs")(reads.get == 2)
+        // The next day every bucket is due again
+        _ = f.gateway.lifecycleClock = () => ThreeDaysOn() + 1.day.toMillis
+        _ <- scheduler.lookOnce()
+        _ <- eventually("the others run again"):
+          Future.traverse(others)(runOf(f, _)).map(_.forall(r => r.exists(_.state.isDone) && r != first))
+        hung <- runOf(f, hanging)
+        readsThen = reads.get
+        // The abandoned claim goes on, and its run is one as any other
+        _ = release.success(())
+        _ <- allDone(f, Seq(hanging))
+      yield
+        hung shouldBe None
+        readsThen shouldBe 2
 
   atest("a gateway of lifecycleParallelism 0 claims nothing"):
     ending: _ =>
@@ -179,7 +264,7 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
           claimed.sorted shouldBe Vector(Names(0), Names(2))
           lines.asScala.count(l => l.contains(f.gateway.id.toString) && l.contains(Names(1))) shouldBe 1
 
-  atest("two gateways that look at once claim different buckets, each as many as it has room for"):
+  atest("two gateways that look at once run different buckets, each as many as it has room for"):
     ending: _ =>
       for
         f <- due()()
@@ -187,12 +272,16 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
         _ = pausing(other)
         gateways = List(f.gateway, other)
         claims <- Future.traverse(gateways)(g => new LifecycleScheduler(g, new BucketRegistry(g.service)).lookOnce())
+        // A claim that lost may take up room for a little longer, and the next one then follows the look
+        _ <- eventually("each has two runs"):
+          runners(f).map(runs => gateways.forall(g => runs.values.count(_ == idBytes(g.id)) == 2))
         runs <- runners(f)
+        _ = gateways.foreach(goOn)
+        _ <- allDone(f, Names)
         _ <- ended(gateways*)
       yield
-        claims.map(_.size) shouldBe List(2, 2)
-        claims.flatten.distinct should have size 4
-        runs shouldBe gateways.zip(claims).flatMap((g, names) => names.map(_ -> idBytes(g.id))).toMap
+        claims.flatten.distinct shouldBe claims.flatten
+        runs should contain allElementsOf gateways.zip(claims).flatMap((g, names) => names.map(_ -> idBytes(g.id)))
 
   atest("a bucket whose run in another gateway began and ended since it was judged is not claimed again"):
     ending: _ =>
@@ -200,37 +289,38 @@ class LifecycleSchedulerSuite extends LifecycleFixtures:
         f <- lifecycleSetup(All)()
         winner <- startGateway().map(f.over)
         looks = new AtomicInteger
-        // The look itself reads no record by name: the first to is the claim
+        // The scheduler reads the record first, then the claim
         slow = new BucketRegistry(f.gateway.service):
           override def getUnchecked(name: String): Future[Option[BucketRecord]] =
             val before =
-              if looks.incrementAndGet() == 1 then winner.claim().flatMap(_ => winner.done()).map(_ => ())
+              if looks.incrementAndGet() == 2 then winner.claim().flatMap(_ => winner.done()).map(_ => ())
               else Future.unit
             before.flatMap(_ => super.getUnchecked(name))
         claimed <- new LifecycleScheduler(f.gateway, slow).lookOnce()
       yield
-        looks.get shouldBe 1
+        looks.get shouldBe 2
         claimed shouldBe empty
 
-  atest("a claim that failed takes no room from the next, though its run still counts"):
+  atest("a claim that failed gives its place to the next bucket once its run no longer counts"):
     ending: _ =>
       for
         f <- due(Names.take(2))(_.copy(lifecycleParallelism = 1))
-        calls = new AtomicInteger
+        _ = goOn(f.gateway)
+        reads = new AtomicInteger
+        counted = Promise[Unit]()
         failing = new BucketRegistry(f.gateway.service):
           override def getUnchecked(name: String): Future[Option[BucketRecord]] =
-            if calls.incrementAndGet() == 1 then
-              f.gateway.trackLifecycleRun(UUID.randomUUID(), Future.never)
+            if reads.incrementAndGet() == 2 then
+              f.gateway.trackLifecycleRun(UUID.randomUUID(), counted.future)
               Future.failed(StopRetrying(new Exception("test: a claim that fails")))
             else
               super.getUnchecked(name)
         claimed <- new LifecycleScheduler(f.gateway, failing).lookOnce()
-        runs <- runners(f, Names.take(2))
-        _ = goOn(f.gateway)
-        _ <- eventuallySo("the run has ended")(f.gateway.lifecycleRunning == 1)
+        _ = counted.success(())
+        _ <- eventually("the other bucket had its run"):
+          Future.traverse(Names.take(2))(runOf(f, _)).map(_.count(_.exists(_.state.isDone)) == 1)
       yield
-        claimed should have size 1
-        runs.keySet shouldBe claimed.toSet
+        claimed shouldBe empty
 
   atest("the run of a gateway no longer registered is replaced"):
     ending: _ =>

@@ -346,6 +346,9 @@ final class Gateway private[gateway] (val service: Service,
   /** How long the oldest due cleanup entry has been due that is neither running nor backed off; set by the drainer */
   @volatile private[amoebas3] var cleanupLag: () => FiniteDuration = () => Duration.Zero
 
+  /** Called each time a run no longer counts in `lifecycleRunning`; set by the scheduler of this gateway's runs */
+  @volatile private[amoebas3] var lifecycleRunEnded: () => Unit = () => ()
+
   /** A test seam: called before each page of a lifecycle run of this gateway, with the last key passed over in the walk
     * at hand. The run waits for the future it returns, whose failure counts as that of the page's read
     */
@@ -393,6 +396,9 @@ final class Gateway private[gateway] (val service: Service,
     started.remove(id, this)
     claimed.remove(id)
 
+  /** Whether `stop` was called */
+  private[amoebas3] def isStopped: Boolean = stopped
+
   /** Has `stop` run `f`, as it ends the gateway in this process (what runs beside the gateway, such as its cleanup
     * drainer, stops with it). On a stopped gateway, runs `f` at once
     */
@@ -417,7 +423,9 @@ final class Gateway private[gateway] (val service: Service,
     */
   private[amoebas3] def trackLifecycleRun(runId: UUID, ended: Future[Any]): Unit =
     runs.put(runId, ended)
-    ended.onComplete(_ => runs.remove(runId, ended))
+    ended.onComplete: _ =>
+      if runs.remove(runId, ended) then
+        lifecycleRunEnded()
 
   /** How many lifecycle runs of this gateway are under way in this process, resumed ones included */
   def lifecycleRunning: Int = runs.size

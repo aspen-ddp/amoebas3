@@ -140,7 +140,9 @@ the gateway's executor. Of two gateways one wins, and the other leaves the bucke
 transaction aborts, or has an unknown outcome, is made again only while the run key is unchanged: the run that changed
 it may be over by then, and must not be followed by a second one. The claim is given what makes a run due, and asks it
 of the run key that its transaction requires. A gateway claims only while it runs fewer than `lifecycleParallelism` runs
-(default 2), and goes through the due buckets in random order, so that gateways share them.
+(default 2), and goes through the due buckets in random order, so that gateways share them. Those that a look found no
+room for follow as runs end, without another walk. A claim that has not ended after a minute no longer holds up the
+others; it may still commit, and its run is then one more than the limit if its place was taken.
 
 **After a crash** the task is still enrolled: the gateway's next start resumes it, or its caretaker. `gateway-remove`
 refuses a gateway with tasks left. A run key that does not parse, or names a gateway no longer registered, counts as no

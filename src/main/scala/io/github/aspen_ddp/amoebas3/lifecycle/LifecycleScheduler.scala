@@ -1,15 +1,16 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketSetting, BucketSettings}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, LifecycleRun}
+import io.github.aspen_ddp.amoebas3.codec.LifecycleRun
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 import io.github.aspen_ddp.aspen.common.util.{DaemonThreads, byte2uuid}
 
 import com.google.protobuf.ByteString
 
 import java.util.UUID
 import java.util.concurrent.{RejectedExecutionException, ScheduledThreadPoolExecutor, ThreadLocalRandom, TimeUnit}
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Random, Try}
 
 object LifecycleScheduler:
@@ -37,8 +38,15 @@ object LifecycleScheduler:
   * itself, and the claim (`LifecycleRuns.claim`) lets only one of them have a bucket.
   *
   * A look walks the bucket registry, and goes through the buckets with rules in random order, so that gateways share
-  * them: it reads each one's settings object, and claims it if it is due (`LifecycleScheduler.isDue`), until the
-  * gateway has `lifecycleParallelism` runs under way. What is left waits for the next look, here or elsewhere.
+  * them: it reads each one's record and settings object, and claims it if it is due (`LifecycleScheduler.isDue`), until
+  * the gateway has `lifecycleParallelism` runs under way. Those it did not get to wait: each time a run ends the
+  * scheduler goes on with them in the same way, without another walk, until the next look puts its own in their place.
+  * A look and the ends of runs take turns, so that no two claims are made at once.
+  *
+  * A claim that takes longer than `LifecycleLimits.claimWithin` is abandoned: the scheduler goes on without it, and
+  * leaves its bucket alone until it ends. It may still commit, and its run is then one as any other. So there may be
+  * one run more than `lifecycleParallelism` for each abandoned claim, as its place may be taken by then; no further one
+  * begins until enough have ended. While an attempt of it is staged or commits it counts as a run, committed or not
   *
   * Only for the gateway that this process serves. Those it looks after (`Caretaker`) finish the runs they have, and
   * begin none
@@ -49,7 +57,9 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
   private[amoebas3] def this(gateway: Gateway, buckets: BucketRegistry) =
     this(gateway, buckets, new BucketSettings(gateway.service, buckets))
 
-  private given ExecutionContext = gateway.service.client.clientContext
+  private val client = gateway.service.client
+
+  private given ExecutionContext = client.clientContext
 
   /** Runs the loop's looks. Daemon: a process exits without stopping it */
   private val scheduler =
@@ -57,61 +67,112 @@ final class LifecycleScheduler private[amoebas3] (gateway: Gateway, buckets: Buc
     s.setRemoveOnCancelPolicy(true)
     s
 
-  @volatile private var stopped = false
+  /** The buckets with rules that the last look, or the turns since, did not get to, and the gateways registered at that
+    * look. Only turns change them
+    */
+  @volatile private var waiting = List.empty[String]
+  @volatile private var registered = Set.empty[UUID]
 
-  gateway.onStop: () =>
-    stopped = true
-    scheduler.shutdownNow()
+  /** The buckets whose claims are being made, abandoned ones included. Guarded by `this` */
+  private var claiming = Set.empty[String]
 
-  /** One look: claims due buckets while the gateway has room. Answers those claimed. Never fails: a bucket that cannot
-    * be read or claimed is logged and passed over, and so is a look that cannot read the registries. Looks must not
-    * overlap
+  /** The end of the last turn, which never fails. Guarded by `this` */
+  private var lastTurn: Future[Any] = Future.unit
+
+  gateway.onStop(() => scheduler.shutdownNow())
+  gateway.lifecycleRunEnded = () =>
+    // A look that is about to set `waiting` finds the room itself
+    if waiting.nonEmpty && hasRoom then
+      turn(claimWaiting(Vector.empty))
+
+  /** One look: claims due buckets while the gateway has room. Answers those it claimed; what it leaves is claimed as
+    * runs end. Never fails: a bucket that cannot be read or claimed is logged and passed over, and so is a look that
+    * cannot read the registries
     */
   def lookOnce(): Future[Vector[String]] =
-    val before = gateway.lifecycleRunning
-    if !hasRoom(before, 0) then
+    if gateway.isStopped || gateway.config.lifecycleParallelism == 0 then
       Future.successful(Vector.empty)
     else
       Future.delegate:
         for
           withRules <- buckets.withLifecycle()
-          registered <- if withRules.isEmpty then Future.successful(Set.empty[UUID])
+          ids <- if withRules.isEmpty then Future.successful(Set.empty[UUID])
             else Gateway.registeredGateways(gateway.service).map(_.map(_._1).toSet)
-          claimed <- claimDue(Random.shuffle(withRules).toList, registered, before, Vector.empty)
+          claimed <- turn:
+            waiting = Random.shuffle(withRules.map(_._1)).toList
+            registered = ids
+            claimWaiting(Vector.empty)
         yield claimed
       .recover: err =>
         scribe.warn(s"Gateway ${gateway.id} could not look for buckets whose lifecycle rules are due: $err", err)
         Vector.empty
 
-  /** Whether another run may begin, after a look that found `before` runs under way claimed `claimed`. The gateway may
-    * count more than there are, as it counts the run of a claim that failed for a little longer
-    */
-  private def hasRoom(before: Int, claimed: Int): Boolean =
-    !stopped && gateway.lifecycleRunning.min(before + claimed) < gateway.config.lifecycleParallelism
+  /** Runs `f`, which must not fail, once every turn before it has ended */
+  private def turn[A](f: => Future[A]): Future[A] = synchronized:
+    val next = lastTurn.flatMap(_ => f)
+    lastTurn = next
+    next
 
-  /** Claims those of `left` that are due, one after another while there is room. Answers them after `claimed` */
-  private def claimDue(left: List[(String, BucketRecord)], registered: Set[UUID], before: Int,
-                       claimed: Vector[String]): Future[Vector[String]] = left match
-    case (bucket, record) :: others if hasRoom(before, claimed.size) =>
-      claimIfDue(bucket, record, registered).flatMap: won =>
-        claimDue(others, registered, before, if won then claimed :+ bucket else claimed)
+  /** Whether another run may begin. The gateway counts the run of a claim that failed for a little longer; that it no
+    * longer does is the end of a run too
+    */
+  private def hasRoom: Boolean =
+    !gateway.isStopped && gateway.lifecycleRunning < gateway.config.lifecycleParallelism
+
+  /** Claims those of `waiting` that are due, one after another while there is room. Answers them after `claimed` */
+  private def claimWaiting(claimed: Vector[String]): Future[Vector[String]] = waiting match
+    case bucket :: others if hasRoom =>
+      waiting = others
+      claimWithin(bucket).flatMap: won =>
+        claimWaiting(if won then claimed :+ bucket else claimed)
     case _ => Future.successful(claimed)
 
+  /** `claimIfDue`, waited for up to `LifecycleLimits.claimWithin`: false after that, logged, and at once while an
+    * earlier claim of `bucket` goes on
+    */
+  private def claimWithin(bucket: String): Future[Boolean] =
+    val free = synchronized:
+      val free = !claiming(bucket)
+      claiming += bucket
+      free
+    if free then
+      val limit = gateway.lifecycleLimits.claimWithin
+      val answer = Promise[Boolean]()
+      claimIfDue(bucket).foreach: won =>
+        synchronized:
+          claiming -= bucket
+        answer.trySuccess(won)
+      client.after(limit).foreach: _ =>
+        if answer.trySuccess(false) then
+          scribe.warn(s"Gateway ${gateway.id} no longer waits for its claim of a lifecycle run of bucket $bucket, " +
+            s"which has taken $limit. It may still begin the run")
+      answer.future
+    else
+      Future.successful(false)
+
   /** Claims `bucket` if it is due. False if it is not, or another gateway was first, or this fails, logged */
-  private def claimIfDue(bucket: String, record: BucketRecord, registered: Set[UUID]): Future[Boolean] =
-    Future.delegate(settings.readObject(bucket, record, BucketSetting.Lifecycle)).flatMap: held =>
-      // Damaged ones are logged, and nothing runs by them
-      Try(LifecycleRecords.read(bucket, held)).toOption.flatten match
-        case None => Future.successful(false)
-        case Some(stored) =>
-          def due(run: Option[LifecycleRun]): Boolean =
-            LifecycleScheduler.isDue(run, LifecycleRuns.today(gateway), stored.rulesId, registered)
-          // Asked again of the run key that the claim requires: another gateway's run may have ended since
-          if due(LifecycleRuns.read(held)) then LifecycleRuns.claim(gateway, buckets, settings, bucket, due)
-          else Future.successful(false)
+  private def claimIfDue(bucket: String): Future[Boolean] =
+    // The record is read anew, as the look may be long ago
+    Future.delegate(buckets.getUnchecked(bucket)).flatMap:
+      case Some(record) if !record.lifecycleId.isEmpty =>
+        settings.readObject(bucket, record, BucketSetting.Lifecycle).flatMap(claimAsHeld(bucket, _))
+      case _ => Future.successful(false)
     .recover: err =>
       scribe.warn(s"Gateway ${gateway.id} could not begin a lifecycle run of bucket $bucket: $err", err)
       false
+
+  /** Claims `bucket`, whose settings object is `held`, if it is due */
+  private def claimAsHeld(bucket: String, held: KeyValueObjectState): Future[Boolean] =
+    // Damaged ones are logged, and nothing runs by them
+    Try(LifecycleRecords.read(bucket, held)).toOption.flatten match
+      case None => Future.successful(false)
+      case Some(stored) =>
+        def due(run: Option[LifecycleRun]): Boolean =
+          !gateway.isStopped &&
+            LifecycleScheduler.isDue(run, LifecycleRuns.today(gateway), stored.rulesId, registered)
+        // Asked again of the run key that the claim requires: another gateway's run may have ended since
+        if due(LifecycleRuns.read(held)) then LifecycleRuns.claim(gateway, buckets, settings, bucket, due)
+        else Future.successful(false)
 
   /** Looks at once, and again a 96th of `lifecycleDay` (15 minutes), at least a second, after each look ends, give or
     * take a tenth, so that the looks of several gateways do not keep in step
