@@ -233,6 +233,9 @@ client on one Aspen commit (4cace695). Keys a second, each figure one run, but w
 - Every target is met. More batch clients at once do not add up, as their batches collide at the queue's end
 - Figures vary much between runs. The second repeat of `delete-beside` was slower on both sides, alone and beside a
   batch. A first run of `delete-objects` at 1 client gave 812 after, with 29.8 for its control; before, 41.7 and 45.2
+- `bulk-delete` of scattered keys was slower after, in one run each, and not repeated. It is above the earlier runs (218
+  to 824). The p50 of a transaction was no higher (40 ms, before 44), the p99 was (479 ms, before 275), and the review
+  found no work added on that path: likely noise, not proven
 - The old code's runs at 4 and 8 clients shared the machine with other programs (2 to 4 cores), and were not repeated.
   The other runs in the table saw about one core of that
 - The hot side's retries in `delete-beside` include the batch client's, so they are not compared

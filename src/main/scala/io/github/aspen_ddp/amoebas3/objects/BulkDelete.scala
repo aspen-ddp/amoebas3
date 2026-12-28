@@ -42,9 +42,10 @@ object BulkDelete:
     */
   final case class Result(deleted: Int, spared: Int, failed: Vector[String], stopped: Boolean)
 
-  /** What earlier attempts of this call were to delete at a key: the object that `writeId` marks, in the bucket that
-    * `record` describes. `unchanged`: the entry read now is at the revision they required. `uncertain`: the outcome of
-    * one is unknown. `proven`: one of those is known to have committed
+  /** What the last attempt of this call was to delete at a key: the object that `writeId` marks, in the bucket that
+    * `record` describes. `unchanged`: the entry read now is at the revision it required. `uncertain`: the outcome of
+    * an attempt is unknown; it may be an earlier one, of another object, if the policy had the key deleted anew since.
+    * `proven`: one of those is known to have committed
     */
   final case class Previous(record: BucketRecord, writeId: UUID, unchanged: Boolean, uncertain: Boolean,
                             proven: Boolean)
