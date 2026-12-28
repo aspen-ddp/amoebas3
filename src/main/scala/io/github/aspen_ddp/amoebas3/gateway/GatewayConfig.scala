@@ -67,7 +67,8 @@ final case class GatewayConfig(serviceName: String,
   * @param page how many entries of a bucket a run passes over between two saves of its position
   * @param saveEvery how long after a save the position is saved again, though the page is not done
   * @param maxLag a run pauses while the gateway's cleanup is further behind than this (`Gateway.cleanupLag`)
-  * @param giveUpAfter how long a run whose reads keep failing goes on trying
+  * @param giveUpAfter how long a run whose reads keep failing goes on trying; and how long one that cannot write that
+  *                    it is over counts as one of the gateway's
   */
 final case class LifecycleLimits(page: Int = 1000,
                                  saveEvery: FiniteDuration = 30.seconds,

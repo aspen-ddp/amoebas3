@@ -356,6 +356,11 @@ final class Gateway private[gateway] (val service: Service,
     */
   @volatile private[amoebas3] var beforeLifecycleCommit: Seq[String] => Future[Unit] = _ => Future.unit
 
+  /** A test seam: called before each attempt to write that a lifecycle run of this gateway is over, whose commit waits
+    * for the future it returns, and fails if that does
+    */
+  @volatile private[amoebas3] var beforeLifecycleEnd: () => Future[Unit] = () => Future.unit
+
   /** The stamp key at the revision this process last wrote (`Liveness`), which the in-flight sweep's retirements
     * require; None until this process's first stamp commits
     */

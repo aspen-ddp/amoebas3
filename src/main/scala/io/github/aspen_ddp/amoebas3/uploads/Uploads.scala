@@ -12,7 +12,7 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, Transaction}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ObjectAllocatorId, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision, Value}
@@ -23,7 +23,7 @@ import com.google.protobuf.ByteString
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 object Uploads:
   /** The highest part number S3 allows */
@@ -439,8 +439,9 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Aborts the upload at `key` if its record is still at `revision`; false if not. For background work: one
     * transaction, that of `abort`, which must also hold what `guard` stages. It is not tried again here, as `guard` may
     * never hold any more. After a failure a settled read of the record decides: ended by this call, the attempt
-    * committed; still at `revision`, this fails as the attempt did, and may be called again. Fails with
-    * `BucketRegistry.answeringGone`'s error if the bucket is gone
+    * committed; still at `revision`, this fails as the attempt did, and may be called again. If that read fails,
+    * nothing is known of the upload: StopRetrying of the read's failure. Fails with `BucketRegistry.answeringGone`'s
+    * error if the bucket is gone
     */
   private[amoebas3] def abortAt(bucket: String, record: BucketRecord, key: Key, revision: ObjectRevision)
                                (guard: Transaction ?=> Unit): Future[Boolean] =
@@ -456,9 +457,10 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     .map(_ => true)
     .recoverWith:
       case err if !err.isInstanceOf[S3Error] =>
-        buckets.uploadsTree(bucket, record).get(key).map:
-          case Some(vs) if vs.revision == revision => throw err
-          case held => held.exists(vs => isOurs(vs.value.bytes))
+        buckets.uploadsTree(bucket, record).get(key).transform:
+          case Success(Some(vs)) if vs.revision == revision => Failure(err)
+          case Success(held) => Success(held.exists(vs => isOurs(vs.value.bytes)))
+          case Failure(unread) => Failure(StopRetrying(unread))
 
   /** Stores a part of an upload: see `uploadPart(r, writeId)` */
   def uploadPart(r: UploadPartRequest): Future[PartInfo] = uploadPart(r, UUID.randomUUID())

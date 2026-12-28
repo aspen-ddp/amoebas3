@@ -69,7 +69,7 @@ private[amoebas3] class RecordChanges(service: Service, buckets: BucketRegistry,
           else
             buckets.prepareGuardSame(bucket, record)
         _ <- buckets.prepareRewrite(bucket, changed, revision)
-        _ = setting.foreach(s => settings.prepareSet(s.held, s.setting, s.value))
+        _ = setting.foreach(s => BucketSettings.prepareSet(s.held, s.setting.key, s.value))
         _ <- prepared
       yield ()
 

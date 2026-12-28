@@ -28,6 +28,16 @@ object BucketSettings:
   private[amoebas3] val initialContent: Map[Key, Value] =
     (BucketSetting.values.map(_.key) :+ RunKey).map(_ -> Value(Array.emptyByteArray)).toMap
 
+  /** Writes `value` under `key`, a setting's or the run key, in the settings object, as `settings` was read: at the
+    * key's revision, or a missing key at the object's. A pin
+    */
+  private[amoebas3] def prepareSet(settings: KeyValueObjectState, key: Key, value: Array[Byte])
+                                  (using tx: Transaction): Unit =
+    val insert = List(new Insert(key, value))
+    settings.contents.get(key) match
+      case Some(held) => tx.update(settings.pointer, None, None, List(KeyRevision(key, held.revision)), insert)
+      case None => tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(key)), insert)
+
 /** Reads and changes the settings of buckets, each a value under its key of the bucket's settings object
   * (`BucketSetting`). The values are not looked into: what one means, and whether it parses, is the caller's.
   *
@@ -91,7 +101,7 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
             given Transaction = tx
             for
               _ <- buckets.prepareGuardSame(bucket, record)
-              _ = prepareSet(settings, setting, value)
+              _ = BucketSettings.prepareSet(settings, setting.key, value)
               _ <- prepared()
             yield ()
 
@@ -114,18 +124,6 @@ class BucketSettings(service: Service, buckets: BucketRegistry):
       case Failure(err) =>
         scribe.error(s"The setting $setting of bucket $bucket is lost: the pointer of its settings is damaged: $err")
         Future.failed(err)
-
-  /** Writes `value` under the key of `setting` in the settings object, as `settings` was read: at the key's revision,
-    * or a missing key at the object's. A pin
-    */
-  private[bucket] def prepareSet(settings: KeyValueObjectState, setting: BucketSetting, value: Array[Byte])
-                                (using tx: Transaction): Unit =
-    val insert = List(new Insert(setting.key, value))
-    settings.contents.get(setting.key) match
-      case Some(held) =>
-        tx.update(settings.pointer, None, None, List(KeyRevision(setting.key, held.revision)), insert)
-      case None =>
-        tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(setting.key)), insert)
 
   /** The settings object of `bucket`, from a settled read for `setting`, whose loss is logged */
   private def readSettings(bucket: String, pointer: KeyValueObjectPointer,

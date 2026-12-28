@@ -1,12 +1,15 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
+import io.github.aspen_ddp.amoebas3.bucket.BucketSetting
 import io.github.aspen_ddp.amoebas3.codec.{LifecycleSettings, Tag}
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, LifecycleExpiration, LifecycleFilter,
   LifecycleRule, NoncurrentExpiration}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 
 import com.google.protobuf.ByteString
 
 import java.time.Instant
+import scala.util.control.NonFatal
 
 /** The value of `BucketSetting.Lifecycle`: a LifecycleSettings, or the empty value, not set */
 private[amoebas3] object LifecycleRecords:
@@ -32,6 +35,16 @@ private[amoebas3] object LifecycleRecords:
       if settings.rules.isEmpty then
         throw new IllegalStateException("Lifecycle rules hold an id, but no rule")
       Stored(settings.rulesId, LifecycleConfiguration(settings.rules.map(decode).toVector))
+
+  /** The rules in the settings object `held` of `bucket`, `None` if they are not set. Fails as `decode`, logged */
+  def read(bucket: String, held: KeyValueObjectState): Option[Stored] =
+    try
+      decode(held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes))
+    catch
+      case NonFatal(err) =>
+        scribe.error(s"The lifecycle rules of bucket $bucket are damaged: nothing expires until they are " +
+          s"put again: $err")
+        throw err
 
   private def encode(rule: LifecycleRule): Rule =
     Rule(

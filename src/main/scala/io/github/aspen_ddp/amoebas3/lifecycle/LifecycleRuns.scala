@@ -7,8 +7,7 @@ import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.Insert
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import com.google.protobuf.ByteString
@@ -45,25 +44,31 @@ private[amoebas3] object LifecycleRuns:
   def today(gateway: Gateway): Long =
     Math.floorDiv(gateway.lifecycleClock(), gateway.config.lifecycleDay.toMillis)
 
-  /** Begins a run of the rules of `bucket` in `gateway`, whether or not one is due: true once its task is enrolled.
-    * False if another got there first, or the bucket is gone or not live. False too if it has no rules, or damaged
-    * ones, logged: then nothing may be deleted. A run under way is another's claim while its gateway is registered; one
-    * of a gateway that is not has no task left, and is logged and replaced. Fails GatewayRemoved if `gateway` was
-    * removed, and if a read fails, or the bucket's settings or state are lost.
+  /** Begins a run of the rules of `bucket` in `gateway`, if `due` says so of the run key's state (`read`): true once
+    * its task is enrolled. By default even one that is done for today is followed by another. False if another got
+    * there first, or the bucket is gone or not live. False too if it has no rules, or damaged ones, logged: then
+    * nothing may be deleted. A run under way is another's claim while its gateway is registered; one of a gateway that
+    * is not has no task left, and is logged and replaced. Fails GatewayRemoved if `gateway` was removed, and if a
+    * read fails, or the bucket's settings or state are lost.
     *
     * One transaction guards the bucket live and the gateway registered, writes the run key at the revision a settled
-    * read found it at, its pin, and enrolls the task (`LifecycleTask.prepare`). It is tried again when it aborts. After
-    * an unknown outcome the run key tells whether it committed, by the run's id, one for the whole call. If the key has
-    * changed since but does not name the run, that may be over already, so none is begun again (`RevisionRetry`): true
-    * then if the key says that a run of this day is done. The run counts as running in the gateway
-    * (`Gateway.lifecycleRunning`) from before the commit
+    * read found it at, its pin, and enrolls the task (`LifecycleTask.prepare`). It is tried again when it aborts, but
+    * only while the run key is at the revision that the first attempt found, of which `due` was asked: so one call
+    * never follows a run that it did not know of, though that may be over by now. A key that names this call's run, by
+    * its id, shows that an attempt of unknown outcome committed. One changed otherwise means
+    * another's run, and false. After an unknown outcome it may also mean that this call's run is over, so then it is
+    * true if the key says that a run of this day is done. The run counts as running in the
+    * gateway (`Gateway.lifecycleRunning`) from before the commit
     */
-  def claim(gateway: Gateway, buckets: BucketRegistry, settings: BucketSettings, bucket: String): Future[Boolean] =
+  def claim(gateway: Gateway, buckets: BucketRegistry, settings: BucketSettings, bucket: String,
+            due: Option[LifecycleRun] => Boolean = _ => true): Future[Boolean] =
     val client = gateway.service.client
     given ExecutionContext = client.clientContext
     val runId = UUID.randomUUID()
     val day = today(gateway)
     val retry = new RevisionRetry
+    // The revision of the run key that the first attempt found
+    @volatile var first: Option[ObjectRevision] = None
     val ours = LifecycleRun().withRunning(LifecycleRun.Running(
       runId = ByteString.copyFrom(uuid2byte(runId)),
       gatewayId = ByteString.copyFrom(uuid2byte(gateway.id))))
@@ -79,14 +84,29 @@ private[amoebas3] object LifecycleRuns:
               "longer registered: it counts as none")
           registered.isDefined
 
-    def rulesIn(held: KeyValueObjectState): Option[ByteString] =
-      val bytes = held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes)
-      Try(LifecycleRecords.decode(bytes)) match
-        case Success(stored) => stored.map(_.rulesId)
-        case Failure(err) =>
-          scribe.error(s"The lifecycle rules of bucket $bucket are damaged: nothing expires until they are put again",
-            err)
-          None
+    /** Claims, requiring the run key as `held` holds it: `run`, at `revision` */
+    def begin(record: BucketRecord, held: KeyValueObjectState, run: Option[LifecycleRun],
+              revision: ObjectRevision): Future[Boolean] =
+      retry.requiring(revision)
+      // Damaged ones are logged
+      Try(LifecycleRecords.read(bucket, held)).toOption.flatten match
+        case None => Future.successful(false)
+        case Some(stored) =>
+          underWay(run).flatMap: busy =>
+            if busy then Future.successful(false)
+            else enroll(record, held, stored.rulesId).map(_ => claimed())
+
+    def claimed(): Boolean =
+      scribe.info(s"Lifecycle run of bucket $bucket claimed by gateway ${gateway.id}")
+      true
+
+    /** The answer when the run key is `run`, which it was not when the first attempt found it */
+    def overtaken(run: Option[LifecycleRun]): Boolean =
+      val maybeOurs = retry.mayHaveCommitted && run.flatMap(_.state.done).exists(_.day == day)
+      if maybeOurs then
+        scribe.info(s"A lifecycle run of bucket $bucket is done for today. Whether it was the one gateway " +
+          s"${gateway.id} tried to claim is not known")
+      maybeOurs
 
     def enroll(record: BucketRecord, held: KeyValueObjectState, rulesId: ByteString): Future[Unit] =
       client.transact: tx =>
@@ -95,7 +115,7 @@ private[amoebas3] object LifecycleRuns:
           for
             _ <- buckets.prepareGuardSame(bucket, record)
             _ <- gateway.prepareGuardRegistered()
-            _ = prepareSet(held, ours)
+            _ = BucketSettings.prepareSet(held, BucketSettings.RunKey, ours.toByteArray)
             completion <- LifecycleTask.prepare(gateway, bucket, record, runId, rulesId, day)
           yield completion
         gateway.trackLifecycleRun(runId, prepared.flatten)
@@ -109,35 +129,17 @@ private[amoebas3] object LifecycleRuns:
             val revision = held.contents.get(BucketSettings.RunKey).fold(held.revision)(_.revision)
             if run.contains(ours) then
               // An attempt of unknown outcome committed
-              Future.successful(true)
-            else if retry.isOvertaken(revision) then
-              // It may have, and its run be over
-              Future.successful(run.flatMap(_.state.done).exists(_.day == day))
+              Future.successful(claimed())
+            else if first.exists(_ != revision) then
+              Future.successful(overtaken(run))
+            else if first.isEmpty && !due(run) then
+              Future.successful(false)
             else
-              retry.requiring(revision)
-              rulesIn(held) match
-                case None => Future.successful(false)
-                case Some(rulesId) =>
-                  underWay(run).flatMap: busy =>
-                    if busy then Future.successful(false)
-                    else enroll(record, held, rulesId).map(_ => true)
+              first = Some(revision)
+              begin(record, held, run, revision)
         case _ => Future.successful(false)
 
     client.retryStrategy.retryUntilSuccessful(
         RetryCounters.counting("lifecycle.claim")(retry.onFailure))(attempt())
       .recover:
         case _: S3Error.NoSuchBucket | _: S3Error.OperationAborted => false
-      .map: claimed =>
-        if claimed then
-          scribe.info(s"Lifecycle run of bucket $bucket claimed by gateway ${gateway.id}")
-        claimed
-
-  /** Writes `run` under the run key of the settings object, as `settings` was read: at the key's revision, or a missing
-    * key at the object's. A pin
-    */
-  private[lifecycle] def prepareSet(settings: KeyValueObjectState, run: LifecycleRun)(using tx: Transaction): Unit =
-    val key = BucketSettings.RunKey
-    val insert = List(Insert(key, run.toByteArray))
-    settings.contents.get(key) match
-      case Some(held) => tx.update(settings.pointer, None, None, List(KeyRevision(key, held.revision)), insert)
-      case None => tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(key)), insert)

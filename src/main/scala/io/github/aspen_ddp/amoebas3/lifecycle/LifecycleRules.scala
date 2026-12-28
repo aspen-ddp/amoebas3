@@ -5,7 +5,6 @@ import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectInfo}
-import io.github.aspen_ddp.aspen.client.KeyValueObjectState
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
@@ -13,7 +12,6 @@ import com.google.protobuf.ByteString
 
 import java.util.{Arrays, UUID}
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success, Try}
 
 /** The lifecycle rules of `bucket` are missing or empty, though its record names some */
 private[amoebas3] case class LifecycleRulesLost(bucket: String)
@@ -48,7 +46,7 @@ class LifecycleRules(service: Service, buckets: BucketRegistry, settings: Bucket
       if record.lifecycleId.isEmpty then
         Future.successful(None)
       else
-        settings.readObject(bucket, record, BucketSetting.Lifecycle).map(decode(bucket, _)).flatMap:
+        settings.readObject(bucket, record, BucketSetting.Lifecycle).map(LifecycleRecords.read(bucket, _)).flatMap:
           case Some(stored) => Future.successful(Some(stored.configuration))
           case None =>
             buckets.getRevised(bucket, check).flatMap: (_, now) =>
@@ -112,18 +110,9 @@ class LifecycleRules(service: Service, buckets: BucketRegistry, settings: Bucket
       case Some(rules) => Future.successful(Some(rules))
       case None =>
         settings.readObject(bucket, record, BucketSetting.Lifecycle).map: held =>
-          val stored = decode(bucket, held)
+          val stored = LifecycleRecords.read(bucket, held)
           stored.foreach(s => known.put(s.rulesId, s.configuration))
           stored.map(_.configuration)
-
-  /** The rules in the settings object `held` of `bucket`, whose damage is logged */
-  private def decode(bucket: String, held: KeyValueObjectState): Option[LifecycleRecords.Stored] =
-    val bytes = held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes)
-    Try(LifecycleRecords.decode(bytes)) match
-      case Success(stored) => stored
-      case Failure(err) =>
-        scribe.error(s"The setting ${BucketSetting.Lifecycle} of bucket $bucket is damaged: $err")
-        throw err
 
 object LifecycleRules:
   /** The buckets whose rules are kept, the least recently used evicted */

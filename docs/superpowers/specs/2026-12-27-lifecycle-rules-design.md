@@ -136,10 +136,11 @@ objects fall due.
 
 **Claiming.** One transaction: the bucket guarded live, the gateway guarded registered
 (`Gateway.prepareGuardRegistered`), the run key set to `Running` at the revision read, and a `LifecycleTask` enrolled in
-the gateway's executor. Of two gateways one wins, and the other leaves the bucket. After an unknown outcome the claim is
-made again only while the run key is unchanged, as its run may be over by then. A gateway claims only while it runs
-fewer than `lifecycleParallelism` runs (default 2), and goes through the due buckets in random order, so that gateways
-share them.
+the gateway's executor. Of two gateways one wins, and the other leaves the bucket. A claim whose
+transaction aborts, or has an unknown outcome, is made again only while the run key is unchanged: the run that changed
+it may be over by then, and must not be followed by a second one. The claim is given what makes a run due, and asks it
+of the run key that its transaction requires. A gateway claims only while it runs fewer than `lifecycleParallelism` runs
+(default 2), and goes through the due buckets in random order, so that gateways share them.
 
 **After a crash** the task is still enrolled: the gateway's next start resumes it, or its caretaker. `gateway-remove`
 refuses a gateway with tasks left. A run key that does not parse, or names a gateway no longer registered, counts as no
@@ -165,7 +166,9 @@ skipped.
 
 **A run that cannot go on**, as when a node of the index is lost, must not hold one of the gateway's runs for ever. A
 read that fails is tried again for 10 minutes (my call); then the run is logged as an error and finishes as `Done`, so
-that the bucket is tried again the next day.
+that the bucket is tried again the next day. If writing `Done` fails for as long, the run no longer counts as one of the
+gateway's, but goes on trying. A known limit: writes read their trees without a deadline, as everywhere, so a node lost
+between a run's settled read and its write can still hang the run, and hold its place until the gateway restarts.
 
 ## Deleting in bulk (A)
 

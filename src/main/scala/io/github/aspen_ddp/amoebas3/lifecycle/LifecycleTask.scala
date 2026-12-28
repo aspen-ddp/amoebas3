@@ -153,7 +153,7 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   def completed: Future[Option[AnyRef]] = promise.future
 
-  /** Completes once the run no longer counts as one of the gateway's: with the task, or before, if it was given up but
+  /** Completes once the run no longer counts as one of the gateway's: with the task, or before, if it
     * cannot write that it is over
     */
   private def released: Future[Unit] = release.future
@@ -213,10 +213,10 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       pause()
     else
       current().flatMap:
-        case None =>
-          summarize("ended, as the bucket is gone or the run is no longer its own")
+        case Left(why) =>
+          summarize(s"ended, as $why")
           Future.successful(false)
-        case Some((record, held)) =>
+        case Right((record, held)) =>
           rulesIn(record, held) match
             case Some(rules) if !givenUp && position.walk <= UploadsWalk => page(Round(record, held, rules))
             case found =>
@@ -243,30 +243,30 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       true
 
   /** The bucket's record and its settings object, from settled reads, while the bucket is the one the run was claimed
-    * for and its run key names this run
+    * for and its run key names this run; else why there is nothing left to run. Without its settings object, whose
+    * pointer may be damaged, the bucket has no run key either
     */
-  private def current(): Future[Option[(BucketRecord, KeyValueObjectState)]] =
+  private def current(): Future[Either[String, (BucketRecord, KeyValueObjectState)]] =
     buckets.getUnchecked(bucket).flatMap:
-      // Without its settings object, whose pointer may be damaged, the bucket has no run key either
-      case Some(record) if record.creationId == creationId && Try(Buckets.settingsObject(record)).isSuccess =>
-        settings.readObject(bucket, record, BucketSetting.Lifecycle).map(held => Some((record, held))).recover:
-          case err: InvalidObject if err.provesDeletion => None
-      case _ => Future.successful(None)
-    .map(_.filter((_, held) => isThisRun(held)))
+      case None => Future.successful(Left("the bucket is gone"))
+      case Some(record) if record.creationId != creationId =>
+        Future.successful(Left("the bucket is gone, and another has its name"))
+      case Some(record) if Try(Buckets.settingsObject(record)).isFailure =>
+        Future.successful(Left("the pointer of the bucket's settings is damaged"))
+      case Some(record) =>
+        settings.readObject(bucket, record, BucketSetting.Lifecycle).map: held =>
+          Either.cond(isThisRun(held), (record, held), "the bucket's run key no longer names it")
+        .recover:
+          case err: InvalidObject if err.provesDeletion => Left("the bucket's settings object is deleted")
 
   private def isThisRun(held: KeyValueObjectState): Boolean =
     LifecycleRuns.read(held).flatMap(_.state.running).exists(_.runId == runId)
 
   /** The rules in force, if they are those this run goes by */
   private def rulesIn(record: BucketRecord, held: KeyValueObjectState): Option[LifecycleConfiguration] =
-    val bytes = held.contents.get(BucketSetting.Lifecycle.key).fold(Array.emptyByteArray)(_.value.bytes)
-    Try(LifecycleRecords.decode(bytes)) match
-      case Success(stored) =>
-        stored.filter(s => s.rulesId == rulesId && record.lifecycleId == rulesId).map(_.configuration)
-      case Failure(err) =>
-        scribe.error(s"The lifecycle rules of bucket $bucket are damaged: nothing expires until they are put again",
-          err)
-        None
+    // Damaged ones are logged
+    Try(LifecycleRecords.read(bucket, held)).toOption.flatten
+      .filter(stored => stored.rulesId == rulesId && record.lifecycleId == rulesId).map(_.configuration)
 
   /** A page of the walk at hand: what of it has expired is deleted, and the position saved */
   private def page(round: Round): Future[Boolean] =
@@ -366,7 +366,8 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
         !result.stopped
 
   /** Aborts the upload whose record is at `key`, unless that is no longer at `revision`. One that fails too often is
-    * logged and passed over. Answers whether it was not stopped
+    * logged and passed over, but not one whose record cannot be read: that fails the round. Answers whether it was not
+    * stopped
     */
   private def abort(round: Round, key: Key, revision: ObjectRevision): Future[Boolean] =
     @volatile var failures = 0
@@ -447,20 +448,27 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       case Failure(err) => Failure(err)
 
   /** Writes `Done` under the run key, at the revision a settled read finds it at, its pin, while it names this run. It
-    * no longer does once an attempt of unknown outcome committed, or the other process that runs this task was first
+    * no longer does once an attempt of unknown outcome committed, or the other process that runs this task was first.
+    * Attempts that abort are made again without limit, as the bucket would have no other run, but after `giveUpAfter`
+    * the run no longer counts as one of the gateway's
     */
   private def finish(): Future[Unit] =
+    client.after(limits.giveUpAfter).foreach: _ =>
+      if release.trySuccess(()) then
+        scribe.warn(s"$what could not write that it is over for ${limits.giveUpAfter}. It goes on trying, but no " +
+          "longer counts as one of the gateway's")
     client.retryStrategy.retryUntilSuccessful(
         RetryCounters.counting("lifecycle.finish")(StopRetrying.unlessCollision)):
       requireRunning()
       current().flatMap:
-        case None => Future.unit
-        case Some((_, held)) =>
+        case Left(_) => Future.unit
+        case Right((_, held)) =>
           requireRunning()
           client.transact: tx =>
             given Transaction = tx
-            LifecycleRuns.prepareSet(held, LifecycleRun().withDone(LifecycleRun.Done(day, rulesId)))
-            Future.unit
+            BucketSettings.prepareSet(held, BucketSettings.RunKey,
+              LifecycleRun().withDone(LifecycleRun.Done(day, rulesId)).toByteArray)
+            gateway.beforeLifecycleEnd()
 
   /** Waits before the next round, or gives the run up. Once given up, all that is left is to write so. A run that
     * cannot, as its settings object is lost, no longer counts as one of the gateway's, but goes on trying: the bucket

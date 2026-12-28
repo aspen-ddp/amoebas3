@@ -9,7 +9,7 @@ import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.LogCapture
-import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{ReadTimeout, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard, TransactionDescription}
 import io.github.aspen_ddp.aspen.common.util.uuid2byte
@@ -226,6 +226,64 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         // The claim and the end
         audit.built.count(b => ofRun(b.description)) shouldBe 2
 
+  atest("a claim that loses to one whose run is over before the loser looks again begins no second one"):
+    ending: audit =>
+      for
+        f <- lifecycleSetup(All)()
+        other <- startGateway()
+        winner = f.over(other)
+        settings <- f.record.map(r => Buckets.settingsObject(r).id)
+        looks = new AtomicInteger
+        // The loser's first transaction, its run key read, looks at the bucket once more: by then the winner's run is
+        // over
+        slow = new BucketRegistry(f.gateway.service):
+          override def getUnchecked(name: String): Future[Option[BucketRecord]] =
+            val before =
+              if looks.incrementAndGet() == 2 then winner.claim().flatMap(_ => winner.done()).map(_ => ())
+              else Future.unit
+            before.flatMap(_ => super.getUnchecked(name))
+        claimed <- LifecycleRuns.claim(f.gateway, slow, f.settings, Bucket)
+        _ <- winner.idle()
+        _ <- f.idle()
+        run <- f.run
+        tasks <- f.tasks
+      yield
+        claimed shouldBe false
+        // Two in the attempt that lost, one in the next
+        looks.get shouldBe 3
+        run.get.state.isDone shouldBe true
+        // The winner's claim and end, and the loser's attempt
+        audit.built.count(b => writes(BucketSettings.RunKey, Some(settings))(b.description)) shouldBe 3
+        f.gateway.lifecycleRunning shouldBe 0
+        tasks shouldBe empty
+
+  atest("a claim asks whether a run is due of the run key it found, and writes nothing if not"):
+    ending: audit =>
+      for
+        f <- lifecycleSetup(All)()
+        other <- startGateway()
+        winner = f.over(other)
+        today = LifecycleRuns.today(f.gateway)
+        asked = new ConcurrentLinkedQueue[Option[LifecycleRun]]()
+        due = (run: Option[LifecycleRun]) =>
+          asked.add(run)
+          !run.flatMap(_.state.done).exists(_.day == today)
+        claim = () => LifecycleRuns.claim(f.gateway, f.buckets, f.settings, Bucket, due)
+        _ <- winner.claim()
+        done <- winner.done()
+        _ <- winner.idle()
+        before <- f.held
+        refused <- claim()
+        after <- f.held
+        _ <- f.setRun(Array.emptyByteArray)
+        begun <- claim()
+        _ <- f.done()
+      yield
+        refused shouldBe false
+        after.contents shouldBe before.contents
+        begun shouldBe true
+        asked.asScala.toList shouldBe List(Some(LifecycleRun().withDone(done)), None)
+
   // Changes of the rules
 
   /** A run whose first batch is staged when `change` of the rules is made: nothing goes */
@@ -311,6 +369,55 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         refused.isInstanceOf[TransactionAborted] shouldBe true
         still shouldBe Vector("a", "b")
         left shouldBe empty
+
+  atest("abortAt fails at once, as its last read did, if that cannot tell what became of the upload"):
+    ending: _ =>
+      for
+        f <- lifecycleSetup(All)(_.copy(readDeadline = 300.millis))
+        key <- f.begin("a")
+        record <- f.record
+        tree = f.buckets.uploadsTree(Bucket, record)
+        revision <- tree.get(key).map(_.get.revision)
+        node <- tree.getContainingNode(key)
+        _ <- waitForTransactionsToComplete()
+        err <- silenced(ObjectId(node.get.nodeUUID)):
+          f.uploads.abortAt(Bucket, record, key, revision)(throw new Exception("test: a guard that fails")).failed
+      yield
+        err.isInstanceOf[StopRetrying] shouldBe true
+        err.asInstanceOf[StopRetrying].reason.isInstanceOf[ReadTimeout] shouldBe true
+
+  atest("an upload whose abort leaves a read failing is read again, not passed over"):
+    ending: _ =>
+      logging(scribe.Level.Info): logged =>
+        for
+          f <- lifecycleSetup(abortUploads("uploads", ""))(_.copy(readDeadline = 300.millis))
+          key <- f.begin("a")
+          record <- f.record
+          node <- f.buckets.uploadsTree(Bucket, record).getContainingNode(key)
+          pages = new AtomicInteger
+          again = Promise[Unit]()
+          _ = f.gateway.beforeLifecyclePage = _ =>
+            if pages.incrementAndGet() == 2 then again.trySuccess(())
+            Future.unit
+          _ <- waitForTransactionsToComplete()
+          // From the abort's commit on, whose outcome is unknown, no read of the record is answered until the page is
+          // read again
+          _ = net.reportCommitAsUnknown: txd =>
+            val aborts = txd.requirements.exists:
+              case u: KeyValueUpdate => u.objectPointer.id == ObjectId(node.get.nodeUUID)
+              case _ => false
+            if aborts then
+              silenced(ObjectId(node.get.nodeUUID)):
+                Future.firstCompletedOf(List(again.future, client.after(10.seconds)))
+            aborts
+          _ <- f.claim()
+          _ <- f.done()
+          _ <- f.idle()
+          live <- f.liveUploads
+        yield
+          pages.get shouldBe 2
+          live shouldBe empty
+          summaries(logged(f.gateway)) shouldBe List(List(2, 0, 0, 0, 0))
 
   // Interruptions
 
@@ -576,6 +683,30 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         yield
           objects shouldBe empty
           summaries(logged(f.gateway)) shouldBe List(List(4, 4, 0, 0, 0))
+
+  atest("a run whose end keeps colliding gives its place to others, and ends once it no longer does"):
+    ending: _ =>
+      for
+        f <- lifecycleSetup(All)()
+        _ = f.gateway.lifecycleLimits = LifecycleLimits(giveUpAfter = 1.second)
+        attempts = new AtomicInteger
+        colliding = new AtomicBoolean(true)
+        // Moves the run key's revision under the transaction
+        _ = f.gateway.beforeLifecycleEnd = () =>
+          attempts.incrementAndGet()
+          if colliding.get then f.runKey.flatMap(f.setRun) else Future.unit
+        _ <- f.claim()
+        _ <- eventuallySo("it tried to end")(attempts.get > 0)
+        before = f.gateway.lifecycleRunning
+        _ <- eventuallySo("its place is free")(f.gateway.lifecycleRunning == 0)
+        run <- f.run
+        _ = colliding.set(false)
+        _ <- f.done()
+        _ <- f.idle()
+      yield
+        before shouldBe 1
+        attempts.get should be > 1
+        run.get.state.isRunning shouldBe true
 
   atest("a run that cannot even write that it is over gives its place to others, and does so once it can"):
     ending: _ =>
