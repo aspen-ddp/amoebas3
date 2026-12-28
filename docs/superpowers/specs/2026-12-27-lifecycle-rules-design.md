@@ -50,7 +50,8 @@ written expires, as with logs and metrics. It is the last operation of the Phase
 Clean-up is batched too (shown), or the drainer, with an entry and a transaction for each purge and each free, would be
 the bottleneck.
 
-**Measured** on 2026-12-27, on the development laptop: three hosts, one client, 1 KiB objects, `scripts/bench.sh`.
+**Measured** on 2026-12-27, on the development desktop (NVMe): three hosts, one client, 1 KiB objects,
+`scripts/bench.sh`.
 
 | | Objects a second |
 |---|---|
@@ -305,9 +306,9 @@ warning when `lifecycleDay` is not one day, as objects then expire far too soon.
 - `scripts/lifecycle.sh`, on three hosts with a short day: 10,000 objects expire while others stay, one gateway being
   killed during the run. It prints objects deleted per second, and how long the queue took to drain. A first measurement
   is made as soon as the bulk delete exists, before the rest is built on it
-  Measured on 2026-12-27 on the development laptop, in 3 runs, each with 9,820 of 10,020 objects left at the kill: the
-  other gateway went on 29 to 32 s after it and deleted those at 1,454 to 1,546 a second. The queues were at 0 65 to
-  70 s after the last object was gone, 60 s of which a purge waits, and 101 to 108 s after the rule was set
+  Measured on 2026-12-27 on the development desktop (NVMe), in 3 runs, each with 9,820 of 10,020 objects left at the
+  kill: the other gateway went on 29 to 32 s after it and deleted those at 1,454 to 1,546 a second. The queues were at 0
+  65 to 70 s after the last object was gone, 60 s of which a purge waits, and 101 to 108 s after the rule was set
 - s3-tests: the server runs with a day of 10 s (`lc_debug_interval`; at 15 s the longest tests near their timeout of 120
   s) and with `TZ=UTC`, as one header test compares with local time. These join the Phase 2 list, all named
   `test_lifecycle_...`: `set`, `get`, `delete`, `get_no_id`, `expiration`, `expiration_date`, `expiration_days0`,

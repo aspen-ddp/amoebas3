@@ -25,30 +25,25 @@ Rules for every item
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
-13. Faster batch deletes (not in the outline; may move earlier once measured)
-   DeleteObjects deletes up to 16 objects at once (`ObjectStore.DeleteConcurrency`), one transaction each. Neighbouring
-   keys share an index node, so the transactions collide, and wait or retry. Seen on three local hosts with fsync on, in
-   s3-tests' cleanup (batches of 128 keys): about 1,000 deletes took 9 to 10 minutes, roughly 0.6 s each, no faster
-   than uploading the objects one at a time
-   First: re-test the timing on a machine with an NVMe drive. The figures above come from an underpowered development
-   machine with a slow laptop hard drive, which is not representative of a real-world system. Change nothing on their
-   strength alone
-   A, if it is still slow there: remove several index entries that share a node in one transaction. `BulkDelete`, made
-   for lifecycle rules, does: up to 100 entries in a transaction, with one purge for many tombstones
-   Measured on 2026-12-27 on the development laptop: three hosts, one client, 1 KiB objects, `scripts/bench.sh`. Few
-   runs that differ much, so these are orders of magnitude (more on them in the lifecycle design, under "Measured"):
-   - `delete-objects`, DeleteObjects of 1,000: 25 objects a second, in both of 2 runs
-   - `bulk-delete`, neighbouring keys: 1,013 to 1,858 a second in 6 runs of 20,000 objects; 906 to 996 in 4 of 80,000
-   - `bulk-delete`, scattered keys: 630 to 824 a second in 6 runs of 20,000; 412, 218 and 530 in 3 of 80,000
-   - The drain of the tombstones that `bulk-delete` left of 80,000 objects. Before failed purges were split,
-     neighbouring keys: about 220 a second, then 3 purges stuck, and 259 in a second run; scattered keys: 45 in one
-     run. Since, in two runs each: 230 and 266, and 575 and 622. How many tree nodes go stale differs from run to run,
-     so the size of the gain from splitting is not certain
+13. Faster batch deletes (not in the outline)
+   DeleteObjects deletes each key in a transaction of its own, and all of them append to the end of the gateway's one
+   cleanup queue. Timed again on 2026-12-27 on an NVMe drive (Samsung 990 PRO, three local hosts): 25 objects a second,
+   35 s for a request of 1,000; on tmpfs 672 a second. So it is still slow, and the change is called for
+   A: delete up to 100 keys in a transaction, each key keeping its own condition and result
+   Design, with the measurements: docs/superpowers/specs/2026-12-27-batch-deletes-design.md
+
+14. Several cleanup queues per gateway (not in the outline; after item 13, which changes the load on the queue)
+   Every DELETE and overwrite appends to the end of its gateway's one cleanup queue. That is one shared object, which
+   takes 20 to 25 commits a second on a consumer NVMe drive whose flushes take 10 to 30 ms, and so limits them all: 29
+   single DELETEs a second by 16 clients (2026-12-27), 25 to 27 at 16 to 64 clients in A9's results
+   First: measure again once item 13 is done, single DELETEs and overwrites (the bench's `queue` pattern) alone and
+   beside large batch deletes. Several queues on one drive may gain less than their number
+   A: a gateway keeps several queues, and each transaction appends to one of them
    To settle in the design:
-   - Each object keeps its own result and its own condition: one that fails must not fail the others. `BulkDelete`
-     answers counts and the keys it gave up on, and knows no conditions
-   - Recognising what was committed after an unknown outcome. `BulkDelete` does by the delete id, for its counts, but
-     may count a deleted object as spared if another was written over it since
+   - How many, whether that is fixed or set for each gateway, and how a transaction chooses
+   - The drainer's order and limits over several queues, and what `cleanupLag` and `gateway-list` then report
+   - Caretaking, gateway removal and the in-flight sweep, which all assume one queue
+   - Whether anything relies on due order across the entries of one queue. Not checked yet
 
 
 Not in Phase 2
