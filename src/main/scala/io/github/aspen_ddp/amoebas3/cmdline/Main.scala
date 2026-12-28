@@ -126,10 +126,10 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
         s"How many cleanup queue entries are handled at once. Default: ${d.cleanupParallelism}"):
         (g, x) => g.copy(cleanupParallelism = x),
       countOption("cleanup-batch",
-        s"How many due entries each read of the cleanup queue takes. Default: ${d.cleanupBatch}"):
+        s"How many due entries each read of a cleanup queue takes. Default: ${d.cleanupBatch}"):
         (g, x) => g.copy(cleanupBatch = x),
       durationOption("cleanup-poll-interval",
-        s"The longest wait between passes over the cleanup queue, or looks at the waiting rewrites. " +
+        s"The longest wait between passes over the cleanup queues, or looks at the waiting rewrites. " +
           s"Default: ${d.cleanupPollInterval}"):
         (g, x) => g.copy(cleanupPollInterval = x),
       durationOption("in-flight-sweep-interval",

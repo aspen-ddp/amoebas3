@@ -188,6 +188,46 @@ On `scripts/cluster.sh`'s hosts, on this desktop's NVMe drive, with nothing else
 Done also means: `CLAUDE.md` and the scaladoc describe this, the figures are recorded here, `Backlog.txt` is up to date,
 item 14 is gone from `Todo.txt`, and an item for splitting the FSIF bitmap is in Aspen's `Todo.txt`.
 
+## Results
+
+Measured on 2026-12-28, on the desktop and drive above, the old code (121bd3c) and the new, with hosts and client on one
+Aspen commit (4cace695). Each figure is one run. The desktop's own programs ran beside them.
+
+| Bench | Before | After |
+|---|---|---|
+| 16 single DELETEs at once (control of `delete-objects`), a second | 43.0, 45.3, 30.0 | 417, 314, 273 |
+| p50 of such a DELETE | 340 to 517 ms | 39 to 58 ms |
+| `delete-objects`, 1 client, keys a second | 1,465, 1,636, 1,421 | 1,427, 1,987, 1,192 |
+| `delete-beside`: 4 single DELETEs at once, beside a batch client | 22.6, 18.2 | 82.1, 59.4 |
+| The same single DELETEs alone | 26.6, 20.1 | 100.0, 25.4 |
+| Overwrites of 64 KiB by 16 clients, drainer on, 4 workers | 16.3, 43.3, 40.5, 28.2, 20.6, 27.4 | 24.1, 29.1, 28.5, 28.9, 42.5, 21.0, 26.6 |
+| The same, no drainer | 47.9, 47.9, 48.1, 47.4, 23.0, 47.5, 30.9 | 44.6, 29.3, 30.1, 47.5, 48.2, 31.6, 29.9 |
+
+The drain, and overwrites, by the number of workers:
+
+| | Before, 4 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| Entries of single DELETEs, 1 KiB objects, a second | 39, 47, 42, 37 | 149, 123, 157 | 197, 197, 196, 205 | 245, 261, 261 |
+| Entries of single DELETEs, 64 KiB objects | 40, 18 | 38, 35 | | 31, 37 |
+| Tombstones after `bulk-delete`, neighbouring keys | 591, 699 | 1,197, 1,682 | 1,779, 1,547 | 1,587, 1,507 |
+| The same, scattered keys | 1,207, 1,335 | 1,407, 1,571 | 1,732, 1,866 | 1,678, 1,105 |
+| Overwrites, drainer on | | 24.4, 27.9, 22.9, 24.8 | 16.6, 26.9, 18.4, 26.2 | 22.4, 28.4, 21.2, 26.4 |
+
+- **The default is 16 workers.** For the entries of single DELETEs, 8 reach 78% of the best, just short of the 80%
+  asked. Overwrites with 16 are 2% below those with 4, by the means. After batch deletes 4 workers would do, as one entry
+  purges many keys
+- The drain of single DELETEs' entries was not in the plan's runs. It was added since `bulk-delete` does not show it,
+  with a bench pattern in scratch copies of both versions, not kept
+- DELETEs are still faster than the drain: about 400 a second of 1 KiB objects against 260 entries drained
+- **Freeing data does not gain**, as expected: each free changes the pool's one bitmap
+- **Overwrites**: with the drainer on, the mean is 2% below the old code's. Without it, it is 11% below, but single runs
+  are mostly near 30 or near 48 a second, with either code, in changing order. What makes the difference is unknown; the
+  time of a flush stayed at 7.6 to 7.9 ms. So a small loss is neither shown nor ruled out
+- The plan asked for three repeats; `bulk-delete` and `delete-beside` had two. The second of `delete-beside` was slower
+  on both sides
+- One run of the old code lost its stamp and is left out (overwrites, drainer on). `stamp.retry` and `stamp.exit` were 0
+  in every other run, the new code's all included
+
 ## Left to the builder
 
 Names, the state object's keys, how an entry's queue is represented, how the reads of the queues share the state

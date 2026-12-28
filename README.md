@@ -76,7 +76,7 @@ lists the commands, `./amoebas3 <command> --help` their options.
 ./amoebas3 key-create my-service alice               # prints a generated access key id and secret
 ./amoebas3 serve my-service gw-1 --port 9000         # prints "listening on 0.0.0.0:9000"
 ./amoebas3 gateway-list my-service                   # in another terminal: name, id, age of the stamp,
-                                                     # caretaker, cleanup queue length, objects waiting to be
+                                                     # caretaker, cleanup entries queued, objects waiting to be
                                                      # rewritten (repack)
 ```
 

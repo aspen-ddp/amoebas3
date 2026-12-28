@@ -550,7 +550,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
       def onFailure(err: Throwable): Future[Unit] = err match
         case _: TransactionOutcomeUnknown | _: TransactionAborted | _: StaleWritePath => Future.unit
-        // The queue's first node created by another write since this one read the queue empty
+        // The queue's first node created by another write since this one read that queue empty
         case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
         case _ => Future.failed(StopRetrying(err))
 

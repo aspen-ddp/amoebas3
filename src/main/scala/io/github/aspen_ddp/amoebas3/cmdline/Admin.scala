@@ -177,7 +177,7 @@ object Admin:
       lines(accounts ::: everyone(access) ::: byAcl(access))
 
   /** The service's gateways, one line each: its name or `-`, its id, the age of its stamp in seconds by `clock` or
-    * `never`, the name (or else the id) of its caretaker or `-`, the length of its cleanup queue and the number of
+    * `never`, the name (or else the id) of its caretaker or `-`, the length of its cleanup queues in all and the number of
     * rewrites waiting. None of them need run in this process
     */
   def listGateways(client: AspenClient, service: String, clock: () => Long = () => System.currentTimeMillis())

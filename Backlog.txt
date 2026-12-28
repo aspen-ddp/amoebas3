@@ -22,12 +22,10 @@ ServeSuite "a write of the first process survives a forced start of the second" 
   for a settling that never comes. Make the test fail at once when that gateway exits first, or give it a longer
   interval.
 
-gateway-list and gateway-remove may fail on a queue that is draining
-  Gateway.describe (gateway-list) and GatewayRemoval.length (gateway-remove) walk the cleanup queue with foldLeft,
-  which fails with InvalidObject if a node is removed under the walk, as the tail removals of a drain do. So either
-  command may fail, gateway-remove reporting GatewayDamaged, though nothing is lost and a retry should work. Reasoned
-  from the code, not seen.
-  Fix: walk with foreach, which goes on past a removed node.
+The drainer frees each entry in transactions of its own
+  An entry's end is a commit of its queue, whatever the entry frees. Ending several entries of one queue in one
+  transaction would take fewer commits, as `PurgeTombstone` does for the tombstones of one delete. A transaction that
+  fails would then have to be tried again in parts, as there.
 
 FreeBucket stalls on a part whose data cannot be read
   It frees the data of a deleted bucket's uploads never completed itself, so one part whose tree is damaged, or whose
@@ -86,9 +84,12 @@ A lifecycle run that hangs in a write keeps its place until the gateway restarts
 
 Batch deletes can outrun the cleanup of their tombstones
   One client's DeleteObjects deleted 812 to 1,484 keys a second on 2026-12-28, and the drain purged 749 tombstones a
-  second (45 to 936 in earlier runs). Nothing slows clients, so a long burst leaves a backlog: listings skip the
-  tombstones, lifecycle runs pause (`cleanupLag`), and data is freed later. After 20,000 keys it was gone in 27 s.
-  Longer bursts were not measured.
+  second (45 to 936 in earlier runs). With 16 cleanup queues and 16 workers it purged 1,105 to 1,678 a second. Nothing
+  slows clients, so a long burst leaves a backlog: listings skip the tombstones, lifecycle runs pause (`cleanupLag`), and
+  data is freed later. After 20,000 keys it was gone in 12 to 14 s. Longer bursts were not measured.
+  Single DELETEs can do so too since then: 16 clients deleted about 400 objects of 1 KiB a second, and 260 entries a
+  second were drained. Of 64 KiB objects they deleted about 200 a second, two entries each, and 31 to 38 entries a
+  second were drained: freeing data waits for the pool's one allocation bitmap (Aspen's `Todo.txt` has splitting it).
   Possible fixes: a faster drain, or slowing batch deletes while cleanup is far behind.
 
 A lifecycle run may queue much cleanup before it notices that cleanup is behind
@@ -168,6 +169,7 @@ Much caretaken work might delay the caretaker's own stamp
   The background work of every gateway looked after runs on the client's execution context, as the own gateway's
   requests and stamps do, and its limits (`cleanupParallelism`, `repackParallelism`) hold for each gateway, not for all
   together. With many large queues the own stamps might come too late, and the process exit. Not observed.
+  Each gateway looked after also has its 16 cleanup queues read at every poll, 5 s by default, and 16 cleanup workers.
   Possible fix: share the limits among all the gateways that a process runs.
 
 Tests missing around take-overs and gateway-remove

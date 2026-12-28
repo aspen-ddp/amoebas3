@@ -25,23 +25,6 @@ Rules for every item
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
-14. Several cleanup queues per gateway (not in the outline)
-   Every DELETE and overwrite appends to the end of its gateway's one cleanup queue. That is one shared object, which
-   takes 20 to 25 commits a second on a consumer NVMe drive whose flushes take 10 to 30 ms, and so limits them all: 29
-   single DELETEs a second by 16 clients (2026-12-27), 25 to 27 at 16 to 64 clients in A9's results
-   Since then DeleteObjects takes up to 100 keys in a commit. Measured with it on 2026-12-28, on the same drive: 43 and
-   45 single DELETEs a second by 16 clients (30 in a third run); by 4 clients 34 and 16 beside a client of large batch
-   deletes, 40 and 14 alone (bench `delete-beside`, two repeats). So a batch client costs the others little now, and
-   what is left to gain is the limit on single DELETEs and overwrites
-   First: measure overwrites too (the bench's `queue` pattern), alone and beside large batch deletes. Several queues on
-   one drive may gain less than their number
-   A: a gateway keeps several queues, and each transaction appends to one of them
-   To settle in the design:
-   - How many, whether that is fixed or set for each gateway, and how a transaction chooses
-   - The drainer's order and limits over several queues, and what `cleanupLag` and `gateway-list` then report
-   - Caretaking, gateway removal and the in-flight sweep, which all assume one queue
-   - Whether anything relies on due order across the entries of one queue. Not checked yet
-
 
 Not in Phase 2
 --------------

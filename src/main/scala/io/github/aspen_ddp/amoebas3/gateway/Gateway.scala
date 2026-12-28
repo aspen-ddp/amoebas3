@@ -544,7 +544,7 @@ final class Gateway private[gateway] (val service: Service,
   def inFlight(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
     tree(InFlightKey, settled, deadlinePerRead)
 
-  /** The waiting list: the objects whose data waits to be rewritten, keyed as the cleanup queue is -> RepackEntry. In
+  /** The waiting list: the objects whose data waits to be rewritten, keyed as the cleanup queues are -> RepackEntry. In
     * an object of its own (`WaitingList`). With `deadlinePerRead`, a settled tree reads through a
     * `PerReadSettledReader` (for walks)
     */
