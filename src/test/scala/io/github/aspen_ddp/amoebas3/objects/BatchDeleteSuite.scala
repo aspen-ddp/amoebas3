@@ -6,13 +6,14 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 import scala.util.Random
@@ -356,8 +357,44 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         most.get shouldBe ObjectStore.DeleteConcurrency
         left shouldBe empty
 
-  atest("a batch whose read of the bucket's record fails answers its keys that failure, and the next one goes"):
+  atest("a refused mention whose key cannot be read is AccessDenied, whether there is an object or not"):
     audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(2))
+        store = new SeamBatches(f):
+          override def readRun(keys: Seq[String]) = Future.failed(failure())
+        results <- deleteMany(store, named(Seq("k000", "absent", "k001")),
+          id => if id.key == "k001" then Authorize.Always else refused)
+        left <- f.objects
+      yield
+        results shouldBe Vector(denied, denied, ok)
+        store.handedOver.map(_._1).toSet shouldBe Set("k000", "absent", "k001")
+        left shouldBe Vector("k000")
+
+  atest("several mentions of a key set aside go on from the attempt whose outcome is unknown"):
+    audited: _ =>
+      val k001 = ObjectIdentifier("k001")
+      for
+        f <- setup()
+        _ <- f.putAll(keys(3))
+        writeId <- f.items.map(items => IndexEntries.writeId(items(1).entry))
+        store = new SeamBatches(f, (n, _) =>
+          if n == 1 then f.tag("k001", "a" -> "b").flatMap(_ => Future.failed(unknown())) else Future.unit)
+        results <- deleteMany(store, Vector(k001.copy(condition = otherSize), k001, ObjectIdentifier("k000"),
+          k001.copy(condition = otherSize), k001, ObjectIdentifier("k002")))
+        left <- f.objects
+      yield
+        results shouldBe Vector(wrongSize, ok, ok, ok, ok, ok)
+        store.handedOver.map((key, uncertain) => (key, uncertain.map(_.writeId))).distinct shouldBe
+          List("k001" -> Some(writeId))
+        left shouldBe empty
+
+  atest("a batch whose read of the bucket's record fails answers its keys that failure, logged once, and the next " +
+    "one goes"):
+    audited: _ =>
+      val lines = new ConcurrentLinkedQueue[String]
+      val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
       for
         f <- setup()
         _ <- f.putAll(keys(150))
@@ -367,11 +404,13 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
           override def get(name: String, check: AccessCheck) =
             if reads.incrementAndGet() == 2 then Future.failed(failure()) else super.get(name, check)
         store = new SeamBatches(f, registry = Some(registry))
-        results <- deleteMany(store, named(keys(150)))
+        results <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.objects.BatchDelete", handler):
+          deleteMany(store, named(keys(150)))
         left <- f.objects
       yield
         results shouldBe Vector.fill(100)(internalError) ++ Vector.fill(50)(ok)
         left shouldBe keys(100)
+        lines.asScala.toList.count(_.contains("a test's failure")) shouldBe 1
 
   atest("the bucket deleted between batches"):
     audited: _ =>
@@ -472,18 +511,22 @@ class BatchDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
 
   atest("8 requests of 10 keys at once on a fresh gateway, its queue empty, all succeed"):
     audited: _ =>
+      // The first attempt waits until a second is staged: both create the queue's first node, and one of them fails
+      val second = Promise[Unit]()
       for
         f <- setup()
         _ <- f.putAll(keys(80))
         before <- queued(f.gateway)
-        // Started a millisecond apart, so some read the queue empty just before another's first node commits
-        results <- Future.traverse(keys(80).grouped(10).toVector.zipWithIndex): (some, i) =>
-          client.after(i.millis).flatMap(_ => deleteMany(f.store, named(some)))
+        store = new SeamBatches(f, (n, _) =>
+          if n > 1 then second.trySuccess(())
+          second.future)
+        results <- Future.traverse(keys(80).grouped(10).toVector)(some => deleteMany(store, named(some)))
         left <- f.objects
         purges <- f.purges
       yield
         before shouldBe empty
         results shouldBe Vector.fill(8)(Vector.fill(10)(ok))
+        store.attempts.size should be > 8
         left shouldBe empty
         purges.flatMap(_.keys).map(_.toStringUtf8).sorted shouldBe keys(80)
 

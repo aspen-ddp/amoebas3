@@ -79,7 +79,11 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
     val keys = mentions.map(_.id.key).distinct.sortBy(IndexEntries.indexKey)(using ByteArrayKeyOrdering)
     keys.grouped(BulkDelete.MaxBatch).foldLeft(Future.unit): (done, batch) =>
       // A failure was the answer of the keys it left unsettled. The next batch reads the bucket's record anew
-      done.flatMap(_ => bulk.deleteKeys(request.bucket, batch, policy)).recover(_ => ())
+      done.flatMap(_ => bulk.deleteKeys(request.bucket, batch, policy)).recover:
+        case _: S3Error => ()
+        case err =>
+          scribe.warn(s"A batch of ${batch.size} keys of bucket ${request.bucket}, from ${batch.head} on, failed: " +
+            "those of its keys not settled before are answered with an error", err)
     .flatMap(_ => policy.finishAside())
     .map(_ => mentions.map(_.result))
 

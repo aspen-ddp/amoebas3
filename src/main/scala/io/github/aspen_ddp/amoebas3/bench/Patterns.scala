@@ -197,7 +197,8 @@ object Patterns:
   val DrainBound: FiniteDuration = 60.seconds
 
   /** The concurrency the control of `name` runs at for a hot concurrency `c`: delete-objects' single DELETEs run
-    * 16 × c (DeleteObjects deletes 16 keys at once), so both have the same transactions in flight
+    * 16 × c. A DeleteObjects has one transaction in flight, of up to `BulkDelete.MaxBatch` keys. It deleted 16 keys at
+    * once, a transaction each, when 16 was chosen, which is kept so that figures stay comparable
     */
   def controlConcurrency(name: String, c: Int): Int =
     if name == "delete-objects" then 16 * c else c

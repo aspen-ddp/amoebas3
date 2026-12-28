@@ -226,7 +226,8 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
         (create.size, part.size, largePart.size, partCopy.size) shouldBe (1, 2, 2, 4)
         (listParts.size, listUploads.size) shouldBe (1, 1)
         (complete.size, assembled.size, abort.size) shouldBe (2, 2, 1)
-        (delete.size, deletes.size, deleteBucket.size) shouldBe (1, 3, 1)
+        // The deletes: the call's own, and one for the one attempt at their batch
+        (delete.size, deletes.size, deleteBucket.size) shouldBe (1, 2, 1)
 
   atest("a copy reads the record twice within a bucket, and across two the target's first, one read more"):
     audited: _ =>
