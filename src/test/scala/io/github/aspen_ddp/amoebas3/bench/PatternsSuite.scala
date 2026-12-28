@@ -278,8 +278,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         _ <- sleep(1000)
         later <- keysOf(v)
       yield
-        // 150 keys of single DELETEs, less one, and batches it never sent
+        // 150 keys of single DELETEs, less one, and batches it never sent, but not all 30
         stopped.size should be > 149
+        stopped.size should be < 449
         later shouldBe stopped
     run.transformWith(r => v.teardown().transform(_ => r))
 

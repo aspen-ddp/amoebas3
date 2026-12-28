@@ -137,7 +137,9 @@ private[bench] final class BenchVariant(val name: String,
           .map(_ => r.context.gateways.stop())
       case _ => Future.unit
 
-/** The bench's seven patterns, each a pair of variants (hot, control) differing only in spreading their writes */
+/** The bench's seven patterns, each a pair of variants (hot, control) differing only in spreading their writes; but
+  * delete-beside's differ in whether DeleteObjects run beside their DELETEs
+  */
 object Patterns:
   val names: List[String] =
     List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "delete-beside", "large-puts")
@@ -366,21 +368,29 @@ object Patterns:
 
   /** DELETEs of `singles`, beside one more client that sends DeleteObjects of `n` keys of `batched` without a pause,
     * from the first operation until those keys run out or `finish`. Once they have run out, an operation answers 0, so
-    * that the point measures only the time beside that client; once a request of it failed, every operation fails
+    * that the point measures only the time beside that client; once a request of it failed, every operation fails.
+    * `finish` prints how fast that client deleted
     */
   private final class BesideBatches(ctx: PointContext, singles: ConcurrentLinkedQueue[String],
                                     batched: ConcurrentLinkedQueue[String], n: Int)
                                    (using ExecutionContext) extends Workload:
     private val finishing = new AtomicBoolean(false)
+    /** The keys the other client deleted, and how long its requests took, once they have ended */
+    private val deletedByBatches = new AtomicLong()
+    @volatile private var batchSeconds = 0.0
 
     /** The other client's requests, one after another. Started by the first use */
-    private lazy val batches: Future[Unit] = Future.delegate(next())
+    private lazy val batches: Future[Unit] =
+      val started = System.nanoTime()
+      Future.delegate(next()).andThen:
+        case _ => batchSeconds = (System.nanoTime() - started) / 1e9
 
     private def next(): Future[Unit] =
       if finishing.get() then
         Future.unit
       else
         deleteBatch(ctx, 0, batched, n).flatMap: deleted =>
+          deletedByBatches.addAndGet(deleted)
           if deleted == 0 then Future.unit else next()
 
     def op(writer: Int): Future[Long] =
@@ -392,7 +402,11 @@ object Patterns:
     /** Stops the other client and waits for its request */
     override def finish(): Future[Unit] =
       finishing.set(true)
-      batches
+      batches.andThen:
+        case _ =>
+          val keys = deletedByBatches.get()
+          println(f"delete-beside at concurrency ${ctx.concurrency}: the batch client deleted $keys keys in " +
+            f"$batchSeconds%.1f s, ${keys / batchSeconds}%.1f keys/s")
 
   /** The objects of the point's bucket, in key order, as a lifecycle run would read them */
   private def indexItems(ctx: PointContext, record: BucketRecord)
