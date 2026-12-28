@@ -12,10 +12,12 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.ida.Replication
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
+import io.github.aspen_ddp.aspen.common.transaction.{SharedKeyGuard, TransactionDescription, TransactionId}
 
 import com.google.protobuf.ByteString
 
@@ -29,7 +31,8 @@ import scala.jdk.CollectionConverters.*
 
 /** `BulkDelete`: what it deletes, spares and gives up on, and what its cleanup leaves once the queue has drained */
 class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
-  import BulkDelete.{Item, Result}
+  import BulkDelete.{Decision, Fate, Item, Policy, Previous, Result}
+  import ObjectStore.UncertainDelete
 
   private val Bucket = "bucket-a"
   private val Segment = 8 * 1024
@@ -44,8 +47,8 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
     * 1, and its keys, before the commit
     */
   private class SeamDelete(f: Fixture, atPrepared: (Int, Seq[String]) => Future[Any] = (_, _) => Future.unit,
-                           registry: Option[BucketRegistry] = None)
-      extends BulkDelete(f.gateway, registry.getOrElse(f.buckets), f.store):
+                           registry: Option[BucketRegistry] = None, store: Option[ObjectStore] = None)
+      extends BulkDelete(f.gateway, registry.getOrElse(f.buckets), store.getOrElse(f.store)):
     private val staged = new ConcurrentLinkedQueue[Seq[String]]
     def attempts: List[Seq[String]] = staged.asScala.toList
     override private[amoebas3] def prepared(keys: Seq[String]): Future[Unit] =
@@ -150,6 +153,31 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
                   wanted: (String, IndexValue.ObjectEntry) => Boolean = (_, _) => false,
                   proceed: () => Future[Boolean] = () => Future.successful(true)): Future[Result] =
     bulk.delete(Bucket, f.record, items)(wanted, (), proceed)
+
+  /** A policy that judges by `judging` and notes what it is asked and told */
+  private class NotingPolicy(f: Fixture, override val setsAside: Boolean = false, override val readLanes: Int = 1)
+                            (judging: (String, Option[Previous]) => Decision = (_, _) => Decision.Delete)
+      extends Policy:
+    private val judged = new ConcurrentLinkedQueue[(String, Option[Previous])]
+    private val told = new ConcurrentLinkedQueue[(String, Fate)]
+    def judgements: List[(String, Option[Previous])] = judged.asScala.toList
+    /** In key order. A key settled twice is there twice */
+    def fates: List[(String, Fate)] = told.asScala.toList.sortBy(_._1)
+    def site: String = "object.bulkDelete"
+    def record(): Future[BucketRecord] = Future.successful(f.record)
+    def parse(key: String, bytes: Array[Byte]): IndexValue = IndexEntries.parseSound(key, bytes)
+    def judge(record: BucketRecord, key: String, entry: Option[IndexValue.ObjectEntry],
+              previous: Option[Previous]): Decision =
+      judged.add((key, previous))
+      judging(key, previous)
+    def settled(key: String, fate: Fate): Unit = told.add((key, fate))
+
+  /** An Unknown outcome for a transaction never sent */
+  private def unknown(): TransactionOutcomeUnknown =
+    TransactionOutcomeUnknown(TransactionDescription(TransactionId(UUID.randomUUID()), HLCTimestamp.now, radicle, 0,
+      Nil, Nil, primaryObjectIDA = Replication(3, 2), poolIDAMap = Map.empty))
+
+  private def failure() = new RuntimeException("a test's failure")
 
   private def freed(pointers: Seq[ObjectPointer]): Future[Seq[Boolean]] =
     Future.traverse(pointers)(provenDeleted(client, _))
@@ -480,6 +508,210 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
         live shouldBe Result(2, 0, Vector.empty, stopped = false)
         failed shouldBe S3Error.NoSuchBucket(Bucket)
         later shouldBe Result(0, 4, Vector.empty, stopped = false)
+
+  atest("an object deleted by an attempt of unknown outcome counts as deleted, though another was written over it"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(3))
+        items <- f.items
+        _ <- waitForTransactionsToComplete()
+        _ = net.reportCommitAsUnknown(_ => true)
+        bulk = new SeamDelete(f)
+        result <- run(bulk, f, items, proceed = () => f.put("k001", Array[Byte](1, 2, 3)).map(_ => true))
+        left <- f.objects
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        result shouldBe Result(3, 0, Vector.empty, stopped = false)
+        left shouldBe Vector("k001")
+        bulk.attempts.size shouldBe 1
+
+  atest("each attempt has a delete id of its own"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(2))
+        items <- f.items
+        bulk = new SeamDelete(f, (n, _) => if n == 1 then Future.failed(failure()) else Future.unit)
+        result <- run(bulk, f, items)
+        tombstones <- f.tombstones
+        purges <- f.purges
+      yield
+        result shouldBe Result(2, 0, Vector.empty, stopped = false)
+        bulk.attempts.size shouldBe 2
+        tombstones.keySet shouldBe keys(2).toSet
+        tombstones.values.toSet.size shouldBe 1
+        purges.map(_.deleteId).toSet shouldBe tombstones.values.toSet
+
+  atest("a key found changed can be set aside while the rest goes"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(5))
+        bulk = new SeamDelete(f, (n, _) => if n == 1 then f.put("k002", Array[Byte](1, 2, 3)) else Future.unit)
+        policy = new NotingPolicy(f)((_, previous) =>
+          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Delete)
+        _ <- bulk.deleteKeys(Bucket, keys(5), policy)
+        left <- f.objects
+      yield
+        policy.fates shouldBe
+          keys(5).map(key => key -> (if key == "k002" then Fate.SetAside(None) else Fate.Deleted)).toList
+        bulk.attempts shouldBe List(keys(5), keys(5).filterNot(_ == "k002"))
+        policy.judgements.take(5) shouldBe keys(5).map(_ -> None).toList
+        left shouldBe Vector("k002")
+
+  atest("a key set aside after an unknown outcome says so"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(5))
+        writeId <- f.items.map(items => IndexEntries.writeId(items(2).entry))
+        bulk = new SeamDelete(f, (n, _) =>
+          if n == 1 then f.tag("k002", "a" -> "b").flatMap(_ => Future.failed(unknown())) else Future.unit)
+        policy = new NotingPolicy(f)((_, previous) =>
+          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Delete)
+        _ <- bulk.deleteKeys(Bucket, keys(5), policy)
+        left <- f.objects
+      yield
+        policy.fates.toMap shouldBe keys(5).map(_ -> Fate.Deleted).toMap
+          .updated("k002", Fate.SetAside(Some(UncertainDelete(f.record, writeId))))
+        policy.fates should have size 5
+        policy.judgements.drop(5) shouldBe List.tabulate(5): i =>
+          (keys(5)(i), policy.judgements(5 + i)._2.map(_.copy(unchanged = i != 2, uncertain = true, proven = false)))
+        policy.judgements(7)._2.map(_.writeId) shouldBe Some(writeId)
+        left shouldBe Vector("k002")
+
+  atest("with `setsAside`, a key failing alone is set aside after 2 attempts"):
+    audited: _ =>
+      val bad = "k006"
+      for
+        f <- setup()
+        _ <- f.putAll(keys(10))
+        bulk = new SeamDelete(f, (_, keys) => if keys.contains(bad) then Future.failed(failure()) else Future.unit)
+        policy = new NotingPolicy(f, setsAside = true)()
+        _ <- bulk.deleteKeys(Bucket, keys(10), policy)
+        left <- f.objects
+      yield
+        policy.fates shouldBe
+          keys(10).map(key => key -> (if key == bad then Fate.SetAside(None) else Fate.Deleted)).toList
+        left shouldBe Vector(bad)
+        bulk.attempts.filter(_.contains(bad)).map(_.size) shouldBe List(10, 10, 5, 5, 3, 3, 2, 2, 1, 1)
+
+  /** Deletes what it was to delete, unless that is known to be done */
+  private def unlessReplaced(key: String, previous: Option[Previous]): Decision =
+    if previous.forall(_.unchanged) then Decision.Delete else Decision.Leave
+
+  atest("a tombstone of the attempt proves every key of it deleted, across halves"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(4))
+        _ <- waitForTransactionsToComplete()
+        _ = net.reportCommitAsUnknown(_ => true)
+        bulk = new SeamDelete(f)
+        policy = new NotingPolicy(f)(unlessReplaced):
+          override def proceed() = f.put("k001", Array[Byte](1, 2, 3)).map(_ => true)
+        _ <- bulk.deleteKeys(Bucket, keys(4), policy)
+        left <- f.objects
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        policy.fates shouldBe keys(4).map(_ -> Fate.Deleted).toList
+        bulk.attempts.size shouldBe 1
+        val again = policy.judgements.drop(4).toMap
+        again("k001").map(p => (p.unchanged, p.uncertain, p.proven)) shouldBe Some((false, true, true))
+        left shouldBe Vector("k001")
+
+  atest("an attempt that commits only after its batch was halved proves the keys of both halves deleted"):
+    audited: _ =>
+      val inserts = new ConcurrentLinkedQueue[List[TKVLInsert]]
+      for
+        f <- setup()
+        _ <- f.putAll(keys(4))
+        store = new SmallTreeStore(f.gateway, f.buckets, Segment, 256):
+          override private[objects] def indexWriteAll(name: String, record: BucketRecord, all: List[TKVLInsert])
+                                                     (using Transaction) =
+            inserts.add(all)
+            super.indexWriteAll(name, record, all)
+        // The first attempt commits during the second. All but one of its tombstones are then written over
+        late = () =>
+          for
+            _ <- client.transact: tx =>
+              given Transaction = tx
+              f.buckets.indexTree(Bucket, f.record, settled = false).prepareUpdates(inserts.peek, Nil)
+            _ <- f.putAll(keys(4).tail)
+          yield ()
+        bulk = new SeamDelete(f, (n, _) => n match
+          case 1 => Future.failed(unknown())
+          case _ => late().flatMap(_ => Future.failed(failure())), store = Some(store))
+        policy = new NotingPolicy(f)(unlessReplaced)
+        _ <- bulk.deleteKeys(Bucket, keys(4), policy)
+        left <- f.objects
+      yield
+        policy.fates shouldBe keys(4).map(_ -> Fate.Deleted).toList
+        bulk.attempts shouldBe List(keys(4), keys(4))
+        left shouldBe keys(4).tail
+        val ids = inserts.asScala.toList.map(_.map(i => IndexEntries.parse(i.value.bytes).getTombstone.deleteId).toSet)
+        ids.map(_.size) shouldBe List(1, 1)
+        ids.flatten.distinct should have size 2
+
+  atest("a failed read of some keys sets those aside"):
+    audited: _ =>
+      val unreadable = new RuntimeException("unreadable")
+      val lane = Set("k000", "k001")
+      // Fails to read the lane of `k000` once as many attempts were made
+      class Unreadable(f: Fixture, after: Int) extends SeamDelete(f, (n, _) =>
+          if n <= after then Future.failed(unknown()) else Future.unit):
+        val lanes = new ConcurrentLinkedQueue[Vector[String]]
+        override private[objects] def read(tree: TieredKeyValueList, keys: Seq[Key]) =
+          lanes.add(keys.map(k => new String(k.bytes, "UTF-8")).toVector)
+          if attempts.size == after && keys.contains(IndexEntries.indexKey("k000")) then Future.failed(unreadable)
+          else super.read(tree, keys)
+      def fates(ofLane: Fate) = keys(8).map(key => key -> (if lane(key) then ofLane else Fate.Deleted)).toList
+      for
+        f <- setup()
+        _ <- f.putAll(keys(8))
+        certain = new Unreadable(f, 0)
+        first = new NotingPolicy(f, setsAside = true, readLanes = 4)()
+        // Lanes are neighbours, whatever the order of the keys
+        _ <- certain.deleteKeys(Bucket, keys(8).reverse, first)
+        left <- f.objects
+        _ <- f.putAll(keys(8))
+        uncertain = new Unreadable(f, 1)
+        second = new NotingPolicy(f, setsAside = true, readLanes = 4)()
+        _ <- uncertain.deleteKeys(Bucket, keys(8), second)
+        leftAfter <- f.objects
+      yield
+        first.fates shouldBe fates(Fate.SetAside(None))
+        certain.lanes.asScala.toList.sortBy(_.head) shouldBe keys(8).grouped(2).toList
+        left.toSet shouldBe lane
+        second.fates shouldBe fates(Fate.Failed(unreadable, uncertain = true))
+        leftAfter.toSet shouldBe lane
+
+  atest("a failed `record()` settles every key as Failed, and fails the call"):
+    audited: _ =>
+      val unreadable = new RuntimeException("unreadable")
+      // The record is read `reads` times, then no more
+      class Unreadable(f: Fixture, reads: Int) extends NotingPolicy(f, setsAside = true)():
+        private val done = new AtomicInteger
+        override def record() =
+          if done.incrementAndGet() > reads then Future.failed(unreadable) else super.record()
+      for
+        f <- setup()
+        _ <- f.putAll(keys(4))
+        first = new Unreadable(f, 0)
+        failed <- new SeamDelete(f).deleteKeys(Bucket, keys(4), first).failed
+        // After two attempts, for the first of two halves: the other one's keys are settled too
+        later = new Unreadable(f, 2)
+        bulk = new SeamDelete(f, (_, _) => Future.failed(unknown()))
+        failedLater <- bulk.deleteKeys(Bucket, keys(4), later).failed
+        left <- f.objects
+      yield
+        failed shouldBe unreadable
+        first.fates shouldBe keys(4).map(_ -> Fate.Failed(unreadable, uncertain = false)).toList
+        failedLater shouldBe unreadable
+        bulk.attempts.size shouldBe 2
+        later.fates shouldBe keys(4).map(_ -> Fate.Failed(unreadable, uncertain = true)).toList
+        left shouldBe keys(4)
 
   atest("inline, one segment, a root object, and two copies of another: each reference is dropped once"):
     audited: _ =>
