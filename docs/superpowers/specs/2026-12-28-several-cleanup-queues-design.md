@@ -1,6 +1,6 @@
 # Several cleanup queues per gateway
 
-Date: 2026-12-28. Status: awaiting approval. It is item 14 of `Todo.txt`.
+Date: 2026-12-28. Status: implemented; see Results. It was item 14 of `Todo.txt`.
 
 "Decided" marks what the user decided, "shown" what was proposed to the user, who did not object, "my call" a choice
 made while writing this, open to correction.
@@ -234,6 +234,8 @@ The drain, and overwrites, by the number of workers:
   on both sides
 - One run of the old code lost its stamp and is left out (overwrites, drainer on). `stamp.retry` and `stamp.exit` were 0
   in every other run, the new code's all included
+- On the same hosts, with Aspen a77a63af, `takeover.sh`, `lifecycle.sh`, `repack.sh`, `smoke.sh rclone` and `smoke.sh mc`
+  pass, and s3-tests has no regression from its pass lists
 
 ## Left to the builder
 
