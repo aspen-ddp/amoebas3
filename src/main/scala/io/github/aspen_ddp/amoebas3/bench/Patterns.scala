@@ -25,9 +25,9 @@ import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Random, Success}
 
 /** The bench's sizes: `small` (rising-keys), `part` (one-upload), `queue` (queue: above the inline limit, so each
-  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (the prefilled keys of delete-objects
-  * and bulk-delete), `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the queue pattern
-  * overwrites)
+  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (the prefilled keys of delete-objects,
+  * bulk-delete and delete-beside), `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the
+  * queue pattern overwrites)
   */
 final case class Sizes(small: Int = 1024, part: Int = 1 << 20, queue: Int = 64 << 10, large: Int = 32 << 20,
                        keys: Int = 20000, deleteBatch: Int = 1000, queueKeys: Int = 1000)
@@ -137,9 +137,10 @@ private[bench] final class BenchVariant(val name: String,
           .map(_ => r.context.gateways.stop())
       case _ => Future.unit
 
-/** The bench's six patterns, each a pair of variants (hot, control) differing only in spreading their writes */
+/** The bench's seven patterns, each a pair of variants (hot, control) differing only in spreading their writes */
 object Patterns:
-  val names: List[String] = List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "large-puts")
+  val names: List[String] =
+    List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "delete-beside", "large-puts")
 
   /** The name of the account that owns the bench's buckets and objects */
   val AccountName = "amoebas3-bench"
@@ -161,30 +162,34 @@ object Patterns:
       found.id
 
   /** The patterns that delete prefilled keys until they run out */
-  private val Consuming = Set("delete-objects", "bulk-delete")
+  private val Consuming = Set("delete-objects", "bulk-delete", "delete-beside")
 
   /** The writers of a prefill */
   val PrefillWriters = 64
 
-  /** The warm-up of a point of `name` for a warm-up `w`: none for delete-objects and bulk-delete, whose keys a warm-up
-    * would consume (their points end when they run out), `w` for the others
+  /** The warm-up of a point of `name` for a warm-up `w`: none for delete-objects, bulk-delete and delete-beside, whose
+    * keys a warm-up would consume (their points end when they run out), `w` for the others
     */
   def warmup(name: String, w: FiniteDuration): FiniteDuration =
     if Consuming(name) then Duration.Zero else w
 
-  /** The largest concurrency the pattern `name` runs at, if it has one: that of delete-objects and bulk-delete, each
-    * point of which prefills 10 batches per hot writer (and delete-objects' control runs 16 × as many writers)
+  /** The largest concurrency the pattern `name` runs at, if it has one: that of the patterns whose keys run out.
+    * delete-objects and bulk-delete prefill 10 batches per hot writer (and delete-objects' control runs 16 × as many
+    * writers); delete-beside's writers share the same keys, however many they are
     */
   def maxConcurrency(name: String): Option[Int] =
     if Consuming(name) then Some(8) else None
 
   /** The keys delete-objects and bulk-delete prefill for a hot concurrency `c`, for hot and control alike:
     * `sizes.keys`, or 10 batches per hot writer when that is more, so a point measures deleting and not running out of
-    * keys. A batch is `deleteBatch` keys for delete-objects, and a transaction's for bulk-delete
+    * keys. A batch is `deleteBatch` keys for delete-objects, and a transaction's for bulk-delete. For delete-beside,
+    * whose writers send no batches, the keys of its batches are `sizes.keys`
     */
   def prefillKeys(name: String, sizes: Sizes, c: Int): Int =
-    val batch = if name == "bulk-delete" then BulkDelete.MaxBatch else sizes.deleteBatch
-    math.max(sizes.keys, batch * c * 10)
+    name match
+      case "delete-beside" => sizes.keys
+      case "bulk-delete" => math.max(sizes.keys, BulkDelete.MaxBatch * c * 10)
+      case _ => math.max(sizes.keys, sizes.deleteBatch * c * 10)
 
   /** How long a point's teardown waits, at most, for its gateways' data frees */
   val DrainBound: FiniteDuration = 60.seconds
@@ -269,6 +274,21 @@ object Patterns:
                 case Some(batch) => bulkDelete(ctx, writer, record, batch)
               override def finish(): Future[Unit] = drainTombstones(ctx, s"$name ($side)")
         both((1, 1), (false, false))(deleting("hot")(identity), deleting("control")(Random.shuffle(_)))
+      case "delete-beside" =>
+        val payload = Payload.of(sizes.small)
+        // The keys of the batches and, half as many, those of the single DELETEs, on both sides
+        def prefilled(ctx: PointContext) =
+          val batched = prefillKeys(name, sizes, ctx.concurrency)
+          for
+            forBatches <- prefill(ctx, batched, payload)
+            singles <- prefill(ctx, batched / 2, payload)
+          yield (forBatches, singles)
+        both((1, 1), (true, true))(
+          ctx => prefilled(ctx).map: (forBatches, singles) =>
+            new BesideBatches(ctx, singles, forBatches, sizes.deleteBatch),
+          ctx => prefilled(ctx).map: (_, singles) =>
+            new Workload:
+              def op(writer: Int): Future[Long] = deleteOne(ctx, writer, singles))
       case "large-puts" =>
         val payload = Payload.of(sizes.large)
         def key(w: Int, i: Int) = f"w$w%02d-$i"
@@ -343,6 +363,36 @@ object Patterns:
         ctx.backend(writer)
           .deleteObject(DeleteObjectRequest(ctx.authorize(S3Action.DeleteObject, key), ctx.bucket, key))
           .map(_ => 1L)
+
+  /** DELETEs of `singles`, beside one more client that sends DeleteObjects of `n` keys of `batched` without a pause,
+    * from the first operation until those keys run out or `finish`. Once they have run out, an operation answers 0, so
+    * that the point measures only the time beside that client; once a request of it failed, every operation fails
+    */
+  private final class BesideBatches(ctx: PointContext, singles: ConcurrentLinkedQueue[String],
+                                    batched: ConcurrentLinkedQueue[String], n: Int)
+                                   (using ExecutionContext) extends Workload:
+    private val finishing = new AtomicBoolean(false)
+
+    /** The other client's requests, one after another. Started by the first use */
+    private lazy val batches: Future[Unit] = Future.delegate(next())
+
+    private def next(): Future[Unit] =
+      if finishing.get() then
+        Future.unit
+      else
+        deleteBatch(ctx, 0, batched, n).flatMap: deleted =>
+          if deleted == 0 then Future.unit else next()
+
+    def op(writer: Int): Future[Long] =
+      batches.value match
+        case None => deleteOne(ctx, writer, singles)
+        case Some(Success(_)) => Future.successful(0L)
+        case Some(Failure(err)) => Future.failed(err)
+
+    /** Stops the other client and waits for its request */
+    override def finish(): Future[Unit] =
+      finishing.set(true)
+      batches
 
   /** The objects of the point's bucket, in key order, as a lifecycle run would read them */
   private def indexItems(ctx: PointContext, record: BucketRecord)

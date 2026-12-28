@@ -184,7 +184,8 @@ class MainSuite extends AnyFunSuite with Matchers:
   test("bench rejects an unknown pattern"):
     parse("bench", "nonsense", "--service", "svc") shouldBe None
     val help = Main.helpRequest(Seq("bench", "--help")).get
-    for n <- List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "large-puts", "all") do
+    for n <- List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "delete-beside",
+        "large-puts", "all") do
       help should include(n)
 
   test("bench rejects bad gateways, concurrency and repeat"):

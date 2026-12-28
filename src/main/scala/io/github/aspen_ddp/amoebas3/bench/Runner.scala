@@ -20,9 +20,11 @@ final case class BenchSettings(concurrency: List[Int] = List(1, 2, 4, 8, 16, 32,
 
 object BenchSettings:
   /** The shortest window a pattern's points measure, where it has one: one DeleteObjects of 1000 keys takes tens of
-    * seconds when the cleanup queue's end is hot, and a window shorter than one request measures nothing
+    * seconds when the cleanup queue's end is hot, and a window shorter than one request measures nothing.
+    * delete-beside measures what such requests do to others, so its window too is to hold at least one
     */
-  val ShortestWindows: Map[String, FiniteDuration] = Map("delete-objects" -> 120.seconds)
+  val ShortestWindows: Map[String, FiniteDuration] =
+    Map("delete-objects" -> 120.seconds, "delete-beside" -> 60.seconds)
 
 /** One side of a point: `op(writer)` is one operation of writer `writer` (0 until concurrency) */
 trait Variant:
@@ -31,7 +33,7 @@ trait Variant:
   /** Before warm-up; not timed */
   def setup(concurrency: Int): Future[Unit]
   /** The number of keys the operation handled (1 usually). 0 means no more work: the writer stops (delete-objects
-    * running out of keys)
+    * running out of keys, say)
     */
   def op(writer: Int): Future[Long]
   /** After the point; not timed */

@@ -41,9 +41,11 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
   private def sequentially(n: Int)(f: Int => Future[Long]): Future[Unit] =
     (0 until n).foldLeft(Future.unit)((acc, i) => acc.flatMap(_ => f(i).map(_ => ())))
 
-  test("only delete-objects and bulk-delete, whose keys run out, take no warm-up"):
+  private val KeysRunOut = Set("delete-objects", "bulk-delete", "delete-beside")
+
+  test("the patterns whose keys run out take no warm-up"):
     Patterns.names.map(n => n -> Patterns.warmup(n, 5.seconds)) shouldBe
-      Patterns.names.map(n => n -> (if Set("delete-objects", "bulk-delete")(n) then Duration.Zero else 5.seconds))
+      Patterns.names.map(n => n -> (if KeysRunOut(n) then Duration.Zero else 5.seconds))
 
   atest("the bench's account is created once, and found from then on; one being removed is refused"):
     for
@@ -63,9 +65,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
       val (hot, control) = patterns(name)
       // A consumable pattern takes no warm-up. delete-objects measures a longer window, as the bench does
       // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms, and so can a
-      // bulk-delete's of 100
+      // bulk-delete's of 100. delete-beside's DELETEs run beside such a request
       val s = settings.copy(warmup = Patterns.warmup(name, settings.warmup),
-        duration = if name == "delete-objects" || name == "bulk-delete" then 3.seconds else settings.duration)
+        duration = if KeysRunOut(name) then 3.seconds else settings.duration)
       for
         h <- Runner.point(name, hot, 1, 2, 1, s)
         c <- Runner.point(name, control, 1, Patterns.controlConcurrency(name, 2), 1, s)
@@ -180,9 +182,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         left shouldBe 0L
     run.transformWith(r => v.teardown().transform(_ => r))
 
-  test("only delete-objects and bulk-delete have a largest concurrency, 8"):
+  test("the patterns whose keys run out, and no others, have a largest concurrency, 8"):
     Patterns.names.map(n => n -> Patterns.maxConcurrency(n)) shouldBe
-      Patterns.names.map(n => n -> (if Set("delete-objects", "bulk-delete")(n) then Some(8) else None))
+      Patterns.names.map(n => n -> (if KeysRunOut(n) then Some(8) else None))
 
   test("delete-objects prefills its keys, or 10 batches per hot writer when that is more"):
     Patterns.prefillKeys("delete-objects", Sizes(keys = 20000, deleteBatch = 1000), 1) shouldBe 20000
@@ -226,6 +228,59 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         after shouldBe before.drop(100)
         tombstones shouldBe 100L
         left shouldBe 0L
+    run.transformWith(r => v.teardown().transform(_ => r))
+
+  atest("delete-beside: the hot side's other client deletes batches meanwhile, and the point ends with its keys"):
+    val (hot, control) = patterns("delete-beside", sizes = small.copy(keys = 200))
+    val Seq(h, c) = Seq(hot, control).map(_.asInstanceOf[BenchVariant])
+    // The DELETEs that answered 1 before one answered 0, within `left` calls. Paused between, so that under a loaded
+    // suite too the batches' keys run out long before the single DELETEs' do
+    def untilNone(left: Int, deleted: Int): Future[Int] =
+      h.op(0).flatMap: n =>
+        if n == 0L then Future.successful(deleted)
+        else
+          n shouldBe 1L
+          left should be > 1
+          sleep(100).flatMap(_ => untilNone(left - 1, deleted + 1))
+    // 200 keys for the batches and 100 for the single DELETEs on both sides
+    def hotRun =
+      for
+        _ <- h.setup(1)
+        before <- keysOf(h)
+        ones <- untilNone(200, 0)
+        after <- keysOf(h)
+      yield
+        before.size shouldBe 300
+        // The batches' 200 keys are gone, and the point ended with them, not with the single DELETEs' keys
+        ones should (be > 0 and be < 100)
+        after.size shouldBe 100 - ones
+    def controlRun =
+      for
+        _ <- c.setup(1)
+        _ <- sequentially(5)(_ => c.op(0).map { n => n shouldBe 1L; n })
+        after <- keysOf(c)
+      yield after.size shouldBe 295
+    newService(ServiceName)
+      .flatMap(_ => hotRun.transformWith(r => h.teardown().transform(_ => r)))
+      .flatMap(_ => controlRun.transformWith(r => c.teardown().transform(_ => r)))
+
+  atest("delete-beside's teardown stops the batch client and waits for its request"):
+    // 30 batches of 10, of which the teardown finds few sent
+    val (hot, _) = patterns("delete-beside", sizes = small.copy(keys = 300, deleteBatch = 10))
+    val v = hot.asInstanceOf[BenchVariant]
+    val run =
+      for
+        _ <- newService(ServiceName)
+        _ <- v.setup(1)
+        _ <- v.op(0)
+        _ <- v.teardown()
+        stopped <- keysOf(v)
+        _ <- sleep(1000)
+        later <- keysOf(v)
+      yield
+        // 150 keys of single DELETEs, less one, and batches it never sent
+        stopped.size should be > 149
+        later shouldBe stopped
     run.transformWith(r => v.teardown().transform(_ => r))
 
   atest("a queue point and a large-puts point leave no live objects in their bucket after teardown"):

@@ -71,5 +71,5 @@ class BenchSuite extends AnyFunSuite:
     assert(printed.contains("delete-objects measures windows of 400 milliseconds, not 100 milliseconds"), printed)
     assert(!printed.contains("queue measures windows"), printed)
 
-  test("ShortestWindows: delete-objects measures at least 120 s"):
-    assert(BenchSettings.ShortestWindows == Map("delete-objects" -> 120.seconds))
+  test("ShortestWindows: delete-objects measures at least 120 s, delete-beside 60 s"):
+    assert(BenchSettings.ShortestWindows == Map("delete-objects" -> 120.seconds, "delete-beside" -> 60.seconds))
