@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
@@ -33,7 +33,7 @@ import scala.concurrent.duration.DurationInt
 import scala.util.{Failure, Random, Success, Try}
 
 class ObjectStoreSuite extends AmoebaS3Suite:
-  import ObjectStore.{DeleteRecognition, PutRecognition}
+  import ObjectStore.{DeleteRecognition, PutRecognition, UncertainDelete}
 
   private val Bucket = "bucket-a"
 
@@ -1287,42 +1287,137 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         plain shouldBe Success(DeleteResult())
         plainRead shouldBe others
 
-  atest("a conditional delete that fails Unknown without committing is judged again"):
+  /** Puts `old` at `key` and deletes it under `condition`, the first attempt failing Unknown, never sent;
+    * `afterRecognition` runs between that attempt's recognition as not committed and the next attempt
+    */
+  private def deleteUnsent(f: Fixture, key: String, old: Array[Byte], condition: Option[DeleteCondition])
+                          (afterRecognition: => Future[Any]): Future[Try[DeleteResult]] =
+    val writes = new AtomicInteger
+    val recognitions = new AtomicInteger
+    val store = new ObjectStore(f.gateway, f.buckets):
+      override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
+                                                (using Transaction) =
+        if writes.incrementAndGet() == 1 then Future.failed(unknown())
+        else super.indexWrite(name, record, insert)
+      override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
+                                                     writeId: UUID) =
+        super.recognisedDelete(name, record, key, writeId).flatMap: found =>
+          if recognitions.incrementAndGet() == 1 then
+            found shouldBe a [DeleteRecognition.NotCommitted]
+            afterRecognition.map(_ => found)
+          else
+            Future.successful(found)
+    for
+      _ <- f.store.put(putRequest(key, old))
+      outcome <- store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, condition = condition))
+        .transform(Success(_))
+    yield
+      outcome
+
+  /** What an attempt at a delete does that commits only now */
+  private def commitLate(f: Fixture, key: String): Future[Unit] =
+    f.rewrite(key, IndexEntries.tombstone(UUID.randomUUID(), 1).toByteArray)
+
+  atest("a conditional delete that fails Unknown without committing is tried again, and never on another object"):
+    audited: _ =>
+      val old = bytesOf(10, 1)
+      val others = bytesOf(20, 2)
+      val condition = Some(DeleteCondition(etag = Some(hex(md5(old)))))
+      for
+        f <- setup()
+        alone <- deleteUnsent(f, "alone", old, condition)(Future.unit)
+        _ <- tombstoneAt(f, "alone")
+        lost <- deleteUnsent(f, "lost", old, condition)(f.store.put(putRequest("lost", others)))
+        (_, lostRead) <- getBytes(f, "lost")
+      yield
+        alone shouldBe Success(DeleteResult())
+        lost.failed.get shouldBe a [S3Error.InternalError]
+        lostRead shouldBe others
+
+  atest("a DELETE of unknown outcome that commits only after its recognition leaves an object written since"):
     audited: _ =>
       val old = bytesOf(10, 1)
       val others = bytesOf(20, 2)
 
-      /** A delete of `key` whose first attempt fails Unknown, never sent; `afterRecognition` runs between its
-        * recognition and the next attempt
-        */
-      def delete(f: Fixture, key: String)(afterRecognition: => Future[Any]): Future[Try[DeleteResult]] =
-        val writes = new AtomicInteger
-        val store = new ObjectStore(f.gateway, f.buckets):
-          override private[amoebas3] def indexWrite(name: String, record: BucketRecord, insert: TKVLInsert)
-                                                    (using Transaction) =
-            if writes.incrementAndGet() == 1 then Future.failed(unknown())
-            else super.indexWrite(name, record, insert)
-          override private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
-                                                         writeId: UUID) =
-            super.recognisedDelete(name, record, key, writeId).flatMap: found =>
-              found shouldBe DeleteRecognition.NotCommitted
-              afterRecognition.map(_ => found)
-        for
-          _ <- f.store.put(putRequest(key, old))
-          outcome <- store.delete(deleteIf(key, DeleteCondition(etag = Some(hex(md5(old)))))).transform(Success(_))
-        yield
-          outcome
+      def committedLate(f: Fixture, key: String, condition: Option[DeleteCondition]): Future[Try[DeleteResult]] =
+        deleteUnsent(f, key, old, condition):
+          commitLate(f, key).flatMap(_ => f.store.put(putRequest(key, others)))
 
       for
         f <- setup()
-        alone <- delete(f, "alone")(Future.unit)
-        _ <- tombstoneAt(f, "alone")
-        lost <- delete(f, "lost")(f.store.put(putRequest("lost", others)))
-        (_, lostRead) <- getBytes(f, "lost")
+        plain <- committedLate(f, "plain", None)
+        (_, plainRead) <- getBytes(f, "plain")
+        conditional <- committedLate(f, "conditional", Some(DeleteCondition(etag = Some(hex(md5(old))))))
+        (_, conditionalRead) <- getBytes(f, "conditional")
       yield
-        alone shouldBe Success(DeleteResult())
-        lost.failed.get shouldBe a [S3Error.PreconditionFailed]
-        lostRead shouldBe others
+        plain shouldBe Success(DeleteResult())
+        plainRead shouldBe others
+        conditional.failed.get shouldBe a [S3Error.InternalError]
+        conditionalRead shouldBe others
+
+  atest("a DELETE of unknown outcome whose bucket is deleted after its recognition succeeds"):
+    audited: _ =>
+      val old = bytesOf(10, 1)
+      val others = bytesOf(20, 2)
+      val condition = Some(DeleteCondition(etag = Some(hex(md5(old)))))
+
+      def deleteBucket(f: Fixture): Future[Unit] =
+        commitLate(f, "k").flatMap(_ => f.buckets.delete(Bucket, f.gateway, Authorize.Always))
+
+      for
+        f <- setup()
+        recreated <- deleteUnsent(f, "k", old, condition):
+          for
+            _ <- deleteBucket(f)
+            _ <- f.buckets.create(Bucket, Owner)
+            _ <- f.store.put(putRequest("k", others))
+          yield ()
+        (_, read) <- getBytes(f, "k")
+        gone <- deleteUnsent(f, "k", old, condition)(deleteBucket(f))
+      yield
+        recreated shouldBe Success(DeleteResult())
+        read shouldBe others
+        gone shouldBe Success(DeleteResult())
+
+  atest("a set-aside DELETE goes by the uncertain attempt it takes over"):
+    audited: _ =>
+      val bytes = bytesOf(10, 1)
+      val others = bytesOf(20, 2)
+      val any = Some(DeleteCondition(etag = Some("*")))
+
+      def takenOver(f: Fixture, key: String, condition: Option[DeleteCondition], record: BucketRecord,
+                    writeId: UUID): Future[Try[DeleteResult]] =
+        f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, condition = condition), UUID.randomUUID(),
+          new AccessCheck(Authorize.Always), Some(UncertainDelete(record, writeId))).transform(Success(_))
+
+      for
+        f <- setup()
+        record <- f.record
+        _ <- f.store.put(putRequest("same", bytes))
+        sameId <- f.entry("same").map(IndexEntries.writeId)
+        same <- takenOver(f, "same", None, record, sameId)
+        _ <- tombstoneAt(f, "same")
+        _ <- f.store.put(putRequest("k", bytes))
+        firstId <- f.entry("k").map(IndexEntries.writeId)
+        plain <- takenOver(f, "k", None, record, UUID.randomUUID())
+        (_, plainRead) <- getBytes(f, "k")
+        conditional <- takenOver(f, "k", any, record, UUID.randomUUID())
+        (_, conditionalRead) <- getBytes(f, "k")
+        _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k"))
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        _ <- f.buckets.create(Bucket, Owner)
+        _ <- f.store.put(putRequest("k", others))
+        // A condition, which would fail had the new bucket's object been taken for a replacement
+        recreated <- takenOver(f, "k", any, record, firstId)
+        (_, recreatedRead) <- getBytes(f, "k")
+      yield
+        same shouldBe Success(DeleteResult())
+        plain shouldBe Success(DeleteResult())
+        plainRead shouldBe bytes
+        conditional.failed.get shouldBe a [S3Error.InternalError]
+        conditionalRead shouldBe bytes
+        recreated shouldBe Success(DeleteResult())
+        recreatedRead shouldBe others
 
   atest("a delete of a damaged entry, whose write id reads as zeros, is recognised after an unknown outcome"):
     audited: _ =>
@@ -1366,7 +1461,8 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         (_, replacedRead) <- getBytes(f, "replaced")
       yield
         committed shouldBe (List(DeleteRecognition.Gone), 1)
-        lost shouldBe (List(DeleteRecognition.NotCommitted), 2)
+        lost._1 should matchPattern { case List(_: DeleteRecognition.NotCommitted) => }
+        lost._2 shouldBe 2
         replaced shouldBe (List(DeleteRecognition.Replaced), 1)
         replacedRead shouldBe others
 

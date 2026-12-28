@@ -47,14 +47,17 @@ object ObjectStore:
 
   /** What a delete's retry after TransactionOutcomeUnknown finds at its key */
   enum DeleteRecognition:
-    /** The object the attempt was to delete, whose ACL or tags may have been changed since (`putAcl`, `putTags`,
-      * which keep its write id): it did not commit, and the delete tries again
+    /** The object the attempt was to delete, as it is now: its ACL or tags may have been changed since (`putAcl`,
+      * `putTags`, which keep its write id). The attempt may still commit
       */
-    case NotCommitted
+    case NotCommitted(entry: IndexValue.ObjectEntry, revision: ObjectRevision)
     /** A tombstone or an absent key: the object is gone, by this delete or another */
     case Gone
     /** Another object: the attempt may or may not have committed before it was written */
     case Replaced
+
+  /** An attempt at a delete whose outcome is unknown: the record it went by, and the write id of its object */
+  private[objects] final case class UncertainDelete(record: BucketRecord, writeId: UUID)
 
   /** A write's precondition is false on settled state. `error` is what the request answers unless its caller knows
     * better
@@ -482,69 +485,76 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     * pin), which queues the tombstone's purge (due after `IndexEntries.TombstonePurgeDelay`) and the free data of a
     * segment (due after the gateway's `dataGracePeriod`). The condition is judged on that same read, so on the entry
     * the transaction requires; an entry changed since is read and judged again. No bucket guard: a delete adds nothing,
-    * and a tombstone does not make a bucket being deleted non-empty. After TransactionOutcomeUnknown the retry reads
-    * the key (`recognisedDelete`): the object the attempt was to delete, told by its write id, means it did not commit,
-    * and the delete tries again; a tombstone or an absent key is success, as the object is gone. Another object is
-    * success without a condition, the client's view being that of this delete followed by another request's PUT; with
-    * one it fails InternalError, never the condition's error, as whether the object the condition held on was deleted
-    * is unknown. That retry reads through the record the attempt read: should the bucket have been deleted meanwhile,
-    * its tree reads empty and the retry answers success, where a fresh DELETE would answer NoSuchBucket. The attempt
-    * may have committed before the bucket went, and the object is gone either way. A tree found gone (HostEntryGone) is
-    * answered by `BucketRegistry.whyGone`, and tried again if the bucket is live
+    * and a tombstone does not make a bucket being deleted non-empty. A tree found gone (HostEntryGone) is answered by
+    * `BucketRegistry.whyGone`, and tried again if the bucket is live.
+    *
+    * An attempt that ended TransactionOutcomeUnknown may still commit after a read found it had not. So from the first
+    * one on, every retry goes by the object that attempt was to delete, told by its write id, and never deletes another
+    * (`recognisedDelete`). While that object is there, the retry deletes it at the very revision the recognition read:
+    * a key read again could hold an object written since. A tombstone or an absent key is success, as the object is
+    * gone. Another object is success without a condition, the client's view being that of this delete followed by
+    * another request's PUT; with one it fails InternalError, never the condition's error, as whether the object the
+    * condition held on was deleted is unknown. A bucket deleted since, or deleted and created again, is success too,
+    * where a fresh DELETE would answer NoSuchBucket or go by the new bucket: the object went with its bucket
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
+    delete(request, deleteId, new AccessCheck(request.authorize), None)
+
+  /** `delete(request, deleteId)`, going on from an earlier attempt at it: `check` is the request's, and `uncertain`
+    * that attempt, if its outcome is unknown
+    */
+  private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
+                              uncertain: Option[UncertainDelete]): Future[DeleteResult] =
     refuseVersion(request.versionId):
       val name = request.bucket
       val key = IndexEntries.indexKey(request.key)
-      val check = new AccessCheck(request.authorize)
-      // The record the latest attempt read and the write id of the entry it was to replace: what a retry recognises
-      // it by. Not the entry's revision, which a change of its ACL or tags moves though the object is still there
-      @volatile var attempted: Option[(BucketRecord, UUID)] = None
+      // The first attempt whose outcome is unknown: never cleared, as it may commit at any later time
+      @volatile var mayCommit = uncertain
 
-      def attempt(): Future[DeleteResult] =
+      /** Deletes `entry`, at `revision`, if the request's condition holds on it */
+      def deleteHeld(record: BucketRecord, entry: IndexValue.ObjectEntry, revision: ObjectRevision): Future[Unit] =
+        request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
+          case Some(Left(err)) => Future.failed(err)
+          case _ =>
+            tombstone(name, record, request.key, entry, revision, deleteId).recoverWith:
+              case err: TransactionOutcomeUnknown =>
+                mayCommit = mayCommit.orElse(Some(UncertainDelete(record, IndexEntries.writeId(entry))))
+                Future.failed(err)
+
+      def attempt(): Future[Unit] =
         buckets.get(name, check).flatMap: record =>
-          val deleted = buckets.answeringGone(name, record):
+          buckets.answeringGone(name, record):
             buckets.indexTree(name, record).get(key).flatMap: held =>
               held.map(vs => (IndexEntries.parseOrDamaged(request.key, vs.value.bytes).value, vs.revision)) match
-                case Some((IndexValue.Value.Entry(entry), revision)) =>
-                  request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
-                    case Some(Left(err)) => Future.failed(err)
-                    case _ =>
-                      attempted = Some((record, IndexEntries.writeId(entry)))
-                      tombstone(name, record, request.key, entry, revision, deleteId)
+                case Some((IndexValue.Value.Entry(entry), revision)) => deleteHeld(record, entry, revision)
                 case _ => Future.unit
-          deleted.map(_ => DeleteResult())
 
-      // Whether an attempt since the last recognition ended TransactionOutcomeUnknown, as in `write`
-      @volatile var mayHaveCommitted = false
-      // Whether any attempt ended so: never cleared
-      @volatile var everUncertain = false
+      def attemptAfter(earlier: UncertainDelete): Future[Unit] =
+        recognisedDelete(name, earlier.record, request.key, earlier.writeId).flatMap:
+          case DeleteRecognition.Gone => Future.unit
+          case DeleteRecognition.Replaced =>
+            if request.condition.isEmpty then
+              Future.unit
+            else
+              Future.failed(S3Error.InternalError())
+          case DeleteRecognition.NotCommitted(entry, revision) =>
+            buckets.get(name, check).flatMap: record =>
+              if record.creationId != earlier.record.creationId then
+                Future.unit
+              else
+                buckets.answeringGone(name, record)(deleteHeld(record, entry, revision))
+            .recover:
+              case _: S3Error.NoSuchBucket => ()
 
       def onFailure(err: Throwable): Future[Unit] = err match
-        case _: TransactionOutcomeUnknown =>
-          mayHaveCommitted = true
-          everUncertain = true
-          Future.unit
-        case _: TransactionAborted | _: StaleWritePath => Future.unit
+        case _: TransactionOutcomeUnknown | _: TransactionAborted | _: StaleWritePath => Future.unit
         // The queue's first node created by another write since this one read the queue empty
         case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
         case _ => Future.failed(StopRetrying(err))
 
-      AccessCheck.unlessUncertain(everUncertain):
+      AccessCheck.unlessUncertain(mayCommit.isDefined):
         client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
-          (mayHaveCommitted, attempted) match
-            case (true, Some((record, writeId))) =>
-              recognisedDelete(name, record, request.key, writeId).flatMap:
-                case DeleteRecognition.NotCommitted =>
-                  mayHaveCommitted = false
-                  attempt()
-                case DeleteRecognition.Gone => Future.successful(DeleteResult())
-                case DeleteRecognition.Replaced =>
-                  if request.condition.isEmpty then
-                    Future.successful(DeleteResult())
-                  else
-                    Future.failed(S3Error.InternalError())
-            case _ => attempt()
+          mayCommit.fold(attempt())(attemptAfter).map(_ => DeleteResult())
 
   /** The transaction of `delete`: replaces `entry`, at `revision` of `key`, by a tombstone and queues its cleanup */
   private def tombstone(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
@@ -567,8 +577,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
                                         writeId: UUID): Future[DeleteRecognition] =
     buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
-      held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry) match
-        case Some(entry) if IndexEntries.writeId(entry) == writeId => DeleteRecognition.NotCommitted
+      held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry.map((_, vs.revision))) match
+        case Some((entry, revision)) if IndexEntries.writeId(entry) == writeId =>
+          DeleteRecognition.NotCommitted(entry, revision)
         case Some(_) => DeleteRecognition.Replaced
         case None => DeleteRecognition.Gone
 
