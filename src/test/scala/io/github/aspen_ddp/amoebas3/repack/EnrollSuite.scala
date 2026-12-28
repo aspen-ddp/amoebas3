@@ -272,6 +272,39 @@ class EnrollSuite extends RepackFixtures:
         queue shouldBe empty
         kept should contain only false
 
+  atest("the FreeObject that takes the place of one that cancelled a rewrite stays in its queue, and is handled there"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.upload("k", Wasting*)
+        root <- f.rootOf("k")
+        objects <- objectsOf(root)
+        _ <- f.delete("k")
+        q <- queueEntryOf(f, root)
+        // Moved to the queue 5
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          for
+            _ <- f.gateway.cleanupQueue(q._1, settled = false)
+              .prepareUpdates(Nil, Nil, deletesAtRevision = List(q._2.key -> q._2.revision))
+            _ <- f.gateway.cleanupQueue(5, settled = false)
+              .prepareUpdates(f.gateway.queueInserts(List(freeObject(root) -> f.now)), Nil)
+          yield ()
+        moved <- queueEntryOf(f, root)
+        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(freeObject(root), remove(moved))
+        cancelled <- queueEntryOf(f, root)
+        waiting <- f.waitingEntries
+        kept <- freed(objects)
+        _ = f.now = System.currentTimeMillis() + 1000
+        _ <- f.drain()
+        gone <- freed(objects)
+      yield
+        (moved._1, cancelled._1) shouldBe (5, 5)
+        cancelled._2.key should not be moved._2.key
+        waiting shouldBe empty
+        kept should contain only false
+        gone should contain only true
+
   atest("another gateway's cleanup cancels a rewrite in a stopped gateway's list"):
     audited: _ =>
       for

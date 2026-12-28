@@ -210,16 +210,15 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     RootObjects.prepareChangeCount(rootObject, root, -1)
     Future.successful(1)
 
-  /** Cancels the rewrite `rewrite` of `rootObject`, read as `root` with the count 2, for the `FreeObject` entry `q` of the
-    * cleanup queue `from`.
-    * One transaction lowers the count to 1 and removes the rewrite key (`RootObjects.prepareCancelRewrite`), deletes
-    * the waiting list entry, of whichever gateway, under its revision, and replaces `q` by a `FreeObject` due now,
-    * which finds the count 1 and frees everything (`queue` is queued too). Every write a rewrite makes requires its
-    * entry unchanged, so none commits after this one.
+  /** Cancels the rewrite `rewrite` of `rootObject`, read as `root` with the count 2, for the `FreeObject` entry `q` of
+    * the cleanup queue `from`. One transaction lowers the count to 1 and removes the rewrite key
+    * (`RootObjects.prepareCancelRewrite`), deletes the waiting list entry, of whichever gateway, under its revision,
+    * and replaces `q` by a `FreeObject` due now, which finds the count 1 and frees everything (`queue` is queued too).
+    * Every write a rewrite makes requires its entry unchanged, so none commits after this one.
     *
-    * It also requires `q`'s revision: if `q` was handled since this handler's caller read it, one of the two
-    * references counted is a live object's, and the transaction must not commit. A waiting list entry found absent
-    * was removed, with the rewrite key, after the root object was read: `KeyNotAtRevision`, to be handled again
+    * It also requires `q`'s revision: if `q` was handled since this handler's caller read it, one of the two references
+    * counted is a live object's, and the transaction must not commit. A waiting list entry found absent was removed,
+    * with the rewrite key, after the root object was read: `KeyNotAtRevision`, to be handled again
     */
   private def cancelRewrite(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite, from: Int,
                             q: QueueEntry, queue: List[(CleanupEntry, Long)]): Future[Unit] =

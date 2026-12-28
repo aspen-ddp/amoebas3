@@ -23,9 +23,12 @@ import com.google.protobuf.ByteString
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Future, Promise}
-import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, DurationLong, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 import scala.util.Random
 
 class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -107,16 +110,37 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
     yield pointers
 
   /** Queues `bytes` as they are, due at `due`; answers its key */
-  private def queueRaw(g: Gateway, due: Long, bytes: Array[Byte]): Future[Key] =
+  private def queueRaw(g: Gateway, due: Long, bytes: Array[Byte]): Future[Key] = queueRawIn(g, 0, due, bytes)
+
+  private def queueRawIn(g: Gateway, queue: Int, due: Long, bytes: Array[Byte]): Future[Key] =
     val key = Key(ByteBuffer.allocate(24).putLong(due).put(uuid2byte(UUID.randomUUID())).array())
     client.transact: tx =>
       given Transaction = tx
       tx.replaySafe("test: a raw queue entry")
-      g.cleanupQueue(0, settled = false)
+      g.cleanupQueue(queue, settled = false)
         .prepareUpdates(List(TKVLInsert(key, Value(bytes), requireDoesNotExist = true)), Nil)
         .map(_ => key)
 
-  /** The cleanup queue's keys, read without parsing the entries */
+  /** Queues `entry`, due at `due`, in the cleanup queue `queue`; answers its key */
+  private def queueIn(g: Gateway, queue: Int, due: Long, entry: CleanupEntry): Future[Key] =
+    queueRawIn(g, queue, due, entry.toByteArray)
+
+  /** An entry whose handling only removes it */
+  private def nothing(g: Gateway): CleanupEntry = InFlightEntries.purge(g.id, UUID.randomUUID())
+
+  /** `queueIn` of each of `entries`, one after another */
+  private def queueEach(g: Gateway, entries: Seq[(Int, Long, CleanupEntry)]): Future[List[Key]] =
+    entries.foldLeft(Future.successful(List.empty[Key])): (done, entry) =>
+      done.flatMap(keys => queueIn(g, entry._1, entry._2, entry._3).map(keys :+ _))
+
+  /** Handlers that add each entry they are given to `handled` first */
+  private def recording(f: Fixture, handled: ConcurrentLinkedQueue[CleanupEntry]): CleanupHandlers =
+    new CleanupHandlers(f.gateway, f.buckets):
+      override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+        handled.add(entry)
+        super.handle(entry, finish)
+
+  /** The cleanup queues' keys */
   private def queueKeys(g: Gateway): Future[List[Key]] =
     allQueued(g).map(_.map(_._2.key))
 
@@ -518,6 +542,135 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         calls.get should be > 1
         freed shouldBe true
 
+  // Several queues
+
+  atest("one pass drains every queue, the oldest entry of all first"):
+    audited: _ =>
+      val handled = new ConcurrentLinkedQueue[CleanupEntry]()
+      for
+        f <- setup(_.copy(cleanupParallelism = 1))
+        // Due in another order than that of the queues
+        entries = (0 until 16).map(queue => (queue, f.now - 100 + (queue * 7) % 16, nothing(f.gateway)))
+        _ <- queueEach(f.gateway, entries)
+        removed <- f.drainer(handlers = Some(recording(f, handled))).drainOnce()
+        left <- queueKeys(f.gateway)
+      yield
+        removed shouldBe 16
+        handled.asScala.toList shouldBe entries.sortBy(_._2).map(_._3).toList
+        left shouldBe empty
+
+  atest("a failing and an unparsable entry block neither their queue nor another"):
+    audited: _ =>
+      for
+        f <- setup()
+        t = f.now
+        unparsable <- queueRawIn(f.gateway, 3, t - 10, Array(0xff.toByte))
+        foreign <- queueIn(f.gateway, 4, t - 10, InFlightEntries.purge(UUID.randomUUID(), UUID.randomUUID()))
+        _ <- queueEach(f.gateway, List(3, 4, 11).map(queue => (queue, t - 5, nothing(f.gateway))))
+        drainer = f.drainer()
+        removed <- drainer.drainOnce()
+        left <- queueKeys(f.gateway)
+        // Seen in queues that hold nothing else, they stay skipped
+        again <- drainer.drainOnce()
+      yield
+        removed shouldBe 3
+        left shouldBe List(unparsable, foreign)
+        again shouldBe 0
+        drainer.skipped.keySet shouldBe Set(unparsable, foreign)
+
+  atest("a backlog in one queue does not hold up older entries of another"):
+    audited: _ =>
+      val handled = new ConcurrentLinkedQueue[CleanupEntry]()
+      for
+        f <- setup(_.copy(cleanupParallelism = 1, cleanupBatch = 4))
+        older = nothing(f.gateway)
+        backlog = (0 until 12).map(i => (0, f.now - 100 + i, nothing(f.gateway)))
+        _ <- queueEach(f.gateway, backlog :+ (9, f.now - 200, older))
+        removed <- f.drainer(handlers = Some(recording(f, handled))).drainOnce()
+      yield
+        removed shouldBe 13
+        handled.asScala.toList shouldBe older :: backlog.map(_._3).toList
+
+  atest("a queue that cannot be read: the others are drained, and the pass, which reads it once, fails"):
+    audited: _ =>
+      val reads = TrieMap.empty[Int, AtomicInteger]
+      val unreadable = new Exception("test: a queue that cannot be read")
+      for
+        f <- setup(_.copy(cleanupBatch = 2))
+        _ <- queueEach(f.gateway, (0 until 5).map(i => (0, f.now - 100 + i, nothing(f.gateway))))
+        kept <- queueIn(f.gateway, 9, f.now - 10, nothing(f.gateway))
+        drainer = f.drainer()
+        _ = drainer.beforeQueueRead = queue =>
+          reads.getOrElseUpdate(queue, new AtomicInteger(0)).incrementAndGet()
+          if queue == 9 then Future.failed(unreadable) else Future.unit
+        failure <- drainer.drainOnce().failed
+        left <- queueKeys(f.gateway)
+        _ = drainer.beforeQueueRead = _ => Future.unit
+        removed <- drainer.drainOnce()
+      yield
+        failure shouldBe unreadable
+        left shouldBe List(kept)
+        reads(9).get shouldBe 1
+        reads(0).get should be > 1
+        removed shouldBe 1
+
+  atest("the loop waits between passes while a queue cannot be read, though an entry of it is known to be due"):
+    audited: _ =>
+      val reads = new AtomicInteger(0)
+      for
+        f <- setup(_.copy(cleanupPollInterval = 500.millis))
+        due = System.currentTimeMillis() + 1000
+        _ <- queueIn(f.gateway, 9, due, nothing(f.gateway))
+        drainer = CleanupDrainer.start(f.gateway, f.buckets)
+        // Until a pass saw the entry, and when it falls due
+        _ <- eventually("the entry is seen", 10.seconds)(Future.successful(drainer.lagAt(due + 1) > Duration.Zero))
+        _ = drainer.beforeQueueRead = queue =>
+          if queue == 9 then
+            reads.incrementAndGet()
+            Future.failed(new Exception("test: a queue that cannot be read"))
+          else Future.unit
+        _ <- client.after((due - System.currentTimeMillis()).max(0).millis)
+        _ = reads.set(0)
+        _ <- client.after(2.seconds)
+        failed = reads.get
+        _ = drainer.beforeQueueRead = _ => Future.unit
+        _ <- eventually("the queue is drained", 10.seconds)(queueKeys(f.gateway).map(_.isEmpty))
+      yield
+        failed should (be >= 1 and be <= 5)
+
+  atest("an entry of a queue other than the first is handled again after an interruption, and ends removed by a commit " +
+    "of unknown outcome"):
+    audited: _ =>
+      val handled = new ConcurrentLinkedQueue[CleanupEntry]()
+      for
+        f <- setup()
+        fails = new AtomicInteger(1)
+        entry = nothing(f.gateway)
+        _ <- queueIn(f.gateway, 7, f.now, entry)
+        // The first handling is interrupted before its commit
+        handlers = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            handled.add(entry)
+            if fails.getAndDecrement() > 0 then Future.failed(new Exception("test: interrupted"))
+            else super.handle(entry, finish)
+        drainer = f.drainer(handlers = Some(handlers))
+        first <- drainer.drainOnce()
+        between <- queueKeys(f.gateway)
+        _ = f.now += CleanupDrainer.FirstBackoff.toMillis
+        // Its commit takes effect, but is reported unknown: the next pass finds nothing left
+        _ = net.reportCommitAsUnknown(_ => true, count = 1)
+        second <- drainer.drainOnce()
+        _ <- waitForTransactionsToComplete()
+        left <- queueKeys(f.gateway)
+        _ = f.now += CleanupDrainer.MaxBackoff.toMillis
+        third <- drainer.drainOnce()
+      yield
+        (first, second, third) shouldBe (0, 0, 0)
+        between.size shouldBe 1
+        left shouldBe empty
+        handled.asScala.toList shouldBe List(entry, entry)
+        drainer.skipped shouldBe empty
+
   // How far the cleanup is behind
 
   atest("the lag is how long the oldest entry has been due that is neither running nor backed off"):
@@ -586,3 +739,37 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         first shouldBe 40.seconds
         beyond shouldBe 40.seconds
         drained shouldBe Duration.Zero
+
+  atest("the lag is that of the oldest entry due in any queue, one past the end of a read included"):
+    audited: _ =>
+      val begun = List.fill(3)(Promise[Unit]())
+      val gates = List.fill(2)(Promise[Unit]())
+      val calls = new AtomicInteger(0)
+      for
+        f <- setup(_.copy(cleanupParallelism = 1, cleanupBatch = 2))
+        t = f.now
+        _ <- queueEach(f.gateway, List((0, t + 1000), (2, t - 20000), (12, t - 50000), (12, t - 40000), (12, t - 30000))
+          .map((queue, due) => (queue, due, nothing(f.gateway))))
+        held = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            val call = calls.getAndIncrement()
+            begun.lift(call).foreach(_.trySuccess(()))
+            gates.lift(call).fold(Future.unit)(_.future).flatMap(_ => super.handle(entry, finish))
+        pass = f.drainer(handlers = Some(held)).drainOnce()
+        _ <- begun(0).future
+        first = f.gateway.cleanupLag()
+        _ = gates(0).success(())
+        _ <- begun(1).future
+        // Queue 12's third entry was not read yet: it is due since the second is, at most
+        beyond = f.gateway.cleanupLag()
+        _ = gates(1).success(())
+        removed <- pass
+        drained = f.gateway.cleanupLag()
+        _ = f.now = t + 6000
+        later = f.gateway.cleanupLag()
+      yield
+        first shouldBe 40.seconds
+        beyond shouldBe 40.seconds
+        removed shouldBe 4
+        drained shouldBe Duration.Zero
+        later shouldBe 5.seconds
