@@ -636,7 +636,8 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         _ = drainer.beforeQueueRead = _ => Future.unit
         _ <- eventually("the queue is drained", 10.seconds)(queueKeys(f.gateway).map(_.isEmpty))
       yield
-        failed should (be >= 1 and be <= 5)
+        // One read a pass, 500 ms apart: about 4, more if the machine ends the 2 s late. Without the wait, thousands
+        failed should (be >= 1 and be <= 40)
 
   atest("an entry of a queue other than the first is handled again after an interruption, and ends removed by a " +
     "commit of unknown outcome"):

@@ -19,8 +19,8 @@ final case class BenchSettings(concurrency: List[Int] = List(1, 2, 4, 8, 16, 32,
                                shortestWindows: Map[String, FiniteDuration] = BenchSettings.ShortestWindows)
 
 object BenchSettings:
-  /** The shortest window a pattern's points measure, where it has one: one DeleteObjects of 1000 keys takes tens of
-    * seconds when the cleanup queue's end is hot, and a window shorter than one request measures nothing.
+  /** The shortest window a pattern's points measure, where it has one: one DeleteObjects of 1000 keys took tens of
+    * seconds when each key was a commit of one cleanup queue, and a window shorter than one request measures nothing.
     * delete-beside measures what such requests do to others, so its window too is to hold at least one
     */
   val ShortestWindows: Map[String, FiniteDuration] =

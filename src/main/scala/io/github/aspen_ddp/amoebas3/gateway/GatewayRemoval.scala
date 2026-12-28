@@ -60,7 +60,7 @@ object GatewayRemoval:
     def underCaretaker: Boolean = stamp.exists(s => Liveness.caretakerOf(s._1).isDefined)
 
   /** All of a gateway: `Loaded`, its work, the executor object's revision, its task objects, and the encoded roots of
-    * its three trees
+    * its trees (`roots`)
     */
   private final case class Inspected(loaded: Loaded, work: GatewayWork, executorRevision: ObjectRevision,
                                      tasks: List[KeyValueObjectPointer], roots: List[Array[Byte]])

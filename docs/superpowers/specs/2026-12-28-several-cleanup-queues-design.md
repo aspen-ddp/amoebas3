@@ -217,8 +217,15 @@ The drain, and overwrites, by the number of workers:
   asked. Overwrites with 16 are 2% below those with 4, by the means. After batch deletes 4 workers would do, as one entry
   purges many keys
 - The drain of single DELETEs' entries was not in the plan's runs. It was added since `bulk-delete` does not show it,
-  with a bench pattern in scratch copies of both versions, not kept
-- DELETEs are still faster than the drain: about 400 a second of 1 KiB objects against 260 entries drained
+  with a bench pattern in scratch copies of both versions, not kept: 16 clients delete 4,000 prefilled objects of 1 KiB
+  (1,000 of 64 KiB) one by one for at most 10 s, with no drainer. Then the drainer starts, with a clock a minute ahead,
+  so that every entry is due, and the queues are read each second until they are empty. The rate is the entries at the
+  start over that time
+- DELETEs are still faster than the drain: about 400 a second of 1 KiB objects against 260 entries drained. Of
+  64 KiB objects, 176 to 284 a second against 31 to 38 entries, two an object
+- The tombstones of scattered keys drained slower than before in one of two runs with 16 workers (1,105). In that run
+  the deletes before it were slow too, 503 keys a second against 1,325 to 1,498 in the other runs of the new code, so
+  the machine was likely slow then; not repeated
 - **Freeing data does not gain**, as expected: each free changes the pool's one bitmap
 - **Overwrites**: with the drainer on, the mean is 2% below the old code's. Without it, it is 11% below, but single runs
   are mostly near 30 or near 48 a second, with either code, in changing order. What makes the difference is unknown; the

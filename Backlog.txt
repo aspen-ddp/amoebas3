@@ -85,8 +85,8 @@ A lifecycle run that hangs in a write keeps its place until the gateway restarts
 Batch deletes can outrun the cleanup of their tombstones
   One client's DeleteObjects deleted 812 to 1,484 keys a second on 2026-12-28, and the drain purged 749 tombstones a
   second (45 to 936 in earlier runs). With 16 cleanup queues and 16 workers it purged 1,105 to 1,678 a second. Nothing
-  slows clients, so a long burst leaves a backlog: listings skip the tombstones, lifecycle runs pause (`cleanupLag`), and
-  data is freed later. After 20,000 keys it was gone in 12 to 14 s. Longer bursts were not measured.
+  slows clients, so a long burst leaves a backlog: listings skip the tombstones, lifecycle runs pause (`cleanupLag`),
+  and data is freed later. After 20,000 keys it was gone in 12 to 13 s. Longer bursts were not measured.
   Single DELETEs can do so too since then: 16 clients deleted about 400 objects of 1 KiB a second, and 260 entries a
   second were drained. Of 64 KiB objects they deleted about 200 a second, two entries each, and 31 to 38 entries a
   second were drained: freeing data waits for the pool's one allocation bitmap (Aspen's `Todo.txt` has splitting it).
