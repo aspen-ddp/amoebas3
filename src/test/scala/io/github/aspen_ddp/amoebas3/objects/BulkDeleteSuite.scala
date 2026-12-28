@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketSetting, Buckets}
-import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
+import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
@@ -22,6 +22,7 @@ import com.google.protobuf.ByteString
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
@@ -42,8 +43,9 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
   /** A bulk delete that notes the keys of every attempt staged and runs `atPrepared`, given the attempt's number, from
     * 1, and its keys, before the commit
     */
-  private class SeamDelete(f: Fixture, atPrepared: (Int, Seq[String]) => Future[Any] = (_, _) => Future.unit)
-      extends BulkDelete(f.gateway, f.buckets, f.store):
+  private class SeamDelete(f: Fixture, atPrepared: (Int, Seq[String]) => Future[Any] = (_, _) => Future.unit,
+                           registry: Option[BucketRegistry] = None)
+      extends BulkDelete(f.gateway, registry.getOrElse(f.buckets), f.store):
     private val staged = new ConcurrentLinkedQueue[Seq[String]]
     def attempts: List[Seq[String]] = staged.asScala.toList
     override private[amoebas3] def prepared(keys: Seq[String]): Future[Unit] =
@@ -252,6 +254,41 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
         left shouldBe empty
         gone shouldBe Seq.fill(4)(true)
 
+  atest("a key deleted, overwritten and deleted again gets a second delete id, and its first purge leaves it"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.putAll(keys(3))
+        items <- f.items
+        _ <- waitForTransactionsToComplete()
+        _ = net.reportCommitAsUnknown(_ => true)
+        // The first attempt commits, its outcome unknown; the second, of the new object, likewise
+        bulk = new SeamDelete(f, (n, _) =>
+          Future.successful(if n == 2 then net.reportCommitAsUnknown(_ => true)))
+        overwritten = new AtomicBoolean
+        overwrite = () =>
+          if overwritten.getAndSet(true) then Future.successful(true)
+          else f.put("k001", Array[Byte](1, 2, 3)).map(_ => true)
+        result <- run(bulk, f, items, (_, _) => true, overwrite)
+        tombstones <- f.tombstones
+        purges <- f.purges
+        first = purges.find(_.keys.size == 3).get
+        _ <- new CleanupHandlers(f.gateway, f.buckets)
+          .handle(CleanupEntry(CleanupEntry.Entry.PurgeTombstone(first)), Finish.Nested)
+        afterFirst <- f.tombstones
+        _ <- f.drain()
+        after <- f.index
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        result shouldBe Result(3, 0, Vector.empty, stopped = false)
+        bulk.attempts shouldBe List(keys(3), Seq("k001"))
+        tombstones("k000") shouldBe first.deleteId
+        tombstones("k001") should not be first.deleteId
+        purges.filterNot(_ == first).map(p => (p.keys.map(_.toStringUtf8), p.deleteId)) shouldBe
+          List((Seq("k001"), tombstones("k001")))
+        afterFirst shouldBe Map("k001" -> tombstones("k001"))
+        after shouldBe empty
+
   atest("an object deleted since it was judged is spared, and the others go"):
     audited: _ =>
       for
@@ -360,6 +397,30 @@ class BulkDeleteSuite extends AmoebaS3Suite with CleanupFixtures:
         left <- f.objects
       yield
         failed shouldBe unreadable
+        bulk.attempts.size shouldBe 1
+        left shouldBe keys(2)
+
+  atest("a failure to read the items again fails the call, with no further attempt"):
+    audited: _ =>
+      val unreadable = new RuntimeException("unreadable")
+      for
+        f <- setup()
+        _ <- f.putAll(keys(2))
+        items <- f.items
+        reads = new AtomicInteger
+        // The re-read is the only one that is settled
+        registry = new BucketRegistry(f.gateway.service):
+          override def indexTree(name: String, record: BucketRecord, settled: Boolean, deadlinePerRead: Boolean) =
+            if settled then
+              reads.incrementAndGet()
+              throw unreadable
+            super.indexTree(name, record, settled, deadlinePerRead)
+        bulk = new SeamDelete(f, (_, _) => Future.failed(new RuntimeException("a test's failure")), Some(registry))
+        failed <- run(bulk, f, items).failed
+        left <- f.objects
+      yield
+        failed shouldBe unreadable
+        reads.get shouldBe 1
         bulk.attempts.size shouldBe 1
         left shouldBe keys(2)
 

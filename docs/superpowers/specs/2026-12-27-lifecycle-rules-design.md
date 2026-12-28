@@ -59,6 +59,8 @@ the bottleneck.
 | `bulk-delete`, 80,000 objects, 1 run | 936 |
 | Drain of the 20,000 tombstones, 3 runs | 534, 869 and 936 |
 | Drain of 80,000 tombstones, 1 run | about 220, then stuck: 3 of 800 purges had not committed 15 minutes on |
+| Rerun, 80,000 neighbouring keys, 180 s window: deletes, then drain | 906, then 259, with no purge stuck |
+| Rerun, 80,000 scattered keys, 180 s window: deletes, then drain | 412, then 45: 74,200 tombstones in 1,634 s |
 
 No drainer ran beside the deletes. The drain was timed after them, with every purge due at once and the drainer's
 default of 4 entries at a time. The deletes are far above the 115 a second that 10 million a day take, but the drain is
@@ -66,7 +68,13 @@ slower than the deletes. Purges abort (26 to 41 times in a drain of 200), and th
 sets the pace of the last ones. The hosts were behind with finalization actions all the while: with the allocations of
 index nodes that the point's own prefill left, a load that a lifecycle run would not have, and with the removal of the
 nodes that the purges emptied. The 3 purges that did not commit were aborted at each of 8 attempts in 15 minutes, while
-two tail removals on the hosts were retried without end. The cause is not known.
+two tail removals on the hosts were retried without end.
+
+In the rerun 7 purges of scattered keys failed for up to 25 minutes, until repair caught up. The cause: under load,
+neighbouring leaves of the index can each have one stale copy, on different stores. A transaction over one such leaf
+commits; one over both gets one vote of three, and aborts until Aspen's repair has reached a leaf. A purge of up to 100
+keys spans several leaves. Since these runs, a purge that fails is split (see "Deleting in bulk (A)"); that is not
+measured yet.
 
 ## The rules in storage (A)
 
@@ -173,7 +181,8 @@ again at once.
 **Its cleanup**:
 - `PurgeTombstone.key` becomes `repeated keys`: one entry purges many tombstones of one delete id. Its handler reads the
   keys (settled), and deletes those that still hold its tombstone, each under its revision, in the transaction that ends
-  the entry. Keys that moved on are left
+  the entry. Keys that moved on are left. If that transaction fails, the same handling purges the keys in halves, down
+  to single ones, each group committed by itself; the entry ends once no key is left
 - `FreeData` already takes many segments: those of the batch go together
 - `FreeObject` stays one for each root object, as each lowers a count
 - A cleanup entry is cut at 4 KiB (my call), as it must fit a 16 KiB node of the queue beside others. One that holds a

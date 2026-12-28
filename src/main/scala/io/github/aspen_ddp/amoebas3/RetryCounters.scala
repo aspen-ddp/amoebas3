@@ -22,7 +22,8 @@ import scala.jdk.CollectionConverters.*
   * `frees.free`, `gateway.register`, `gateway.remove`, `service.create`, `keys.add`, `keys.update`, `keys.remove`,
   * `accounts.create`, `accounts.rename`, `accounts.mark`, `accounts.markNoBuckets`, `accounts.unmark`,
   * `accounts.remove`;
-  * `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `stamp.retry` (a stamp's 25
+  * `drain.step` (a failure of a cleanup handler, including HandlerOverdue); `purge.split` (a purge's
+  * transaction over all its keys that failed, so that they are purged in smaller groups); `stamp.retry` (a stamp's 25
   * ms retry, KeyChanged); `stamp.exit` (an exit because the stamp cannot be held, Other); `caretaker.exit` (the
   * same of another gateway's stamp, held as its caretaker, Other)
   */

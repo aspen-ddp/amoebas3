@@ -13,14 +13,19 @@ import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, Compl
   CreateUploadRequest, DeleteObjectRequest, ListObjectsRequest, PutObjectRequest, UploadPartRequest}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, Value}
+import io.github.aspen_ddp.aspen.common.store.StoreId
 import io.github.aspen_ddp.aspen.common.transaction.DataUpdate
+import io.github.aspen_ddp.aspen.common.util.uuid2byte
 
 import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.Future
+import scala.concurrent.duration.{Duration, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
 
@@ -39,7 +44,8 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
 
     @volatile var now: Long = System.currentTimeMillis()
 
-    def drainer(): CleanupDrainer = CleanupDrainer.create(gateway, buckets, () => now)
+    def drainer(handlers: Option[CleanupHandlers] = None): CleanupDrainer =
+      CleanupDrainer.create(gateway, buckets, () => now, handlers)
 
     def record: Future[BucketRecord] = buckets.getUnchecked(Bucket).map(_.get)
 
@@ -74,6 +80,47 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def delete(f: Fixture, key: String): Future[Unit] =
     f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
+
+  /** Handlers that note the keys of every purge's transaction, which fails if it holds one of `bad` */
+  private class SeamHandlers(f: Fixture, limit: FiniteDuration = CleanupHandlers.PurgeLimit)
+      extends CleanupHandlers(f.gateway, f.buckets):
+    @volatile var bad: Set[String] = Set.empty
+    private val staged = new ConcurrentLinkedQueue[Seq[String]]
+    def transactions: List[Seq[String]] = staged.asScala.toList
+    override private[cleanup] def purgeLimit: FiniteDuration = limit
+    override private[cleanup] def purging(keys: Seq[Key]): Future[Unit] =
+      val names = keys.map(k => new String(k.bytes, "UTF-8")).sorted
+      staged.add(names)
+      if names.exists(bad) then Future.failed(new RuntimeException("a test's failure")) else Future.unit
+
+  private def keys(n: Int): Vector[String] = Vector.tabulate(n)(i => f"k$i%03d")
+
+  /** Puts `keys` and deletes them together, leaving one purge of them all in the queue, and nothing else */
+  private def deletedTogether(f: Fixture, keys: Vector[String], size: Int = 1): Future[Unit] =
+    for
+      _ <- keys.grouped(10).foldLeft(Future.unit)((done, some) =>
+        done.flatMap(_ => Future.traverse(some)(put(f, _, new Array[Byte](size))).map(_ => ())))
+      _ <- deleteTogether(f, keys)
+    yield ()
+
+  private def deleteTogether(f: Fixture, keys: Vector[String]): Future[Unit] =
+    for
+      record <- f.record
+      held <- BulkDelete.held(f.buckets.indexTree(Bucket, record), keys.map(IndexEntries.indexKey))
+      items = keys.map: key =>
+        val vs = held(IndexEntries.indexKey(key))
+        BulkDelete.Item(key, IndexEntries.parse(vs.value.bytes).getEntry, vs.revision)
+      _ <- new BulkDelete(f.gateway, f.buckets, f.store).delete(Bucket, record, items)((_, _) => false, (),
+        () => Future.successful(true))
+      _ <- waitForTransactionsToComplete()
+    yield ()
+
+  /** The keys the index still holds, tombstones included */
+  private def held(f: Fixture): Future[List[String]] =
+    f.record.flatMap: r =>
+      f.buckets.indexTree(Bucket, r).foldLeft(List.empty[String]): (acc, contents) =>
+        acc ++ contents.keys.map(k => new String(k.bytes, "UTF-8"))
+    .map(_.sorted)
 
   /** The queue holds only purges of tombstones after the in-flight and data cleanups are drained */
   private def drainOthers(f: Fixture): Future[Int] =
@@ -322,6 +369,137 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
         left shouldBe List(None, None, None)
         listed shouldBe List("object")
         otherAfter.map(_.toSeq) shouldBe otherBefore.map(_.toSeq)
+
+  atest("an undisturbed purge of 100 keys is one transaction, which ends the entry too"):
+    audited: audit =>
+      for
+        f <- setup()
+        _ <- deletedTogether(f, keys(100))
+        purges <- f.purges
+        handlers = new SeamHandlers(f)
+        _ = f.now = System.currentTimeMillis() + Delay
+        before = audit.builtExceptMarks.size
+        removed <- f.drainer(Some(handlers)).drainOnce()
+        transactions = audit.builtExceptMarks.size - before
+        left <- held(f)
+        queue <- queued(f.gateway)
+      yield
+        purges.map(_.keys.size) shouldBe List(100)
+        removed shouldBe 1
+        handlers.transactions shouldBe List(keys(100))
+        transactions shouldBe 1
+        left shouldBe empty
+        queue shouldBe empty
+
+  atest("a purge that fails whenever one key is in it purges all others at once, and ends once that key can go"):
+    audited: _ =>
+      val bad = "k037"
+      for
+        f <- setup()
+        _ <- deletedTogether(f, keys(100))
+        handlers = new SeamHandlers(f)
+        _ = handlers.bad = Set(bad)
+        _ = f.now = System.currentTimeMillis() + Delay
+        drainer = f.drainer(Some(handlers))
+        first <- drainer.drainOnce()
+        leftFirst <- held(f)
+        kept <- f.purges
+        tries = handlers.transactions
+        // Still failing: only that key is tried again
+        _ = f.now += CleanupDrainer.MaxBackoff.toMillis
+        second <- drainer.drainOnce()
+        retried = handlers.transactions.drop(tries.size)
+        _ = handlers.bad = Set.empty
+        _ = f.now += CleanupDrainer.MaxBackoff.toMillis
+        third <- drainer.drainOnce()
+        leftThird <- held(f)
+        queue <- queued(f.gateway)
+      yield
+        first shouldBe 0
+        leftFirst shouldBe List(bad)
+        kept.map(_.keys.size) shouldBe List(100)
+        // Halved each time: every other key goes in the largest group without it
+        tries.filter(_.contains(bad)).map(_.size) shouldBe List(100, 50, 25, 13, 6, 3, 1)
+        tries.filterNot(_.contains(bad)).flatten.sorted shouldBe keys(100).filterNot(_ == bad)
+        second shouldBe 0
+        retried.distinct shouldBe List(Seq(bad))
+        third shouldBe 1
+        leftThird shouldBe empty
+        queue shouldBe empty
+
+  atest("a purge that failed only once is split, and ends in the same handling"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- deletedTogether(f, keys(4))
+        handlers = new SeamHandlers(f):
+          override private[cleanup] def purging(keys: Seq[Key]): Future[Unit] =
+            bad = if transactions.isEmpty then Set("k000") else Set.empty
+            super.purging(keys)
+        _ = f.now = System.currentTimeMillis() + Delay
+        removed <- f.drainer(Some(handlers)).drainOnce()
+        left <- held(f)
+        queue <- queued(f.gateway)
+      yield
+        handlers.transactions.map(_.size) shouldBe List(4, 2, 2)
+        removed shouldBe 1
+        left shouldBe empty
+        queue shouldBe empty
+
+  atest("past its time limit a handling tries no further group"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- deletedTogether(f, keys(4))
+        handlers = new SeamHandlers(f, limit = Duration.Zero)
+        _ = handlers.bad = Set("k000")
+        _ = f.now = System.currentTimeMillis() + Delay
+        removed <- f.drainer(Some(handlers)).drainOnce()
+        left <- held(f)
+        kept <- f.purges
+      yield
+        handlers.transactions.map(_.size) shouldBe List(4)
+        removed shouldBe 0
+        left shouldBe keys(4)
+        kept.size shouldBe 1
+
+  // Nothing repairs a copy here: a transaction over both leaves has one vote of three to commit, for ever
+  atest("a purge over two leaves, each with a stale copy on another store, goes leaf by leaf"):
+    audited: _ =>
+      val all = keys(60)
+      val ends = Vector(all.head, all.last)
+      for
+        f <- setup()
+        _ <- Future.traverse(ends)(put(f, _, Array[Byte](1)))
+        _ <- all.init.tail.foldLeft(Future.unit)((done, key) => done.flatMap(_ => put(f, key, new Array[Byte](1000))))
+        _ <- waitForTransactionsToComplete()
+        record <- f.record
+        tree = f.buckets.indexTree(Bucket, record)
+        leaves <- Future.traverse(ends): key =>
+          tree.getContainingNode(IndexEntries.indexKey(key)).map(node => ObjectId(node.get.nodeUUID))
+        deleteId = UUID.randomUUID()
+        // Store `i` misses the tombstone written at `ends(i)`
+        bury = (i: Int) =>
+          val key = IndexEntries.indexKey(ends(i))
+          net.withStoreBehind(StoreId(radicle.poolId, i.toByte), leaves(i)):
+            tree.get(key).flatMap: held =>
+              client.transact: tx =>
+                given Transaction = tx
+                val tombstone = Value(IndexEntries.tombstone(deleteId, 0L).toByteArray)
+                f.buckets.indexTree(Bucket, record, settled = false)
+                  .prepareUpdates(List(TKVLInsert(key, tombstone, requiredRevision = Some(held.get.revision))), Nil)
+        _ <- bury(0)
+        _ <- bury(1)
+        _ <- waitForTransactionsToComplete()
+        purge = CleanupEntry.PurgeTombstone(Bucket, record.creationId, ends.map(ByteString.copyFromUtf8),
+          ByteString.copyFrom(uuid2byte(deleteId)))
+        handlers = new SeamHandlers(f)
+        _ <- handlers.handle(CleanupEntry(CleanupEntry.Entry.PurgeTombstone(purge)), Finish.Nested)
+        left <- held(f)
+      yield
+        leaves.distinct.size shouldBe 2
+        handlers.transactions shouldBe List(ends, ends.take(1), ends.drop(1))
+        left shouldBe all.init.tail
 
   atest("a damaged value is left, and does not keep the tombstones beside it"):
     audited: _ =>

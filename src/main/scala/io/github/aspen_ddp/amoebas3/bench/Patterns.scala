@@ -172,17 +172,19 @@ object Patterns:
   def warmup(name: String, w: FiniteDuration): FiniteDuration =
     if Consuming(name) then Duration.Zero else w
 
-  /** The largest concurrency the pattern `name` runs at, if it has one: delete-objects' (its control runs 16 × as
-    * many writers, and each point prefills 10 batches per hot writer)
+  /** The largest concurrency the pattern `name` runs at, if it has one: that of delete-objects and bulk-delete, each
+    * point of which prefills 10 batches per hot writer (and delete-objects' control runs 16 × as many writers)
     */
   def maxConcurrency(name: String): Option[Int] =
-    if name == "delete-objects" then Some(8) else None
+    if Consuming(name) then Some(8) else None
 
   /** The keys delete-objects and bulk-delete prefill for a hot concurrency `c`, for hot and control alike:
-    * `sizes.keys`, or 10 batches of `deleteBatch` per hot writer when that is more, so a point measures deleting and
-    * not running out of keys
+    * `sizes.keys`, or 10 batches per hot writer when that is more, so a point measures deleting and not running out of
+    * keys. A batch is `deleteBatch` keys for delete-objects, and a transaction's for bulk-delete
     */
-  def prefillKeys(sizes: Sizes, c: Int): Int = math.max(sizes.keys, sizes.deleteBatch * c * 10)
+  def prefillKeys(name: String, sizes: Sizes, c: Int): Int =
+    val batch = if name == "bulk-delete" then BulkDelete.MaxBatch else sizes.deleteBatch
+    math.max(sizes.keys, batch * c * 10)
 
   /** How long a point's teardown waits, at most, for its gateways' data frees */
   val DrainBound: FiniteDuration = 60.seconds
@@ -238,7 +240,7 @@ object Patterns:
         val payload = Payload.of(sizes.small)
         def deleting(ctx: PointContext, hotConcurrency: Int)
                     (delete: ConcurrentLinkedQueue[String] => Int => Future[Long]): Future[Workload] =
-          prefill(ctx, prefillKeys(sizes, hotConcurrency), payload).map: keys =>
+          prefill(ctx, prefillKeys(name, sizes, hotConcurrency), payload).map: keys =>
             new Workload:
               def op(writer: Int): Future[Long] = delete(keys)(writer)
               // The prefill's leftover keys stay in the point's bucket, used by no other point: they are inline
@@ -255,7 +257,7 @@ object Patterns:
         def deleting(side: String)(order: Vector[BulkDelete.Item] => Vector[BulkDelete.Item])
                     (ctx: PointContext): Future[Workload] =
           for
-            _ <- prefill(ctx, prefillKeys(sizes, ctx.concurrency), payload)
+            _ <- prefill(ctx, prefillKeys(name, sizes, ctx.concurrency), payload)
             check = new AccessCheck(ctx.authorize(S3Action.DeleteObject, ""))
             record <- ctx.gateways.registry(0).get(ctx.bucket, check)
             items <- indexItems(ctx, record)

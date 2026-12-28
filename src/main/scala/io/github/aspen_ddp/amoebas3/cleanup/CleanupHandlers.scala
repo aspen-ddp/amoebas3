@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.cleanup
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
+import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord}
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, InFlightEntries}
@@ -17,6 +18,8 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import scala.collection.immutable.Queue
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
@@ -46,6 +49,12 @@ object CleanupHandlers:
 
   /** How many part records `freeParts` deletes in one transaction */
   val PartsBatch: Int = 64
+
+  /** How long after its start one handling of a `PurgeTombstone` still begins a transaction over some of its keys, once
+    * one over all of them has failed. The last one begun ends later by its settled reads (each up to `readDeadline`) and
+    * its transaction (some 20 s until its outcome is unknown), which leaves much of the drainer's `HandlerLimit`
+    */
+  val PurgeLimit: FiniteDuration = 3.minutes
 
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer entry is kept */
   def parse(bytes: Array[Byte]): CleanupEntry =
@@ -267,11 +276,19 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * (absent, an object, a later tombstone with its own entry) are left. So is a value that does not parse, which is
     * logged: it must not keep the tombstones beside it. A tree gone (`HostEntryGone`) ends the entry too, once a
     * settled read of the record confirms it: otherwise the write path's read was stale, and the handler fails
+    *
+    * If that transaction fails, the same one may fail for long: over two leaves of the tree of which each has a stale
+    * copy on another store, it gets too few votes until repair reaches one of them, while one over either leaf commits.
+    * So the keys are then purged in halves, down to single ones (`split`), each group read again (settled) and
+    * committed by itself, whatever becomes of the others. Once every key is purged or found not to be ours, a last
+    * transaction ends the entry alone. If some key still fails, or `purgeLimit` has passed, the handler fails, and the
+    * next handling finds only the tombstones that are left
     */
   private def purgeTombstone(purge: CleanupEntry.PurgeTombstone, finish: Finish): Future[Unit] =
     val creationId = decoded("creation id", purge.creationId)(byte2uuid)
     val deleteId = decoded("delete id", purge.deleteId)(byte2uuid)
     val keys = purge.keys.map(k => Key(k.toByteArray))
+    val deadline = purgeLimit.fromNow
     def tombstoneId(vs: ValueState): Option[UUID] =
       val id =
         if purge.uploads then UploadRecords.parse(vs.value.bytes).value.ended.map(_.endId)
@@ -287,14 +304,48 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     def tree(record: BucketRecord, settled: Boolean) =
       if purge.uploads then buckets.uploadsTree(purge.bucket, record, settled, deadlinePerRead = settled)
       else buckets.indexTree(purge.bucket, record, settled, deadlinePerRead = settled)
+    /** Those of `keys` that hold our tombstone, in the order given: neighbours in the tree stay together in `split` */
+    def tombstones(record: BucketRecord, keys: Seq[Key]): Future[List[(Key, ObjectRevision)]] =
+      BulkDelete.held(tree(record, settled = true), keys).map: held =>
+        keys.toList.flatMap(key => held.get(key).filter(ours(key, _)).map(vs => key -> vs.revision))
+    def delete(record: BucketRecord, found: List[(Key, ObjectRevision)], finish: Finish): Future[Unit] =
+      last(finish):
+        if found.isEmpty then
+          Future.successful(0)
+        else
+          for
+            _ <- purging(found.map(_._1))
+            _ <- tree(record, settled = false).prepareUpdates(Nil, Nil, deletesAtRevision = found)
+          yield found.size
+    def halves(keys: Vector[Key]): List[Vector[Key]] = keys.grouped((keys.size + 1) / 2).toList
+
+    /** Purges `groups` one after another, then ends the entry unless a single key failed (`stuck`). `failure` is the
+      * latest one. The halves of a group that fails go last, so that every larger group has had its turn when the time
+      * runs out
+      */
+    def split(record: BucketRecord, groups: Queue[Vector[Key]], stuck: Boolean, failure: Throwable): Future[Unit] =
+      groups.dequeueOption match
+        case None => if stuck then Future.failed(failure) else delete(record, Nil, finish)
+        case Some(_) if deadline.isOverdue() => Future.failed(failure)
+        case Some((group, others)) =>
+          Future.delegate(tombstones(record, group).flatMap(delete(record, _, Finish.Nested))).transformWith:
+            case Success(_) => split(record, others, stuck, failure)
+            case Failure(gone: HostEntryGone) => Future.failed(gone)
+            case Failure(err) if group.size > 1 => split(record, others ++ halves(group), stuck, err)
+            case Failure(err) => split(record, others, stuck = true, err)
+
     inBucket(purge.bucket, creationId, finish): record =>
-      BulkDelete.held(tree(record, settled = true), keys).flatMap: held =>
-        val deletes = held.toList.collect { case (key, vs) if ours(key, vs) => key -> vs.revision }
-        last(finish):
-          if deletes.isEmpty then
-            Future.successful(0)
-          else
-            tree(record, settled = false).prepareUpdates(Nil, Nil, deletesAtRevision = deletes).map(_ => deletes.size)
+      tombstones(record, keys).flatMap: found =>
+        delete(record, found, finish).recoverWith:
+          case err if found.nonEmpty && !err.isInstanceOf[HostEntryGone] =>
+            RetryCounters.count("purge.split", err)
+            split(record, Queue.from(halves(found.map(_._1).toVector)), stuck = false, err)
+
+  /** Called with the tombstones a purge's transaction is about to delete: a seam for tests */
+  private[cleanup] def purging(keys: Seq[Key]): Future[Unit] = Future.unit
+
+  /** How long one handling of a purge goes on after a failure: a seam for tests */
+  private[cleanup] def purgeLimit: FiniteDuration = PurgeLimit
 
   /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
     * (`freePart`, with nothing taken: `BucketDeletionTask` left no part record of a completed upload, whose segments an

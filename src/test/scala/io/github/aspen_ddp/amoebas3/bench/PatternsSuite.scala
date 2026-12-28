@@ -180,13 +180,17 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         left shouldBe 0L
     run.transformWith(r => v.teardown().transform(_ => r))
 
-  test("only delete-objects has a largest concurrency, 8"):
+  test("only delete-objects and bulk-delete have a largest concurrency, 8"):
     Patterns.names.map(n => n -> Patterns.maxConcurrency(n)) shouldBe
-      Patterns.names.map(n => n -> (if n == "delete-objects" then Some(8) else None))
+      Patterns.names.map(n => n -> (if Set("delete-objects", "bulk-delete")(n) then Some(8) else None))
 
   test("delete-objects prefills its keys, or 10 batches per hot writer when that is more"):
-    Patterns.prefillKeys(Sizes(keys = 20000, deleteBatch = 1000), 1) shouldBe 20000
-    Patterns.prefillKeys(Sizes(keys = 20000, deleteBatch = 1000), 8) shouldBe 80000
+    Patterns.prefillKeys("delete-objects", Sizes(keys = 20000, deleteBatch = 1000), 1) shouldBe 20000
+    Patterns.prefillKeys("delete-objects", Sizes(keys = 20000, deleteBatch = 1000), 8) shouldBe 80000
+
+  test("bulk-delete prefills its keys, or 10 of its own batches per hot writer when that is more"):
+    Patterns.prefillKeys("bulk-delete", Sizes(keys = 5000, deleteBatch = 1000), 1) shouldBe 5000
+    Patterns.prefillKeys("bulk-delete", Sizes(keys = 5000, deleteBatch = 1000), 8) shouldBe 8000
 
   atest("delete-objects' hot and control prefill the same keys for a hot concurrency"):
     // 10 batches of 10 per hot writer: 200 keys at hot concurrency 2, more than `keys`
@@ -210,7 +214,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
       for
         _ <- newService(ServiceName)
         _ <- v.setup(1)
-        // 10 batches for the one writer, more than `keys`
+        // 10 batches of 100 for the one writer, more than `keys`
         before <- keysOf(v)
         n <- v.op(0)
         after <- keysOf(v)

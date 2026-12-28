@@ -32,9 +32,10 @@ object BulkDelete:
   /** An object's index entry, sound, as a settled read found it at `revision` */
   final case class Item(key: String, entry: IndexValue.ObjectEntry, revision: ObjectRevision)
 
-  /** `spared`: changed since they were judged, and either gone or no longer wanted. `failed`: given up on. `stopped`:
-    * `proceed` answered false, and the items not yet deleted were left. If the attempt before it had an unknown
-    * outcome, its items may be deleted though they are not counted
+  /** `spared`: changed since they were judged, and either gone or no longer wanted. That includes an item which an
+    * attempt of unknown outcome deleted, if an object no longer wanted was written over it before it was read again.
+    * `failed`: given up on. `stopped`: `proceed` answered false, and the items not yet deleted were left. If the
+    * attempt before it had an unknown outcome, its items may be deleted though they are not counted
     */
   final case class Result(deleted: Int, spared: Int, failed: Vector[String], stopped: Boolean)
 
@@ -65,8 +66,8 @@ object BulkDelete:
       case (all, value) => Vector(value) :: all
     .reverse.map(entry)
 
-  /** What `tree` holds at `keys`, those absent left out. Reads each leaf that holds some of them once, one after
-    * another, so neighbouring keys cost few reads
+  /** What `tree` holds at `keys`, those absent left out. Reads each leaf that holds some of them, one after another,
+    * so neighbouring keys cost few reads. A key that its leaf lacks costs a descent and a read of that leaf of its own
     */
   private[amoebas3] def held(tree: TieredKeyValueList, keys: Seq[Key])
                             (using ExecutionContext): Future[Map[Key, ValueState]] =
@@ -81,8 +82,11 @@ object BulkDelete:
             next(elsewhere, found ++ (key :: here).flatMap(k => node.get(k).map(k -> _)))
     next(keys.toList, Map.empty)
 
+  /** An item and the delete id of its tombstone: the batch's, until it is found changed (`judgedAgain`) */
+  private final case class Pending(item: Item, deleteId: UUID)
+
   /** Items to delete together. `reread`: an attempt at them failed, so they are read again first */
-  private final case class Batch(items: Vector[Item], deleteId: UUID, reread: Boolean)
+  private final case class Batch(items: Vector[Pending], reread: Boolean)
 
   /** What became of a batch: how many of its items were deleted and spared, and how it ended */
   private final case class Outcome(deleted: Int, spared: Int, end: End)
@@ -91,7 +95,7 @@ object BulkDelete:
     case Finished
     case Stopped
     /** It failed too often: the items left, and the last failure */
-    case Exhausted(left: Vector[Item], err: Throwable)
+    case Exhausted(left: Vector[Pending], err: Throwable)
 
 /** Deletes many entries of a bucket's object index, given at the revisions they were judged at: the bulk form of
   * `ObjectStore.delete`, for background work. Each entry is deleted only at the revision at which its caller, or
@@ -112,10 +116,14 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * stages what every transaction must hold besides.
     *
     * After a failed transaction, whether it aborted or its outcome is unknown, `proceed` is asked first: false ends
-    * the call. Then the batch's keys are read again (settled). One at its revision is tried again; a tombstone of this
-    * batch's delete id is a deletion that committed; an object changed since is deleted as it is now if `wanted` says
+    * the call. Then the batch's keys are read again (settled). One at its revision is tried again; a tombstone of its
+    * own delete id is a deletion that committed; an object changed since is deleted as it is now if `wanted` says
     * so, and anything else is spared, a damaged entry included. After `BatchAttempts` failures the batch is halved, and
     * a single item is given up on, and logged, after `ItemAttempts`. The client's retry strategy spaces the attempts.
+    *
+    * An object deleted as it is after a change gets a tombstone of a new delete id. An attempt of unknown outcome may
+    * have deleted what was there before it, and the purge which that one queued, due earlier, must not find its own
+    * delete id in the later tombstone and remove it too soon.
     *
     * Fails with the failure of `proceed` or of such a read, and with `BucketRegistry.answeringGone`'s error if a
     * transaction finds the bucket gone; what was deleted before stays so. A read of a bucket that is gone finds
@@ -127,41 +135,48 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     require(batch > 0 && batch <= MaxBatch, s"a batch of $batch")
 
     /** The batch's transaction */
-    def tombstones(items: Vector[Item], deleteId: UUID): Future[Unit] =
+    def tombstones(items: Vector[Pending]): Future[Unit] =
       client.transact: tx =>
         given Transaction = tx
         buckets.answeringGone(bucket, record):
           guard
           val now = System.currentTimeMillis()
-          val value = Value(IndexEntries.tombstone(deleteId, now).toByteArray)
-          val inserts = items.toList.map: item =>
-            TKVLInsert(IndexEntries.indexKey(item.key), value, requiredRevision = Some(item.revision))
+          val byId = items.groupMap(_.deleteId)(_.item).toList
+          val inserts = byId.flatMap: (deleteId, items) =>
+            val value = Value(IndexEntries.tombstone(deleteId, now).toByteArray)
+            items.map: item =>
+              TKVLInsert(IndexEntries.indexKey(item.key), value, requiredRevision = Some(item.revision))
           for
             _ <- objects.indexWriteAll(bucket, record, inserts)
-            _ <- gateway.prepareQueueAll(
+            _ <- gateway.prepareQueueAll(byId.flatMap: (deleteId, items) =>
               cleanup(bucket, record, items, deleteId, now, gateway.config.dataGracePeriod))
-            _ <- prepared(items.map(_.key))
+            _ <- prepared(items.map(_.item.key))
           yield ()
 
-    /** The items still to delete, as they are now, and how many the batch's own delete id deleted */
-    def judgedAgain(items: Vector[Item], deleteId: UUID): Future[(Vector[Item], Int)] =
+    /** The items still to delete, as they are now, and how many are deleted already, by their delete ids. Those that
+      * changed share a delete id that no attempt has used
+      */
+    def judgedAgain(items: Vector[Pending]): Future[(Vector[Pending], Int)] =
+      val changedId = UUID.randomUUID()
       val tree = buckets.indexTree(bucket, record, deadlinePerRead = true)
-      held(tree, items.map(item => IndexEntries.indexKey(item.key))).map: found =>
-        val now = items.map: item =>
+      held(tree, items.map(p => IndexEntries.indexKey(p.item.key))).map: found =>
+        val now = items.map: pending =>
+          val item = pending.item
           found.get(IndexEntries.indexKey(item.key)) match
             case None => None
-            case Some(vs) if vs.revision == item.revision => Some(Right(item))
+            case Some(vs) if vs.revision == item.revision => Some(Right(pending))
             case Some(vs) =>
               Try(IndexEntries.parseSound(item.key, vs.value.bytes).value) match
                 case Success(IndexValue.Value.Tombstone(t)) =>
-                  Option.when(byte2uuid(t.deleteId.toByteArray) == deleteId)(Left(()))
+                  Option.when(byte2uuid(t.deleteId.toByteArray) == pending.deleteId)(Left(()))
                 case Success(IndexValue.Value.Entry(entry)) =>
-                  Option.when(wanted(item.key, entry))(Right(Item(item.key, entry, vs.revision)))
+                  Option.when(wanted(item.key, entry))(
+                    Right(Pending(Item(item.key, entry, vs.revision), changedId)))
                 case Success(IndexValue.Value.Empty) => None
                 case Failure(err) =>
                   scribe.error(s"The index entry of ${item.key} in bucket $bucket is damaged: it is not deleted", err)
                   None
-        (now.flatten.collect { case Right(item) => item }, now.count(_.contains(Left(()))))
+        (now.flatten.collect { case Right(pending) => pending }, now.count(_.contains(Left(()))))
 
     /** Attempts at `work` until it is done, stopped, or has failed too often */
     def run(work: Batch): Future[Outcome] =
@@ -199,7 +214,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
         if !reread then
           Future.unit
         else
-          Future.delegate(judgedAgain(left, work.deleteId)).transform:
+          Future.delegate(judgedAgain(left)).transform:
             case Failure(e) => Failure(StopRetrying(e))
             case Success((items, committed)) =>
               left = items
@@ -215,7 +230,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
               if left.isEmpty then
                 Future.successful(outcome(End.Finished))
               else
-                tombstones(left, work.deleteId).map: _ =>
+                tombstones(left).map: _ =>
                   deleted += left.size
                   outcome(End.Finished)
 
@@ -227,14 +242,16 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           outcome.end match
             case End.Finished => all(others, counted)
             case End.Stopped => Future.successful(counted.copy(stopped = true))
-            case End.Exhausted(Vector(item), err) =>
+            case End.Exhausted(Vector(Pending(item, _)), err) =>
               scribe.error(s"Object ${item.key} of bucket $bucket could not be deleted in $ItemAttempts attempts", err)
               all(others, counted.copy(failed = counted.failed :+ item.key))
             case End.Exhausted(left, _) =>
               val halves = left.grouped((left.size + 1) / 2).toList
-              all(halves.map(Batch(_, work.deleteId, reread = true)) ::: others, counted)
+              all(halves.map(Batch(_, reread = true)) ::: others, counted)
 
-    val batches = items.grouped(batch).toList.map(Batch(_, UUID.randomUUID(), reread = false))
+    val batches = items.grouped(batch).toList.map: some =>
+      val deleteId = UUID.randomUUID()
+      Batch(some.map(Pending(_, deleteId)), reread = false)
     all(batches, Result(0, 0, Vector.empty, stopped = false))
 
   /** Called once a batch is staged, before its commit: a seam for tests */
