@@ -149,9 +149,12 @@ def logged(name, pattern):
 
 
 def wait_for(what, until, condition, pause):
-    """Calls `condition` until it answers true; fails once the time is `until`."""
-    while not condition():
+    """Calls `condition` until it answers true; fails once the time is `until`, whatever it answered by then."""
+    while True:
+        answer = condition()
         check(time.time() < until, f"not within {PATIENCE} s of the rule: {what}")
+        if answer:
+            return
         time.sleep(pause)
 
 
