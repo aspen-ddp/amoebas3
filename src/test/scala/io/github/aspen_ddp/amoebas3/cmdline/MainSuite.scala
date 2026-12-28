@@ -20,14 +20,15 @@ class MainSuite extends AnyFunSuite with Matchers:
       "--credential-cache-ttl", "4s", "--data-grace-period", "5 minutes", "--delete-bucket-wait", "6s",
       "--deleted-bucket-memory", "7 minutes", "--cleanup-parallelism", "8", "--cleanup-batch", "9",
       "--cleanup-poll-interval", "500ms", "--in-flight-sweep-interval", "2 minutes",
-      "--repack-min-savings", "25", "--repack-parallelism", "3", "--take-over-after", "30s", "svc", "gw-1").get
+      "--repack-min-savings", "25", "--repack-parallelism", "3", "--take-over-after", "30s",
+      "--lifecycle-parallelism", "4", "--lifecycle-day", "10s", "svc", "gw-1").get
     val o = c.serveOptions
     (o.serviceName, o.gatewayName, o.host, o.port, o.region, o.publicEndpoint, o.force) shouldBe
       (("svc", "gw-1", "127.0.0.1", 9100, "eu-1", Some("https://s3.example.com"), true))
     o.gateway(GatewayConfig("svc", UUID.randomUUID())) should matchPattern:
-      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 25, 3, d30, 2, d1)
+      case GatewayConfig("svc", _, d3, d4, d5, d6, d7, 8, 9, d500, d120, None, d2, 25, 3, d30, 4, d10)
         if d3 == 3.seconds && d4 == 4.seconds && d5 == 5.minutes && d6 == 6.seconds && d7 == 7.minutes &&
-          d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds && d30 == 30.seconds && d1 == 1.day =>
+          d500 == 500.millis && d120 == 2.minutes && d2 == 2.seconds && d30 == 30.seconds && d10 == 10.seconds =>
 
   test("serve defaults"):
     val o = parse("serve", "svc", "gw").get.serveOptions
@@ -66,6 +67,20 @@ class MainSuite extends AnyFunSuite with Matchers:
       config("--repack-min-savings", taken.toString).map(_.repackMinSavings) shouldBe Some(taken)
     for refused <- List("0", "-1", "x") do
       config("--repack-parallelism", refused) shouldBe None
+
+  test("--lifecycle-parallelism is 0 or more, and --lifecycle-day at least a second"):
+    def refusal(args: String*): String =
+      val err = new ByteArrayOutputStream()
+      Console.withErr(err):
+        parse("serve" +: args :+ "svc" :+ "gw"*) shouldBe None
+      err.toString
+    refusal("--lifecycle-parallelism", "-1") should include("--lifecycle-parallelism must not be negative")
+    for refused <- List("999ms", "1ns") do
+      refusal("--lifecycle-day", refused) should include("--lifecycle-day must be at least 1 second")
+    refusal("--lifecycle-day", "0s") should include("not a finite, positive duration")
+    val taken = parse("serve", "--lifecycle-parallelism", "0", "--lifecycle-day", "1s", "svc", "gw").get
+      .serveOptions.gateway(GatewayConfig("svc", UUID.randomUUID()))
+    (taken.lifecycleParallelism, taken.lifecycleDay) shouldBe ((0, 1.second))
 
   test("a percent out of range is refused with a message that names the option and its range"):
     val err = new ByteArrayOutputStream()

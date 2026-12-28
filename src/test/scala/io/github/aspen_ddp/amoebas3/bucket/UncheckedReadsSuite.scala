@@ -18,6 +18,9 @@ class UncheckedReadsSuite extends AnyFunSuite with Matchers:
     using("getUnchecked(") shouldBe Set("BucketRegistry.scala", "CleanupHandlers.scala",
       "BucketGrants.scala", "LifecycleRuns.scala", "LifecycleTask.scala")
 
+  test("only the lifecycle scheduler lists the buckets with rules, whose records are unchecked too"):
+    using("withLifecycle(") shouldBe Set("BucketRegistry.scala", "LifecycleScheduler.scala")
+
   test("only the object store, for DeleteObjects (each key is checked), makes a check that refuses nothing"):
     using("Authorize.Always") shouldBe Set("ObjectStore.scala")
     using("Authorize.*") shouldBe empty

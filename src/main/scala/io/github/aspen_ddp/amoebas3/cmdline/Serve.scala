@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{BackgroundWork, Caretaker, Gateway, GatewayConfig, GatewayNameTaken,
   GatewayNames, GatewayRemoved, GatewayRunning, Liveness, StampRole}
+import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleScheduler
 import io.github.aspen_ddp.asyncs3.netty.{NettyServer, NettyServerConfig}
 import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Handler}
 import io.github.aspen_ddp.aspen.client.AspenClient
@@ -12,6 +13,7 @@ import io.github.aspen_ddp.aspen.client.AspenClient
 import java.io.PrintStream
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.DurationInt
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -33,7 +35,8 @@ final case class ServeOptions(serviceName: String,
 /** A started `serve`: its gateway and listener. `liveness` completes when this process's first stamp commits, and
   * fails, once `exit` was called, GatewayRunning when another process runs the gateway and GatewayRemoved when the
   * gateway was removed. `settled` completes once the settle period is over and the gateway's tasks, cleanup drainer and
-  * repacker have started, and its `caretaker`, which looks after the service's gateways that are down
+  * repacker have started, and its `caretaker`, which looks after the service's gateways that are down, and the
+  * scheduler of its lifecycle runs
   */
 final class Serving(val gateway: Gateway,
                     val server: NettyServer,
@@ -46,10 +49,11 @@ object Serve:
     * `listening on host:port` (the bound port) to `out`. Then, in the background, its `Liveness` takes the stamp
     * (watching it first, unless `options.force` or a caretaker holds it) and, after the settle period, starts the
     * gateway's background work (`BackgroundWork`): that work, which could harm another process running the gateway,
-    * starts only there, and with it the `Caretaker` of the service's gateways that are down. `exit` is how the process
-    * ends when it must stop (`halt` in production). A failure before the listener binds fails the future, the gateway,
-    * if started, stopped: nothing was stamped, and no background work ran. Once it listens, a stamp that cannot be
-    * taken (other than a refusal, which exits itself) or background work that fails to start calls `exit` too
+    * starts only there, and with it the `Caretaker` of the service's gateways that are down and the
+    * `LifecycleScheduler`. `exit` is how the process ends when it must stop (`halt` in production). A failure before
+    * the listener binds fails the future, the gateway, if started, stopped: nothing was stamped, and no background work
+    * ran. Once it listens, a stamp that cannot be taken (other than a refusal, which exits itself) or background work
+    * that fails to start calls `exit` too
     */
   def start(client: AspenClient, options: ServeOptions, out: PrintStream, exit: String => Unit): Future[Serving] =
     start(client, options, out, exit, config => Gateway.start(client, config, resume = false))
@@ -76,6 +80,10 @@ object Serve:
           case _: GatewayNameTaken if again => startNamed(again = false)
 
     startNamed(again = true).flatMap: gateway =>
+      if gateway.config.lifecycleDay != 1.day then
+        scribe.warn(s"Gateway ${gateway.id} takes a day of a lifecycle rule to last ${gateway.config.lifecycleDay}, " +
+          "not one day: objects are deleted at other times than their rules say, far too soon if it is shorter. This " +
+          "is for tests only")
       val bound = Try:
         val buckets = new BucketRegistry(gateway.service)
         val credentials = new AspenCredentialProvider(new AccessKeys(gateway.service),
@@ -92,7 +100,9 @@ object Serve:
           val liveness = new Liveness(gateway, StampRole.Own(options.force), exit).start: () =>
             settled.complete(Try:
               background(gateway, buckets)
-              Caretaker.start(gateway))
+              val caretaker = Caretaker.start(gateway)
+              LifecycleScheduler.start(gateway, buckets)
+              caretaker)
           watch(gateway, liveness, settled.future, exit)
           Serving(gateway, server, liveness, settled.future)
         catch case NonFatal(err) =>

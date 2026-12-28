@@ -15,6 +15,7 @@ import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, Headers}
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   GetObjectRequest, PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -25,11 +26,12 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
-import java.util.UUID
+import java.util.{Base64, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 import scala.jdk.FutureConverters.*
 import scala.util.{Random, Try}
 
@@ -128,23 +130,27 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
     new Random(1).nextBytes(b)
     b
 
-  /** Sends `method path` signed as an SDK signs it, with `body` */
+  /** Sends `method path?query` signed as an SDK signs it, with `body` and `more` headers, unsigned */
   private def send(port: Int, method: String, path: String, credentials: Credentials,
-                   body: Array[Byte] = Array.emptyByteArray): Future[HttpResponse[String]] =
+                   body: Array[Byte] = Array.emptyByteArray, query: String = "",
+                   more: Map[String, String] = Map.empty): Future[HttpResponse[String]] =
     val amzDate = AmzDate.format(Instant.now())
     val date = amzDate.take(8)
     val host = s"$Host:$port"
     val payload = SigV4.sha256Hex(body)
     val headers = Headers("host" -> host, "x-amz-content-sha256" -> payload, "x-amz-date" -> amzDate)
     val signed = Seq("host", "x-amz-content-sha256", "x-amz-date")
-    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, SigV4.canonicalQuery("").get,
+    val canonical = SigV4.canonicalRequest(method, SigV4.canonicalUri(path).get, SigV4.canonicalQuery(query).get,
       headers, signed, payload)
     val scope = SigV4.scope(date, Region, "s3")
     val signature = SigV4.signature(SigV4.signingKey(credentials.secretAccessKey, date, Region, "s3"),
       SigV4.stringToSign(amzDate, scope, canonical))
     val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
       s"SignedHeaders=${signed.mkString(";")}, Signature=$signature"
-    val request = HttpRequest.newBuilder(URI.create(s"http://$host$path"))
+    val target = if query.isEmpty then path else s"$path?$query"
+    val builder = HttpRequest.newBuilder(URI.create(s"http://$host$target"))
+    more.foreach(builder.header(_, _))
+    val request = builder
       .method(method,
         if body.isEmpty then HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
       .header("x-amz-content-sha256", payload)
@@ -334,6 +340,31 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       info.live shouldBe TreeSlot.Second
       info.uniform shouldBe true
       java.util.Arrays.equals(read, bytes) shouldBe true
+
+  atest("a served gateway expires objects by its lifecycle day, and warns that this is not one day"):
+    val lines = new ConcurrentLinkedQueue[String]()
+    val handler = scribe.handler.LogHandler(scribe.Level.Warn)(r => lines.add(r.logOutput.plainText))
+    val rules = ("<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>tmp/</Prefix>" +
+      "</Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>").getBytes(UTF_8)
+    val md5 = Base64.getEncoder.encodeToString(MessageDigest.getInstance("MD5").digest(rules))
+    val o = options(1.second)
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.cmdline.Serve", handler):
+      for
+        service <- newService()
+        credentials <- new AccessKeys(service).create(Owner)
+        serving <- serve(o.copy(gateway = o.gateway.andThen(_.copy(lifecycleDay = 2.seconds))))
+        port = serving.server.port
+        _ <- send(port, "PUT", s"/$Bucket", credentials)
+        put <- send(port, "PUT", s"/$Bucket", credentials, rules, "lifecycle", Map("Content-MD5" -> md5))
+        _ <- send(port, "PUT", s"/$Bucket/tmp/k", credentials, "hello".getBytes(UTF_8))
+        _ <- send(port, "PUT", s"/$Bucket/k", credentials, "hello".getBytes(UTF_8))
+        _ <- eventually("the object expired", 30.seconds):
+          send(port, "GET", s"/$Bucket/tmp/k", credentials).map(_.statusCode == 404)
+        kept <- send(port, "GET", s"/$Bucket/k", credentials)
+      yield
+        put.statusCode shouldBe 200
+        kept.body shouldBe "hello"
+        lines.asScala.count(l => l.contains(serving.gateway.id.toString) && l.contains("2 seconds")) shouldBe 1
 
   atest("a write of the first process survives a forced start of the second"):
     val aExits = Exits()

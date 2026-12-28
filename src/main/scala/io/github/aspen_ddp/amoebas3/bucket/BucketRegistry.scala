@@ -46,7 +46,7 @@ case class BucketNotDamaged(name: String)
   *
   * A request takes a record only through its `AccessCheck` (`get`, `getRevised`, `prepareGuardLive`), so none uses a
   * bucket it was not checked against; background work, and an administrator's `BucketGrants`, read it unchecked
-  * (`getUnchecked`).
+  * (`getUnchecked`, `withLifecycle`).
   *
   * Every settled tree is built by the operation that uses it: its read deadline starts when it is built
   */
@@ -281,18 +281,30 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * every owner
     */
   def list(owner: AccountId): Future[Vector[BucketInfo]] =
-    val owned = ArrayBuffer.empty[BucketInfo]
+    scan: (name, record) =>
+      Option.when(isOwnedBy(name, record, owner))(info(name, record))
+
+  /** Every bucket whose record names lifecycle rules, in name order, with that record, from a settled scan of the
+    * registry: for the runs of those rules, never for a request. A record that does not parse is logged and left out
+    */
+  private[amoebas3] def withLifecycle(): Future[Vector[(String, BucketRecord)]] =
+    scan: (name, record) =>
+      Option.when(!record.lifecycleId.isEmpty)((name, record))
+
+  /** What `f` takes of the buckets, in name order, from a settled scan of the registry. A record that does not parse is
+    * logged and left out
+    */
+  private def scan[A](f: (String, BucketRecord) => Option[A]): Future[Vector[A]] =
+    val taken = ArrayBuffer.empty[A]
     service.tree(ServiceTree.Buckets, deadlinePerRead = true).foreach: (_, key, vs) =>
+      val name = new String(key.bytes, UTF_8)
       Try(BucketRecord.parseFrom(vs.value.bytes)) match
-        case Success(record) =>
-          val name = new String(key.bytes, UTF_8)
-          if isOwnedBy(name, record, owner) then
-            owned += info(name, record)
+        case Success(record) => taken ++= f(name, record)
         case Failure(err) =>
-          scribe.error(s"The record of bucket ${new String(key.bytes, UTF_8)} is damaged, and left out of listings " +
+          scribe.error(s"The record of bucket $name is damaged, and left out of listings " +
             s"(bucket-delete-damaged removes it): $err")
       Future.unit
-    .map(_ => owned.toVector)
+    .map(_ => taken.toVector)
 
   /** Removes the bucket `name`, whose record is damaged (`Buckets.isDamagedRecord`), from the registry, whatever it
     * holds: its record no longer says where its trees are, or whose it is, so that nobody may delete it. Its objects

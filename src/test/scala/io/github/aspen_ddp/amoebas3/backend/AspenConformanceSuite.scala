@@ -2,14 +2,18 @@ package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.accounts.Accounts
-import io.github.aspen_ddp.amoebas3.bucket.{BucketGrants, BucketRegistry}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketGrants, BucketRegistry, BucketSettings, Buckets}
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
+import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleRuns
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{Permission, StorageBackend}
 import io.github.aspen_ddp.asyncs3.testkit.StorageBackendConformance
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.scalatest.Assertion
 
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -56,6 +60,35 @@ class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance
       val revoked = access.grants.keySet.diff(grants.keySet).map(_ -> Set.empty[Permission])
       (revoked ++ grants).foldLeft(Future.unit):
         case (done, (account, rights)) => done.flatMap(_ => granted.set(bucket, account, rights))
+
+  /** A run as of `now`, though one of today may be done: waits until it is over. A bucket without rules has none */
+  override protected def runLifecycle(bucket: String, now: Instant): Option[Future[Unit]] = gateway.map: g =>
+    val buckets = new BucketRegistry(g.service)
+    val settings = new BucketSettings(g.service, buckets)
+
+    def record(): Future[BucketRecord] = buckets.getUnchecked(bucket).map(_.get)
+
+    /** The last run, and the revision of its key, which tells it from an equal one before it */
+    def last(): Future[(Option[LifecycleRun], ObjectRevision)] =
+      for
+        r <- record()
+        held <- client.settledReader.read(Buckets.settingsObject(r))
+      yield
+        (LifecycleRuns.read(held), held.contents(BucketSettings.RunKey).revision)
+
+    def over(before: ObjectRevision): Future[Unit] =
+      last().flatMap: (run, revision) =>
+        if revision != before && run.exists(_.state.isDone) then Future.unit
+        else client.after(20.millis).flatMap(_ => over(before))
+
+    g.lifecycleClock = () => now.toEpochMilli
+    for
+      (_, before) <- last()
+      claimed <- LifecycleRuns.claim(g, buckets, settings, bucket)
+      hasRules <- record().map(!_.lifecycleId.isEmpty)
+      _ = assert(claimed == hasRules, s"the run of $bucket was claimed: $claimed")
+      _ <- if claimed then over(before) else Future.unit
+    yield ()
 
   override def subFixtureTeardown(): Unit =
     gateway.foreach(_.stop())

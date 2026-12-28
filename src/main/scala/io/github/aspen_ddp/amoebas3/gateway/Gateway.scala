@@ -172,7 +172,7 @@ object Gateway:
       summaries
 
   /** The registry's (gateway id, state object), in id order */
-  private[gateway] def registeredGateways(service: Service): Future[List[(UUID, KeyValueObjectPointer)]] =
+  private[amoebas3] def registeredGateways(service: Service): Future[List[(UUID, KeyValueObjectPointer)]] =
     given ExecutionContext = service.client.clientContext
     val found = new ConcurrentLinkedQueue[(UUID, KeyValueObjectPointer)]()
     service.tree(ServiceTree.Gateways, deadlinePerRead = true).foreach: (_, key, vs) =>

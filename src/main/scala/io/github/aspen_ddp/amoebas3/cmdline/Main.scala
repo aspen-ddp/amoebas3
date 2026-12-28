@@ -149,6 +149,16 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
           "work, and how long a task that no process seems to run is left before it is run here. " +
           s"Default: ${d.takeOverAfter}"):
         (g, x) => g.copy(takeOverAfter = x),
+      opt[Int]("lifecycle-parallelism").valueName("<count>").
+        text("How many lifecycle runs, each of one bucket, may be under way when the gateway begins another. 0: this " +
+          s"gateway begins none. Default: ${d.lifecycleParallelism}").
+        validate(x => if x >= 0 then success else failure("--lifecycle-parallelism must not be negative")).
+        action((x, c) => c.copy(gateway = c.gateway.andThen(_.copy(lifecycleParallelism = x)))),
+      opt[FiniteDuration]("lifecycle-day").valueName("<duration>").
+        text("For tests only: how long a day of a lifecycle rule lasts, at least 1s. With less than a day, objects " +
+          s"expire far too soon. The same on every gateway of a service. Default: ${d.lifecycleDay}").
+        validate(x => if x >= 1.second then success else failure("--lifecycle-day must be at least 1 second")).
+        action((x, c) => c.copy(gateway = c.gateway.andThen(_.copy(lifecycleDay = x)))),
 
       serviceArg(p),
       arg[String]("<gateway-name>").
