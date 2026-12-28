@@ -100,7 +100,10 @@ lifecycle run leaves such an object to the next run.
   cache is never stale: a request goes by the id its own read of the record found. A read of the settings object that
   finds a later id uses, and caches, what it found
 - **Damage.** Rules that do not parse, or are lost, fail GetBucketLifecycleConfiguration, logged; requests go without
-  the header; no run starts, so nothing is deleted. A put or delete writes over what does not parse
+  the header; no run starts, so nothing is deleted. A put or delete writes over what does not parse. Fields that are
+  not known count as damage too, in every message: one may be a condition whose tag was corrupted, without which its
+  rule would name more. A field cleanly lost is not found. A gateway remembers the id of rules that do not parse for a
+  minute, so that not every request reads and logs them again; new rules have a new id, and apply at once
 
 The settings object is read whole, so large rules slow the bucket's cross-origin requests. The limit on the request
 (512 KiB, below) bounds that.
@@ -151,7 +154,11 @@ it may be over by then, and must not be followed by a second one. The claim is g
 of the run key that its transaction requires. A gateway claims only while it runs fewer than `lifecycleParallelism` runs
 (default 2), and goes through the due buckets in random order, so that gateways share them. Those that a look found no
 room for follow as runs end, without another walk. A claim that has not ended after a minute no longer holds up the
-others; it may still commit, and its run is then one more than the limit if its place was taken.
+others; it may still commit, and its run is then one more than the limit if its place was taken. A known limit: one that
+hangs for good in its transaction, whose reads of trees have no deadline, keeps its place among the gateway's runs, and
+its bucket from this gateway, until the gateway restarts. A look that skips such a bucket logs a warning.
+
+A run dated later than tomorrow means that a gateway's clock is wrong. The bucket counts as due, and a warning names it.
 
 **After a crash** the task is still enrolled: the gateway's next start resumes it, or its caretaker. `gateway-remove`
 refuses a gateway with tasks left. A run key that does not parse, or names a gateway no longer registered, counts as no
@@ -200,7 +207,8 @@ again at once.
   the entry. Keys that moved on are left. If that transaction fails, the same handling purges the keys in halves, down
   to single ones, each group committed by itself; the entry ends once no key is left
 - `FreeData` already takes many segments: those of the batch go together
-- `FreeObject` stays one for each root object, as each lowers a count
+- `FreeObject` stays one for each reference to a root object, as each lowers its count: several for one that copies
+  share
 - A cleanup entry is cut at 4 KiB (my call), as it must fit a 16 KiB node of the queue beside others. One that holds a
   single item may be larger
 

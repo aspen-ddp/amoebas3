@@ -128,7 +128,8 @@ the work waits for the next gateway to start.
 - A gateway that was only slow does no harm when it goes on: it finds its stamp replaced, and exits. Large uploads it
   was receiving then may fail with a 503
 - A very long `--take-over-after` turns caretaking off in that gateway. It also turns off the gateway's regular look for
-  bucket deletions of its own that no process runs, as one enrolled late by a process it took over from
+  bucket deletions and lifecycle runs of its own that no process runs, as one enrolled late by a process it took over
+  from
 - A gateway of a version before this one, started again while a newer one looks after it, takes the caretaker for a
   second process of its own and exits: it needs `--force`
 
@@ -369,8 +370,13 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
 - Rules on versions (`ExpiredObjectDeleteMarker`, `NoncurrentVersionExpiration`) are kept and shown, but do nothing yet
 - A request to a bucket without rules makes no more reads than before. With rules, GET, HEAD, PUT, copy and
   CompleteMultipartUpload cost one more settled read if the gateway does not have the rules in memory
-- If the rules are damaged or lost, `get-bucket-lifecycle-configuration` fails, answers go without `x-amz-expiration`,
-  and nothing expires. Putting or deleting the rules mends that, unless the bucket's whole settings object is lost
+- If the rules are damaged or lost, `get-bucket-lifecycle-configuration` fails, nothing expires, and answers go without
+  `x-amz-expiration`, unless the gateway still has the rules in memory. Putting or deleting the rules mends that, unless
+  the bucket's whole settings object is lost
+
+**Give no bucket lifecycle rules before every gateway of the service runs a version that knows them.** An older one,
+looking after a gateway that is down, could not run its lifecycle tasks, and of the tombstones that a run leaves, which
+are purged many at a time, it would purge one and leave the others in the index.
 
 Two options of `serve`:
 
