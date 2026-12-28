@@ -112,13 +112,13 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
     client.transact: tx =>
       given Transaction = tx
       tx.replaySafe("test: a raw queue entry")
-      g.cleanupQueue(settled = false)
+      g.cleanupQueue(0, settled = false)
         .prepareUpdates(List(TKVLInsert(key, Value(bytes), requireDoesNotExist = true)), Nil)
         .map(_ => key)
 
   /** The cleanup queue's keys, read without parsing the entries */
   private def queueKeys(g: Gateway): Future[List[Key]] =
-    g.cleanupQueue().foldLeft(List.empty[Key])((acc, contents) => acc ++ contents.keys)
+    allQueued(g).map(_.map(_._2.key))
 
   private def allProvenDeleted(pointers: Seq[ObjectPointer]): Future[List[Boolean]] =
     Future.traverse(pointers.toList)(provenDeleted(client, _))

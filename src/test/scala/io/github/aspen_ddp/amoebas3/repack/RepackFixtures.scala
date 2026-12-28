@@ -148,10 +148,8 @@ trait RepackFixtures extends AmoebaS3Suite with CleanupFixtures:
   protected def keyRequirements(txd: TransactionDescription): List[KeyValueUpdate.KeyRequirement] =
     txd.requirements.collect { case u: KeyValueUpdate => u.requirements }.flatten
 
-  /** The gateway's cleanup queue, in order, as a handler is given it */
-  protected def gatewayEntries(f: RepackFixture): Future[List[QueueEntry]] =
-    f.gateway.cleanupQueue().foldLeft(List.empty[QueueEntry]): (acc, contents) =>
-      acc ++ contents.toList.map((k, vs) => QueueEntry(k, vs.revision, Gateway.dueOf(k), vs.value.bytes))
+  /** The entries of the gateway's cleanup queues, each with its queue, as a handler is given it */
+  protected def gatewayEntries(f: RepackFixture): Future[List[(Int, QueueEntry)]] = allQueued(f.gateway)
 
   /** How many transactions freed the object `p` */
   protected def freesOf(audit: PinAudit, p: ObjectPointer): Int =

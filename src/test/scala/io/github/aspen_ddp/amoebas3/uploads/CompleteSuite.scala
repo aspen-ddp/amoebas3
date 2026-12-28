@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, S3Errors}
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
@@ -93,9 +94,7 @@ class CompleteSuite extends AmoebaS3Suite:
           .map(_.map(vs => IndexEntries.parse(vs.value.bytes)))
 
     def queued: Future[List[(Long, CleanupEntry)]] =
-      gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.toList.map: (k, vs) =>
-          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
+      CleanupFixtures.queued(gateway)
 
   /** Segments of `Segment` bytes, counting the uses of the data allocator and the segment reads; an assembly of
     * `batch` pointers a step

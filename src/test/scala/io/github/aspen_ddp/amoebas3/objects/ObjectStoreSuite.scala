@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, RetryCounters}
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
@@ -64,9 +65,7 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         buckets.indexTree(Bucket, r).foldLeft(0)((n, contents) => n + contents.size)
 
     def queued: Future[List[(Long, CleanupEntry)]] =
-      gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.toList.map: (k, vs) =>
-          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
+      CleanupFixtures.queued(gateway)
 
     def freed: Future[List[(Long, Seq[DataObjectPointer])]] =
       queued.map(_.collect:

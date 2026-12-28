@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.cleanup.TreeFrees
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue,
@@ -199,9 +200,7 @@ class LargeObjectSuite extends AmoebaS3Suite:
       gateway.inFlight().get(InFlightEntries.key(writeId)).map(_.map(vs => InFlightEntries.parse(vs.value.bytes)))
 
     def queued: Future[List[(Long, CleanupEntry)]] =
-      gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.toList.map: (k, vs) =>
-          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
+      CleanupFixtures.queued(gateway)
 
   private def setup(nodeSize: Int = 16 * 1024, segment: Int = Segment): Future[Fixture] =
     for

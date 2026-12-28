@@ -196,9 +196,9 @@ final class GatewayRemoval private[amoebas3] (service: Service,
         _ <- beforeInspect()
         loaded <- load(stateObject, registryRevision)
         waitingList <- settledReader.read(loaded.state.waitingList)
-        roots = List(rootIn(loaded.contents, Gateway.CleanupQueueKey), rootIn(loaded.contents, Gateway.InFlightKey),
+        roots = List(rootIn(loaded.contents, Gateway.cleanupQueueKey(0)), rootIn(loaded.contents, Gateway.InFlightKey),
           rootIn(waitingList, WaitingList.RootKey))
-        queued <- length(stateTree(stateObject, Gateway.CleanupQueueKey))
+        queued <- length(stateTree(stateObject, Gateway.cleanupQueueKey(0)))
         inFlight <- length(stateTree(stateObject, Gateway.InFlightKey))
         waiting <- length(WaitingList.tree(client, loaded.state.waitingList, Some(settledReader)))
         executor <- settledReader.read(loaded.state.executorObject)

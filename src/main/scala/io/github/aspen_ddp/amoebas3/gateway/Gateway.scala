@@ -58,12 +58,19 @@ object Gateway:
   // The state object's fixed keys
   private[gateway] val IdKey = Key(1)
   private[amoebas3] val ExecutorKey = Key(2)
-  private[gateway] val CleanupQueueKey = Key(3)
   private[gateway] val InFlightKey = Key(4)
   /** The gateway's liveness stamp, a `GatewayStamp` (`Liveness`) */
   private[amoebas3] val StampKey = Key(5)
   /** The pointer of the object holding the gateway's waiting list (`WaitingList`) */
   private val WaitingListKey = Key(6)
+
+  /** How many cleanup queues a gateway has. Fixed: with a lower number later, the entries of the queues above it would
+    * be handled by nobody
+    */
+  private[amoebas3] val CleanupQueues: Int = 16
+
+  /** The key of the root of the cleanup queue `queue`, from 0 */
+  private[amoebas3] def cleanupQueueKey(queue: Int): Key = Key(100 + queue)
 
   /** What a state object names: the executor object and the waiting list's object */
   private[gateway] final case class State(stateObject: KeyValueObjectPointer, executorObject: KeyValueObjectPointer,
@@ -157,7 +164,7 @@ object Gateway:
         stamp <- Liveness.read(service, stateObject)
         state <- load(service, id, stateObject)
         queued <- length(new TieredKeyValueList(client,
-          new KVObjectRootManager(client, CleanupQueueKey, stateObject, TierCache.default(), reader)))
+          new KVObjectRootManager(client, cleanupQueueKey(0), stateObject, TierCache.default(), reader)))
         waiting <- length(WaitingList.tree(client, state.waitingList, reader))
       yield
         val age = stamp.map(s => math.max(0L, clock() - s._1.writtenMillis))
@@ -213,7 +220,7 @@ object Gateway:
       found.map(vs => (KeyValueObjectPointer(vs.value.bytes), vs.revision))
 
   /** Reads the registered state object (settled), which must name the gateway, its executor object and its waiting
-    * list
+    * list, and hold the root of every cleanup queue
     */
   private def load(service: Service,
                    id: UUID,
@@ -230,13 +237,15 @@ object Gateway:
       case (Some(owner), Some(executor), Some(waitingList)) =>
         if byte2uuid(owner.value.bytes) != id then
           throw GatewayStateMismatch(id, stateObject)
+        if !(0 until CleanupQueues).forall(queue => kvos.contents.contains(cleanupQueueKey(queue))) then
+          throw GatewayStateMalformed(id, stateObject)
         State(stateObject, KeyValueObjectPointer(executor.value.bytes),
           KeyValueObjectPointer(waitingList.value.bytes))
       case _ => throw GatewayStateMalformed(id, stateObject)
 
   /** Registers the gateway in one transaction: allocates its executor object (empty), the object of its waiting list
     * (an empty tree) and its state object, holding its id, the pointers of those two and the roots of its empty
-    * cleanup queue and in-flight tree, and inserts id -> state object into the gateway registry. With `name`, also
+    * cleanup queues and in-flight tree, and inserts id -> state object into the gateway registry. With `name`, also
     * registers name -> id in the service's namespace of gateway names (`GatewayNames.namespace`); a name found taken
     * fails GatewayNameTaken: the caller's lookup of it found it free, so another process registered it meanwhile.
     *
@@ -267,7 +276,7 @@ object Gateway:
       for
         _ <- name.fold(Future.unit)(registerName)
         executorObject <- allocator.allocateKeyValueObject(Map())
-        queue <- emptyTree(CleanupQueueKey)
+        queues <- Future.traverse((0 until CleanupQueues).toList)(queue => emptyTree(cleanupQueueKey(queue)))
         inFlight <- emptyTree(InFlightKey)
         waiting <- emptyTree(WaitingList.RootKey)
         waitingList <- allocator.allocateKeyValueObject(Map(waiting))
@@ -275,8 +284,7 @@ object Gateway:
           IdKey -> Value(uuid2byte(id)),
           ExecutorKey -> Value(executorObject.toArray),
           WaitingListKey -> Value(waitingList.toArray),
-          queue,
-          inFlight))
+          inFlight) ++ queues)
         _ <- service.tree(ServiceTree.Gateways, settled = false)
           .prepareSetPinned(registryKey(id), Value(stateObject.toArray), PutRequirement.MustNotExist)
           .recover:
@@ -284,7 +292,7 @@ object Gateway:
       yield
         State(stateObject, executorObject, waitingList)
 
-/** A started gateway of a service: its state object, which holds its cleanup queue and in-flight tree, the object of
+/** A started gateway of a service: its state object, which holds its cleanup queues and in-flight tree, the object of
   * its waiting list, which the state object names, and the task executor on the executor object it names. In process
   * only, it tracks the bucket deletions it runs and remembers the buckets they removed, for `deletedBucketMemory`.
   *
@@ -506,11 +514,12 @@ final class Gateway private[gateway] (val service: Service,
   /** How many timeouts of `within` the timer holds (for tests) */
   private[gateway] def pendingTimeouts: Int = timer.getQueue.size
 
-  /** The cleanup queue: (due time in milliseconds, 8 bytes big-endian; a random UUID, 16 bytes) -> CleanupEntry. With
+  /** The cleanup queue `queue`, from 0 until `CleanupQueues`: (due time in milliseconds, 8 bytes big-endian; a random
+    * UUID, 16 bytes) -> CleanupEntry. The entries of different queues have no order between them. With
     * `deadlinePerRead`, a settled tree reads through a `PerReadSettledReader` (for the drainer's walk)
     */
-  def cleanupQueue(settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
-    tree(CleanupQueueKey, settled, deadlinePerRead)
+  def cleanupQueue(queue: Int, settled: Boolean = true, deadlinePerRead: Boolean = false): TieredKeyValueList =
+    tree(cleanupQueueKey(queue), settled, deadlinePerRead)
 
   /** The staging entries of the requests in progress on this gateway. Their format is A4's. With
     * `deadlinePerRead`, a settled tree reads through a `PerReadSettledReader` (for walks)
@@ -535,7 +544,7 @@ final class Gateway private[gateway] (val service: Service,
     * updates the queue object once. The inserts' `DoesNotExist` is no pin: the caller's transaction must hold one
     */
   def prepareQueueAll(entries: List[(CleanupEntry, Long)])(using Transaction): Future[Unit] =
-    cleanupQueue(settled = false).prepareUpdates(queueInserts(entries), Nil)
+    cleanupQueue(0, settled = false).prepareUpdates(queueInserts(entries), Nil)
 
   /** The inserts of `prepareQueueAll`, for a caller whose own `prepareUpdates` of the queue has more to change */
   private[amoebas3] def queueInserts(entries: List[(CleanupEntry, Long)]): List[TKVLInsert] =

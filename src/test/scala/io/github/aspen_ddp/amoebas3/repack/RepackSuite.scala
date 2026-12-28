@@ -581,7 +581,7 @@ class RepackSuite extends RepackFixtures:
             for
               _ <- f.delete(key)
               free <- gatewayEntries(f).map(_.filter(cleanupEntry(_).entry.isFreeObject).head)
-              _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(free), Finish.Remove(free))
+              _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(free), remove(free))
             yield ()
           outcome <- new SeamedRepack(f, offset => if at.contains(offset) then cancel() else Future.unit,
             () => if at.isEmpty then cancel() else Future.unit).run(entry)
@@ -766,10 +766,10 @@ class RepackSuite extends RepackFixtures:
         made.segments.size shouldBe 2
         readable.sameElements(SmallContent.take(4 * MiB)) shouldBe true
 
-  private def cleanupEntry(q: QueueEntry): CleanupEntry = CleanupEntry.parseFrom(q.bytes)
+  private def cleanupEntry(q: (Int, QueueEntry)): CleanupEntry = CleanupEntry.parseFrom(q._2.bytes)
 
   /** The queue's one entry freeing a replaced tree */
-  private def replacedEntry(f: RepackFixture): Future[QueueEntry] =
+  private def replacedEntry(f: RepackFixture): Future[(Int, QueueEntry)] =
     gatewayEntries(f).map(_.filter(cleanupEntry(_).entry.isFreeReplacedTree)).map: found =>
       found.size shouldBe 1
       found.head
@@ -801,11 +801,11 @@ class RepackSuite extends RepackFixtures:
           _ = if step == "committed, Unknown" then net.reportCommitAsUnknown(changesCount)
           failure <-
             if step == "a segment freed" then Future.successful(interrupted)
-            else handlers.handle(cleanupEntry(q), Finish.Remove(q)).failed
+            else handlers.handle(cleanupEntry(q), remove(q)).failed
           between <- rootInfoOf(root).map(_.count)
           _ <- drainAll(f)
           // As a process does that read the entry before it was removed
-          _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q))
+          _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), remove(q))
           after <- rootInfoOf(root)
           gone <- freed(old.segments ++ old.nodes)
           replaced <- replacedTrees(f)
@@ -840,11 +840,11 @@ class RepackSuite extends RepackFixtures:
         objects <- objectsOf(root)
         _ <- f.delete("k")
         free <- gatewayEntries(f).map(_.filter(cleanupEntry(_).entry.isFreeObject).head)
-        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(free), Finish.Remove(free))
+        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(free), remove(free))
         count <- rootInfoOf(root).map(_.count)
         kept <- freed(objects)
         q <- replacedEntry(f)
-        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q))
+        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), remove(q))
         _ <- nothingLeft(f, objects)
         // Of a root object freed already the entry just goes
         _ <- f.gateway.service.client.transact: tx =>
@@ -871,7 +871,7 @@ class RepackSuite extends RepackFixtures:
           f.gateway.prepareQueue(CleanupEntry(CleanupEntry.Entry.FreeReplacedTree(free)), f.now)(using tx)
         objects <- objectsOf(root)
         q <- replacedEntry(f)
-        failure <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q)).failed
+        failure <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), remove(q)).failed
         _ <- f.pass()
         still <- replacedEntry(f)
         gone <- freed(objects)
@@ -879,7 +879,7 @@ class RepackSuite extends RepackFixtures:
         _ <- reads(f, "k", Small)
       yield
         failure shouldBe an [IllegalStateException]
-        still.key shouldBe q.key
+        still._2.key shouldBe q._2.key
         gone should contain only false
         info.count shouldBe 2
         info.live shouldBe TreeSlot.First
@@ -901,7 +901,7 @@ class RepackSuite extends RepackFixtures:
       old <- treeIn(root, TreeSlot.First)
       made <- treeIn(root, TreeSlot.Second)
       q <- replacedEntry(f)
-      _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), Finish.Remove(q))
+      _ <- new CleanupHandlers(f.gateway, f.buckets).handle(cleanupEntry(q), remove(q))
       gone <- freed(old.segments ++ old.nodes)
       left <- partRecords(f)
       remainders <- queued(f.gateway).map(_.count(_._2.entry.isFreeUploadRemainder))

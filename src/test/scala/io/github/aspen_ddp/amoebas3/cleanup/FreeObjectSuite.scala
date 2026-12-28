@@ -75,10 +75,8 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         tx.replaySafe("test: references dropped")
         gateway.prepareQueueAll(List.fill(n)(free -> (now - 1)))
 
-    /** The queue's entries, as a pass reads them */
-    def entries: Future[List[QueueEntry]] =
-      gateway.cleanupQueue().foldLeft(List.empty[QueueEntry]): (acc, contents) =>
-        acc ++ contents.toList.map((k, vs) => QueueEntry(k, vs.revision, Gateway.dueOf(k), vs.value.bytes))
+    /** The queues' entries, as a pass reads them */
+    def entries: Future[List[(Int, QueueEntry)]] = allQueued(gateway)
 
     /** Of each of `data`, whether it is proven deleted */
     def freed: Future[List[Boolean]] = Future.traverse(data)(provenDeleted(client, _))
@@ -195,9 +193,9 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         _ <- f.queue()
         q <- f.entries.map(_.head)
         handlers = CleanupHandlers(f.gateway, f.buckets)
-        _ <- handlers.handle(f.free, Finish.Remove(q))
+        _ <- handlers.handle(f.free, remove(q))
         // As a process does that read the entry before it was removed
-        _ <- handlers.handle(f.free, Finish.Remove(q))
+        _ <- handlers.handle(f.free, remove(q))
         count <- f.count
         freed <- f.freed
         read <- f.read
@@ -221,11 +219,11 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
           private def afterFirst[T](read: Future[T]): Future[T] =
             read.flatMap: found =>
               if reads.incrementAndGet() > 1 then Future.successful(found)
-              else CleanupHandlers(f.gateway, f.buckets).handle(f.free, Finish.Remove(q)).map(_ => found)
+              else CleanupHandlers(f.gateway, f.buckets).handle(f.free, remove(q)).map(_ => found)
           override private[cleanup] def readRoot(rootObject: KeyValueObjectPointer) =
             afterFirst(super.readRoot(rootObject))
           override private[cleanup] def stillQueued(finish: Finish) = afterFirst(super.stillQueued(finish))
-        _ <- raced.handle(f.free, Finish.Remove(q)).failed
+        _ <- raced.handle(f.free, remove(q)).failed
         count <- f.count
         queue <- queued(f.gateway)
         freed <- f.freed

@@ -1,10 +1,10 @@
 package io.github.aspen_ddp.amoebas3.gateway
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
@@ -18,7 +18,7 @@ import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 import scala.util.Success
 
-class GatewaySuite extends AmoebaS3Suite:
+class GatewaySuite extends AmoebaS3Suite with CleanupFixtures:
 
   private def entries(tree: TieredKeyValueList): Future[Int] =
     tree.foldLeft(0)((n, contents) => n + contents.size)
@@ -59,30 +59,33 @@ class GatewaySuite extends AmoebaS3Suite:
       started.map(_.id) shouldBe configs.map(_.gatewayId)
       inRegistry.map(_.isDefined) shouldBe configs.map(_ => true)
 
-  atest("first start registers the gateway with an empty queue and in-flight tree"):
+  atest("first start registers the gateway with 16 empty queues and an in-flight tree"):
     val cfg = config()
     for
       service <- newService()
       gateway <- Gateway.start(client, cfg)
       inRegistry <- registered(service, cfg.gatewayId)
       (stateId, _) <- stateOf(gateway)
-      queued <- entries(gateway.cleanupQueue())
+      queued <- Future.traverse((0 until 16).toList)(queue => entries(gateway.cleanupQueue(queue)))
+      state <- client.settledReader.read(gateway.stateObject)
       inFlight <- entries(gateway.inFlight())
     yield
+      (0 until 16).map(queue => state.contents.contains(Gateway.cleanupQueueKey(queue))) should contain only true
       gateway.id shouldBe cfg.gatewayId
       gateway.config shouldBe cfg
       gateway.service.id shouldBe service.id
       inRegistry shouldBe Some(gateway.stateObject)
       stateId shouldBe cfg.gatewayId
-      (queued, inFlight) shouldBe (0, 0)
+      queued shouldBe List.fill(16)(0)
+      inFlight shouldBe 0
 
   atest("a cleanup queue reading with a deadline per read outlives the read deadline; a settled one does not"):
     val cfg = config().copy(readDeadline = 300.millis)
     for
       _ <- newService()
       gateway <- Gateway.start(client, cfg)
-      perRead = gateway.cleanupQueue(deadlinePerRead = true)
-      shared = gateway.cleanupQueue()
+      perRead = gateway.cleanupQueue(0, deadlinePerRead = true)
+      shared = gateway.cleanupQueue(0)
       _ <- client.after(400.millis)
       found <- perRead.get(Key(Array[Byte](1)))
       expired <- shared.get(Key(Array[Byte](1))).failed
@@ -153,7 +156,7 @@ class GatewaySuite extends AmoebaS3Suite:
       _ = first.stop()
       second <- Gateway.start(client, cfg)
       (_, executorAfter) <- stateOf(second)
-      queued <- entries(second.cleanupQueue())
+      queued <- allQueued(second).map(_.size)
       gateways <- entries(service.tree(ServiceTree.Gateways))
     yield
       second.stateObject shouldBe first.stateObject
@@ -175,7 +178,7 @@ class GatewaySuite extends AmoebaS3Suite:
       _ = first.stop()
       second <- Gateway.start(client, cfg)
       waiting <- second.waiting(deadlinePerRead = true).get(key)
-      queued <- entries(second.cleanupQueue())
+      queued <- allQueued(second).map(_.size)
       other <- Gateway.start(client, config())
     yield
       atFirst shouldBe 0
@@ -193,8 +196,8 @@ class GatewaySuite extends AmoebaS3Suite:
       (_, executorB) <- stateOf(b)
       _ <- queue(a, 1000)
       _ <- queue(a, 2000)
-      queuedA <- entries(a.cleanupQueue())
-      queuedB <- entries(b.cleanupQueue())
+      queuedA <- allQueued(a).map(_.size)
+      queuedB <- allQueued(b).map(_.size)
       gateways <- entries(service.tree(ServiceTree.Gateways))
     yield
       a.stateObject should not be b.stateObject
@@ -228,12 +231,12 @@ class GatewaySuite extends AmoebaS3Suite:
       gateway <- Gateway.start(client, config())
       _ <- queue(gateway, 5000)
       _ <- queue(gateway, 256)
-      queued <- gateway.cleanupQueue().foldLeft(Map.empty[Key, ValueState])(_ ++ _)
+      queued <- allQueued(gateway).map(_.map(_._2))
     yield
-      val due = queued.keys.toList.map(k => ByteBuffer.wrap(k.bytes).getLong)
+      val due = queued.map(q => ByteBuffer.wrap(q.key.bytes).getLong)
       due.sorted shouldBe List(256L, 5000L)
-      queued.keys.map(_.bytes.length).toSet shouldBe Set(24)
-      queued.values.map(vs => CleanupEntry.parseFrom(vs.value.bytes)).toSet shouldBe Set(freeBucket)
+      queued.map(_.key.bytes.length).toSet shouldBe Set(24)
+      queued.map(q => CleanupEntry.parseFrom(q.bytes)).toSet shouldBe Set(freeBucket)
 
   atest("a gateway started in this process cannot start again until it stops"):
     val cfg = config()
@@ -271,6 +274,21 @@ class GatewaySuite extends AmoebaS3Suite:
       err shouldBe GatewayStateMalformed(cfg.gatewayId, empty)
       again shouldBe err
       Gateway.lookup(cfg.gatewayId) shouldBe None
+
+  atest("a state object lacking one cleanup queue's root fails GatewayStateMalformed"):
+    for
+      _ <- newService()
+      outcomes <- Future.traverse(List(0, 15)): queue =>
+        val cfg = config()
+        for
+          first <- Gateway.start(client, cfg)
+          _ = first.stop()
+          _ <- setKey(client, first.stateObject, Gateway.cleanupQueueKey(queue), None)
+          err <- Gateway.start(client, cfg).failed
+        yield (err, GatewayStateMalformed(cfg.gatewayId, first.stateObject))
+    yield
+      outcomes.foreach((err, expected) => err shouldBe expected)
+      outcomes.size shouldBe 2
 
   atest("within: f's value when f completes first, its timeout cancelled"):
     for

@@ -32,10 +32,10 @@ final case class QueueEntry(key: Key, revision: ObjectRevision, due: Long, bytes
 
 /** How a handler's last transaction ends its entry */
 enum Finish:
-  /** The entry is the queue entry `q`: the last transaction deletes it under its revision (the pin), and queues
-    * `queue`, each entry with its due time
+  /** The entry is `q` of the gateway's cleanup queue `from`: the last transaction deletes it there under its revision
+    * (the pin), and queues `queue`, each entry with its due time, in the same cleanup queue
     */
-  case Remove(q: QueueEntry, queue: List[(CleanupEntry, Long)] = Nil)
+  case Remove(from: Int, q: QueueEntry, queue: List[(CleanupEntry, Long)] = Nil)
 
   /** The entry is handled inside another handler, which ends it: nothing to delete. A last transaction that stages
     * nothing else is not committed
@@ -102,11 +102,11 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         case CleanupEntry.Entry.Empty => throw new IllegalStateException("A cleanup entry has no case set")
 
   /** Stages the end of the entry: for `Remove`, the queue entry deleted under its revision and what follows it queued,
-    * in one `prepareUpdates`, as both change the queue's tree
+    * in one `prepareUpdates`, as both change the tree of the entry's own cleanup queue
     */
   def prepareFinish(finish: Finish)(using Transaction): Future[Unit] = finish match
-    case Finish.Remove(q, queue) =>
-      gateway.cleanupQueue(settled = false)
+    case Finish.Remove(from, q, queue) =>
+      gateway.cleanupQueue(from, settled = false)
         .prepareUpdates(gateway.queueInserts(queue), Nil, deletesAtRevision = List(q.key -> q.revision))
     case Finish.Nested => Future.unit
 
@@ -152,8 +152,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       case None => last(finish)(Future.successful(0))
       case Some(root) if root.count > 1 =>
         (finish, root.rewrite) match
-          case (Finish.Remove(q, queue), Some(rewrite)) if root.count == 2 =>
-            cancelRewrite(rootObject, root, rewrite, q, queue)
+          case (Finish.Remove(from, q, queue), Some(rewrite)) if root.count == 2 =>
+            cancelRewrite(rootObject, root, rewrite, from, q, queue)
           case (_: Finish.Remove, _) => last(finish)(lowerCount(rootObject, root))
           case (Finish.Nested, _) =>
             scribe.error(s"Root object ${rootObject.id}, named by an object entry left in a deleted bucket, has " +
@@ -210,7 +210,8 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     RootObjects.prepareChangeCount(rootObject, root, -1)
     Future.successful(1)
 
-  /** Cancels the rewrite `rewrite` of `rootObject`, read as `root` with the count 2, for the `FreeObject` entry `q`.
+  /** Cancels the rewrite `rewrite` of `rootObject`, read as `root` with the count 2, for the `FreeObject` entry `q` of the
+    * cleanup queue `from`.
     * One transaction lowers the count to 1 and removes the rewrite key (`RootObjects.prepareCancelRewrite`), deletes
     * the waiting list entry, of whichever gateway, under its revision, and replaces `q` by a `FreeObject` due now,
     * which finds the count 1 and frees everything (`queue` is queued too). Every write a rewrite makes requires its
@@ -220,15 +221,15 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * references counted is a live object's, and the transaction must not commit. A waiting list entry found absent
     * was removed, with the rewrite key, after the root object was read: `KeyNotAtRevision`, to be handled again
     */
-  private def cancelRewrite(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite, q: QueueEntry,
-                            queue: List[(CleanupEntry, Long)]): Future[Unit] =
+  private def cancelRewrite(rootObject: KeyValueObjectPointer, root: RootInfo, rewrite: Rewrite, from: Int,
+                            q: QueueEntry, queue: List[(CleanupEntry, Long)]): Future[Unit] =
     val settled = client.settledReaderBy(gateway.service.readDeadline.fromNow)
     WaitingList.tree(client, rewrite.waitingList, Some(settled)).get(rewrite.key).flatMap:
       case None => Future.failed(KeyNotAtRevision(rewrite.key, rewrite.revision))
       case Some(entry) =>
         val free = CleanupEntry(CleanupEntry.Entry.FreeObject(
           CleanupEntry.FreeObject(ByteString.copyFrom(rootObject.toArray))))
-        last(Finish.Remove(q, (free -> System.currentTimeMillis()) :: queue)):
+        last(Finish.Remove(from, q, (free -> System.currentTimeMillis()) :: queue)):
           RootObjects.prepareCancelRewrite(rootObject, root, rewrite)
           WaitingList.tree(client, rewrite.waitingList, None)
             .prepareUpdates(Nil, Nil, deletesAtRevision = List(rewrite.key -> entry.revision)).map(_ => 2)
@@ -239,7 +240,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     * unknown), so the 1 may be the reference of a live object. A seam: tests handle the entry elsewhere here
     */
   private[cleanup] def stillQueued(finish: Finish): Future[Boolean] = finish match
-    case Finish.Remove(q, _) => gateway.cleanupQueue().get(q.key).map(_.isDefined)
+    case Finish.Remove(from, q, _) => gateway.cleanupQueue(from).get(q.key).map(_.isDefined)
     case Finish.Nested => Future.successful(true)
 
   /** `FreeTree`: the tree freed without its segments, then one transaction frees the root object (if not already
@@ -412,9 +413,10 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     val uploadKey = Key(r.uploadKey.toByteArray)
     inBucket(r.bucket, creationId, finish): record =>
       val ending = finish match
-        case Finish.Remove(q, queue) =>
+        case Finish.Remove(from, q, queue) =>
           val purge = UploadRecords.purge(r.bucket, record, uploadKey, endId)
-          Finish.Remove(q, (purge -> (System.currentTimeMillis() + IndexEntries.TombstonePurgeDelay.toMillis)) :: queue)
+          val due = System.currentTimeMillis() + IndexEntries.TombstonePurgeDelay.toMillis
+          Finish.Remove(from, q, (purge -> due) :: queue)
         case Finish.Nested => finish
       freeParts(buckets.uploadsTree(r.bucket, record, settled = false), uploadId, taken, ending,
         walk = buckets.uploadsTree(r.bucket, record, deadlinePerRead = true))

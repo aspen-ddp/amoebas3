@@ -86,7 +86,7 @@ class GatewayRemovalSuite extends CaretakingFixtures:
       state <- client.settledReader.read(g.stateObject)
       waiting <- client.settledReader.read(g.waitingList)
       taskObjects <- tasks(g).map(_.map(_._1))
-      roots = List(state.contents(Gateway.CleanupQueueKey), state.contents(Gateway.InFlightKey),
+      roots = List(state.contents(Gateway.cleanupQueueKey(0)), state.contents(Gateway.InFlightKey),
         waiting.contents(WaitingList.RootKey))
       trees <- Future.traverse(roots)(vs => walk(client, Root(client, vs.value.bytes)))
     yield
@@ -415,7 +415,7 @@ class GatewayRemovalSuite extends CaretakingFixtures:
     ending: _ =>
       val damages = List[Gateway => Future[Unit]](
         g => setKey(client, g.stateObject, Gateway.ExecutorKey, None),
-        g => setKey(client, g.stateObject, Gateway.CleanupQueueKey, Some(Array[Byte](-1))),
+        g => setKey(client, g.stateObject, Gateway.cleanupQueueKey(0), Some(Array[Byte](-1))),
         g => StampFixtures.damageStamp(g),
         g => StampFixtures.deleteStateObject(g).flatMap(_ => waitForTransactionsToComplete()))
       for
@@ -480,7 +480,7 @@ class GatewayRemovalSuite extends CaretakingFixtures:
         _ = g.stop()
         objects <- objectsOfGateway(g)
         queue <- client.settledReader.read(g.stateObject)
-          .flatMap(s => walk(client, Root(client, s.contents(Gateway.CleanupQueueKey).value.bytes)))
+          .flatMap(s => walk(client, Root(client, s.contents(Gateway.cleanupQueueKey(0)).value.bytes)))
         r = removal(g)
         _ = r.beforeFree = () =>
           if calls.incrementAndGet() == 1 then Future.failed(new Exception("test: no free")) else Future.unit

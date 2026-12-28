@@ -622,7 +622,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         failing = new CleanupHandlers(f.gateway, f.buckets):
           override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] =
             finish match
-              case Finish.Remove(q, _) if CleanupHandlers.parse(q.bytes).entry.isFreeObject &&
+              case Finish.Remove(_, q, _) if CleanupHandlers.parse(q.bytes).entry.isFreeObject &&
                   interrupted.compareAndSet(false, true) =>
                 Future.failed(new Exception("test: interrupted"))
               case _ => super.prepareFinish(finish)

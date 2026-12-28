@@ -32,8 +32,8 @@ class EnrollSuite extends RepackFixtures:
     CleanupEntry(CleanupEntry.Entry.FreeObject(CleanupEntry.FreeObject(ByteString.copyFrom(root.toArray))))
 
   /** The queue entry of `f`'s gateway that frees `root` */
-  private def queueEntryOf(f: RepackFixture, root: KeyValueObjectPointer): Future[QueueEntry] =
-    gatewayEntries(f).map(_.filter(q => CleanupEntry.parseFrom(q.bytes) == freeObject(root)).head)
+  private def queueEntryOf(f: RepackFixture, root: KeyValueObjectPointer): Future[(Int, QueueEntry)] =
+    gatewayEntries(f).map(_.filter(q => CleanupEntry.parseFrom(q._2.bytes) == freeObject(root)).head)
 
   /** Fails unless the object at `key` holds one reference and a rewrite one, and its rewrite names the one entry
     * waiting
@@ -203,9 +203,9 @@ class EnrollSuite extends RepackFixtures:
         q <- queueEntryOf(f, root)
         _ <- client.transact: tx =>
           given Transaction = tx
-          f.gateway.cleanupQueue(settled = false)
+          f.gateway.cleanupQueue(q._1, settled = false)
             .prepareUpdates(f.gateway.queueInserts(List(freeObject(root) -> due)), Nil,
-              deletesAtRevision = List(q.key -> q.revision))
+              deletesAtRevision = List(q._2.key -> q._2.revision))
         rewriteDue <- f.waitingEntries.map(_.head._1)
         _ = f.now = due
         rewritten <- Repacker.create(f.gateway, f.store, () => f.now).runDue()
@@ -261,9 +261,9 @@ class EnrollSuite extends RepackFixtures:
         _ <- f.delete("k")
         q <- queueEntryOf(f, root)
         handlers = new CleanupHandlers(f.gateway, f.buckets)
-        _ <- handlers.handle(freeObject(root), Finish.Remove(q))
+        _ <- handlers.handle(freeObject(root), remove(q))
         // As a process does that read the entry before it was removed
-        err <- handlers.handle(freeObject(root), Finish.Remove(q)).failed
+        err <- handlers.handle(freeObject(root), remove(q)).failed
         _ <- enrolled(f, "copy")
         queue <- f.freeObjects
         kept <- freed(objects)
@@ -312,7 +312,7 @@ class EnrollSuite extends RepackFixtures:
           _ = if committed then net.reportCommitAsUnknown(isCancel)
           handlers = new RacingHandlers(f.gateway, f.buckets, beforeFinish = () =>
             if !committed && finishes.incrementAndGet() == 1 then Future.failed(unknown()) else Future.unit)
-          err <- handlers.handle(freeObject(root), Finish.Remove(q)).failed
+          err <- handlers.handle(freeObject(root), remove(q)).failed
           countBetween <- rootInfoOf(root).map(_.count)
           waitingBetween <- f.waitingEntries
           queueBetween <- f.freeObjects
@@ -367,7 +367,7 @@ class EnrollSuite extends RepackFixtures:
           handlers =
             if beforeLookup then new RacingHandlers(f.gateway, f.buckets, afterRootRead = race)
             else new RacingHandlers(f.gateway, f.buckets, beforeFinish = race)
-          err <- handlers.handle(freeObject(root), Finish.Remove(q)).failed
+          err <- handlers.handle(freeObject(root), remove(q)).failed
           count <- rootInfoOf(root).map(_.count)
           waiting <- f.waitingEntries
           both <- f.freeObjects

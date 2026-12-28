@@ -129,7 +129,7 @@ object BenchGateways:
   def holdsTombstones(gateway: Gateway): Future[Boolean] =
     given ExecutionContext = gateway.service.client.clientContext
     @volatile var found = false
-    gateway.cleanupQueue(deadlinePerRead = true).foreach(
+    gateway.cleanupQueue(0, deadlinePerRead = true).foreach(
       (_, _, vs) =>
         if purged(vs) > 0 then found = true
         Future.unit,
@@ -149,7 +149,7 @@ object BenchGateways:
   private def queueValues(gateway: Gateway, deadlinePerRead: Boolean = false): Future[Vector[ValueState]] =
     given ExecutionContext = gateway.service.client.clientContext
     val values = Vector.newBuilder[ValueState]
-    gateway.cleanupQueue(deadlinePerRead = deadlinePerRead).foreach: (_, _, vs) =>
+    gateway.cleanupQueue(0, deadlinePerRead = deadlinePerRead).foreach: (_, _, vs) =>
       values += vs
       Future.unit
     .map(_ => values.result())

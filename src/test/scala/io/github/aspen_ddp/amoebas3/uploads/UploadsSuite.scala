@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
@@ -52,9 +53,7 @@ class UploadsSuite extends AmoebaS3Suite:
           _.map(vs => UploadRecords.parse(vs.value.bytes))
 
     def queued: Future[List[(Long, CleanupEntry)]] =
-      gateway.cleanupQueue().foldLeft(List.empty[(Long, CleanupEntry)]): (acc, contents) =>
-        acc ++ contents.toList.map: (k, vs) =>
-          (ByteBuffer.wrap(k.bytes).getLong, CleanupEntry.parseFrom(vs.value.bytes))
+      CleanupFixtures.queued(gateway)
 
     def partRecord(id: String, number: Int): Future[Option[PartRecord]] =
       record.flatMap: r =>

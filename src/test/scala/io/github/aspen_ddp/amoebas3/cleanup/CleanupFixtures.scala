@@ -3,9 +3,11 @@ package io.github.aspen_ddp.amoebas3.cleanup
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, RootCount}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.RootObjects
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
-import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Delete, Insert, Key, KeyValueObjectPointer,
+  ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -44,15 +46,27 @@ trait CleanupFixtures:
   def setCount(client: AspenClient, rootObject: KeyValueObjectPointer, count: Long): Future[Unit] =
     setKey(client, rootObject, RootObjects.CountKey, Some(RootCount(count).toByteArray))
 
-  /** `gateway`'s cleanup queue: its entries with their due times, in queue order */
+  /** The entries of every cleanup queue of `gateway`, each with its queue, as a handler is given it: by queue, then in
+    * queue order
+    */
+  def allQueued(gateway: Gateway)(using ExecutionContext): Future[List[(Int, QueueEntry)]] =
+    Future.traverse((0 until Gateway.CleanupQueues).toList): queue =>
+      // By `foreach`, which goes on past a node a drain removes under it. It only logs a failure of its callback, so
+      // the due times are read after it
+      val entries = List.newBuilder[(Key, ValueState)]
+      gateway.cleanupQueue(queue).foreach: (_, key, vs) =>
+        entries += key -> vs
+        Future.unit
+      .map(_ => entries.result().map((k, vs) => queue -> QueueEntry(k, vs.revision, Gateway.dueOf(k), vs.value.bytes)))
+    .map(_.flatten)
+
+  /** The entries of `gateway`'s cleanup queues with their due times, in key order over all of them */
   def queued(gateway: Gateway)(using ExecutionContext): Future[List[(Long, CleanupEntry)]] =
-    // By `foreach`, which goes on past a node a drain removes under it. It only logs a failure of its callback, so the
-    // entries are parsed after it
-    val entries = List.newBuilder[(Key, Array[Byte])]
-    gateway.cleanupQueue().foreach: (_, key, vs) =>
-      entries += key -> vs.value.bytes
-      Future.unit
-    .map(_ => entries.result().map((k, bytes) => (Gateway.dueOf(k), CleanupEntry.parseFrom(bytes))))
+    allQueued(gateway).map: entries =>
+      entries.map(_._2).sortBy(_.key)(using ByteArrayKeyOrdering).map(q => (q.due, CleanupEntry.parseFrom(q.bytes)))
+
+  /** The end of an entry of `allQueued` */
+  def remove(entry: (Int, QueueEntry)): Finish = Finish.Remove(entry._1, entry._2)
 
   /** The tree `root` heads. Walks each tier from its leftmost node along the links, so it finds every node once the
     * tree's splits are finalized
@@ -81,3 +95,6 @@ trait CleanupFixtures:
   /** The tree of segments in `rootObject` */
   def segmentTree(client: AspenClient, rootObject: KeyValueObjectPointer)(using ExecutionContext): Future[Walked] =
     client.read(rootObject).flatMap(s => walk(client, Root(client, s.contents(RootObjects.TreeKey).value.bytes)))
+
+/** `CleanupFixtures` for a suite that defines names of its own that are in it */
+object CleanupFixtures extends CleanupFixtures

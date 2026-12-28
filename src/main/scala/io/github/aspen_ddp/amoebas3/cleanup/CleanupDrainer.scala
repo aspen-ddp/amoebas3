@@ -176,7 +176,7 @@ final class CleanupDrainer private (gateway: Gateway,
     @volatile var count = 0
     @volatile var later: Option[Long] = None
     def done = count >= batch || later.isDefined
-    gateway.cleanupQueue(deadlinePerRead = true).foreach(
+    gateway.cleanupQueue(0, deadlinePerRead = true).foreach(
       (_, key, vs) =>
         if !done then
           seen += key
@@ -211,7 +211,7 @@ final class CleanupDrainer private (gateway: Gateway,
     running.put(q.key, ())
     waiting.remove(q.key)
     val givenUp = new AtomicBoolean(false)
-    val handled = Future.delegate(handlers.handle(CleanupHandlers.parse(q.bytes), Finish.Remove(q)))
+    val handled = Future.delegate(handlers.handle(CleanupHandlers.parse(q.bytes), Finish.Remove(0, q)))
     handled.onComplete: outcome =>
       running.remove(q.key)
       if givenUp.get then
