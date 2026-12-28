@@ -52,6 +52,9 @@ Work in progress. Implemented so far:
 - Take-over of dead gateways: the other gateways of a service finish the background work of one that is down, and
   `gateway-remove` retires one for good (see When a gateway is down below). Validated on three real host processes with
   `scripts/takeover.sh`
+- Lifecycle rules: objects expire by age or date, and unfinished multipart uploads are given up (see Lifecycle rules
+  below). Validated on three real host processes with `scripts/lifecycle.sh`, which kills the gateway that runs the
+  rules, and the s3-tests of the library's Phase 1 and Phase 2 lists, 23 of them lifecycle tests
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -95,10 +98,10 @@ by default), and a starting `serve` first watches the stamp for twice the longer
 if it changes, the gateway runs elsewhere and `serve` exits. A stamp that another gateway wrote, looking after this one
 (see When a gateway is down below), it takes at once instead. It then takes the stamp and waits a settle period (three
 times the longer of the intervals) before starting the gateway's background work (task resumption, cleanup, the
-in-flight sweep, repack), so a restarted gateway never treats the writes of the process it replaces as abandoned. It
-answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps committed for two
-intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the crashed process's
-stamp stays still through the watch, or is a caretaker's by then.
+in-flight sweep, repack, lifecycle runs), so a restarted gateway never treats the writes of the process it replaces as
+abandoned. It answers requests from the start, during both. A process that cannot keep its stamp (none of its stamps
+committed for two intervals) exits. After a crash a plain `serve` is all that is needed: it serves at once, and the
+crashed process's stamp stays still through the watch, or is a caretaker's by then.
 
 `--force` takes a running gateway over: the new process stamps at once, without the watch, and the old one, finding
 its stamp replaced, exits within one of its intervals. The new process's background work still waits for the settle
@@ -107,13 +110,13 @@ large write running while both processes are up fails with a 503, losing no data
 
 ### When a gateway is down
 
-A gateway that is down leaves background work behind: data to free, bucket deletions under way, objects to rewrite. The
-other gateways of the service watch its liveness stamp, and once it has stood still for `--take-over-after` (1 minute by
-default, or three of the stamp intervals it records if that is longer), one of them does that work in its own process,
-after the settle period. It becomes the gateway's caretaker: `gateway-list` names it after the age of the stamp, and
-shows `-` for a gateway that looks after itself or that nobody looks after yet. This needs no operator, but one other
-gateway that runs. If the caretaker dies too, a third takes over both. If none is left, the work waits for the next
-gateway to start.
+A gateway that is down leaves background work behind: data to free, bucket deletions and lifecycle runs under way,
+objects to rewrite. The other gateways of the service watch its liveness stamp, and once it has stood still for
+`--take-over-after` (1 minute by default, or three of the stamp intervals it records if that is longer), one of them
+does that work in its own process, after the settle period. It becomes the gateway's caretaker: `gateway-list` names it
+after the age of the stamp, and shows `-` for a gateway that looks after itself or that nobody looks after yet. This
+needs no operator, but one other gateway that runs. If the caretaker dies too, a third takes over both. If none is left,
+the work waits for the next gateway to start.
 
 - The caretaker does not serve the absent gateway's requests: a load balancer or DNS must send clients elsewhere
 - Requests that the gateway was serving fail, and what an unfinished upload stored is freed. A multipart upload keeps
@@ -333,6 +336,51 @@ wait to be rewritten, those being rewritten included. A gateway rewrites what is
 gateway it looks after while that one is down. Without another gateway to do so, they wait, readable as uploaded, until
 it returns.
 
+### Lifecycle rules
+
+A bucket's owner says over S3 which objects expire and which unfinished multipart uploads are given up, and the gateways
+delete them. To expire what is under `logs/` after 30 days, and abort uploads left unfinished for 7:
+
+```
+aws s3api put-bucket-lifecycle-configuration --endpoint-url http://localhost:9000 --bucket photos \
+  --lifecycle-configuration '{"Rules": [
+    {"ID": "logs", "Status": "Enabled", "Filter": {"Prefix": "logs/"}, "Expiration": {"Days": 30}},
+    {"ID": "uploads", "Status": "Enabled", "Filter": {},
+     "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]}'
+```
+
+A put replaces all of the bucket's rules. `get-bucket-lifecycle-configuration` and `delete-bucket-lifecycle` read and
+remove them. [async-s3-server's README](../async-s3-server/README.md#lifecycle-rules) has the details: the limits,
+filters by tags and size, dates, the `x-amz-expiration` header, and what is refused. Here:
+
+- Expired objects are deleted by a run, one a day for each bucket with rules, soon after midnight UTC, when objects fall
+  due. New rules get a run of their own within about a quarter of an hour. Either comes later if the gateways are busy
+  with other buckets' runs. Until its run reaches it, an expired object can still be read
+- A deletion is for good, as there are no versions. An object overwritten, or whose tags changed, before its deletion
+  commits is judged anew. Once a put or delete of the rules has been answered, nothing more is deleted by the old ones
+- **Keep the gateways' clocks in step.** An object's age runs from the clock of the gateway that wrote it to that of the
+  gateway that runs the rules: if the second is ahead of the first, the object is deleted early by as much
+- Any gateway of the service may run a bucket's rules, one at a time. If the one that does dies, the run goes on where
+  it stopped, in that gateway once it starts again or in its caretaker
+- A run pauses while its gateway's cleanup is over a minute behind. The space of deleted objects is freed after
+  `--data-grace-period`, as for any delete
+- An object that cannot be deleted in five attempts is logged and left to the next run. So is the rest of a bucket whose
+  run could not go on for 10 minutes
+- Rules on versions (`ExpiredObjectDeleteMarker`, `NoncurrentVersionExpiration`) are kept and shown, but do nothing yet
+- A request to a bucket without rules makes no more reads than before. With rules, GET, HEAD, PUT, copy and
+  CompleteMultipartUpload cost one more settled read if the gateway does not have the rules in memory
+- If the rules are damaged or lost, `get-bucket-lifecycle-configuration` fails, answers go without `x-amz-expiration`,
+  and nothing expires. Putting or deleting the rules mends that, unless the bucket's whole settings object is lost
+
+Two options of `serve`:
+
+- `--lifecycle-parallelism <n>` (default 2): the gateway begins no further run while this many are under way. With 0 it
+  begins none, but still finishes those it had begun, and those of a gateway it looks after. If every gateway has 0,
+  nothing expires
+- `--lifecycle-day <duration>` (default 1 day, at least 1 s): how long a day of a rule lasts. **For tests only**: with
+  less, objects are deleted far too soon, and `serve` logs a warning. It must be the same on every gateway of a service.
+  Dates, and the `x-amz-expiration` header, do not go by it
+
 ## Deploying: amoebas3's jar on the Aspen hosts
 
 Part of amoebas3 runs inside the Aspen hosts: the trees that hold each bucket's index keep their roots in entries of
@@ -367,11 +415,14 @@ scripts/accounts.sh                           # two accounts, and grants between
 scripts/repack.sh                             # an object rewritten into full segments while it is read (needs uv)
 scripts/takeover.sh                           # a gateway killed amid its work, which another finishes; its return,
                                               # and its removal (needs uv)
+scripts/lifecycle.sh                          # 10,020 objects expire though the gateway deleting them is killed,
+                                              # and others stay (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 
 `scripts/s3-tests.sh` passes when every test of the library's pass lists (Phase 1 and Phase 2) passes, except those
-listed in `scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason.
+listed in `scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason. A day of a
+lifecycle rule lasts 10 s in that run.
 
 ## Pool configuration
 

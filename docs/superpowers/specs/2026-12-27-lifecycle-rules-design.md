@@ -1,6 +1,6 @@
 # Lifecycle rules
 
-Date: 2026-12-27. Status: approved. It is item 11 of Phase 2 (`Todo.txt`).
+Date: 2026-12-27. Status: implemented. It was item 11 of Phase 2 (`Todo.txt`).
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided, "shown" what was proposed to
 the user, who did not object, "my call" a choice made while writing this, open to correction.

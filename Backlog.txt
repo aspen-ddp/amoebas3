@@ -4,8 +4,9 @@ Backlog
 FreeObject entries of one root object that fall due together collide
   Each lowers the root object's count under the count key's revision, so of those the drainer handles at once one
   commits and the rest abort. An aborted one is skipped with a backoff, from 5 s doubling up to 5 min, and each skip
-  logs a warning with a stack trace. A batch delete of many copies of one object thus frees slowly and noisily. No
-  data is at risk: each entry is handled in the end.
+  logs a warning with a stack trace. A batch delete of many copies of one object thus frees slowly and noisily, and
+  so does a lifecycle rule that expires them: a run deletes up to 100 in a transaction, whose FreeObject entries fall
+  due at the same moment. No data is at risk: each entry is handled in the end.
   Possible fixes: handle the entries of one root object in sequence, or log an expected abort without its trace.
 
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
@@ -59,7 +60,30 @@ A damaged length in an object pointer can exhaust the heap (Aspen)
   damaged length near 2^31 is an OutOfMemoryError, which no Try here catches. Fix in Aspen: reject a length above
   bb.remaining.
 
-Nine more tests fail now and then
+Two tree nodes, each stale on a different store, can make a delete fail
+  A transaction over both gets one commit vote of three, and aborts until Aspen's repair has reached one of them, which
+  has taken up to 26 minutes. A purge of many tombstones that fails is split for that reason (CleanupHandlers), but a
+  single object may need two such nodes too: a leaf of the index and one of the cleanup queue. Then BulkDelete gives the
+  object up after five attempts and a lifecycle run leaves it to the next run, and a client's PUT or DELETE might fail
+  as well. Seen once, on 2026-12-27, for one object of a bulk delete under load on three hosts. That these two nodes
+  were the cause is inferred from the hosts' logs, not proven, and no client's request was seen to fail so.
+  To be fixed in Aspen: the entry about repair at the top of ../aspen/Todo.txt.
+
+A lifecycle run that hangs in a write keeps its place until the gateway restarts
+  Writes read their trees without a deadline, as everywhere. If a node is lost between a run's settled read and its
+  write, or during the claim of a run, that run or claim may never end. It counts against `--lifecycle-parallelism`, so
+  with as many of them (2 by default) the gateway begins no further run. A bucket whose run hangs has no other until
+  then; the other buckets are run by the other gateways, if there are any. Reasoned only, not seen.
+
+A lifecycle run may queue much cleanup before it notices that cleanup is behind
+  What it queues falls due only after a minute (tombstones) or `--data-grace-period` (data), and it pauses only once
+  entries are over a minute overdue. Clients' deletes then wait behind that much in the gateway's queue.
+
+scripts/lifecycle.sh, takeover.sh, repack.sh and accounts.sh repeat much of the same shell and Python
+  Bringing the cluster up and down, the signals, the check for uv and boto3, and in some the reading of gateway-list and
+  the waiting. A shared helper would do.
+
+Ten more tests fail now and then
   - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work,
     and in two of three full runs on 2026-12-27 (passed alone)
   - LivenessSuite "a start over a moving stamp is refused": once in a full run on 2026-12-26 under load, then passed 3
@@ -71,6 +95,8 @@ Nine more tests fail now and then
   - LivenessSuite "a start over a caretaker's stamp takes it at once, and settles three intervals later": once on
     2026-12-27, on a loaded machine, then passed alone
   - ServeSuite "serve answers requests before its background work starts": likewise
+  - LivenessSuite "a caretaker that stamps between the read and the first stamp does not refuse the start": timed out
+    (120 s) in two of several full runs on 2026-12-27, passed on reruns
   - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
     (delete-objects: 100 of 100 operations failed at once)
   - RunnerSuite "warm-up operations are not counted": often on a loaded machine (13 to 37 operations of the 40 wanted),

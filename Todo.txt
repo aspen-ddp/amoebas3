@@ -20,18 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-11. Lifecycle rules
-   L: Get, Put and DeleteBucketLifecycleConfiguration; the expiration header on GET, HEAD and PUT. Transitions between
-      storage classes are refused
-   A: a periodic durable task applying expiration (by age or date, filtered by prefix, tags and size) and
-      AbortIncompleteMultipartUpload. The rules are a setting of the bucket, kept by `BucketSettings`: a new
-      `BucketSetting`, whose key CreateBucket then writes too
-   To settle in the design:
-   - One run per bucket at a time across gateways, resumed where it stopped
-   - Deleting only the object that was judged: a PUT or a change of tags in between must win
-   - Pacing, so that a large expiry does not starve requests or flood the cleanup queue
-   - A way for tests to make days pass quickly
-
 12. Application validation
    Local smoke scripts, run through scripts/smoke.sh, for DuckDB, PyArrow, Spark `s3a`, an Iceberg or Delta writer,
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
@@ -45,10 +33,22 @@ Rules for every item
    First: re-test the timing on a machine with an NVMe drive. The figures above come from an underpowered development
    machine with a slow laptop hard drive, which is not representative of a real-world system. Change nothing on their
    strength alone
-   A, if it is still slow there: for example, remove several index entries that share a node in one transaction
+   A, if it is still slow there: remove several index entries that share a node in one transaction. `BulkDelete`, made
+   for lifecycle rules, does: up to 100 entries in a transaction, with one purge for many tombstones
+   Measured on 2026-12-27 on the development laptop: three hosts, one client, 1 KiB objects, `scripts/bench.sh`. Few
+   runs that differ much, so these are orders of magnitude (more on them in the lifecycle design, under "Measured"):
+   - `delete-objects`, DeleteObjects of 1,000: 25 objects a second, in both of 2 runs
+   - `bulk-delete`, neighbouring keys: 1,013 to 1,858 a second in 6 runs of 20,000 objects; 906 to 996 in 4 of 80,000
+   - `bulk-delete`, scattered keys: 630 to 824 a second in 6 runs of 20,000; 412, 218 and 530 in 3 of 80,000
+   - The drain of the tombstones that `bulk-delete` left of 80,000 objects. Before failed purges were split,
+     neighbouring keys: about 220 a second, then 3 purges stuck, and 259 in a second run; scattered keys: 45 in one
+     run. Since, in two runs each: 230 and 266, and 575 and 622. How many tree nodes go stale differs from run to run,
+     so the size of the gain from splitting is not certain
    To settle in the design:
-   - Each object keeps its own result and its own condition: one that fails must not fail the others
-   - Recognising what was committed after an unknown outcome
+   - Each object keeps its own result and its own condition: one that fails must not fail the others. `BulkDelete`
+     answers counts and the keys it gave up on, and knows no conditions
+   - Recognising what was committed after an unknown outcome. `BulkDelete` does by the delete id, for its counts, but
+     may count a deleted object as spared if another was written over it since
 
 
 Not in Phase 2
