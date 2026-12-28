@@ -68,12 +68,14 @@ A damaged length in an object pointer can exhaust the heap (Aspen)
   bb.remaining.
 
 Two tree nodes, each stale on a different store, can make a delete fail
-  A transaction over both gets one commit vote of three, and aborts until Aspen's repair has reached one of them, which
-  has taken up to 26 minutes. A purge of many tombstones that fails is split for that reason (CleanupHandlers), but a
-  single object may need two such nodes too: a leaf of the index and one of the cleanup queue. Then BulkDelete gives the
-  object up after five attempts and a lifecycle run leaves it to the next run, and a client's PUT or DELETE might fail
-  as well. Seen once, on 2026-12-27, for one object of a bulk delete under load on three hosts. That these two nodes
-  were the cause is inferred from the hosts' logs, not proven, and no client's request was seen to fail so.
+  A transaction over both gets one commit vote of three, and aborts until Aspen's repair has reached one of them,
+  which has taken up to 26 minutes. A purge of many tombstones that fails is split for that reason (CleanupHandlers),
+  but a single object may need two such nodes too: a leaf of the index and one of the cleanup queue. Then BulkDelete
+  gives the object up after five attempts and a lifecycle run leaves it to the next run, and a client's PUT or DELETE
+  might fail as well. A DeleteObjects halves the batch until such an object is alone, and then deletes it as a single
+  DELETE does: the other keys are deleted, and only that one might fail. Seen once, on 2026-12-27, for one object of a
+  bulk delete under load on three hosts. That these two nodes were the cause is inferred from the hosts' logs, not
+  proven, and no client's request was seen to fail so.
   To be fixed in Aspen: the entry about repair at the top of ../aspen/Todo.txt.
 
 A lifecycle run that hangs in a write keeps its place until the gateway restarts
@@ -81,6 +83,13 @@ A lifecycle run that hangs in a write keeps its place until the gateway restarts
   write, or during the claim of a run, that run or claim may never end. It counts against `--lifecycle-parallelism`, so
   with as many of them (2 by default) the gateway begins no further run. A bucket whose run hangs has no other until
   then; the other buckets are run by the other gateways, if there are any. Reasoned only, not seen.
+
+Batch deletes can outrun the cleanup of their tombstones
+  One client's DeleteObjects deleted 812 to 1,484 keys a second on 2026-12-28, and the drain purged 749 tombstones a
+  second (45 to 936 in earlier runs). Nothing slows clients, so a long burst leaves a backlog: listings skip the
+  tombstones, lifecycle runs pause (`cleanupLag`), and data is freed later. After 20,000 keys it was gone in 27 s.
+  Longer bursts were not measured.
+  Possible fixes: a faster drain, or slowing batch deletes while cleanup is far behind.
 
 A lifecycle run may queue much cleanup before it notices that cleanup is behind
   What it queues falls due only after a minute (tombstones) or `--data-grace-period` (data), and it pauses only once

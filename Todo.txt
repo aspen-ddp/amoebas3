@@ -25,19 +25,16 @@ Rules for every item
    Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
-13. Faster batch deletes (not in the outline)
-   DeleteObjects deletes each key in a transaction of its own, and all of them append to the end of the gateway's one
-   cleanup queue. Timed again on 2026-12-27 on an NVMe drive (Samsung 990 PRO, three local hosts): 25 objects a second,
-   35 s for a request of 1,000; on tmpfs 672 a second. So it is still slow, and the change is called for
-   A: delete up to 100 keys in a transaction, each key keeping its own condition and result
-   Design, with the measurements: docs/superpowers/specs/2026-12-27-batch-deletes-design.md
-
-14. Several cleanup queues per gateway (not in the outline; after item 13, which changes the load on the queue)
+14. Several cleanup queues per gateway (not in the outline)
    Every DELETE and overwrite appends to the end of its gateway's one cleanup queue. That is one shared object, which
    takes 20 to 25 commits a second on a consumer NVMe drive whose flushes take 10 to 30 ms, and so limits them all: 29
    single DELETEs a second by 16 clients (2026-12-27), 25 to 27 at 16 to 64 clients in A9's results
-   First: measure again once item 13 is done, single DELETEs and overwrites (the bench's `queue` pattern) alone and
-   beside large batch deletes. Several queues on one drive may gain less than their number
+   Since then DeleteObjects takes up to 100 keys in a commit. Measured with it on 2026-12-28, on the same drive: 43 and
+   45 single DELETEs a second by 16 clients (30 in a third run); by 4 clients 34 and 16 beside a client of large batch
+   deletes, 40 and 14 alone (bench `delete-beside`, two repeats). So a batch client costs the others little now, and
+   what is left to gain is the limit on single DELETEs and overwrites
+   First: measure overwrites too (the bench's `queue` pattern), alone and beside large batch deletes. Several queues on
+   one drive may gain less than their number
    A: a gateway keeps several queues, and each transaction appends to one of them
    To settle in the design:
    - How many, whether that is fixed or set for each gateway, and how a transaction chooses

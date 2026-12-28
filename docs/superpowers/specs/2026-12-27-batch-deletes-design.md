@@ -1,6 +1,6 @@
 # Faster batch deletes
 
-Date: 2026-12-27. Status: approved. It is item 13 of `Todo.txt`.
+Date: 2026-12-27. Status: implemented 2026-12-28 (see Results). It was item 13 of `Todo.txt`.
 
 "Decided" marks what the user decided, "shown" what was proposed to the user, who did not object, "my call" a choice
 made while writing this, open to correction.
@@ -211,6 +211,34 @@ On `scripts/cluster.sh`'s hosts, on this desktop's NVMe drive:
 
 Done also means that `CLAUDE.md` and the scaladoc describe this, the figures are recorded here, and item 13 is removed
 from `Todo.txt`.
+
+## Results
+
+Measured on 2026-12-28, on the desktop and drive above, the old code (0f5b156) and the new back to back, with hosts and
+client on one Aspen commit (4cace695). Keys a second, each figure one run, but where two are given:
+
+| Bench | Before | After |
+|---|---|---|
+| `delete-objects`, 1 client | 41.7 and 33.3, p50 22 s | 1,201 and 1,484, p50 0.6 to 0.7 s |
+| Its control, 16 single DELETEs at once | 44.9 and 44.8 | 43.2 and 44.8 |
+| `delete-objects`, 4 clients | no request ended in 120 s | 748, p50 5.1 s |
+| `delete-objects`, 8 clients | invalid: the bench's gateway lost its stamp | 608, p50 11.6 s |
+| `delete-beside`: 4 single DELETEs at once, beside a batch client | 9.5 and 5.6, p50 0.42 and 0.70 s | 34.1 and 16.3, p50 0.11 and 0.21 s |
+| The batch client beside them | 38.4 and 23.7 | 363 and 165 |
+| The same single DELETEs alone | 41.1 and 22.4 | 39.9 and 13.5 |
+| `bulk-delete`, neighbouring keys | 1,824 | 1,869 |
+| `bulk-delete`, scattered keys | 1,299 | 949 |
+| Drain after the neighbouring keys, tombstones | 544 | 749 |
+
+- Every target is met. More batch clients at once do not add up, as their batches collide at the queue's end
+- Figures vary much between runs. The second repeat of `delete-beside` was slower on both sides, alone and beside a
+  batch. A first run of `delete-objects` at 1 client gave 812 after, with 29.8 for its control; before, 41.7 and 45.2
+- The old code's runs at 4 and 8 clients shared the machine with other programs (2 to 4 cores), and were not repeated.
+  The other runs in the table saw about one core of that
+- The hot side's retries in `delete-beside` include the batch client's, so they are not compared
+- The drain is slower than one client's batch deletes: see `Backlog.txt`
+- On the same hosts, `smoke.sh rclone`, `smoke.sh mc` and `lifecycle.sh` pass (its surviving gateway deleted 9,820
+  objects at 2,137 a second), and s3-tests has no regression from its pass lists
 
 ## Left to the builder
 
