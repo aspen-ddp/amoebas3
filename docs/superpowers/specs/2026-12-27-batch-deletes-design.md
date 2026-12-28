@@ -1,6 +1,6 @@
 # Faster batch deletes
 
-Date: 2026-12-27. Status: awaiting approval. It is item 13 of `Todo.txt`.
+Date: 2026-12-27. Status: approved. It is item 13 of `Todo.txt`.
 
 "Decided" marks what the user decided, "shown" what was proposed to the user, who did not object, "my call" a choice
 made while writing this, open to correction.
