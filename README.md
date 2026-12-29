@@ -55,6 +55,12 @@ Work in progress. Implemented so far:
 - Lifecycle rules: objects expire by age or date, and unfinished multipart uploads are given up (see Lifecycle rules
   below). Validated on three real host processes with `scripts/lifecycle.sh`, which kills the gateway that runs the
   rules, and the s3-tests of the library's Phase 1 and Phase 2 lists, 23 of them lifecycle tests
+- Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
+  0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
+  cycle with small data on three real host processes on 2026-12-29, as did the library's other eight clients. All
+  passed; what was noticed on the way (waits of 5 s among it) is in `ValidationFindings.txt`. Of ceph's
+  s3-tests 402 of 998 (40.3%) passed that day, all those on the library's two lists among them; most of the others
+  need features that it does not have
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -417,6 +423,8 @@ scripts/cluster.sh gateway-kill second        # kills it with -9; gateway-start 
 scripts/cluster.sh down                       # kills the gateways and the hosts; the next "up" wipes target/cluster
 scripts/s3-tests.sh                           # ceph's s3-tests on a fresh cluster (pytest arguments, e.g. -k, pass on)
 scripts/smoke.sh rclone                       # one client's smoke test on a fresh cluster
+scripts/smoke.sh delta                        # or an application's: duckdb, pyarrow, delta, iceberg, spark, loki,
+                                              # thanos
 scripts/accounts.sh                           # two accounts, and grants between them (needs uv)
 scripts/repack.sh                             # an object rewritten into full segments while it is read (needs uv)
 scripts/takeover.sh                           # a gateway killed amid its work, which another finishes; its return,

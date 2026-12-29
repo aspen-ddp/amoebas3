@@ -20,12 +20,6 @@ Rules for every item
   CLAUDE.md files are up to date
 
 
-12. Application validation
-   Local smoke scripts, run through scripts/smoke.sh, for DuckDB, PyArrow, Spark `s3a`, an Iceberg or Delta writer,
-   Loki and Thanos. Record what they find in ValidationFindings.txt, and fix it. Record the final s3-tests pass rate,
-   and bring README.md and the outline's Phase 2 section up to date
-
-
 Not in Phase 2
 --------------
 Versioning, Object Lock, bucket policies beyond public reads, quotas, encryption and event notifications are Phase 3.

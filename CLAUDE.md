@@ -103,7 +103,9 @@ keys and smoke scripts.
   `$ASYNC_S3_DIR/target/s3-tests/`
 - `scripts/smoke.sh <client>` runs the library's smoke script for one client (`rclone`, `restic`, `mc`, `registry`, ...)
   likewise; exit 77 means the client is not installed (`registry`, a Docker registry keeping its layers in amoebas3,
-  needs `docker-registry` or `registry`, `skopeo` and `uv`)
+  needs `docker-registry` or `registry`, `skopeo` and `uv`). `duckdb`, `pyarrow`, `delta`, `iceberg`, `spark`, `loki`
+  and `thanos` take an application through its life cycle: `loki` and `thanos` need those programs, `thanos` also
+  `prometheus` and `promtool`, `spark` Java 21 or 17, all of them `uv`. What they find goes to `ValidationFindings.txt`
 - `scripts/accounts.sh` checks accounts and grants on such a cluster with two accounts and boto3: every call of the second
   on the first's bucket refused, then what `read`, `write` and `read-write` each allow and refuse, a revocation that
   refuses the very next GET, and `account-remove` refused while the account owns a bucket. Exit 77 means `uv` or boto3 is

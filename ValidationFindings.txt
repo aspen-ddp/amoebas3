@@ -9,3 +9,20 @@ A Python process that read a Delta table hangs as it ends (delta-rs)
   Cause: deltalake 1.7.0 `DeltaTable.to_pyarrow_table()` with its default engine, `pyarrow`, which it calls deprecated.
     The engine `datafusion` did not hang. Not looked into further.
   State: not ours. delta.sh reads with `engine="datafusion"`.
+
+Reads wait about 5 s on one index node while Spark commits by renaming (Aspen)
+  Seen: spark.sh on three real hosts on 2026-12-29, in the gateway's log ("SLOW READ"), in two of the three runs whose
+    logs were looked at: twice in one (5.2 and 5.6 s), and in the last two groups of four reads, 5.6 s apart, all of
+    5.2 s and all of one object. That last run was alone on the machine. The script passed each time.
+  Cause: not known. In the first run the object was a tier-0 node of the bucket's index, which many copies and deletes
+    of neighbouring keys were changing. Each read was made again 13 to 21 times, for the locks of transactions already
+    committed. That the waits are so alike suggests a lock kept until some timeout, not only a busy node.
+  State: open, in Aspen. Nothing failed, but a client waits 5 s for its answer.
+
+Five transactions waited 1 to 6 s for votes and were aborted, as Spark began to write (Aspen)
+  Seen: spark.sh on three real hosts on 2026-12-29, in the gateway's log ("SLOW TX ... Aborted(Other)"), all within 7 s
+    and about 10 s into the run. It ran alone, on a cluster started just before. The script passed.
+  Cause: not known. In those looked at, one store had voted to abort, others to commit, and at least two had not
+    answered after a second. Perhaps the cluster was still moving stores to the new devices, as in Backlog.txt's "A
+    gateway started right after scripts/cluster.sh up may fail to start". Not looked into.
+  State: open. Nothing failed. In the run between the two above; perhaps the same cause.

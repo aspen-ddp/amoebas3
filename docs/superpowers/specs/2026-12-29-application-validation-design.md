@@ -1,6 +1,6 @@
 # Application validation
 
-Date: 2026-12-29. Status: approved. It is item 12 of `Todo.txt`, the last of Phase 2.
+Date: 2026-12-29. Status: implemented. It was item 12 of `Todo.txt`, the last of Phase 2.
 
 "Decided" marks what the user decided, "shown" what was proposed to the user, who did not object, "my call" a choice
 made while writing this, open to correction. "L" is async-s3-server, "A" is this repository.
