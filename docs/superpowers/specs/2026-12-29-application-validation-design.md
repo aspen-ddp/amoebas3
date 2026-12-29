@@ -1,6 +1,6 @@
 # Application validation
 
-Date: 2026-12-29. Status: proposed. It is item 12 of `Todo.txt`, the last of Phase 2.
+Date: 2026-12-29. Status: approved. It is item 12 of `Todo.txt`, the last of Phase 2.
 
 "Decided" marks what the user decided, "shown" what was proposed to the user, who did not object, "my call" a choice
 made while writing this, open to correction. "L" is async-s3-server, "A" is this repository.
@@ -17,7 +17,8 @@ they trip over is found and fixed now.
 - A smoke script for each of DuckDB, PyArrow, Spark `s3a`, Delta, Iceberg (both, decided), Loki and Thanos, which takes
   the application through its full life cycle with small data (decided)
 - Every script passes against L's in-memory server and, through `scripts/smoke.sh`, on three real hosts
-- What the scripts find is fixed, or recorded in `Backlog.txt` with its cause as far as known
+- What the scripts find is recorded in `ValidationFindings.txt` (decided), and fixed where that needs no design of its
+  own
 - The final s3-tests pass rate recorded, and `README.md` and the outline's Phase 2 section up to date
 
 ## Non-goals
@@ -108,11 +109,14 @@ jars, nearly all the AWS SDK; later ones use Ivy's cache.
 
 ### What is found
 
+- Every bug found goes into `ValidationFindings.txt`, at the root of this repository, not into `Backlog.txt` (decided),
+  whichever repository or application is at fault: what was seen, with which script and on which server, the cause as
+  far as known, and whether it is open or fixed, with the commit. That fixed ones are listed too is my call
 - A wrong answer of the protocol is fixed in L, with a test there: in the conformance suite if every backend must behave
   so. A fault of the Aspen backend is fixed here, with a test here. After a fix in L, `sbt publishLocal` there
 - What AWS would do decides what is right, where its documentation says or a client's own code shows it
 - A fix that would need a design of its own (a new persisted format, a new S3 feature, a change in Aspen) is not made
-  here: it goes to `Backlog.txt`, and the user is told and decides whether it comes first
+  here: it stays open in `ValidationFindings.txt`, and the user is told and decides whether it comes first
 - A script whose application hits such a gap keeps the check, and fails, until the user has decided
 - While such a gap is undecided the rest is finished, but item 12 stays in `Todo.txt`, naming the gap, and no document
   calls Phase 2 finished (my call)

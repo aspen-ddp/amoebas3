@@ -22,7 +22,7 @@ Rules for every item
 
 12. Application validation
    Local smoke scripts, run through scripts/smoke.sh, for DuckDB, PyArrow, Spark `s3a`, an Iceberg or Delta writer,
-   Loki and Thanos. Fix what they find, or record it in Backlog.txt. Record the final s3-tests pass rate, and bring
+   Loki and Thanos. Record what they find in ValidationFindings.txt, and fix it. Record the final s3-tests pass rate, and bring
    README.md and the outline's Phase 2 section up to date
 
 
