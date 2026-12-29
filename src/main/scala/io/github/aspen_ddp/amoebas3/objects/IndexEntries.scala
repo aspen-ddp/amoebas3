@@ -17,7 +17,9 @@ import java.util.{HexFormat, UUID}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.control.NonFatal
 
-/** The format of the values in a bucket's object index, and its conversions to what S3 reports */
+/** The format of the values in a bucket's object index, and its conversions to what S3 reports. What they say of
+  * versions is `Versions`'s
+  */
 object IndexEntries:
   /** Objects of 0 to this many bytes are stored in their index entry */
   val InlineLimit = 4096
@@ -136,17 +138,22 @@ object IndexEntries:
       owner = AccountIds.encode(AccountIds.Unknown), data = IndexValue.ObjectEntry.Data.Inline(ByteString.EMPTY)))
 
   /** `parse` for what goes by all an entry says of the object at `key`: an object entry holding a part that cannot be
-    * read (its data, write id or checksum) fails too
+    * read (its data, write id, checksum or version) fails too, and so does such a delete marker
     */
   private[amoebas3] def parseSound(key: String, bytes: Array[Byte]): IndexValue =
     val value = parse(bytes)
     value.value.entry.foreach: entry =>
       info(key, entry)
-      writeId(entry)
       segment(entry)
       rootObject(entry)
       if entry.data.isEmpty then
         throw new IllegalStateException("An object entry has no data case set")
+    if !value.value.isTombstone then
+      try
+        Versions.writeId(value)
+        Versions.nullVersion(value)
+      catch case NonFatal(err) =>
+        throw new IllegalStateException("The write id or the null version of an index value is damaged", err)
     value
 
   /** `parse` for what must not be stopped by a damaged value: the writes and deletes that replace the one at `key`, and

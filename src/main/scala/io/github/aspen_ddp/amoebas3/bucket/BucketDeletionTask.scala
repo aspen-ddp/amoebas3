@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebas3.uploads.UploadRecords
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, Root}
 import io.github.aspen_ddp.aspen.common.network.Codec
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -30,8 +30,9 @@ import scala.util.{Success, Try}
   *
   * Three steps, each committed with the task's step key under its `KeyRevision` (the pin):
   *  1. inspect: a settled read of the record. Absent or of another creation id, the deletion already finished.
-  *     Otherwise a settled scan of the index tree for an entry that is not a tombstone. The mark came first, so every
-  *     content write either committed before it, and the scan sees it, or fails on the state key (the bucket guard)
+  *     Otherwise a settled scan of the index tree for an entry that is not a tombstone, a delete marker included, and
+  *     of the versions tree for any at all. The mark came first, so every content write either committed before it, and
+  *     the scan sees it, or fails on the state key (the bucket guard)
   *  1. settle uploads: no entry found -> for every completed upload whose tombstone is left, its part records
   *     deleted and the free of what its object did not take queued (`CleanupHandlers.queueParts`), as the upload's
   *     `FreeUploadRemainder` frees it, which may not have run and may run meanwhile. An object's tree names its parts'
@@ -68,8 +69,8 @@ object BucketDeletionTask extends DurableTaskFactory:
     */
   def freeBucketDelay(gateway: Gateway): FiniteDuration = FreeBucketDelay.max(gateway.config.dataGracePeriod)
 
-  /** How many keys one page of the emptiness scan, or of the walk over the upload records, reads, each page through a
-    * freshly built settled tree
+  /** How many keys one page of the emptiness scan of the index, or of the walk over the upload records, reads, each
+    * page through a freshly built settled tree
     */
   val ScanPage = 1000
 
@@ -171,8 +172,26 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
       case Some((record, _)) =>
         buckets.readStateAt(record).flatMap: (bucketState, _) =>
           if !mayProceed(state, bucketState) then Future.successful(Overtaken)
-          else holdsObject(name(state), record).map(found => if found then NotEmpty else Empty)
+          else holdsVersion(name(state), record).map(found => if found then NotEmpty else Empty)
     .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
+
+  /** Whether the bucket holds an object or any other version. If the index holds none the versions tree should not
+    * either, unless there was damage; but what a client could still list must not go. The versions tree is read only if
+    * the record, read after the mark, says that it has a node, so a bucket that never kept versions costs no read. A
+    * root that does not decode leads to nothing a client could list
+    */
+  private def holdsVersion(name: String, record: BucketRecord): Future[Boolean] =
+    val client = gateway.service.client
+    val versioned = Try(Root(client, record.versionsRoot.toByteArray)).toOption.exists(_.orootObject.isDefined)
+    holdsObject(name, record).flatMap: found =>
+      if found || !versioned then
+        Future.successful(found)
+      else
+        @volatile var archived = false
+        def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
+          archived = true
+          Future.unit
+        buckets.versionsTree(name, record, deadlinePerRead = true).foreach(visit, () => archived).map(_ => archived)
 
   /** Whether the bucket's index holds an entry that is not a tombstone, from a scan in pages of `ScanPage` keys. Each
     * page reads through a tree built for it, as a settled tree's read deadline starts when it is built, so no one
@@ -280,7 +299,7 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
   private def prepareRemoval(state: State, record: BucketRecord, revision: ObjectRevision)
                             (using Transaction): Future[Unit] =
     val free = CleanupEntry.FreeBucket(record.indexRoot, record.uploadsRoot, record.stateObject,
-      record.settingsObject)
+      record.settingsObject, record.versionsRoot)
     for
       _ <- gateway.service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(Nil, Nil,
         deletesAtRevision = List(Buckets.registryKey(name(state)) -> revision))

@@ -82,9 +82,9 @@ object BulkDelete:
     /** The index value at `key`. A failure spares the key, and is logged */
     def parse(key: String, bytes: Array[Byte]): IndexValue
 
-    /** What to do with `key`, just read. `entry`: None if the key is absent or holds a tombstone; the decision is then
-      * ignored. `previous`: None if no attempt was made at the key. Not called for a key whose value `parse` refuses,
-      * or whose read failed under `setsAside`
+    /** What to do with `key`, just read. `entry`: None if the key is absent or holds a tombstone or a delete marker;
+      * the decision is then ignored. `previous`: None if no attempt was made at the key. Not called for a key whose
+      * value `parse` refuses, or whose read failed under `setsAside`
       */
     def judge(record: BucketRecord, key: String, entry: Option[IndexValue.ObjectEntry],
               previous: Option[Previous]): Decision
@@ -410,7 +410,8 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
             Try(policy.parse(pending.key, vs.value.bytes).value) match
               case Success(IndexValue.Value.Tombstone(t)) => Found.Tombstone(t.deleteId)
               case Success(IndexValue.Value.Entry(entry)) => Found.Object(Item(pending.key, entry, vs.revision))
-              case Success(IndexValue.Value.Empty) => Found.Nothing
+              // No object is there
+              case Success(IndexValue.Value.Marker(_) | IndexValue.Value.Empty) => Found.Nothing
               case Failure(err) =>
                 scribe.error(s"The index entry of ${pending.key} in bucket $bucket is damaged: it is not deleted", err)
                 Found.Damaged

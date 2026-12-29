@@ -7,7 +7,7 @@ import io.github.aspen_ddp.amoebas3.backend.AspenBackend
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures, CleanupHandlers, Finish, Frees}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, GatewayNotStarted, StampFixtures}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -17,7 +17,7 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, Co
 import io.github.aspen_ddp.amoebas3.tree.HostEntryGone
 import io.github.aspen_ddp.aspen.TestNetwork
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
-import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
+import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
   Value}
 import io.github.aspen_ddp.aspen.common.network.{ClientResponse, TransactionFinalized, TransactionResolved,
@@ -102,7 +102,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
   private def freeBucket(record: BucketRecord): CleanupEntry =
     CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
       indexRoot = record.indexRoot, uploadsRoot = record.uploadsRoot, stateObject = record.stateObject,
-      settingsObject = record.settingsObject)))
+      settingsObject = record.settingsObject, versionsRoot = record.versionsRoot)))
 
   /** Whether `err` is how a guarded write fails when a delete wins: the guard read the mark or found no bucket, the
     * mark committed before the write (its guard collides), or the record went before the write's tree read it
@@ -151,6 +151,55 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
       // Due once a settled read in flight when the record went has passed its deadline, and the data grace period
       val delay = BucketDeletionTask.FreeBucketDelay.max(gateway.config.dataGracePeriod).toMillis
       queue.head._1 should (be >= before + delay and be <= after + delay)
+
+  private def isLive(buckets: BucketRegistry): Future[Boolean] =
+    for
+      record <- buckets.getUnchecked("bucket-a")
+      (state, _) <- buckets.readState(record.get)
+    yield state.state.isLive
+
+  atest("a bucket whose index holds only a delete marker refuses BucketNotEmpty and is live again"):
+    val marker = Value(Versions.marker(Owner, UUID.randomUUID(), 1).toByteArray)
+    audited: _ =>
+      for
+        (gateway, buckets) <- setup()
+        _ <- buckets.create("bucket-a", Owner)
+        _ <- guardedWrite(buckets, "bucket-a", "deleted", tombstone)
+        _ <- guardedWrite(buckets, "bucket-a", "marked", marker)
+        err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+        live <- isLive(buckets)
+      yield
+        err shouldBe S3Error.BucketNotEmpty("bucket-a")
+        live shouldBe true
+
+  // Not even one that does not parse, or that is a tombstone, which nothing writes there
+  for (what, value) <- List("an entry" -> entry, "a damaged entry" -> Value(Array[Byte](-1)),
+      "a tombstone" -> tombstone) do
+    atest(s"a bucket with $what in its versions tree alone refuses BucketNotEmpty and is live again, till it goes"):
+      val key = VersionId.treeKey("object", VersionId(1, 2))
+      def change(buckets: BucketRegistry)(write: TieredKeyValueList => Transaction ?=> Future[Unit]): Future[Unit] =
+        client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a key nothing else writes")
+          for
+            record <- buckets.prepareGuardLive("bucket-a", new AccessCheck(Authorize.Always))
+            _ <- write(buckets.versionsTree("bucket-a", record, settled = false))
+          yield ()
+      audited: _ =>
+        for
+          (gateway, buckets) <- setup()
+          _ <- buckets.create("bucket-a", Owner)
+          _ <- guardedWrite(buckets, "bucket-a", "object", tombstone)
+          _ <- change(buckets)(_.prepareUpdates(List(TKVLInsert(key, value)), Nil))
+          err <- buckets.delete("bucket-a", gateway, Authorize.Always).failed
+          live <- isLive(buckets)
+          _ <- change(buckets)(_.prepareUpdates(Nil, List(key)))
+          _ <- buckets.delete("bucket-a", gateway, Authorize.Always)
+          gone <- buckets.getUnchecked("bucket-a")
+        yield
+          err shouldBe S3Error.BucketNotEmpty("bucket-a")
+          live shouldBe true
+          gone shouldBe None
 
   atest("a bucket holding only tombstones deletes"):
     for

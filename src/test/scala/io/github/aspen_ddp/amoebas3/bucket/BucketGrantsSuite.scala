@@ -78,6 +78,7 @@ trait GrantFixtures extends AccountFixtures, CleanupFixtures:
     field match
       case RootField.BucketIndex => buckets.indexTree(Bucket, record, settled)
       case RootField.BucketUploads => buckets.uploadsTree(Bucket, record, settled)
+      case RootField.BucketVersions => buckets.versionsTree(Bucket, record, settled)
 
   /** The tier of the root of that tree, and how many keys it holds */
   protected def shape(buckets: BucketRegistry, field: RootField): Future[(Int, Int)] =

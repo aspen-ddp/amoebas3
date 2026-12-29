@@ -37,6 +37,11 @@ object Service:
   /** The preferred node size of the service's trees, lowered to what the index allocator allows */
   val TreeNodeSize: Int = 16 * 1024
 
+  /** The node size of a bucket's versions tree, whose keys can be twice as long as the index's: whatever fits the index
+    * must fit there too (`EntryRoom`, `BucketVersioning`)
+    */
+  val VersionsNodeSize: Int = 32 * 1024
+
   // The service root's own fixed keys; the trees' are ServiceTree's
   private val IdKey = Key(1)
   private val NameKey = Key(2)
@@ -116,9 +121,11 @@ object Service:
       new Service(client, byte2uuid(bytes(IdKey)), new String(bytes(NameKey), UTF_8), root,
         ObjectAllocatorId(bytes(IndexAllocatorKey)), ObjectAllocatorId(bytes(DataAllocatorKey)), readDeadline)
 
-  /** The node allocator of a tree kept by amoebas3: nodes from `allocator`, of TreeNodeSize or the most it allows */
-  private[amoebas3] def treeNodeAllocator(client: AspenClient, allocator: ObjectAllocator): NodeAllocator =
-    val nodeSize = NodeAllocator.fittingNodeSize(TreeNodeSize,
+  /** The node allocator of a tree kept by amoebas3: nodes from `allocator`, of `preferredSize` or the most it allows
+    */
+  private[amoebas3] def treeNodeAllocator(client: AspenClient, allocator: ObjectAllocator,
+                                          preferredSize: Int = TreeNodeSize): NodeAllocator =
+    val nodeSize = NodeAllocator.fittingNodeSize(preferredSize,
       NodeAllocator.nodeSizeLimit(allocator, TreeKind.KeyValueObjects))
     new NodeAllocator(client, List(allocator.allocatorId -> nodeSize))
 

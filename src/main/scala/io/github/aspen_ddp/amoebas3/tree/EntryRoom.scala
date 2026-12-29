@@ -22,6 +22,11 @@ private[amoebas3] object EntryRoom:
     */
   val UploadKeyBytes: Int = 2 * IndexKeyBytes + 19
 
+  /** The longest key of a bucket's versions tree: it doubles each NUL of the S3 key and puts 18 bytes after it
+    * (`VersionId.treeKey`)
+    */
+  val VersionKeyBytes: Int = 2 * IndexKeyBytes + 18
+
   /** What a node's two bounds and its pointer to the next node, which repeats a bound, can take in a tree of keys of up
     * to `longestKey` bytes, and its own fields. Those, with the entry's revision, timestamp and lengths, are at most 76
     * bytes

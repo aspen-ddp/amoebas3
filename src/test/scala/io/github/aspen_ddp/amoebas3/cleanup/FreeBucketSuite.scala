@@ -5,13 +5,14 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootObjects, SmallTreeStore, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{AbortUploadRequest, Authorize, CompleteUploadRequest, CompletedPart,
   CreateUploadRequest, DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TKVLInsert}
@@ -21,7 +22,9 @@ import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.Future
+import scala.jdk.CollectionConverters.*
 import scala.util.Random
 
 class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
@@ -290,7 +293,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         record <- f.record
         // A bucket with objects is never deleted, so its FreeBucket is made here
         free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
-          record.indexRoot, record.uploadsRoot, record.stateObject, record.settingsObject)))
+          record.indexRoot, record.uploadsRoot, record.stateObject, record.settingsObject, record.versionsRoot)))
         _ <- new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
         ownFreed <- allProvenDeleted(own)
         sharedFreed <- allProvenDeleted(shared)
@@ -304,6 +307,72 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         info.count shouldBe 2
         stateFreed shouldBe true
         settingsFreed shouldBe true
+
+  /** Moves the entry of each of `keys` from the index to the versions tree, and adds a marker and a damaged value
+    * there. Yields the bucket's record since
+    */
+  private def archive(f: Fixture, keys: String*): Future[BucketRecord] =
+    for
+      record <- f.record
+      index = f.buckets.indexTree(Bucket, record)
+      held <- Future.traverse(keys)(key => index.get(IndexEntries.indexKey(key)).map(key -> _.get))
+      entries = held.map((key, vs) => key -> Versions.archived(IndexEntries.parse(vs.value.bytes), 1).toByteArray) ++
+        List("marked" -> Versions.marker(Owner, UUID.randomUUID(), 1).toByteArray, "damaged" -> Array[Byte](-1, -1))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        for
+          _ <- f.buckets.indexTree(Bucket, record, settled = false).prepareUpdates(Nil, Nil,
+            deletesAtRevision = held.toList.map((key, vs) => IndexEntries.indexKey(key) -> vs.revision))
+          inserts = entries.toList.map: (key, value) =>
+            TKVLInsert(VersionId.treeKey(key, VersionId(1, 2)), Value(value))
+          _ <- f.buckets.versionsTree(Bucket, record, settled = false).prepareUpdates(inserts, Nil)
+        yield ()
+      _ <- waitForTransactionsToComplete()
+      now <- f.record
+    yield now
+
+  atest("the versions tree's nodes and the data its entries name are freed"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "inline", bytesOf(5, 1))
+        _ <- put(f, "segment", bytesOf(Small, 2))
+        _ <- put(f, "tree", bytesOf(2 * MiB + 7, 3))
+        _ <- waitForTransactionsToComplete()
+        segment <- objectOf(f, "segment")
+        tree <- objectOf(f, "tree")
+        record <- archive(f, "inline", "segment", "tree")
+        versions <- walk(client, Root(client, record.versionsRoot.toByteArray))
+        // A bucket with versions is never deleted, so its FreeBucket is made here
+        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
+          record.indexRoot, record.uploadsRoot, record.stateObject, record.settingsObject, record.versionsRoot)))
+        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
+        freed <- allProvenDeleted(segment ++ tree ++ versions.nodes :+ Buckets.stateObject(record))
+      yield
+        versions.entries should have size 5
+        versions.nodes should not be empty
+        (segment.size, tree.size > 3) shouldBe (1, true)
+        freed should contain only true
+
+  atest("a damaged versions root is logged and what it led to leaked: the rest of the deleted bucket is freed"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "segment", bytesOf(Small, 2))
+        segment <- objectOf(f, "segment")
+        record <- archive(f, "segment")
+        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(record.indexRoot,
+          record.uploadsRoot, record.stateObject, record.settingsObject, ByteString.copyFrom(Array[Byte](1, 2, 3)))))
+        errors = new ConcurrentLinkedQueue[String]
+        handler = scribe.handler.LogHandler(scribe.Level.Error)(r => errors.add(r.logOutput.plainText))
+        _ <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.cleanup", handler):
+          new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
+        kept <- allProvenDeleted(segment)
+        freed <- allProvenDeleted(List(Buckets.stateObject(record), Buckets.settingsObject(record)))
+      yield
+        errors.asScala.count(_.contains("versions root")) shouldBe 1
+        kept shouldBe List(false)
+        freed should contain only true
 
   atest("damaged part records and index entries are passed over: the rest of the deleted bucket is freed"):
     audited: _ =>
@@ -331,7 +400,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         current <- f.record
         // A damaged index entry counts as an object, so this bucket's FreeBucket is made here
         free = CleanupEntry.FreeBucket(current.indexRoot, current.uploadsRoot, current.stateObject,
-          current.settingsObject)
+          current.settingsObject, current.versionsRoot)
         (index, uploads) <- trees(free)
         _ <- new CleanupHandlers(f.gateway, f.buckets)
           .handle(CleanupEntry(CleanupEntry.Entry.FreeBucket(free)), Finish.Nested)

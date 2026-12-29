@@ -353,8 +353,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
   /** `FreeBucket`: the uploads tree freed from its recorded root, each part record's data freed whole first
     * (`freePart`, with nothing taken: `BucketDeletionTask` left no part record of a completed upload, whose segments an
     * object, or a copy of it in another bucket, may hold; no object took those of any other upload); then the index
-    * tree, each object entry's data (none should be left: the bucket was empty) handled as a DELETE would queue it,
-    * except that a root object of a count above 1 is left as it is (`freeObject`); then one transaction frees the state
+    * tree and the versions tree, each object entry's data (none should be left: the bucket was empty) handled as a
+    * DELETE would queue it, except that a root object of a count above 1 is left as it is (`freeObject`), and a delete
+    * marker names none; then one transaction frees the state
     * object and the settings object and ends the entry. The trees' nodes go as they are walked, each read settled: a
     * stale node could show an entry already removed, whose data others may hold. Each step reruns after an
     * interruption: a tree whose nodes are deleted reads as empty, and an object proven deleted is skipped. A part
@@ -374,6 +375,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       bytes
     val uploadsRoot = decodedOrLeaked("uploads root", b.uploadsRoot)(root)
     val indexRoot = decodedOrLeaked("index root", b.indexRoot)(root)
+    val versionsRoot = decodedOrLeaked("versions root", b.versionsRoot)(root)
     val stateObject = decodedOrLeaked("state object", b.stateObject)(KeyValueObjectPointer(_))
     val settingsObject = decodedOrLeaked("settings object", b.settingsObject)(KeyValueObjectPointer(_))
     def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =
@@ -382,6 +384,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         freePart(knownFrees(s"Part ${UploadKeys.partNumberOf(key)} of an upload in a deleted bucket", part,
           taken = false))
       else Future.unit
+    /** Of the index or the versions tree */
     def freeIndexEntry(key: Key, vs: ValueState): Future[Unit] =
       Try(IndexEntries.parse(vs.value.bytes).value.entry) match
         case Success(Some(entry)) =>
@@ -394,6 +397,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
     for
       _ <- uploadsRoot.fold(Future.unit)(freeRecordedTree(_, freeUploadsEntry))
       _ <- indexRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
+      _ <- versionsRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
       _ <- last(finish)(Frees.prepareFree(client, stateObject.toList ++ settingsObject))
     yield ()
 

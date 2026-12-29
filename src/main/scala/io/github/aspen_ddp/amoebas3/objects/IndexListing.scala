@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A page of a bucket's listing, read from its index tree: the library's pager decides what is listed, this walks
-  * the tree in key order and offers it every object entry, leaving tombstones out
+  * the tree in key order and offers it every object entry, leaving tombstones and delete markers out
   */
 object IndexListing:
 
@@ -31,4 +31,4 @@ object IndexListing:
     val objectKey = new String(key.bytes, UTF_8)
     IndexEntries.parseOrDamaged(objectKey, vs.value.bytes) match
       case IndexValue(IndexValue.Value.Entry(entry), _) => Some(objectKey -> entry)
-      case _ => None // a tombstone reads as absent
+      case _ => None // a tombstone or a delete marker reads as absent

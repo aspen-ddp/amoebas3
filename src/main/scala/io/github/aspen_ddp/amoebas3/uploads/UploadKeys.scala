@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
+import io.github.aspen_ddp.amoebas3.tree.KeyEscape
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
@@ -11,9 +12,9 @@ import java.util.{HexFormat, UUID}
 
 /** The key encodings of a bucket's uploads tree (ByteArray ordering) and the ids of uploads.
   *
-  * Two key spaces, by a first byte: upload records `0x01 || esc(key) || 0x00 0x00 || id(16)`, where `esc` doubles
-  * every 0x00 as `0x00 0xFF` (so they sort by object key bytes, then id, and `esc(prefix)` is a byte prefix of
-  * `esc(key)` whenever `prefix` is a prefix of `key`); part records `0x02 || id(16) || partNumber (4, big-endian)`
+  * Two key spaces, by a first byte: upload records `0x01 || esc(key) || 0x00 0x00 || id(16)`, with the escape of
+  * `KeyEscape` (so they sort by object key bytes, then id); part records `0x02 || id(16) || partNumber (4,
+  * big-endian)`
   */
 object UploadKeys:
   private val Hex = HexFormat.of()
@@ -42,16 +43,11 @@ object UploadKeys:
     else
       None
 
-  private def escape(bytes: Array[Byte], out: ByteArrayOutputStream): Unit =
-    bytes.foreach: b =>
-      out.write(b)
-      if b == 0 then out.write(0xFF)
-
   /** The upload record of upload `id` of object key `key` */
   def uploadKey(key: String, id: UUID): Key =
     val out = new ByteArrayOutputStream()
     out.write(UploadRecordTag)
-    escape(key.getBytes(UTF_8), out)
+    KeyEscape.escape(key.getBytes(UTF_8), out)
     out.write(0)
     out.write(0)
     out.write(uuid2byte(id))
@@ -62,13 +58,7 @@ object UploadKeys:
     val b = k.bytes
     require(b.length >= 19 && b(0) == UploadRecordTag, "not an upload record key")
     val id = byte2uuid(b.slice(b.length - 16, b.length))
-    val escaped = b.slice(1, b.length - 18)
-    val out = new ByteArrayOutputStream()
-    var i = 0
-    while i < escaped.length do
-      out.write(escaped(i))
-      i += (if escaped(i) == 0 then 2 else 1)
-    (new String(out.toByteArray, UTF_8), id)
+    (new String(KeyEscape.unescape(b.slice(1, b.length - 18)), UTF_8), id)
 
   /** The start of a walk, or a seek, over the upload records of the object keys starting with `prefixUtf8`: a byte
     * prefix of the upload key of every such object key (it has no terminator)
@@ -76,7 +66,7 @@ object UploadKeys:
   def keyPrefix(prefixUtf8: Array[Byte]): Array[Byte] =
     val out = new ByteArrayOutputStream()
     out.write(UploadRecordTag)
-    escape(prefixUtf8, out)
+    KeyEscape.escape(prefixUtf8, out)
     out.toByteArray
 
   /** Above every upload record, below every part record */

@@ -68,11 +68,11 @@ class BucketRegistry(service: Service, accounts: Accounts):
     owner != AccountIds.Unknown && owner == account
 
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
-    * (every setting's key, empty: not set, and the run key, empty too), its record, with two empty trees whose nodes
+    * (every setting's key, empty: not set, and the run key, empty too), its record, with three empty trees whose nodes
     * will come from the service's index allocator, under the name. Its Object Ownership is `ownership`, its ACL
-    * private; it has no policy and no lifecycle rules, and all of its public access block is on. Fails AccessDenied if
-    * there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a bucket of the name,
-    * BucketAlreadyExists if another owner has, or the owner on record is malformed.
+    * private; it has no policy and no lifecycle rules, its versioning was never set, and all of its public access block
+    * is on. Fails AccessDenied if there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if
+    * `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the owner on record is malformed.
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -96,6 +96,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
         nodes = Service.treeNodeAllocator(client, allocator)
         indexRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
         uploadsRoot <- Root.create(client, ByteArrayKeyOrdering, nodes)
+        versionsRoot <- Root.create(client, ByteArrayKeyOrdering,
+          Service.treeNodeAllocator(client, allocator, Service.VersionsNodeSize))
         state <- allocator.allocateKeyValueObject(
           Map(StateKey -> Value(BucketState().withLive(BucketState.Live()).toByteArray)))
         settings <- allocator.allocateKeyValueObject(BucketSettings.initialContent)
@@ -111,7 +113,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
           settingsObject = ByteString.copyFrom(settings.toArray),
           publicAccessBlock = Some(PublicAccessRecords.encode(PublicAccessBlock.All)),
           acl = AclRecords.encode(CannedAcl.Private),
-          ownership = AclRecords.encode(Some(ownership)))
+          ownership = AclRecords.encode(Some(ownership)),
+          versionsRoot = ByteString.copyFrom(versionsRoot.encode()))
         _ <- service.tree(ServiceTree.Buckets, settled = false)
           .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:
@@ -370,6 +373,13 @@ class BucketRegistry(service: Service, accounts: Accounts):
   def uploadsTree(name: String, record: BucketRecord, settled: Boolean = true,
                   deadlinePerRead: Boolean = false): TieredKeyValueList =
     hostedTree(name, record, RootField.BucketUploads, settled, deadlinePerRead)
+
+  /** The bucket's archived versions, as `indexTree`: every version of a key but the current one, under
+    * `VersionId.treeKey`
+    */
+  def versionsTree(name: String, record: BucketRecord, settled: Boolean = true,
+                   deadlinePerRead: Boolean = false): TieredKeyValueList =
+    hostedTree(name, record, RootField.BucketVersions, settled, deadlinePerRead)
 
   /** The tier caches of write-path trees, one per bucket incarnation and tree: a recreated bucket has a new creation
     * id, so it never meets its predecessor's nodes

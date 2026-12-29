@@ -55,7 +55,7 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       val root = ByteString.copyFrom(
         Root(0, ByteArrayKeyOrdering, None, new NodeAllocator(client, List(alloc.allocatorId -> NodeSize))).encode())
       BucketRecord(owner = AccountIds.encode(Owner), creationId = ByteString.copyFrom(uuid2byte(owner)),
-        indexRoot = root, uploadsRoot = root)
+        indexRoot = root, uploadsRoot = root, versionsRoot = root)
 
   /** Stores `value` under hostKey: a test write, replay safe since it leaves the same value however often it runs */
   private def putHost(service: Service, value: Array[Byte]): Future[Unit] =
@@ -331,6 +331,37 @@ class EntryRootManagerSuite extends AmoebaS3Suite:
       stored <- storedRoot(service)
     yield
       assert(stored.get._2.tier >= 1)
+
+  atest("each field of a bucket keeps its own root, and leaves the others and the rest as they are"):
+    def rootOf(rec: BucketRecord, field: RootField): ByteString = field match
+      case RootField.BucketIndex => rec.indexRoot
+      case RootField.BucketUploads => rec.uploadsRoot
+      case RootField.BucketVersions => rec.versionsRoot
+    val ids = RootField.values.toList.map(_.id)
+    val fields = ids.flatMap(RootField.fromId)
+    def tree(service: Service, owner: UUID, field: RootField): TieredKeyValueList =
+      new TieredKeyValueList(client,
+        new EntryRootManager(client, registry(service).rootManager, hostKey, field, owner, NoCache))
+    def stored(service: Service): Future[BucketRecord] =
+      registry(service).get(hostKey).map(vs => BucketRecord.parseFrom(vs.get.value.bytes))
+    for
+      (service, owner) <- bucket()
+      empty <- stored(service)
+      // Each tree with a number of keys of its own, enough for a split
+      _ <- insert(tree(service, owner, RootField.BucketVersions), 0, 300)
+      _ <- settle()
+      one <- stored(service)
+      _ <- insert(tree(service, owner, RootField.BucketUploads), 0, 200)
+      _ <- insert(tree(service, owner, RootField.BucketIndex), 0, 100)
+      _ <- settle()
+      all <- stored(service)
+      counts <- Future.traverse(fields)(tree(service, owner, _).foldLeft(0)((n, contents) => n + contents.size))
+    yield
+      ids shouldBe List(1, 2, 3)
+      Root(client, one.versionsRoot.toByteArray).tier should be >= 1
+      one shouldBe empty.withVersionsRoot(one.versionsRoot)
+      counts shouldBe List(100, 200, 300)
+      fields.map(rootOf(all, _)).distinct should have size 3
 
   atest("encode and the factory round-trip"):
     for
