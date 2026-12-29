@@ -114,6 +114,8 @@ jars, nearly all the AWS SDK; later ones use Ivy's cache.
 - A fix that would need a design of its own (a new persisted format, a new S3 feature, a change in Aspen) is not made
   here: it goes to `Backlog.txt`, and the user is told and decides whether it comes first
 - A script whose application hits such a gap keeps the check, and fails, until the user has decided
+- While such a gap is undecided the rest is finished, but item 12 stays in `Todo.txt`, naming the gap, and no document
+  calls Phase 2 finished (my call)
 
 ### The end
 
