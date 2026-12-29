@@ -1,0 +1,11 @@
+Validation findings
+===================
+What the application smoke scripts (async-s3-server's scripts/smoke: duckdb, pyarrow, delta, iceberg, spark, loki,
+thanos) found, whoever is at fault. State is "open", or how it was settled.
+
+A Python process that read a Delta table hangs as it ends (delta-rs)
+  Seen: delta.sh, three of three runs against the in-memory server, and two of three reads of a table on a local disk,
+    without any S3 server. The rows had been read; no connection was open.
+  Cause: deltalake 1.7.0 `DeltaTable.to_pyarrow_table()` with its default engine, `pyarrow`, which it calls deprecated.
+    The engine `datafusion` did not hang. Not looked into further.
+  State: not ours. delta.sh reads with `engine="datafusion"`.
