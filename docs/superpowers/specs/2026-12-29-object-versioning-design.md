@@ -255,8 +255,10 @@ Who may not list a bucket's versions gets `AccessDenied` for `NoSuchVersion`, an
 when `Suspended` sends none, as s3-tests expect. DELETE answers the id of the marker it made, or of the version it
 removed, with `x-amz-delete-marker: true` if that is a marker. A copy also sends `x-amz-copy-source-version-id`.
 
-A DELETE's conditions apply to the version it names, or to the current one. With a condition and no current object it
-succeeds and writes no marker (my call).
+A DELETE's conditions apply to the version it names, or to the current one. Over a current delete marker every condition
+fails, `If-Match: *` too, with `412`: there is no object, says AWS's guide on conditional deletes. (s3-tests want `*` to
+succeed there; changed while building, from success.) With a condition and a key that has no version it succeeds and
+writes no marker, as in an unversioned bucket. A marker named by its id is removed whatever the condition (my call).
 
 A copy of an object onto itself without new metadata stays `InvalidRequest`, but is allowed when the source has a
 `versionId`: it is how an old version is restored.
