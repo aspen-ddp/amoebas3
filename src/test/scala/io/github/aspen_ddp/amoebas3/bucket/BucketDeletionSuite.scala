@@ -1098,6 +1098,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
 
   atest("a remainder overtaken by the settling before its last transaction fails, and is dropped when run again"):
     audited: _ =>
+      val endings = new AtomicInteger(0)
       val staged = Promise[Unit]()
       val release = Promise[Unit]()
       for
@@ -1106,6 +1107,7 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         upload <- mixedUpload(gateway, buckets, "k")
         held = new CleanupHandlers(gateway, buckets):
           override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] =
+            endings.incrementAndGet()
             staged.trySuccess(())
             release.future.flatMap(_ => super.prepareFinish(finish))
         now = System.currentTimeMillis()
@@ -1117,8 +1119,10 @@ class BucketDeletionSuite extends AmoebaS3Suite with CleanupFixtures:
         remainders <- queued(gateway).map(_.count(_._2.entry.isFreeUploadRemainder))
         _ <- settledThenDrained(gateway, buckets, upload)
       yield
-        removed shouldBe 0
-        remainders shouldBe 1
+        // The transaction overtaken, which aborts, and that of the same pass's next try, which drops the entry
+        endings.get shouldBe 2
+        removed shouldBe 1
+        remainders shouldBe 0
 
   atest("the settling crosses pages of upload records"):
     audited: _ =>

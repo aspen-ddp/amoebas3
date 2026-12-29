@@ -12,7 +12,7 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CompleteUploadRequest, CompletedPart, CreateUploadRequest,
   DeleteObjectRequest, PutObjectRequest, UploadPartRequest}
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{AbortCause, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, RefcountUpdate}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, Value}
@@ -139,6 +139,20 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
       override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
         handled.add(entry)
         super.handle(entry, finish)
+
+  /** Handlers whose handling number n of an entry, from 1, first asks `fails(n)` for a failure to end with. `tries`
+    * counts the handlings
+    */
+  private class FailingHandlers(f: Fixture, fails: Int => Option[Throwable])
+    extends CleanupHandlers(f.gateway, f.buckets):
+    val tries = new AtomicInteger(0)
+    override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+      fails(tries.incrementAndGet()) match
+        case Some(err) => Future.failed(err)
+        case None => super.handle(entry, finish)
+
+  /** An abort as a handler's commit fails with it. The drainer looks at its class only, not at the transaction */
+  private val aborted = TransactionAborted(null, AbortCause.Other)
 
   /** The cleanup queues' keys */
   private def queueKeys(g: Gateway): Future[List[Key]] =
@@ -411,6 +425,93 @@ class CleanupDrainerSuite extends AmoebaS3Suite with CleanupFixtures:
         second shouldBe afterFirst.size
         queue shouldBe empty
         freed should contain only true
+
+  atest("an entry whose transaction aborts is handled again in the same pass, and not skipped"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- queueIn(f.gateway, 0, f.now, nothing(f.gateway))
+        handlers = new FailingHandlers(f, n => Option.when(n <= 2)(aborted))
+        drainer = f.drainer(handlers = Some(handlers))
+        removed <- drainer.drainOnce()
+        left <- queueKeys(f.gateway)
+      yield
+        removed shouldBe 1
+        handlers.tries.get shouldBe 3
+        left shouldBe empty
+        drainer.skipped shouldBe empty
+
+  atest("an entry that aborts at every try is skipped after the last one, and tried as often once its backoff ends"):
+    audited: _ =>
+      for
+        f <- setup()
+        key <- queueIn(f.gateway, 0, f.now, nothing(f.gateway))
+        handlers = new FailingHandlers(f, _ => Some(aborted))
+        drainer = f.drainer(handlers = Some(handlers))
+        _ = drainer.retryPause = _ => Duration.Zero
+        first <- drainer.drainOnce()
+        triesFirst = handlers.tries.get
+        skippedFirst = drainer.skipped
+        t = f.now
+        _ = f.now += CleanupDrainer.FirstBackoff.toMillis
+        second <- drainer.drainOnce()
+      yield
+        (first, second) shouldBe (0, 0)
+        triesFirst shouldBe CleanupDrainer.AbortTries
+        skippedFirst shouldBe Map(key -> (t + CleanupDrainer.FirstBackoff.toMillis))
+        handlers.tries.get shouldBe 2 * CleanupDrainer.AbortTries
+        drainer.skipped shouldBe Map(key -> (f.now + 2 * CleanupDrainer.FirstBackoff.toMillis))
+
+  for (what, err) <- List("an unknown outcome" -> TransactionOutcomeUnknown(null), "a failed read" -> new Exception("test"))
+  do
+    atest(s"$what is not tried again before its backoff ends"):
+      audited: _ =>
+        for
+          f <- setup()
+          key <- queueIn(f.gateway, 0, f.now, nothing(f.gateway))
+          handlers = new FailingHandlers(f, _ => Some(err))
+          drainer = f.drainer(handlers = Some(handlers))
+          removed <- drainer.drainOnce()
+        yield
+          removed shouldBe 0
+          handlers.tries.get shouldBe 1
+          drainer.skipped shouldBe Map(key -> (f.now + CleanupDrainer.FirstBackoff.toMillis))
+
+  atest("an aborted PurgeTombstone, which has tried its keys in groups itself, is not tried again at once"):
+    audited: _ =>
+      for
+        f <- setup()
+        purge = CleanupEntry(CleanupEntry.Entry.PurgeTombstone(CleanupEntry.PurgeTombstone(Bucket)))
+        key <- queueIn(f.gateway, 0, f.now, purge)
+        handlers = new FailingHandlers(f, _ => Some(aborted))
+        drainer = f.drainer(handlers = Some(handlers))
+        removed <- drainer.drainOnce()
+      yield
+        removed shouldBe 0
+        handlers.tries.get shouldBe 1
+        drainer.skipped.keySet shouldBe Set(key)
+
+  atest("an abort after the pass gave the handler up, or after the drainer stopped, is not tried again"):
+    audited: _ =>
+      val release = Promise[Unit]()
+      for
+        f <- setup()
+        key <- queueIn(f.gateway, 0, f.now, nothing(f.gateway))
+        tries = new AtomicInteger(0)
+        late = new CleanupHandlers(f.gateway, f.buckets):
+          override def handle(entry: CleanupEntry, finish: Finish): Future[Unit] =
+            tries.incrementAndGet()
+            release.future.flatMap(_ => Future.failed(aborted))
+        drainer = f.drainer(handlers = Some(late), handlerLimit = 100.millis)
+        _ <- drainer.drainOnce()
+        _ = release.success(())
+        _ <- eventually("the late abort is recorded", 10.seconds)(Future.successful(drainer.skipped.contains(key)))
+        triesLate = tries.get
+        stopping = new FailingHandlers(f, _ => { f.gateway.stop(); Some(aborted) })
+        _ <- f.drainer(handlers = Some(stopping)).drainOnce()
+      yield
+        triesLate shouldBe 1
+        stopping.tries.get shouldBe 1
 
   atest("a FreeObject interrupted and restarted completes"):
     audited: _ =>

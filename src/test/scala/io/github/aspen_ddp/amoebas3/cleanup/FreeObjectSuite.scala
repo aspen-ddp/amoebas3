@@ -152,7 +152,8 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         again shouldBe 1
         queueAgain shouldBe empty
 
-  atest("two references dropped at once from a count of 2: one collides and is handled again, the data freed once"):
+  atest("two references dropped at once from a count of 2: one collides and is handled again in the same pass, " +
+    "the data freed once"):
     audited: audit =>
       val arrived = new AtomicInteger(0)
       val both = Promise[Unit]()
@@ -165,25 +166,38 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
           override def prepareFinish(finish: Finish)(using Transaction): Future[Unit] =
             if arrived.incrementAndGet() == 2 then both.success(())
             both.future.flatMap(_ => super.prepareFinish(finish))
-        first <- f.drainer(meeting).drainOnce()
-        count <- f.count
-        between <- queued(f.gateway)
-        freedBetween <- f.freed
-        _ = f.now += Backoff
-        second <- f.drainer().drainOnce()
+        drainer = f.drainer(meeting)
+        removed <- drainer.drainOnce()
         freed <- f.freed
         queue <- queued(f.gateway)
       yield
-        first shouldBe 1
-        count shouldBe 1
-        between.size shouldBe 1
-        freedBetween should contain only false
-        second shouldBe 1
+        removed shouldBe 2
+        // Two that met, and the one that collided again
+        arrived.get should be >= 3
+        drainer.skipped shouldBe empty
         freed should contain only true
         queue shouldBe empty
         audit.built.count(_.description.requirements.exists:
           case u: RefcountUpdate => u.objectPointer.id == f.root.id && u.newRefcount.count == 0
           case _ => false) shouldBe 1
+
+  atest("six references of one root object dropped at once are all dropped in one pass"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- setCount(client, f.root, 7)
+        _ <- f.queue(6)
+        drainer = f.drainer()
+        removed <- drainer.drainOnce()
+        count <- f.count
+        queue <- queued(f.gateway)
+        freed <- f.freed
+      yield
+        removed shouldBe 6
+        count shouldBe 1
+        queue shouldBe empty
+        drainer.skipped shouldBe empty
+        freed should contain only false
 
   atest("a queue entry handled again after it dropped its reference frees nothing, though the count is 1"):
     audited: _ =>
@@ -269,7 +283,7 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
         repaired shouldBe 1
         freed should contain only true
 
-  atest("a count changed between its read and the commit keeps the entry, and the next pass finishes"):
+  atest("a count changed between its read and the commit is read again, and lowered once"):
     audited: _ =>
       val raised = new AtomicBoolean(false)
       for
@@ -281,19 +295,12 @@ class FreeObjectSuite extends AmoebaS3Suite with CleanupFixtures:
             val copy = if raised.compareAndSet(false, true) then setCount(client, f.root, 3) else Future.unit
             copy.flatMap(_ => super.prepareFinish(finish))
         drainer = f.drainer(racing)
-        first <- drainer.drainOnce()
-        countBetween <- f.count
-        between <- queued(f.gateway)
-        _ = f.now += Backoff
-        second <- drainer.drainOnce()
+        removed <- drainer.drainOnce()
         count <- f.count
         queue <- queued(f.gateway)
         freed <- f.freed
       yield
-        first shouldBe 0
-        countBetween shouldBe 3
-        between.size shouldBe 1
-        second shouldBe 1
+        removed shouldBe 1
         count shouldBe 2
         queue shouldBe empty
         freed should contain only false

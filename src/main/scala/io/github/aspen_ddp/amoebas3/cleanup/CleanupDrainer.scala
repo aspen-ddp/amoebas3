@@ -2,12 +2,14 @@ package io.github.aspen_ddp.amoebas3.cleanup
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
+import io.github.aspen_ddp.aspen.client.TransactionAborted
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.DaemonThreads
 
 import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, ScheduledThreadPoolExecutor,
-  TimeUnit}
+  ThreadLocalRandom, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -19,6 +21,12 @@ object CleanupDrainer:
   /** The first wait before a skipped or failed entry is handled again; each failure doubles it, to `MaxBackoff` */
   val FirstBackoff: FiniteDuration = 5.seconds
   val MaxBackoff: FiniteDuration = 5.minutes
+
+  /** How often an entry is handled in a row while its handler fails with `TransactionAborted`, before it is skipped */
+  val AbortTries: Int = 8
+
+  /** The longest pause between two of those tries */
+  private val MaxRetryPause: FiniteDuration = 1.second
 
   /** How long a pass waits for one entry's handler. Past it the entry counts as failed and the pass goes on; the
     * handler keeps running, and its entry is not handled again until it ends
@@ -64,8 +72,10 @@ object CleanupDrainer:
 
 /** The in-process drainer of one gateway's cleanup queues, all of them. Each pass (`drainOnce`) reads every queue from
   * its lowest key (settled) and handles every entry due by `clock`, at most `cleanupParallelism` at a time, the oldest
-  * first over all queues as far as they were read. No handler may rely on that order. An entry whose handler fails, or
-  * that does not parse, or names another gateway, is left in the queue and skipped, in process only, for a backoff from
+  * first over all queues as far as they were read. No handler may rely on that order. An entry whose handler fails with
+  * `TransactionAborted`, commonly a brief collision, is handled again by its worker after a short pause, up to
+  * `AbortTries` times in all (`handleRetrying`). One that still aborts, or whose handler fails in any other way, or that
+  * does not parse, or names another gateway, is left in the queue and skipped, in process only, for a backoff from
   * `FirstBackoff` doubling to `MaxBackoff`: it never blocks the entries after it. A handler running past `handlerLimit`
   * is given up on but keeps running, its entry excluded until it ends: one that never ends keeps its entry excluded
   * until the process restarts. A queue that cannot be read is left out for the rest of the pass, which drains the
@@ -115,6 +125,12 @@ final class CleanupDrainer private (gateway: Gateway,
     * does
     */
   @volatile private[cleanup] var beforeQueueRead: Int => Future[Unit] = _ => Future.unit
+
+  /** The pause after the aborted try number n, from 1: random, below a bound that doubles from 32 ms to
+    * `MaxRetryPause`, so that entries that collided do not meet again. A test seam
+    */
+  @volatile private[cleanup] var retryPause: Int => FiniteDuration = n =>
+    ThreadLocalRandom.current().nextLong((16L << n).min(MaxRetryPause.toMillis)).millis
 
   /** What the last read of each queue that succeeded saw past its end */
   private val beyond = TrieMap.empty[Int, Beyond]
@@ -251,7 +267,7 @@ final class CleanupDrainer private (gateway: Gateway,
     running.put(q.key, ())
     waiting.remove(q.key)
     val givenUp = new AtomicBoolean(false)
-    val handled = Future.delegate(handlers.handle(CleanupHandlers.parse(q.bytes), Finish.Remove(queue, q)))
+    val handled = Future.delegate(handleRetrying(CleanupHandlers.parse(q.bytes), Finish.Remove(queue, q), givenUp))
     handled.onComplete: outcome =>
       running.remove(q.key)
       if givenUp.get then
@@ -272,6 +288,21 @@ final class CleanupDrainer private (gateway: Gateway,
         RetryCounters.count("drain.step", err)
         skip(queue, q, err)
         Success(false)
+
+  /** Handles `entry`, again from the start each time the handler fails with `TransactionAborted`, after a `retryPause`,
+    * up to `AbortTries` times in all. An aborted transaction never commits, and a handler decides from fresh reads, so
+    * this does what a later pass would. Any other failure is the entry's at once: most stay as they are for longer, and
+    * an unknown outcome has already taken long. So is the abort of a `PurgeTombstone`, whose handler has tried its keys
+    * in groups by itself, and any abort once the pass gave the handler up (`givenUp`) or the drainer stopped
+    */
+  private def handleRetrying(entry: CleanupEntry, finish: Finish, givenUp: AtomicBoolean): Future[Unit] =
+    def attempt(n: Int): Future[Unit] =
+      Future.delegate(handlers.handle(entry, finish)).recoverWith:
+        case err: TransactionAborted
+            if n < AbortTries && !entry.entry.isPurgeTombstone && !givenUp.get && !stopped =>
+          RetryCounters.count("drain.step", err)
+          gateway.service.client.after(retryPause(n)).flatMap(_ => attempt(n + 1))
+    attempt(1)
 
   /** `f`, or HandlerOverdue if it has not completed within `handlerLimit`. On a stopped drainer, `f` alone */
   private def within(f: Future[Unit]): Future[Unit] =

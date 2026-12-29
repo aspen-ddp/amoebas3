@@ -546,7 +546,7 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
 
   /** A handler's last transaction: `stage` (answering how many writes it staged) and `prepareFinish`. Committed
     * unless it holds nothing (nothing staged, and `Nested`), aborted on any failure, which fails the handler: a
-    * handler's transactions are not retried, as the entry is handled again
+    * handler's last transaction is not retried by itself, as the drainer handles the entry again
     */
   private def last(finish: Finish)(stage: Transaction ?=> Future[Int]): Future[Unit] =
     val tx = client.newTransaction()

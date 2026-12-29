@@ -3,11 +3,11 @@ Backlog
 
 FreeObject entries of one root object that fall due together collide
   Each lowers the root object's count under the count key's revision, so of those the drainer handles at once one
-  commits and the rest abort. An aborted one is skipped with a backoff, from 5 s doubling up to 5 min, and each skip
-  logs a warning with a stack trace. A batch delete of many copies of one object thus frees slowly and noisily, and
-  so does a lifecycle rule that expires them: a run deletes up to 100 in a transaction, whose FreeObject entries fall
-  due at the same moment. No data is at risk: each entry is handled in the end.
-  Possible fixes: handle the entries of one root object in sequence, or log an expected abort without its trace.
+  commits and the rest abort. An aborted one is handled again at once, up to 8 times, so a few such entries go in one
+  pass. Of many (a batch delete, or a lifecycle rule, removing up to 100 copies of one object in a transaction) some may
+  still abort 8 times, and are then skipped with a backoff from 5 s, each logging a warning with a stack trace. Not
+  measured. No data is at risk: each entry is handled in the end.
+  Possible fix: handle the entries of one root object in sequence.
 
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
   It asserts that its first sweep is slow enough to span several stamps (over 2000 ms, four stamp intervals), which a
