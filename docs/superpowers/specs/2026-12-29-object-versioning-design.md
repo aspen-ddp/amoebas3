@@ -1,6 +1,7 @@
 # Object versioning
 
-Date: 2026-12-29. Status: awaiting approval. The first item of Phase 3 (`../aspen/docs/potential_integrations/s3.md`).
+Date: 2026-12-29. Status: approved, not yet built. The first item of Phase 3
+(`../aspen/docs/potential_integrations/s3.md`).
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided, "shown" what was proposed to
 the user, who did not object, "my call" a choice made while writing this, open to correction.
@@ -64,7 +65,8 @@ included (`EntryRoom`), and one version's may take most of that.
 writes the root of an empty tree, which allocates nothing. `RootField` gets `BucketVersions(3)`. `FreeBucket` gets the
 root.
 
-**An index value** gets a third case, `DeleteMarker`: owner, time in ms, write id and version.
+**An index value** gets a third case, `DeleteMarker`: owner (the bucket's, whoever deletes; my call), time in ms, write
+id and version.
 
 **A version**, a message in `ObjectEntry` (field 16) and in `DeleteMarker`. Fields 17 to 19 stay free for Object Lock's
 retention mode, retention date and legal hold.
@@ -207,7 +209,8 @@ implies the second, unless there was damage; checking both destroys nothing that
   once the marker is that old, as AWS documents; a `Date` too (my call)
 - `NoncurrentVersionExpiration`: an archived version, marker or not, is removed once `NoncurrentDays` have passed since
   `noncurrent_millis`, rounded up to midnight as for `Days`, and at least `NewerNoncurrentVersions` archived ones are
-  newer, if that is given. The filter is judged on the version itself; all archived versions count as newer, matching or not (my call)
+  newer, if that is given. The filter is judged on the version itself; all archived versions count as newer, matching
+  or not (my call)
 - `x-amz-expiration` is sent for current versions only
 
 A run walks the versions tree first, then the index, then the uploads, so a marker left alone by the first walk goes in
@@ -264,7 +267,7 @@ A copy of an object onto itself without new metadata stays `InvalidRequest`, but
 |---|---|
 | `s3:GetObjectVersion`, `s3:GetObjectVersionTagging`, `s3:GetObjectVersionAttributes`, `s3:ListBucketVersions` | The owner and a `Read` grant |
 | `s3:PutObjectVersionTagging`, `s3:DeleteObjectVersionTagging` | The owner and a `Write` grant |
-| `s3:DeleteObjectVersion`: any DELETE with a `versionId` | The owner alone (my call) |
+| `s3:DeleteObjectVersion`: any DELETE with a `versionId` | The owner alone (decided) |
 | `s3:PutBucketVersioning`, `s3:GetObjectVersionAcl`, `s3:PutObjectVersionAcl` | The owner alone |
 
 With a `Write` grant one can thus overwrite and delete, but not destroy history. That includes `versionId=null` in a
