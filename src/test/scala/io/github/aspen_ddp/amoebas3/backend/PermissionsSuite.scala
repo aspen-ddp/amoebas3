@@ -159,6 +159,7 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
 
     def putTags(authorize: Authorize, key: String): Future[Unit] =
       backend.putObjectTags(PutObjectTagsRequest(authorize, Bucket, key, ObjectTags.stored(Seq("a" -> "1"))))
+        .map(_ => ())
 
     def partCopy(upload: String, number: Int, key: String): Future[PartInfo] =
       backend.uploadPartCopy(UploadPartCopyRequest(Always, Always, Bucket, "up", upload, number,

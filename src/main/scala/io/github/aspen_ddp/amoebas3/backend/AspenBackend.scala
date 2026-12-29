@@ -132,9 +132,11 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
 
-  override def putObjectAcl(request: PutObjectAclRequest): Future[Unit] = answer(objects.putAcl(request))
+  override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] =
+    answer(objects.putAcl(request))
 
-  override def putObjectTags(request: PutObjectTagsRequest): Future[Unit] = answer(objects.putTags(request))
+  override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =
+    answer(objects.putTags(request))
 
   def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
 

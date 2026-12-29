@@ -345,6 +345,7 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         Some(LifecycleExpiration.Days(1)))
       def tag(f: LifecycleFixture, key: String, value: String): Future[Unit] =
         f.store.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, ObjectTags.stored(Seq("keep" -> value))))
+          .map(_ => ())
       logging(scribe.Level.Info): logged =>
         for
           f <- lifecycleSetup(tagged)()

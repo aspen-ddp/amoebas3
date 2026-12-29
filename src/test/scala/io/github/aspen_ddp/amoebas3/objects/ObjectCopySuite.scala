@@ -827,7 +827,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
     atest(s"a copy of ${kind.name} made again, its source tagged anew meanwhile, has and answers the new tags"):
       audited: _ =>
         def tag(f: Fixture, tags: ObjectTags): Future[Unit] =
-          f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags))
+          f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags)).map(_ => ())
         val seen = ArrayBuffer.empty[ObjectTags]
         for
           f <- setup()
@@ -851,7 +851,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
   atest("a copy whose first attempt committed late, its second of unknown outcome too, answers the tags of the first"):
     audited: _ =>
       def tag(f: Fixture, tags: ObjectTags): Future[Unit] =
-        f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags))
+        f.store.putTags(PutObjectTagsRequest(Authorize.Always, A, "src", tags)).map(_ => ())
       for
         f <- setup()
         _ <- f.make(Kind.Inline, A, "src")

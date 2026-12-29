@@ -303,13 +303,19 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     refuseVersion(request.source.versionId):
       new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
 
-  /** Changes the ACL of the object `request` names, and nothing else of it, as `EntryChanges` says */
-  def putAcl(request: PutObjectAclRequest): Future[Unit] =
-    new EntryChanges(this, gateway, buckets).putAcl(request)
+  /** Changes the ACL of the object `request` names, and nothing else of it, as `EntryChanges` says. Answers no version
+    * id. Fails NotImplemented for a version
+    */
+  def putAcl(request: PutObjectAclRequest): Future[Option[String]] =
+    refuseVersion(request.versionId):
+      new EntryChanges(this, gateway, buckets).putAcl(request).map(_ => None)
 
-  /** Changes the tags of the object `request` names, and nothing else of it, as `EntryChanges` says */
-  def putTags(request: PutObjectTagsRequest): Future[Unit] =
-    new EntryChanges(this, gateway, buckets).putTags(request)
+  /** Changes the tags of the object `request` names, and nothing else of it, as `EntryChanges` says. Answers no version
+    * id. Fails NotImplemented for a version
+    */
+  def putTags(request: PutObjectTagsRequest): Future[Option[String]] =
+    refuseVersion(request.versionId):
+      new EntryChanges(this, gateway, buckets).putTags(request).map(_ => None)
 
   /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
     * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
@@ -633,10 +639,15 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
     * those of the entry the info is read from, its own or in the part table of the root object it names, which no
     * overwrite, copy or rewrite of the data changes. One settled read of the root object, as `get`'s, and none for an
-    * empty page or a refusal by `select`. Fails NoSuchBucket, with `authorize`'s refusal, NoSuchKey for an absent or
-    * deleted key, with `select`'s error, and as `get` if the root object was freed since the entry was read
+    * empty page or a refusal by `select`. Fails NotImplemented for a version, NoSuchBucket, with `authorize`'s refusal,
+    * NoSuchKey for an absent or deleted key, with `select`'s error, and as `get` if the root object was freed since the
+    * entry was read
     */
   def listParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
+    refuseVersion(request.versionId)(partsPage(request))
+
+  /** `listParts`, of the current object */
+  private def partsPage(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
     readEntry(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: entry =>
       val info = IndexEntries.info(request.key, entry)
       request.select(info) match
@@ -740,7 +751,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
 
-  /** `f`, unless the request names a version: NotImplemented */
+  /** `f`, unless the request names a version, `null` included: NotImplemented */
   private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
     if versionId.isDefined then
       Future.failed(S3Error.NotImplemented("Versioning is not implemented"))

@@ -96,6 +96,9 @@ class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance
     drainer = None
     current = None
 
+  /** No request may name a version yet */
+  override protected def keepsVersions: Boolean = false
+
   /** The copy tests write up to 16 MiB several times over, and settle in mid-test */
   override protected def conformanceTimeout: FiniteDuration = 2.minutes
 

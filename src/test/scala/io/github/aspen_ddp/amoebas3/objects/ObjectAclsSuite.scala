@@ -62,10 +62,10 @@ trait EntryFixtures extends SettingsFixtures:
         ObjectMetadata(contentType = Some("text/plain")), acl = acl, tags = tags))
 
     def setAcl(acl: CannedAcl, key: String = "k", through: ObjectStore = store): Future[Unit] =
-      through.putAcl(PutObjectAclRequest(Authorize.Always, Bucket, key, acl))
+      through.putAcl(PutObjectAclRequest(Authorize.Always, Bucket, key, acl)).map(_ => ())
 
     def setTags(tags: ObjectTags, key: String = "k", through: ObjectStore = store): Future[Unit] =
-      through.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, tags))
+      through.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, tags)).map(_ => ())
 
     def copyTo(to: (String, String), through: ObjectStore = store,
                select: ObjectInfo => Either[S3Error, Unit] = _ => Right(())): Future[ObjectInfo] =

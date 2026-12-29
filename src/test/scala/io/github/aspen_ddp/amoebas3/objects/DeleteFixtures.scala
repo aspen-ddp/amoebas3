@@ -69,7 +69,7 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
         None, _ => Right(()), None))
 
     def tag(key: String, tags: (String, String)*): Future[Unit] =
-      store.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, ObjectTags.stored(tags)))
+      store.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, ObjectTags.stored(tags))).map(_ => ())
 
     def delete(key: String): Future[Unit] =
       store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
