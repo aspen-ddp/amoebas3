@@ -9,7 +9,7 @@ import io.github.aspen_ddp.asyncs3.storage.{DeleteCondition, DeleteResult, Objec
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, KeyValueListNode, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
 
 import com.google.protobuf.ByteString
 
@@ -54,6 +54,12 @@ private[amoebas3] object VersionStore:
     def mayBe(earlier: Removal): Boolean =
       held.damaged.isDefined && (id == Unknown || id == earlier.id)
 
+    /** What a client that named this version `versionId` is answered once it is gone from the bucket `record` describes
+      */
+    def answer(versionId: String, record: BucketRecord): DeleteResult =
+      if BucketVersioning.of(record).isVersioningNever then DeleteResult()
+      else DeleteResult(Some(versionId), held.value.value.isMarker)
+
   /** The id that stands for a current value of an unknown version. No version has it: their ordinals are times */
   private val Unknown = VersionId(0, 0)
 
@@ -66,27 +72,64 @@ private[amoebas3] object VersionStore:
     case Id(id: VersionId)
 
   private[objects] object Named:
-    /** Fails InvalidArgument for what is no id */
-    def parse(versionId: String): Future[Named] =
+    /** InvalidArgument for what is no id */
+    def read(versionId: String): Either[S3Error, Named] =
       if versionId == VersionIds.Null then
-        Future.successful(Null)
+        Right(Null)
       else
-        VersionId.parse(versionId) match
-          case Some(id) => Future.successful(Id(id))
-          case None =>
-            Future.failed(S3Error.InvalidArgument("Invalid version id specified", Some("versionId" -> versionId)))
+        VersionId.parse(versionId).map(Id(_))
+          .toRight(S3Error.InvalidArgument("Invalid version id specified", Some("versionId" -> versionId)))
+
+    def parse(versionId: String): Future[Named] = read(versionId).fold(Future.failed, Future.successful)
 
   /** Where the index says that a version is: it is the current one, or archived under `id` if it is there at all */
   private enum Target:
     case Current(held: Held)
     case Archived(id: VersionId)
 
+  /** Where the version is that `named` names, by the current one. None: the key has no null version */
+  private def targetOf(current: Option[Held], named: Named): Option[Target] = named match
+    case Named.Null =>
+      current.flatMap: held =>
+        if held.isUnknown || Versions.isNull(held.value) then Some(Target.Current(held))
+        else Versions.nullVersion(held.value).map(Target.Archived(_))
+    case Named.Id(id) =>
+      current.filter(shownIdOf(_).contains(id)).map(Target.Current(_)).orElse(Some(Target.Archived(id)))
+
+  /** The id by which clients know the version `held`; None for the null version. For an unknown version it is the one
+    * that can still be read in it, if any
+    */
+  private def shownIdOf(held: Held): Option[VersionId] =
+    Try(if held.isUnknown then held.readable else held.value)
+      .filter(!Versions.isNull(_)).map(Versions.idOf).toOption
+
+  /** Whether `held`, found archived where `named` says, is what it names: no null version is named by an id, but one
+    * that does not say whether it is the null version is
+    */
+  private def answers(named: Named, held: Held): Boolean = named match
+    case Named.Null => true
+    case Named.Id(_) => held.isUnknown || !Versions.isNull(held.value)
+
+  /** The id under which `VersionChange.Remove` has the version that `named` names, by the current one. None: the key
+    * has no null version
+    */
+  private[objects] def removedAs(current: Option[Held], named: Named): Option[VersionId] =
+    targetOf(current, named).map:
+      case Target.Current(held) => Versions.idOf(held.value)
+      case Target.Archived(id) => id
+
+  /** The version that `named` names, if `view`, read for the removal of what `removedAs` says, has it */
+  private[objects] def removalOf(view: KeyView, named: Named): Option[Removal] =
+    targetOf(view.current, named).flatMap:
+      case Target.Current(held) => Some(Removal(Versions.idOf(held.value), held, view))
+      case Target.Archived(id) => view.archived.get(id).filter(answers(named, _)).map(Removal(id, _, view))
+
 /** The versions of a bucket's keys, as its index and its versions tree hold them: reads what `VersionPlan` needs to
   * know of a key, and stages what it decides. Goes through the seams of `store` where they are
   */
 private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
   import ObjectStore.{ConditionFailed, HeldEntry, UncertainDelete}
-  import VersionStore.{Named, Removal, StagedMarker, StagedWrite, Target}
+  import VersionStore.{answers, removalOf, targetOf, Named, Removal, StagedMarker, StagedWrite, Target}
 
   private val client = gateway.service.client
 
@@ -106,23 +149,135 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
                        held: Option[ValueState]): Future[KeyView] =
     val current = currentOf(key, held)
     val needs = VersionPlan.needs(BucketVersioning.of(record), current, change)
-    val leaving = change match
-      case VersionChange.Remove(ids) => ids
-      case _ => Set.empty[VersionId]
     for
       (archived, next) <-
         if needs.all then
-          walk(name, record, key, needs, leaving)
+          walk(name, record, key, needs, removed(change))
         else
           for
             asked <- lookUp(name, record, key, needs.ids)
-            next <-
-              if needs.next then walk(name, record, key, VersionPlan.Needs(Set.empty, next = true), leaving).map(_._2)
-              else Future.successful(None)
+            next <- if needs.next then newestLeft(name, record, key, change) else Future.successful(None)
           yield
             (asked, next)
     yield
       KeyView(current, held.map(_.revision), archived, next)
+
+  /** The versions that `change` removes for good */
+  private def removed(change: VersionChange): Set[VersionId] = change match
+    case VersionChange.Remove(ids) => ids
+    case _ => Set.empty
+
+  /** The newest archived version of `key` that `change` leaves */
+  private def newestLeft(name: String, record: BucketRecord, key: String,
+                         change: VersionChange): Future[Option[(VersionId, Held)]] =
+    walk(name, record, key, VersionPlan.Needs(Set.empty, next = true), removed(change)).map(_._2)
+
+  /** The `view` of each of several keys, or why its reads failed. `index` is what a settled read of the index found at
+    * each, and `change` says, by the current version, what the view of a key is for: it is called again if the key is
+    * read again. Archived versions looked up by their ids are read together, `lanes` runs of neighbours at once, and as
+    * many keys are walked at once.
+    *
+    * A version that a `Remove` names and that is not in its view is not there, as `find` has it: the index is read
+    * again for the keys that lack one, together, and a key where the version may have become current since is viewed
+    * anew. Only under a current value of an unknown version, which is then unchanged, nobody can tell
+    */
+  private[objects] def views(name: String, record: BucketRecord, index: Vector[(String, Option[ValueState])],
+                             lanes: Int)
+                            (change: (String, Option[Held]) => VersionChange): Future[Map[String, Try[KeyView]]] =
+    final case class Asked(key: String, held: Option[ValueState]):
+      val current: Option[Held] = currentOf(key, held)
+      val purpose: VersionChange = change(key, current)
+      val needs: VersionPlan.Needs = VersionPlan.needs(BucketVersioning.of(record), current, purpose)
+
+      def walked: Future[(Map[VersionId, Held], Option[(VersionId, Held)])] =
+        if needs.all then walk(name, record, key, needs, removed(purpose))
+        else newestLeft(name, record, key, purpose).map((Map.empty, _))
+
+      def view(found: Map[VersionId, Held], next: Option[(VersionId, Held)]): KeyView =
+        KeyView(current, held.map(_.revision), found, next)
+
+      /** The versions to remove that `view` lacks, if they may have become current since it was read */
+      def missing(view: KeyView): Set[VersionId] =
+        if current.forall(held => !held.isUnknown && BucketVersioning.of(record).isVersioningNever) then Set.empty
+        else removed(purpose) -- current.map(held => Versions.idOf(held.value)) -- view.archived.keySet
+
+    val asked = index.map(Asked(_, _))
+    val ids = asked.filterNot(_.needs.all).flatMap(a => a.needs.ids.toVector.map(a.key -> _))
+    for
+      _ <- if ids.isEmpty then Future.unit else indexRead()
+      looked <- lookUpAll(name, record, ids, lanes)
+      walks <- atOnce(asked.filter(a => a.needs.all || a.needs.next), lanes)(a => a.walked.map(a.key -> _))
+      walked = walks.collect { case Success(done) => done }.toMap
+      unwalked = walks.collect { case Failure(err) => err }.headOption
+      seen = asked.map: a =>
+        val view =
+          for
+            found <- looked.getOrElse(a.key, Success(Map.empty))
+            (kept, next) <-
+              if a.needs.all || a.needs.next then walked.get(a.key).toRight(unwalked.get).toTry
+              else Success((Map.empty, None))
+          yield
+            a.view(found ++ kept, next)
+        a -> view
+      again <- viewsAgain(name, record, seen.collect { case (a, Success(view)) if a.missing(view).nonEmpty =>
+        (a.key, a.current, a.missing(view)) }, lanes)(change)
+    yield
+      seen.map((a, view) => a.key -> view).toMap ++ again
+
+  /** The views anew of those of `lacking`, keys with their current versions as read and the versions that were then not
+    * found, whose missing versions may have become current since
+    */
+  private def viewsAgain(name: String, record: BucketRecord, lacking: Vector[(String, Option[Held], Set[VersionId])],
+                         lanes: Int)
+                        (change: (String, Option[Held]) => VersionChange): Future[Map[String, Try[KeyView]]] =
+    if lacking.isEmpty then
+      Future.successful(Map.empty)
+    else
+      val tree = buckets.indexTree(name, record, deadlinePerRead = true)
+      BulkDelete.held(tree, lacking.map((key, _, _) => IndexEntries.indexKey(key))).transformWith:
+        case Failure(err) => Future.successful(lacking.map((key, _, _) => key -> Failure(err)).toMap)
+        case Success(found) =>
+          val moved = lacking.flatMap: (key, was, missing) =>
+            val now = found.get(IndexEntries.indexKey(key))
+            Option.when(was.exists(mayHaveReturned(_, currentOf(key, now), missing)))(key -> now)
+          if moved.isEmpty then Future.successful(Map.empty) else views(name, record, moved, lanes)(change)
+
+  /** Whether one of the versions `missing`, not found archived after the index held `was`, may be current now that it
+    * holds `now`, or be named by it: as `find` says. A key without a current version has none
+    */
+  private def mayHaveReturned(was: Held, now: Option[Held], missing: Set[VersionId]): Boolean =
+    now.exists: is =>
+      was.revision != is.revision && (
+        was.isUnknown || is.isUnknown || Versions.lastPromotion(was.value) != Versions.lastPromotion(is.value) ||
+          Versions.nullVersion(was.value).exists(missing))
+
+  /** `f` of each of `values`, `lanes` at once, and its failures */
+  private def atOnce[A, B](values: Vector[A], lanes: Int)(f: A => Future[B]): Future[Vector[Try[B]]] =
+    values.grouped(math.max(1, lanes)).foldLeft(Future.successful(Vector.empty[Try[B]])): (done, some) =>
+      for
+        all <- done
+        more <- Future.traverse(some)(value => Future.delegate(f(value)).transform(Success(_)))
+      yield
+        all ++ more
+
+  /** Those of the archived versions `ids` that are there, by key, or why the read of a key's failed: `lanes` runs of
+    * neighbours are read at once
+    */
+  private def lookUpAll(name: String, record: BucketRecord, ids: Vector[(String, VersionId)],
+                        lanes: Int): Future[Map[String, Try[Map[VersionId, Held]]]] =
+    if ids.isEmpty then
+      Future.successful(Map.empty)
+    else
+      val tree = buckets.versionsTree(name, record, deadlinePerRead = true)
+      val sorted = ids.map((key, id) => (VersionId.treeKey(key, id), key, id)).sortBy(_._1)(using ByteArrayKeyOrdering)
+      val runs = sorted.grouped(math.max(1, (sorted.size + lanes - 1) / lanes)).toVector
+      Future.traverse(runs): run =>
+        BulkDelete.held(tree, run.map(_._1)).transform: outcome =>
+          Success(run.map((treeKey, key, id) => (key, id, outcome.map(_.get(treeKey)))))
+      .map: read =>
+        read.flatten.groupMap(_._1)((_, id, held) => id -> held).map: (key, found) =>
+          key -> Try(found.flatMap((id, held) => held.get.map(vs => id -> Held.read(key, vs.value.bytes, vs.revision)))
+            .toMap)
 
   /** The current version, where a settled read of the index found `held` */
   private[objects] def currentOf(key: String, held: Option[ValueState]): Option[Held] =
@@ -255,29 +410,6 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
             result <- if moved then find(name, record, key, named)(look) else Future.successful(found)
           yield
             result
-
-  /** Where the version is that `named` names, by the current one. None: the key has no null version */
-  private def targetOf(current: Option[Held], named: Named): Option[Target] = named match
-    case Named.Null =>
-      current.flatMap: held =>
-        if held.isUnknown || Versions.isNull(held.value) then Some(Target.Current(held))
-        else Versions.nullVersion(held.value).map(Target.Archived(_))
-    case Named.Id(id) =>
-      current.filter(shownIdOf(_).contains(id)).map(Target.Current(_)).orElse(Some(Target.Archived(id)))
-
-  /** The id by which clients know the version `held`; None for the null version. For an unknown version it is the one
-    * that can still be read in it, if any
-    */
-  private def shownIdOf(held: Held): Option[VersionId] =
-    Try(if held.isUnknown then held.readable else held.value)
-      .filter(!Versions.isNull(_)).map(Versions.idOf).toOption
-
-  /** Whether `held`, found archived where `named` says, is what it names: no null version is named by an id, but one
-    * that does not say whether it is the null version is
-    */
-  private def answers(named: Named, held: Held): Boolean = named match
-    case Named.Null => true
-    case Named.Id(_) => held.isUnknown || !Versions.isNull(held.value)
 
   /** A settled read of `key` in the index, for all but the changes that `view` serves. A seam: tests change the key
     * before it
@@ -419,7 +551,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     val change = VersionChange.Write(entry)
     for
       seen <- view(name, record, key, change)
-      decided = VersionPlan(state, seen, change, entry.lastModifiedMillis, () => random.nextLong())
+      decided = planOf(record, seen, change, entry.lastModifiedMillis)
       plan = decided.copy(freed = freedBy(decided, seen, takesOver))
       written = plan.index match
         case Some(VersionPlan.NewIndex.Put(value)) => value
@@ -492,6 +624,10 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, currentId(seen), plan.remove,
         frees)
 
+  /** `VersionPlan` of `change`, made at `now` in the bucket `record` describes */
+  private[objects] def planOf(record: BucketRecord, seen: KeyView, change: VersionChange, now: Long): VersionPlan =
+    VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong())
+
   /** The plan of `change` by `record`, which says that versioning was never set. A key with a version says that it was,
     * before that version was written, so before `seen` was read: a record read now must say so too, and the caller
     * starts again (StaleRecord). One that does not is damaged, and starting again would never end
@@ -499,7 +635,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
   private def planned(name: String, record: BucketRecord, seen: KeyView, change: VersionChange,
                       now: Long): Future[VersionPlan] =
     Future.delegate:
-      Future.successful(VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong()))
+      Future.successful(planOf(record, seen, change, now))
     .recoverWith:
       case stale: VersionPlan.StaleRecord =>
         store.recordNow(name).flatMap: latest =>
@@ -653,9 +789,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     */
   def remove(name: String, record: BucketRecord, key: String, versionId: String, condition: Option[DeleteCondition],
              deleteId: UUID, earlier: Option[Removal])(staged: Removal => Unit): Future[DeleteResult] =
-    def answer(removal: Removal): DeleteResult =
-      if BucketVersioning.of(record).isVersioningNever then DeleteResult()
-      else DeleteResult(Some(versionId), removal.held.value.value.isMarker)
+    def answer(removal: Removal): DeleteResult = removal.answer(versionId, record)
 
     def commit(removal: Removal): Future[DeleteResult] =
       val now = System.currentTimeMillis()
@@ -681,18 +815,16 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         val change = VersionChange.Remove(Set(id))
         for
           view <- viewOver(name, record, key, change, held)
-          version = target match
-            case Target.Current(_) => view.current
-            case Target.Archived(_) => view.archived.get(id).filter(answers(named, _))
+          removal = removalOf(view, named)
           // By a record that says Never no archived version is looked up, unless the current value is damaged and all
           // are walked. That the one asked for was not found tells nothing if the key has versions: the record is stale
           _ <-
-            if version.isEmpty && BucketVersioning.of(record).isVersioningNever then
+            if removal.isEmpty && BucketVersioning.of(record).isVersioningNever then
               planned(name, record, view, change, System.currentTimeMillis())
             else
               Future.unit
         yield
-          version.map(Removal(id, _, view))
+          removal
       result <- (found, earlier) match
         case (None, _) => Future.successful(earlier.fold(DeleteResult())(answer))
         case (Some(other), Some(gone)) if !other.isOf(gone) =>

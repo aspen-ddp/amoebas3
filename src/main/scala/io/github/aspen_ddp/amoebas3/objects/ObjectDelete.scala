@@ -55,18 +55,24 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
     * deleted since, or deleted and created again, is success too, where a fresh DELETE would answer NoSuchBucket or go
     * by the new bucket: the object went with its bucket.
     *
-    * It goes on from an earlier attempt at it: `check` is the request's, and `earlier` that attempt, if its outcome is
-    * unknown. A bucket created again since is then success, but for one that refuses the caller: that is
-    * ServiceUnavailable
+    * It goes on from the attempts at it that a DeleteObjects made: `check` is the request's, and `earlier` those whose
+    * outcome is unknown, if any. A bucket created again since is then success, but for one that refuses the caller:
+    * that is ServiceUnavailable
     */
   def run(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
           earlier: Option[UncertainDelete]): Future[DeleteResult] =
     val name = request.bucket
     val key = request.key
     // The attempts whose outcome is unknown, the latest first: never cleared, as each may commit at any later time
-    @volatile var uncertain = earlier.toList
+    @volatile var uncertain = earlier.toList.flatMap(_.all).filter(_.removed.isEmpty)
     // The same of the permanent delete of a version, the first alone: those after it are of the same version
-    @volatile var uncertainRemoval: Option[(BucketRecord, VersionStore.Removal)] = None
+    @volatile var uncertainRemoval: Option[(BucketRecord, VersionStore.Removal)] =
+      for
+        versionId <- request.versionId
+        named <- VersionStore.Named.read(versionId).toOption
+        attempt <- earlier
+        removal <- attempt.removalOf(named)
+      yield removal
     // What the latest attempt staged
     @volatile var attempted: Option[UncertainDelete] = None
     @volatile var removing: Option[(BucketRecord, VersionStore.Removal)] = None

@@ -1532,18 +1532,19 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         results.map(_._2.isRight) shouldBe Vector(true, false, true, true)
         results(1)._2.left.toOption.get shouldBe a [S3Error.PreconditionFailed]
 
-  atest("deleteMany with a versionId deletes nothing"):
+  atest("deleteMany of a versionId that is none fails that one alone"):
     audited: _ =>
-      val ids = Vector(ObjectIdentifier("a"), ObjectIdentifier("b", Some("v1")))
+      val ids = Vector(ObjectIdentifier("a"), ObjectIdentifier("a", Some("v1")))
       for
         f <- setup()
         _ <- f.store.put(putRequest("a", bytesOf(10)))
-        err <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, ids)).failed
+        results <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket, ids))
         noBucket <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, "no-bucket",
           Vector(ObjectIdentifier("a")))).failed
-        _ <- f.entry("a")
+        _ <- tombstoneAt(f, "a")
       yield
-        err shouldBe a [S3Error.NotImplemented]
+        results.head._2 shouldBe Right(DeleteResult())
+        results(1)._2.left.toOption.get shouldBe a [S3Error.InvalidArgument]
         noBucket shouldBe S3Error.NoSuchBucket("no-bucket")
 
   atest("a DELETE whose index write finds its live bucket's tree gone (a stale read) tries again and succeeds"):

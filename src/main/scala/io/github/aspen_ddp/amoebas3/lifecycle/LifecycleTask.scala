@@ -120,7 +120,8 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   * Every deletion requires the entry as it was judged, and guards the rules' key at the revision they were read at:
   * once a change of the rules has committed, no deletion by the old ones can. So two processes may run the task at
   * once, and lost progress does no harm. Between the calls that delete, the record and the settings are read again; the
-  * round ends if anything changed, if the gateway stops or if the cleanup is behind.
+  * round ends if anything changed, if the gateway stops or if the cleanup is behind. In a bucket whose versioning was
+  * set nothing expires yet: `BulkDelete.delete` spares it.
   *
   * A round that fails, as when a read does, is made again after a backoff as the drainer's (`CleanupDrainer`). Once
   * rounds have failed for `giveUpAfter` with no progress between, the run is given up, logged, and is over: the next
@@ -348,7 +349,9 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     else
       current().map: now =>
         !isStopped && now.exists: (record, held) =>
-          record.lifecycleId == rulesId &&
+          // Read after the settings of the round: with its rules unchanged, a guard of them holds the versioning too,
+          // which is not changed without writing them anew
+          record.lifecycleId == rulesId && record.versioning == round.record.versioning &&
             held.contents.get(BucketSetting.Lifecycle.key).exists(_.revision == round.rulesRevision)
 
   /** Holds the rules as `round` read them until the transaction commits */

@@ -50,7 +50,13 @@ object Held:
   * `next` of None that none is left: it never means that nobody looked
   */
 final case class KeyView(current: Option[Held], indexRevision: Option[ObjectRevision],
-                         archived: Map[VersionId, Held], next: Option[(VersionId, Held)])
+                         archived: Map[VersionId, Held], next: Option[(VersionId, Held)]):
+
+  /** This view, read for the removal of some versions, as one for the removal of `ids` alone, which are among them: a
+    * version that stays after all may be the newest left
+    */
+  def leaving(ids: Set[VersionId]): KeyView =
+    copy(next = (next ++ archived.filterNot((id, _) => ids(id))).minByOption(_._1))
 
 /** A change of one key's versions */
 enum VersionChange:
@@ -107,6 +113,11 @@ object VersionPlan:
     */
   final class StaleRecord extends Exception("The bucket's record was read before its versioning was set")
 
+  /** Whether `state` is out of date for the key that `view` shows: `apply` would fail StaleRecord */
+  def isStale(state: Versioning, view: KeyView): Boolean =
+    state.isVersioningNever &&
+      (view.current.exists(held => Versions.hasVersion(held.value)) || view.archived.nonEmpty)
+
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 
   def needs(state: Versioning, current: Option[Held], change: VersionChange): Needs =
@@ -142,7 +153,9 @@ object VersionPlan:
     * affected
     */
   def apply(state: Versioning, view: KeyView, change: VersionChange, now: Long, random: () => Long): VersionPlan =
-    if state.isVersioningNever then
+    if isStale(state, view) then
+      throw new StaleRecord
+    else if state.isVersioningNever then
       unversioned(view, change)
     else
       change match
@@ -154,8 +167,6 @@ object VersionPlan:
   /** A change in a bucket that never had versioning: a key has one value or none */
   private def unversioned(view: KeyView, change: VersionChange): VersionPlan =
     val current = view.current
-    if current.exists(held => Versions.hasVersion(held.value)) || view.archived.nonEmpty then
-      throw new StaleRecord
     val deleted =
       if current.isDefined then
         Unchanged.copy(index = Some(NewIndex.Tombstone), freed = known(current))

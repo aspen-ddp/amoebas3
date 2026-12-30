@@ -64,10 +64,23 @@ object ObjectStore:
     case Overwritten
 
   /** An attempt at a delete whose outcome is unknown: the record it went by, and the write id of the object it was to
-    * delete or, if it was to put a delete marker over what is there, of that `marker`
+    * delete or, if it was to put a delete marker over what is there, of that `marker`. One that was to remove versions
+    * for good has them in `removed`, and its own delete id. `before`: the attempts at the key before it whose outcome
+    * is unknown too, the latest first, each without its own
     */
   private[objects] final case class UncertainDelete(record: BucketRecord, writeId: UUID,
-                                                    marker: Option[VersionStore.StagedMarker] = None)
+                                                    marker: Option[VersionStore.StagedMarker] = None,
+                                                    removed: Vector[VersionStore.Removal] = Vector.empty,
+                                                    before: List[UncertainDelete] = Nil):
+    /** All of them, the latest first */
+    def all: List[UncertainDelete] = copy(before = Nil) :: before
+
+    /** What the first of them that was to remove the version `named` names found under that name, and its record */
+    def removalOf(named: VersionStore.Named): Option[(BucketRecord, VersionStore.Removal)] =
+      all.reverseIterator.flatMap: attempt =>
+        attempt.removed.find(removal => VersionStore.removedAs(removal.view.current, named).contains(removal.id))
+          .map(attempt.record -> _)
+      .nextOption()
 
   /** A write's precondition is false on settled state. `error` is what the request answers unless its caller knows
     * better
@@ -495,8 +508,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
     delete(request, deleteId, new AccessCheck(request.authorize), None)
 
-  /** `delete(request, deleteId)`, going on from an earlier attempt at it. A seam: tests watch what a DeleteObjects hands
-    * over
+  /** `delete(request, deleteId)`, going on from an earlier attempt at it. A seam: tests watch what a DeleteObjects
+    * hands over
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
                               earlier: Option[UncertainDelete]): Future[DeleteResult] =
@@ -507,22 +520,21 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
                                         writeId: UUID): Future[DeleteRecognition] =
     new ObjectDelete(this, gateway, buckets).recognised(name, record, key, writeId)
 
-  /** Deletes each object `request` names under the identifier's condition, answering one result per identifier in
-    * order, a key's failure (a refusal or a false condition included) as its `Left`. One identifier goes the way of
-    * `delete`, more go in batches (`BatchDelete`). Each has a check of its own, as S3 judges each: the reads of the
-    * bucket's record made here refuse nobody. Fails the whole call, before deleting anything, NotImplemented if any
-    * identifier names a version, and NoSuchBucket
+  /** Deletes each object, or version, `request` names under the identifier's condition, answering one result per
+    * identifier in order, a key's failure (a refusal, a false condition or a version id that is none included) as its
+    * `Left`. One identifier goes the way of `delete`, more go in batches (`BatchDelete`). Each has a check of its own,
+    * as S3 judges each: the reads of the bucket's record made here refuse nobody. Fails the whole call, before deleting
+    * anything, NoSuchBucket
     */
   def deleteMany(request: DeleteObjectsRequest)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    refuseVersion(request.objects.flatMap(_.versionId).headOption):
-      recordNow(request.bucket).flatMap: _ =>
-        request.objects match
-          case Vector() => Future.successful(Vector.empty)
-          case Vector(id) =>
-            delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, condition = id.condition))
-              .transform(outcome => Success(Vector(id -> outcome.toEither.left.map(S3Errors.toS3Error))))
-          case _ => new BatchDelete(bulkDelete, this, recordNow).delete(request)
+    recordNow(request.bucket).flatMap: record =>
+      request.objects match
+        case Vector() => Future.successful(Vector.empty)
+        case Vector(id) =>
+          delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, id.versionId, id.condition))
+            .transform(outcome => Success(Vector(id -> outcome.toEither.left.map(S3Errors.toS3Error))))
+        case _ => new BatchDelete(bulkDelete, this, recordNow).delete(request, record)
 
   /** The record of the bucket `name` as it is now, for a request that judges its access itself or was judged. Fails
     * NoSuchBucket
@@ -659,8 +671,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
         ListObjectsResult(objects, page.commonPrefixes, page.truncated, page.nextAfter)
 
   /** A page of the versions of the bucket's objects (the library's `ListObjectVersionsRequest` contract): see
-    * `VersionListing`. In a bucket whose versioning was never set each object is a null version. Fails NoSuchBucket, and
-    * with `authorize`'s refusal before a marker that is no id, InvalidArgument
+    * `VersionListing`. In a bucket whose versioning was never set each object is a null version. Fails NoSuchBucket,
+    * and with `authorize`'s refusal before a marker that is no id, InvalidArgument
     */
   def listVersions(request: ListObjectVersionsRequest): Future[ListObjectVersionsResult] =
     buckets.get(request.bucket, new AccessCheck(request.authorize)).flatMap(versionListing.page(_, request))
@@ -681,13 +693,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** The allocator of the data of the bucket `record` describes. A seam: tests fail a transaction's prepare here */
   private[amoebas3] def dataAllocator(record: BucketRecord): Future[ObjectAllocator] =
     client.getAllocator(ObjectAllocatorId(record.dataAllocator.toByteArray))
-
-  /** `f`, unless the request names a version, `null` included: NotImplemented */
-  private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
-    if versionId.isDefined then
-      Future.failed(S3Error.NotImplemented("Versioning is not implemented"))
-    else
-      Future.delegate(f)
 
   /** The entry of the version `versionId` names (None: the current one) of `key`, with its place, its revision and the
     * bucket's record, from settled reads of the record and the key. Fails NoSuchBucket, with `check`'s refusal before

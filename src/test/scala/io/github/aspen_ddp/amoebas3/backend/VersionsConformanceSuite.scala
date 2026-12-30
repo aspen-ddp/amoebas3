@@ -4,15 +4,14 @@ import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, VersionFixtures}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import org.scalatest.Assertion
 
 import scala.concurrent.{ExecutionContext, Future}
 
 object VersionsConformanceSuite:
-  /** The library's tests of versions that need neither DeleteObjects nor lifecycle runs, which do not know versions
-    * yet
-    */
+  /** The library's tests of versions that need no lifecycle runs, which do not know versions yet */
   private val Run = Set(
     "three PUTs when Enabled are three versions; DELETE puts a marker over them, and removing brings back",
     "an object of before versioning is null, stays when overwritten, and is deleted by null",
@@ -42,22 +41,21 @@ object VersionsConformanceSuite:
     "tags and ACL of an old version change it alone, and those of a marker are not there",
     "an old multipart version has its parts, and so has a copy of it",
     "a copy takes the version named, is a version itself, and restores an object onto itself",
-    "a part is copied of the version named")
+    "a part is copied of the version named",
+    "a DELETE of a missing key makes a marker, two make two; with a condition it makes none",
+    "a conditional DELETE over a current delete marker fails and adds no marker when Enabled",
+    "a conditional DELETE over a current delete marker fails and adds no marker when Suspended",
+    "a missing version is NoSuchVersion, and what is no id is InvalidArgument",
+    "deleteObjects removes all versions of a key in one call",
+    "deleteObjects of a version and a missing one, and of one version twice",
+    "deleteObjects of a plain key and one of its versions, in both orders",
+    "deleteObjects judges a condition on the version it names",
+    "deleteObjects of plain keys and ids when Suspended")
 
   /** Those left out, by the task of the plan (2026-12-29-object-versioning) that brings the last call they need, and is
-    * to move them to `Run`: DeleteObjects, then lifecycle runs
+    * to move them to `Run`
     */
   private val Later = Map(
-    12 -> Set(
-      "a DELETE of a missing key makes a marker, two make two; with a condition it makes none",
-      "a conditional DELETE over a current delete marker fails and adds no marker when Enabled",
-      "a conditional DELETE over a current delete marker fails and adds no marker when Suspended",
-      "a missing version is NoSuchVersion, and what is no id is InvalidArgument",
-      "deleteObjects removes all versions of a key in one call",
-      "deleteObjects of a version and a missing one, and of one version twice",
-      "deleteObjects of a plain key and one of its versions, in both orders",
-      "deleteObjects judges a condition on the version it names",
-      "deleteObjects of plain keys and ids when Suspended"),
     13 -> Set(
       "a lifecycle run destroys no version that has an id",
       "a run puts a marker over an expired versioned object, and keeps the version",
@@ -70,7 +68,7 @@ object VersionsConformanceSuite:
       "Days, Date and ExpiredObjectDeleteMarker remove a marker alone, and leave one over a version",
       "when Suspended a run replaces the null version with a null marker, and keeps those with an id"))
 
-  /** An AspenBackend whose buckets can keep versions, and whose calls but DeleteObjects take one */
+  /** An AspenBackend whose buckets can keep versions, and whose calls take one */
   class VersionedBackend(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
       extends AspenBackend(gateway, buckets, objects):
     private given ExecutionContext = gateway.service.client.clientContext
@@ -85,6 +83,8 @@ object VersionsConformanceSuite:
     override def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
     override def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
     override def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
+    override def deleteObjects(request: DeleteObjectsRequest)
+        : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] = answer(objects.deleteMany(request))
     override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
     override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] = answer(objects.putAcl(request))
     override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =

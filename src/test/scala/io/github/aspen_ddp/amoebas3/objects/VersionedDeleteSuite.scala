@@ -348,7 +348,7 @@ class VersionedDeleteSuite extends VersionFixtures:
       missing shouldBe an[IllegalStateException]
       left shouldBe Vector("id" -> 2)
 
-  tested("a damaged current value: a DELETE of the only archived version by a record from before versioning was set"): f =>
+  tested("a damaged current value: a DELETE of the only archived version by a record from before versioning"): f =>
     for
       _ <- f.turn(Enabled)
       _ <- each(1 to 2)(seed => f.put("k", bytesOf(10, seed)))

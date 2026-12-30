@@ -161,7 +161,7 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
     refuseVersion(request.versionId)(answer(objects.delete(request)))
 
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    answer(objects.deleteMany(request))
+    refuseVersion(request.objects.flatMap(_.versionId).headOption)(answer(objects.deleteMany(request)))
 
   def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = answer(objects.list(request))
 

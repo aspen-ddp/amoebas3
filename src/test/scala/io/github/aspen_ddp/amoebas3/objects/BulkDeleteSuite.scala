@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters.*
 
 /** `BulkDelete`: what it deletes, spares and gives up on, and what its cleanup leaves once the queue has drained */
 class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
-  import BulkDelete.{Decision, Fate, Item, Policy, Previous, Result}
+  import BulkDelete.{Decision, DeleteCurrent, Fate, Item, Policy, Previous, Result}
   import ObjectStore.UncertainDelete
 
   /** Deletes `items` with nothing to guard, whatever became of them but for `wanted` */
@@ -38,7 +38,7 @@ class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
 
   /** A policy that judges by `judging` and notes what it is asked and told */
   private class NotingPolicy(f: Fixture, override val setsAside: Boolean = false, override val readLanes: Int = 1)
-                            (judging: (String, Option[Previous]) => Decision = (_, _) => Decision.Delete)
+                            (judging: (String, Option[Previous]) => Decision = (_, _) => Decision.Do(DeleteCurrent))
       extends Policy:
     private val judged = new ConcurrentLinkedQueue[(String, Option[Previous])]
     private val told = new ConcurrentLinkedQueue[(String, Fate)]
@@ -47,9 +47,8 @@ class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
     def fates: List[(String, Fate)] = told.asScala.toList.sortBy(_._1)
     def site: String = "object.bulkDelete"
     def record(): Future[BucketRecord] = Future.successful(f.record)
-    def parse(key: String, bytes: Array[Byte]): IndexValue = IndexEntries.parseSound(key, bytes)
-    def judge(record: BucketRecord, key: String, entry: Option[IndexValue.ObjectEntry],
-              previous: Option[Previous]): Decision =
+    def wanted(key: String, current: Option[Held]): VersionChange = DeleteCurrent
+    def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision =
       judged.add((key, previous))
       judging(key, previous)
     def settled(key: String, fate: Fate): Unit = told.add((key, fate))
@@ -422,7 +421,7 @@ class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         _ <- f.putAll(keys(5))
         bulk = new SeamDelete(f, (n, _) => if n == 1 then f.put("k002", Array[Byte](1, 2, 3)) else Future.unit)
         policy = new NotingPolicy(f)((_, previous) =>
-          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Delete)
+          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Do(DeleteCurrent))
         _ <- bulk.deleteKeys(Bucket, keys(5), policy)
         left <- f.objects
       yield
@@ -441,7 +440,7 @@ class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
         bulk = new SeamDelete(f, (n, _) =>
           if n == 1 then f.tag("k002", "a" -> "b").flatMap(_ => Future.failed(unknown())) else Future.unit)
         policy = new NotingPolicy(f)((_, previous) =>
-          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Delete)
+          if previous.exists(!_.unchanged) then Decision.SetAside else Decision.Do(DeleteCurrent))
         _ <- bulk.deleteKeys(Bucket, keys(5), policy)
         left <- f.objects
       yield
@@ -471,7 +470,7 @@ class BulkDeleteSuite extends AmoebaS3Suite with DeleteFixtures:
 
   /** Deletes what it was to delete, unless that is known to be done */
   private def unlessReplaced(key: String, previous: Option[Previous]): Decision =
-    if previous.forall(_.unchanged) then Decision.Delete else Decision.Leave
+    if previous.forall(_.unchanged) then Decision.Do(DeleteCurrent) else Decision.Leave
 
   atest("a tombstone of the attempt proves every key of it deleted, across halves"):
     audited: _ =>

@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, ObjectVersion}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, DeleteObjectsRequest, HeadObjectRequest, ListObjectsRequest,
-  BucketVersioning, ObjectIdentifier}
+  BucketVersioning, DeleteResult, ObjectIdentifier}
 
 import java.util.UUID
 import scala.concurrent.Future
@@ -43,7 +43,8 @@ class MarkedKeySuite extends VersionFixtures:
         listed shouldBe Vector("k0", "k2")
         now shouldBe Some(value)
 
-  atest("a delete of a marked key puts another marker over it; one in a batch succeeds and leaves the marker"):
+  atest("a delete of a marked key puts another marker over it; by a record that knows no versions, one in a batch " +
+    "fails alone, and leaves the marker"):
     val value = marker
     audited: _ =>
       for
@@ -57,7 +58,8 @@ class MarkedKeySuite extends VersionFixtures:
         _ <- f.delete(Marked)
         alone <- f.versionsOf(Marked)
       yield
-        results.map(_._2.isRight) shouldBe Vector(true, true, true)
+        results.map(_._2) shouldBe
+          Vector(Right(DeleteResult()), Left(S3Error.InternalError()), Right(DeleteResult()))
         batch shouldBe Some(value)
         left shouldBe empty
         alone.map(_.value.value.isMarker) shouldBe Vector(true, true)

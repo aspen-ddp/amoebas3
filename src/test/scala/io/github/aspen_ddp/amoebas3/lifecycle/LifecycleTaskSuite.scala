@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketSetting, BucketSettings, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSetting, BucketSettings, Buckets,
+  BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.{BackgroundWork, Gateway, GatewayRemoved, LifecycleLimits, OtherProcess,
   StampFixtures}
@@ -331,6 +332,28 @@ class LifecycleTaskSuite extends LifecycleFixtures:
 
   atest("nor once a removal of the rules is"):
     changedInCommit(_.removeRules())
+
+  private def turnOn(f: LifecycleFixture): Future[Unit] =
+    new Versioning(f.gateway.service, f.buckets, f.settings)
+      .set(Bucket, new AccessCheck(Authorize.Always), BucketVersioning.Enabled)
+
+  atest("nor once versioning is set: until runs know versions, everything in the bucket stays"):
+    changedInCommit(turnOn)
+
+  atest("a run whose bucket's versioning is set before it reads a page deletes nothing, and ends"):
+    ending: _ =>
+      for
+        f <- lifecycleSetup(All)()
+        _ <- f.putAll(keys(5))
+        turned = new AtomicBoolean
+        _ = f.gateway.beforeLifecyclePage = _ =>
+          if turned.compareAndSet(false, true) then turnOn(f).flatMap(_ => f.put("k000")) else Future.unit
+        _ <- f.claim()
+        _ <- f.done()
+        _ <- f.idle()
+        objects <- f.objects
+      yield
+        objects shouldBe keys(5)
 
   atest("rules damaged during a run end it"):
     changedInCommit: f =>
