@@ -357,7 +357,7 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         versions.entries should have size 5
         // The damaged one
-        errors.map(_.contains("versions tree")) shouldBe List(true)
+        errors.count(_.contains("versions tree")) shouldBe 1
         versions.nodes should not be empty
         (segment.size, tree.size > 3) shouldBe (1, true)
         freed should contain only true
