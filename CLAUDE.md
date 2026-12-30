@@ -69,7 +69,8 @@ collide there. Every such change goes by `VersionPlan`, through `VersionStore` o
 index past it could destroy a version. (Only `ObjectDelete`'s tombstone does, and only if versioning was never set.) If
 versioning was never set a request reads and writes no more than it would without versions. A version is destroyed only
 by a DELETE that names it, which is the owner's alone, by a lifecycle rule for old versions, or, for the null version,
-by a write or delete while not `Enabled`
+by a write, delete or expiry while not `Enabled`; a current delete marker with no version under it also by
+`ExpiredObjectDeleteMarker` or an `Expiration`
 
 Aspen hosts run amoebas3 code: `EntryRootManager`'s finalization actions execute on them. Every host must therefore be
 started with `aspen host --load-jars=<version>`, with amoebas3's jar in `<host-directory>/jars/<version>/` beside the

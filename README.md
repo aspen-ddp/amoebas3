@@ -264,17 +264,20 @@ aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key 
 ```
 
 - A PUT, copy or CompleteMultipartUpload while `Enabled` adds a version with an id of its own. While `Suspended` it
-  makes the version `null`, in place of the `null` version the key had, if any; versions with an id stay. What was
-  written before versioning was set is the `null` version too
+  makes the version `null`, and destroys the `null` version the key had, if any, current or old; versions with an id
+  stay. What was written before versioning was set is the `null` version too
 - **A DELETE without a `versionId` destroys nothing while `Enabled`**: it puts a delete marker on top, and the object
-  reads as gone. While `Suspended` the marker takes the place of the `null` version. **A DELETE with a `versionId`
-  removes that version for good**, or that marker. If it was the current one, the one before it becomes current again:
-  so deleting the marker brings a deleted object back
+  reads as gone. While `Suspended` the marker is the `null` version, and destroys the one the key had, as a PUT does.
+  **A DELETE with a `versionId` removes that version for good**, or that marker. If it was the current one, the one
+  before it becomes current again: so deleting the marker brings a deleted object back
 - Copying an old version onto its own key also brings it back, as the current version
 - **Only the bucket's owner can delete a version by its id**, `null` included, also in a bucket without versioning,
   where `write` is enough for the same DELETE without the id. So an account with `write` can overwrite and delete, but
   destroy no version that has an id. Old versions can be read by whoever the owner granted `read`, but not through a
   policy or bucket ACL that makes the bucket public
+- **An old version keeps its own ACL.** While ACLs are on and not ignored, an object uploaded `public-read` stays
+  readable without a key, by its version id, after a private overwrite or a DELETE. To close it, give that version a
+  private ACL (`put-object-acl --version-id <id> --acl private`) or delete it by its id
 - A DELETE without a `versionId` but with a condition, `If-Match: *` too, over a delete marker is `412`: there is no
   object
 - Versions take space until they are deleted, by hand or by a lifecycle rule (below). DeleteBucket needs every version
@@ -411,10 +414,12 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
   due. New rules get a run of their own within about a quarter of an hour. Either comes later if the gateways are busy
   with other buckets' runs. Until its run reaches it, an expired object can still be read
 - In a bucket whose versioning was never set a deletion is for good. In others an object that expires gets a delete
-  marker, as from a DELETE without a `versionId`, and what removes old versions for good is
-  `NoncurrentVersionExpiration`: a version goes `NoncurrentDays` after another took its place, if at least
-  `NewerNoncurrentVersions` old ones, if given, are newer. A delete marker with no version left under it goes by
-  `ExpiredObjectDeleteMarker`, or once it is as old as an `Expiration` says. While versioning is
+  marker, as from a DELETE without a `versionId`. While `Enabled` that destroys nothing. **While `Suspended` the marker
+  is the `null` version, so an `Expiration` also destroys the key's `null` version for good**, whether that is the
+  object that expires or an old version under one with an id. Of the rules, only `NoncurrentVersionExpiration` removes
+  old versions that have an id; it takes an old `null` version too: a version goes `NoncurrentDays` after another took
+  its place, if at least `NewerNoncurrentVersions` old ones, if given, are newer. A delete marker with no version left
+  under it goes by `ExpiredObjectDeleteMarker`, or once it is as old as an `Expiration` says. While versioning is
   `Enabled`, a rule with only an `Expiration` thus frees no space: give it a `NoncurrentVersionExpiration` too
 - An object overwritten, or whose tags changed, before its deletion commits is judged anew. Once a put or delete of the
   rules has been answered, nothing more is deleted by the old ones

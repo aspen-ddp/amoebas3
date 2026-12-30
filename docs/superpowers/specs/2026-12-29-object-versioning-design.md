@@ -230,7 +230,8 @@ tree whose root has no node, as that of every `Never` bucket, is not read.
 
 ## Lifecycle (L judges, A carries out)
 
-- `Expiration` by days or date, of a current object: a `Delete`, so a marker when `Enabled`
+- `Expiration` by days or date, of a current object: a `Delete`, so a marker, which when `Suspended` is
+  the null version and destroys the one the key had, current or archived
 - `ExpiredObjectDeleteMarker: true`: a current delete marker without archived versions is removed. `Days` does the same
   once the marker is that old, as AWS documents; a `Date` too (my call)
 - `NoncurrentVersionExpiration`: an archived version, marker or not, is removed once `NoncurrentDays` have passed since
