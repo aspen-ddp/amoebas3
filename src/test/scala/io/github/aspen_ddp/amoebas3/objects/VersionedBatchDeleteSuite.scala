@@ -603,7 +603,99 @@ class VersionedBatchDeleteSuite extends VersionFixtures:
         answers(2).map(_.deleteMarker) shouldBe Right(true)
         shapes shouldBe Vector(Vector("id" -> 3, "id" -> 1), Vector("id" -> 1), Vector("id" -> 0, "id" -> 2, "id" -> 1))
 
+  /** Makes the write id of the current value of `key` 3 bytes long: it is damaged, and its version can still be read */
+  private def damageWriteId(f: Fixture, key: String, before: Vector[Stored]): Future[Unit] =
+    val entry = before.head.entry
+    f.overwrite(key, before.head.value.withEntry(entry.copy(writeId = entry.writeId.substring(0, 3))).toByteArray)
+
+  /** Keys whose null version, the oldest, has two names, or may be thought to: how they are made, of 1 to `n`, and
+    * then damaged, given the versions before that
+    */
+  private val aliases = List[(String, Int, (Fixture, String, Vector[Stored]) => Future[Any])](
+    ("the readable id of a damaged current value", 2, damageWriteId),
+    ("the readable id of a damaged current value, a version between them", 3, damageWriteId),
+    ("the id of the archived null version", 2, (_, _, _) => Future.unit),
+    ("the id of the archived null version, damaged", 2, (f, k, before) =>
+      f.overwriteArchived(k, before.last.id, Garbage)),
+    ("the id of the null version, damaged and current again", 2, (f, k, before) =>
+      for
+        _ <- f.overwriteArchived(k, before.last.id, Garbage)
+        _ <- f.remove(k, Some(shown(before.head)))
+      yield ()))
+
+  for (what, n, damage) <- aliases; nullFirst <- List(false, true) do
+    tested(s"null ${if nullFirst then "before" else "after"} $what: answered, and left, as by single DELETEs"): f =>
+      val outcomes = List("known", "unknown, committed", "unknown, not committed")
+      val ks = "single" :: outcomes
+      for
+        _ <- each(ks)(putAll(f, _, List(1)))
+        _ <- f.turn(Enabled)
+        _ <- each(ks)(putAll(f, _, 2 to n))
+        made <- f.versions
+        _ <- each(ks)(k => damage(f, k, made(k)))
+        mentions = (k: String) =>
+          val id = if what.contains("current value") then made(k).head.id else made(k).last.id
+          val both = Vector(mention(k, Some(id.render)), mention(k, Null))
+          if nullFirst then both.reverse else both
+        singles <- each(mentions("single"))(id => f.remove(id.key, id.versionId))
+        answered <- each(outcomes): outcome =>
+          val store = new Batches(f)
+          for
+            _ <- waitForTransactionsToComplete()
+            _ = outcome match
+              case "unknown, committed" => net.reportCommitAsUnknown(_ => true)
+              case "unknown, not committed" =>
+                val failing = once(Future.failed(unknown()))
+                store.atBatch = failing
+                store.atPrepared = failing
+              case _ => ()
+            answers <- deleteMany(store, mentions(outcome))
+          yield
+            net.pendingUnknownCommits shouldBe 0
+            answers
+        left <- f.versions
+      yield
+        // By version, null or an id, as the ids themselves are of another key
+        def named(answer: DeleteResult) = answer.versionId.map(_ == VersionIds.Null)
+        def leftOf(k: String) = left.getOrElse(k, Vector.empty).map(v => Versions.isNull(v.value))
+        for (outcome, answers) <- outcomes.zip(answered) do
+          withClue(s"$outcome, $answers: "):
+            answers.map(_.map(named)) shouldBe singles.map(one => Right(named(one)))
+            leftOf(outcome) shouldBe leftOf("single")
+
+  tested("versions of an attempt of unknown outcome that did not commit, the current one damaged since: none is said " +
+    "to be gone, and none goes"): f =>
+    for
+      _ <- putAll(f, "k", List(1))
+      _ <- f.turn(Enabled)
+      ids <- putAll(f, "k", 2 to 3)
+      store = new Batches(f)
+      _ = store.atBatch = once(Future.failed(unknown()))
+      before <- f.versionsOf("k")
+      _ = readingAgain(store, 1)(damageWriteId(f, "k", before))
+      answers <- deleteMany(store, Vector(mention("k", ids(1)), mention("k", Null)))
+      _ <- f.remove("k", Null)
+      left <- f.shape("k", seeds)
+    yield
+      answers shouldBe Vector(internalError, internalError)
+      left shouldBe Vector("id" -> 2, "null" -> 1)
+
   // -- The bucket --
+
+  tested("in a bucket being deleted versions are removed though a marker of their batch is refused"): f =>
+    for
+      _ <- f.turn(Enabled)
+      ids <- putAll(f, "k", 1 to 3)
+      _ <- f.markDeleting()
+      answers <- deleteMany(f.store, Vector(mention("a"), mention("k", ids(0)), mention("k", ids(2)),
+        mention("k", NoVersion)))
+      _ <- f.markLive()
+      left <- f.shape("k", seeds)
+      none <- f.versionsOf("a")
+    yield
+      answers shouldBe Vector(Left(S3Error.OperationAborted()), removed(ids(0)), removed(ids(2)), ok)
+      left shouldBe Vector("id" -> 2)
+      none shouldBe empty
 
   tested("no marker goes into a bucket being deleted, and removals alone need no live bucket"): f =>
     for

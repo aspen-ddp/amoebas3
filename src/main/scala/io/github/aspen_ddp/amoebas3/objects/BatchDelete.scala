@@ -21,8 +21,10 @@ private[objects] object BatchDelete:
 
   private val Deleted: Answer = Right(DeleteResult())
 
-  /** One identifier of `request`, with its check, which it keeps for its whole life, and its answer once it has one */
-  private final class Mention(request: DeleteObjectsRequest, val id: ObjectIdentifier):
+  /** The identifier of `request` at `place`, with its check, which it keeps for its whole life, and its answer once it
+    * has one
+    */
+  private final class Mention(request: DeleteObjectsRequest, val id: ObjectIdentifier, val place: Int):
     private val authorize = request.authorize(id)
     private val check = new AccessCheck(authorize)
     @volatile private var answered: Option[Answer] = None
@@ -79,7 +81,9 @@ private[objects] object BatchDelete:
     /** What it takes of a batch's room */
     def size: Int = math.max(1, versions.size)
 
-  /** The oldest first, and so the current one with the last of them. The null version may be any: it goes with those */
+  /** The oldest first, and so the current one with the last of them. The null version may be any, which is not known
+    * before the key is read: it comes last
+    */
   private val oldestFirst: Ordering[Named] = Ordering.fromLessThan:
     case (Named.Id(a), Named.Id(b)) => Ordering[VersionId].gt(a, b)
     case (Named.Id(_), Named.Null) => true
@@ -96,13 +100,20 @@ private[objects] object BatchDelete:
   * marker there, and those after it each do that again, or fail over the marker: such a key is set aside.
   *
   * The versions named of one key are removed together, up to a batch's worth in one transaction, the oldest first, so
-  * that the current version, if it is named, goes last, and one version at most is brought back. The mentions of one
-  * version are judged in order on it, and those after the first that passes find nothing. A key named both with and
-  * without a version is set aside at once.
+  * that the current version, if it is named, goes last, and one version at most is brought back. But `null` comes after
+  * all ids, wherever its version is. If they fill their batches it goes in the next one: when it is archived, and all
+  * newer versions went before it, it is current until then, and stays so if that batch fails, which its mention is
+  * answered. If it is current itself, one version is brought back as it goes.
+  *
+  * The mentions of one version are judged in order on it, and those after the first that passes find nothing. Two names
+  * of one version, `null` and an id, which only damage can give it, set the key aside: once the first removed it the
+  * other may name the version under it. A key named both with and without a version is set aside at once.
   *
   * A key that a batch sets aside, as it was changed under it, could not be read, or fails alone, does not hold up the
   * others: once all batches are done, `objects`' single delete finishes it, for its undecided mentions in order, going
-  * on from the attempts at it whose outcome is unknown, if there are any (`finish`)
+  * on from the attempts at it whose outcome is unknown, if there are any (`finish`). So are the versions named in a
+  * batch that fails as the bucket is being deleted, which takes no marker: without one they can go. But if an attempt
+  * at them has an unknown outcome they are answered OperationAborted
   */
 private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, record: String => Future[BucketRecord])
                                   (using ExecutionContext):
@@ -114,7 +125,7 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
     */
   def delete(request: DeleteObjectsRequest, first: BucketRecord)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    val mentions = request.objects.map(new Mention(request, _))
+    val mentions = request.objects.zipWithIndex.map(new Mention(request, _, _))
     for
       mention <- mentions
       invalid <- mention.invalid
@@ -143,7 +154,9 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
       if whole.isPlain then Vector(whole)
       else whole.versions.sortBy(_._1)(using oldestFirst).map((_, some) => KeyMentions(key, some))
     pieces.grouped(BulkDelete.MaxBatch).toVector.map: batch =>
-      batch.map(_.key).distinct.map(key => KeyMentions(key, batch.filter(_.key == key).flatMap(_.mentions)))
+      // In the order of the request again: if the key is set aside they are finished in it
+      batch.map(_.key).distinct.map: key =>
+        KeyMentions(key, batch.filter(_.key == key).flatMap(_.mentions).sortBy(_.place))
 
   /** Judges the keys of one batch on `bucket`, each by its mentions, and answers these */
   private final class Judging(bucket: String, batch: Vector[KeyMentions], aside: Aside) extends BulkDelete.Policy:
@@ -262,6 +275,9 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
         Decision.Leave
       else if found.exists((_, isOther) => isOther) then
         Decision.SetAside
+      else if found.map((removal, _) => removal.id).distinct.size < found.size then
+        // Two names of one version. So no attempt is ever made under both, and `finish` need not tell them apart in one
+        Decision.SetAside
       else if isUnknown && undecided(key).count(_.named.contains(Named.Null)) > 1 then
         // The second null names the null version under the damaged value that the first removes
         Decision.SetAside
@@ -293,6 +309,8 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
       case Fate.SetAside(uncertain) => aside.add(undecided(key), uncertain)
       // What was deleted went with its bucket
       case Fate.Failed(_: S3Error.NoSuchBucket, true) => answerAll(key, Deleted)
+      // The bucket is being deleted, which refuses a marker of the batch, but no removal
+      case Fate.Failed(_: S3Error.OperationAborted, false) if !units(key).isPlain => aside.add(undecided(key), None)
       case Fate.Failed(err, _) => answerAll(key, Left(S3Errors.toS3Error(err)))
       // `committed` answered every mention of a key deleted, `judge` every one of a key it left, and no key is given up
       // on under `setsAside`. If one was missed after all, nothing is said to be deleted
