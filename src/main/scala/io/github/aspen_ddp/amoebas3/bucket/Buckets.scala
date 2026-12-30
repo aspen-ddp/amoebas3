@@ -85,7 +85,8 @@ object Buckets:
         account -> (Option.when(grant.read)(Permission.Read) ++ Option.when(grant.write)(Permission.Write)).toSet
     BucketAccess(holder, grants.groupMapReduce(_._1)(_._2)(_ ++ _),
       PublicAccessRecords.decode(record.publicRules), record.publicAccessBlock.map(PublicAccessRecords.decode),
-      AclRecords.decode(record.acl, s"bucket $name"), AclRecords.decode(record.ownership, s"bucket $name"))
+      AclRecords.decode(record.acl, s"bucket $name"), AclRecords.decode(record.ownership, s"bucket $name"),
+      objectLock = BucketLocks.isOn(record))
 
   /** What S3 reports of the bucket `name` */
   def info(name: String, record: BucketRecord): BucketInfo =

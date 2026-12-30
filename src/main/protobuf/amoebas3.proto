@@ -75,6 +75,8 @@ message BucketRecord {
   // index
   bytes versions_root = 16;
   Versioning versioning = 17;
+  // Present: Object Lock is on
+  optional ObjectLockSettings object_lock = 18;
 
   message Grant {
     // 32 bytes
@@ -89,6 +91,29 @@ enum Versioning {
   VERSIONING_NEVER = 0;
   VERSIONING_ENABLED = 1;
   VERSIONING_SUSPENDED = 2;
+}
+
+// The Object Lock settings of a bucket: the retention that each new version gets if its write names none. Without a
+// mode there is none, and no period either. With one there is one of the two periods
+message ObjectLockSettings {
+  RetentionMode default_mode = 1;
+  int32 default_days = 2;
+  int32 default_years = 3;
+}
+
+// How a version's retention holds. A value not known counts as compliance
+enum RetentionMode {
+  RETENTION_NONE = 0;
+  RETENTION_GOVERNANCE = 1;
+  RETENTION_COMPLIANCE = 2;
+}
+
+// A version's legal hold. A value not known counts as on
+enum LegalHold {
+  // Never set
+  HOLD_UNSET = 0;
+  HOLD_ON = 1;
+  HOLD_OFF = 2;
 }
 
 // An ACL, by its canned name in S3
@@ -385,8 +410,11 @@ message IndexValue {
     // In the order of their keys' UTF-8 bytes
     repeated Tag tags = 15;
     ObjectVersion version = 16;
-    // 17 to 19 are left for Object Lock
-
+    // The version's lock. A mode comes with a date and a date with a mode: one alone counts as compliance without an
+    // end
+    RetentionMode retention_mode = 17;
+    int64 retain_until_millis = 18;
+    LegalHold legal_hold = 19;
     // The bytes of an archived version that did not parse, once it is current again: `version` then says which one it is,
     // and no other field is set. Empty if the index had no room for them. In an entry with other fields it means nothing
     optional bytes unreadable = 20;
@@ -498,6 +526,10 @@ message UploadRecord {
     CannedAcl acl = 6;
     bool bucket_owner_full_control = 7;
     repeated Tag tags = 8;
+    // The lock that the upload asked for, as in ObjectEntry
+    RetentionMode retention_mode = 9;
+    int64 retain_until_millis = 10;
+    LegalHold legal_hold = 11;
   }
   // The tombstone of a completed or aborted upload
   message Ended {

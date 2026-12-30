@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, BucketSettings, Buckets,
-  BucketVersioning as Versioning}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketObjectLock, BucketRegistry,
+  BucketSettings, Buckets, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
@@ -10,8 +10,8 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, CannedAcl, CopyObjectRequest,
   CopySource, DeleteCondition, DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest,
-  ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo, ObjectTags, PutObjectAclRequest,
-  PutObjectTagsRequest, WritePrecondition}
+  ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo, ObjectLock, ObjectLockConfiguration,
+  ObjectTags, PutObjectAclRequest, PutObjectTagsRequest, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionAborted}
@@ -313,6 +313,26 @@ trait VersionFixtures extends DeleteFixtures:
       new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))
         .set(Bucket, new AccessCheck(Authorize.Always), to)
 
+    /** Turns Object Lock on, in a bucket whose versioning is Enabled */
+    def turnLocksOn(): Future[Unit] =
+      val service = f.gateway.service
+      new BucketObjectLock(service, f.buckets, new BucketSettings(service, f.buckets))
+        .set(Bucket, new AccessCheck(Authorize.Always), ObjectLockConfiguration())
+
+    /** Gives `version`, an object of `key`, the lock `lock`, past every rule */
+    def lock(key: String, version: Stored, lock: ObjectLock): Future[Unit] =
+      val place = if version.current then Place.Index else Place.Archive(version.id)
+      val (tree, treeKey) =
+        if version.current then (f.buckets.indexTree(Bucket, f.record), IndexEntries.indexKey(key))
+        else (f.buckets.versionsTree(Bucket, f.record), VersionId.treeKey(key, version.id))
+      for
+        held <- tree.get(treeKey).map(_.get)
+        value = IndexValue().withEntry(EntryLocks.set(IndexEntries.parse(held.value.bytes).getEntry, lock))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          f.store.versions.stageChange(Bucket, f.record, key, place, value, held.revision)
+      yield ()
+
     /** `turn`, after which the trees are of small nodes (`VersionFixtures.onSmallNodes`) */
     def turnSmall(to: BucketVersioning): Future[Unit] =
       VersionFixtures.onSmallNodes(f.gateway.service, f.buckets, Bucket)(f.turn(to))
@@ -418,7 +438,7 @@ trait VersionFixtures extends DeleteFixtures:
       for
         record <- f.buckets.getUnchecked(Bucket).map(_.get)
         view <- f.store.versions.reads.view(Bucket, record, key, change)
-        plan = VersionPlan(record.versioning, view, change, now, () => Random.nextLong())
+        plan = f.store.versions.planOf(record, view, change, now)
         _ <- client.transact: tx =>
           given Transaction = tx
           tx.replaySafe("test: a key without a version")

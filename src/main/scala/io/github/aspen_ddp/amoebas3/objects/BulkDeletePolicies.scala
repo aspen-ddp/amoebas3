@@ -1,6 +1,5 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.BucketVersioning
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.aspen.client.Transaction
 
@@ -34,9 +33,11 @@ private[objects] object BulkDeletePolicies:
 
     override def proceed(): Future[Boolean] = goOn()
 
-  /** The policy of `BulkDelete.delete`, which has its contract */
+  /** The policy of `BulkDelete.delete`, which has its contract. `isStale` tells whether `described` is out of date for
+    * the key of a view (`VersionStore.isStale`)
+    */
   final class Judged(described: BucketRecord, isWanted: (String, IndexValue.ObjectEntry) => Boolean,
-                     guarding: Transaction ?=> Unit, goOn: () => Future[Boolean])
+                     isStale: KeyView => Boolean, guarding: Transaction ?=> Unit, goOn: () => Future[Boolean])
       extends Counting(guarding, goOn):
     def record(): Future[BucketRecord] = Future.successful(described)
 
@@ -44,9 +45,9 @@ private[objects] object BulkDeletePolicies:
 
     override def leavesVersions: Boolean = true
 
-    /** A key with versions, or damaged, is left */
+    /** A key with versions or a lock, or damaged, is left */
     def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision =
-      if VersionPlan.isStale(BucketVersioning.of(record), view) then
+      if isStale(view) then
         Decision.Leave
       else if view.current.exists(_.damaged.isDefined) then
         scribe.error(s"The index entry of $key is damaged: it is not deleted")

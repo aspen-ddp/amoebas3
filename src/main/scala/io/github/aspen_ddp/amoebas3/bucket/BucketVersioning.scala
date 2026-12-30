@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage
+import io.github.aspen_ddp.asyncs3.storage.ObjectLockRules
 import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.client.tkvl.Root
 
@@ -25,15 +26,13 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
 
   /** The versioning of `bucket`, `None` if it was never set. Fails as `BucketRegistry.get` */
   def get(bucket: String, check: AccessCheck): Future[Option[storage.BucketVersioning]] =
-    buckets.get(bucket, check).map(of(_)).map:
-      case Versioning.VERSIONING_NEVER => None
-      case Versioning.VERSIONING_SUSPENDED => Some(storage.BucketVersioning.Suspended)
-      case _ => Some(storage.BucketVersioning.Enabled)
+    buckets.get(bucket, check).map(shown)
 
   /** Sets the versioning of `bucket` to `to`. One that is so already is left alone. Fails as `BucketRegistry.get`,
-    * OperationAborted while the bucket is being deleted, and InvalidRequest if it was created before buckets had
-    * a versions tree, or if the nodes of that are too small for what its index may hold, so that no write ever finds
-    * that it cannot archive what it replaces.
+    * OperationAborted while the bucket is being deleted, InvalidBucketState if it has Object Lock on and `to` is
+    * not `Enabled`, judged on the very record that the transaction requires, and InvalidRequest if it was created
+    * before buckets had a versions tree, or if the nodes of that are too small for what its index may hold, so that no
+    * write ever finds that it cannot archive what it replaces.
     *
     * One transaction guards the bucket live, rewrites the record at the revision read, its pin, and writes the key of
     * the lifecycle rules anew, its value as it was. The deletions of a lifecycle run guard that key at the revision
@@ -53,6 +52,7 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
         Future.failed(S3Error.ServiceUnavailable())
       else
         for
+          _ <- Future.fromTry(ObjectLockRules.takesVersioning(BucketLocks.isOn(record), to).toTry)
           _ <- checkRoom(bucket, record)
           rules <- rulesAsHeld(bucket, record)
           _ <- changes.commit(bucket, record, revision, retry, record.withVersioning(wanted), closes = false, rules):
@@ -109,3 +109,9 @@ object BucketVersioning:
         s"enabled: $value is none")
       Versioning.VERSIONING_ENABLED
     case known => known
+
+  /** The versioning `record` holds as S3 has it, `None` if it was never set */
+  def shown(record: BucketRecord): Option[storage.BucketVersioning] = of(record) match
+    case Versioning.VERSIONING_NEVER => None
+    case Versioning.VERSIONING_SUSPENDED => Some(storage.BucketVersioning.Suspended)
+    case _ => Some(storage.BucketVersioning.Enabled)

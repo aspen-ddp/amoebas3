@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketVersioning}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketLocks, BucketRegistry, BucketVersioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
@@ -58,6 +58,20 @@ private[amoebas3] object VersionStore:
     def answer(versionId: String, record: BucketRecord): DeleteResult =
       if BucketVersioning.of(record).isVersioningNever then DeleteResult()
       else DeleteResult(Some(versionId), held.value.value.isMarker)
+
+  /** Whether `latest`, read as `record` was found out of date (`VersionPlan.StaleRecord`), is of the same bucket and
+    * says of its versioning what `record` said. It is then damaged, and what goes by it once more fails again
+    */
+  private[objects] def isLasting(record: BucketRecord, latest: BucketRecord): Boolean =
+    latest.creationId == record.creationId && BucketVersioning.of(latest) == BucketVersioning.of(record)
+
+  /** What is wrong with the bucket `name`, whose `record` stays out of date for `key` (`isLasting`) */
+  private[objects] def damagedRecord(name: String, record: BucketRecord, key: String): String =
+    if BucketVersioning.of(record).isVersioningNever then
+      s"The record of bucket $name says that it never had versioning, and $key has versions or a lock"
+    else
+      s"The record of bucket $name says that its versioning is not Enabled, and $key has a locked version that would " +
+        "be replaced"
 
   /** The id that stands for a current value of an unknown version. No version has it: their ordinals are times */
   private val Unknown = VersionId(0, 0)
@@ -129,7 +143,7 @@ private[amoebas3] object VersionStore:
   */
 private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
   import ObjectStore.ConditionFailed
-  import VersionStore.StagedWrite
+  import VersionStore.{damagedRecord, isLasting, StagedWrite}
   import reads.{view, viewOver}
 
   private val client = gateway.service.client
@@ -244,7 +258,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     * make sure that it does replace that version, and not archive it (`VersionPlan.replaces`).
     *
     * A key found changed since it was read fails KeyNotAtRevision, and a bucket whose versioning was set since `record`
-    * was read StaleRecord: the caller starts again, with the record read anew
+    * was read StaleRecord, if by it a version with an id or a locked one would be lost: the caller starts again, with
+    * the record read anew
     */
   def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
                  precondition: Option[WritePrecondition], takesOver: Boolean)
@@ -272,7 +287,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     val change = VersionChange.Write(entry)
     for
       seen <- view(name, record, key, change)
-      decided = planOf(record, seen, change, entry.lastModifiedMillis)
+      decided <- planned(name, record, key, seen, change, entry.lastModifiedMillis)
       plan = decided.copy(freed = freedBy(decided, seen, takesOver))
       written = plan.index match
         case Some(VersionPlan.NewIndex.Put(value)) => value
@@ -338,31 +353,40 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
                 // The leaf read reported no revision to name: the one it missed
                 tx.abortAndThrow(KeyNotAtRevision(indexKey, held.revision))
               case (Some(_), _) | (None, None) => refusedOver(confirmed)
-      plan <- planned(name, record, seen, change, entry.lastModifiedMillis)
+      plan <- planned(name, record, key, seen, change, entry.lastModifiedMillis)
     yield
       val frees = BulkDelete.frees(freedBy(plan, seen, takesOver).flatMap(_.value.entry), System.currentTimeMillis(),
         gateway.config.dataGracePeriod)
       StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, currentId(seen), plan.remove,
         frees)
 
-  /** `VersionPlan` of `change`, made at `now` in the bucket `record` describes */
-  private[objects] def planOf(record: BucketRecord, seen: KeyView, change: VersionChange, now: Long): VersionPlan =
-    VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong())
+  private def termsOf(record: BucketRecord): LockTerms = LockTerms(BucketLocks.isOn(record), bypass = false)
 
-  /** The plan of `change` by `record`, which says that versioning was never set. A key with a version says that it was,
-    * before that version was written, so before `seen` was read: a record read now must say so too, and the caller
-    * starts again (StaleRecord). One that does not is damaged, and starting again would never end
+  /** `VersionPlan` of `change`, made at `now` in the bucket `record` describes. Locks are judged by the gateway's
+    * `lockClock`
     */
-  private[objects] def planned(name: String, record: BucketRecord, seen: KeyView, change: VersionChange,
-                      now: Long): Future[VersionPlan] =
+  private[objects] def planOf(record: BucketRecord, seen: KeyView, change: VersionChange, now: Long): VersionPlan =
+    VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong(), termsOf(record),
+      gateway.lockClock())
+
+  /** Whether `planOf` would fail StaleRecord */
+  private[objects] def isStale(record: BucketRecord, seen: KeyView, change: VersionChange): Boolean =
+    VersionPlan.isStale(BucketVersioning.of(record), seen, change, termsOf(record), gateway.lockClock())
+
+  /** The plan of `change` of `key` by `record`. If the key says that versioning was set since the record was read
+    * (`VersionPlan.StaleRecord`), that was before `seen` was read: a record read now must say so too, and the caller
+    * starts again (StaleRecord). One that does not is damaged, and starting again would never end:
+    * IllegalStateException
+    */
+  private[objects] def planned(name: String, record: BucketRecord, key: String, seen: KeyView, change: VersionChange,
+                               now: Long): Future[VersionPlan] =
     Future.delegate:
       Future.successful(planOf(record, seen, change, now))
     .recoverWith:
       case stale: VersionPlan.StaleRecord =>
         store.recordNow(name).flatMap: latest =>
-          if latest.creationId == record.creationId && BucketVersioning.of(latest).isVersioningNever then
-            Future.failed(new IllegalStateException(
-              s"The record of bucket $name says that it never had versioning, and a key of it has versions"))
+          if isLasting(record, latest) then
+            Future.failed(new IllegalStateException(damagedRecord(name, record, key)))
           else
             Future.failed(stale)
 

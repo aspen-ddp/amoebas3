@@ -2,7 +2,8 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, BucketVersioning, VersionsUnreadable}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketLocks, BucketRegistry, Buckets, BucketVersioning,
+  VersionsUnreadable}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore.UncertainDelete
@@ -87,8 +88,7 @@ object BulkDelete:
     case Spared
     /** Left to the caller. `uncertain`: the attempts at it whose outcome is unknown, if there were any */
     case SetAside(uncertain: Option[UncertainDelete])
-    /** It failed too often, or the bucket's record says for good that it never had versioning, and the key has versions
-      */
+    /** It failed too often, or the bucket's record is out of date for the key for good (`VersionStore.isLasting`) */
     case GivenUp
     /** Not settled because of `err`, which also fails the call, unless it is the failed read of a key under
       * `Policy.setsAside`. `uncertain`: the outcome of an attempt at the key is unknown
@@ -139,8 +139,8 @@ object BulkDelete:
     /** Whether a key that fails alone, or whose read fails, is set aside: after 2 attempts. Else given up after 5 */
     def setsAside: Boolean = false
 
-    /** Whether `judge` leaves alone a key that has versions though the record says that the bucket never had
-      * versioning. Else the record is read again before the key is judged
+    /** Whether `judge` leaves alone a key that says that the record is out of date (`VersionStore.isStale`). Else the
+      * record is read again before the key is judged
       */
     def leavesVersions: Boolean = false
 
@@ -215,7 +215,7 @@ object BulkDelete:
     /** Whether it moves the current version into the versions tree */
     def archives: Boolean = change match
       case VersionChange.Remove(_) => false
-      case _ => VersionPlan.archives(BucketVersioning.of(record), view.current)
+      case _ => VersionPlan.archives(BucketVersioning.of(record), view.current, BucketLocks.isOn(record))
 
   /** One attempt at a key: what it was to do, and what its transaction staged for that under its `deleteId`, the id of
     * the tombstone or the write id of the marker that it puts there, if it puts one
@@ -235,7 +235,7 @@ object BulkDelete:
 
     /** The bytes of the entries of `key` that it moves from one tree to the other, with their keys there */
     def movedBytes(key: String): Long =
-      val archived = plan.archive.map((id, value) => VersionId.treeKey(key, id).bytes.length + value.serializedSize)
+      val archived = plan.archive.map((id, value) => VersionId.treeKey(key, id).bytes.length + value.size)
       val promoted = (plan.index, target.change) match
         case (Some(VersionPlan.NewIndex.Put(value)), VersionChange.Remove(_)) if target.view.next.exists((id, _) =>
               plan.remove.exists(_._1 == id)) =>
@@ -310,7 +310,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     val (versioned, known) =
       if BucketVersioning.of(record).isVersioningNever then items.partition(_.entry.version.isDefined)
       else (items, Vector.empty)
-    val policy = new Judged(record, wanted, guard, proceed)
+    val policy = new Judged(record, wanted, objects.versions.isStale(record, _, DeleteCurrent), guard, proceed)
     versioned.foreach(item => policy.settled(item.key, Fate.Spared))
     val batches = known.grouped(batch).toList.map: some =>
       Batch(some.map(item => Pending(item.key, Some(targetOf(item, record)))), read = false)
@@ -392,9 +392,10 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * failures the batch is halved, and a single key is set aside after `AsideAttempts`, or given up on, and logged,
     * after `ItemAttempts`. The client's retry strategy spaces the attempts.
     *
-    * A key found to have versions, where the record says that versioning was never set, says that the record is out of
-    * date: it is read again, and the keys by it, which is no failure. If it still says so it is damaged, and the key is
-    * set aside or given up on at once, the others going on. So is a key whose current version would have to be archived
+    * A key found to have versions, where the record says that versioning was never set, or a locked version that a
+    * deletion by the record would replace, says that the record is out of date: it is read again, and the keys by it,
+    * which is no failure. If it still says the same it is damaged, and the key is set aside or given up on at once, the
+    * others going on. So is a key whose current version would have to be archived
     * in a versions tree that cannot be reached (`BucketRegistry.lacksVersions`): it would fail the others with it.
     *
     * Every attempt has a delete id of its own, which is the write id of its markers too. So a tombstone or a marker
@@ -509,12 +510,17 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       policy.committed(key, attempt)
       policy.settled(key, Fate.Deleted)
 
-    /** An attempt at `target`, made at `now` */
+    /** An attempt at `target`, made at `now`. Fails IllegalStateException if a version that it is to remove is locked:
+      * it must not count as deleted
+      */
     private def planned(target: Target, deleteId: UUID, now: Long): Attempt =
       val change = target.change match
         case VersionChange.Delete(_, _) => VersionChange.Delete(Buckets.owner(bucket, target.record), deleteId)
         case other => other
-      Attempt(target, versions.planOf(target.record, target.view, change, now), deleteId)
+      val plan = versions.planOf(target.record, target.view, change, now)
+      if plan.kept.nonEmpty then
+        throw new IllegalStateException(s"${plan.kept.size} versions that are locked were to be removed")
+      Attempt(target, plan, deleteId)
 
     /** What a read made of a key: settled, by the attempt that is known to have committed if that is it, or to be tried
       */
@@ -534,11 +540,11 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
         seen = viewed.collect { case (key, Success(view)) => key -> view }
         stale =
           if policy.leavesVersions then Set.empty[String]
-          else seen.collect { case (key, view) if VersionPlan.isStale(BucketVersioning.of(record), view) => key }.toSet
+          else seen.collect { case (key, view)
+            if versions.isStale(record, view, policy.wanted(key, view.current)) => key }.toSet
         latest <- if stale.isEmpty then Future.successful(record) else policy.record()
-        isLasting = latest.creationId == record.creationId && BucketVersioning.of(latest).isVersioningNever
         outcomes <-
-          if stale.nonEmpty && !isLasting then
+          if stale.nonEmpty && !VersionStore.isLasting(record, latest) then
             judgedBy(latest, keys)
           else
             // All of them before any key is judged: what one holds tells of the others
@@ -546,7 +552,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
             Future.successful(keys.map: pending =>
               seen.get(pending.key) match
                 case None => ofUnread(pending, failed(pending.key))
-                case Some(_) if stale(pending.key) => ofDamagedRecord(pending)
+                case Some(_) if stale(pending.key) => ofDamagedRecord(record, pending)
                 case Some(view) => judgedAs(record, pending, view))
       yield
         outcomes
@@ -560,10 +566,9 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     private def ofUnread(pending: Pending, err: Throwable): Outcome =
       left(pending, if pending.uncertain.isDefined then pending.failed(err) else Fate.SetAside(None))
 
-    /** The key has versions, and the bucket's record says for good that it never had versioning */
-    private def ofDamagedRecord(pending: Pending): Outcome =
-      unattempted(pending, s"The record of bucket $bucket says that it never had versioning, and ${pending.key} has " +
-        "versions")
+    /** The bucket's `record` is out of date for the key, for good */
+    private def ofDamagedRecord(record: BucketRecord, pending: Pending): Outcome =
+      unattempted(pending, VersionStore.damagedRecord(bucket, record, pending.key))
 
     /** No attempt can be made at the key, for good, because of `why` */
     private def unattempted(pending: Pending, why: String): Outcome =

@@ -365,6 +365,9 @@ final class Gateway private[gateway] (val service: Service,
   /** The clock that lifecycle runs judge by, in milliseconds since the epoch: a seam for tests */
   @volatile private[amoebas3] var lifecycleClock: () => Long = () => System.currentTimeMillis()
 
+  /** The clock by which it is judged whether a version is locked, in milliseconds since the epoch: a seam for tests */
+  @volatile private[amoebas3] var lockClock: () => Long = () => System.currentTimeMillis()
+
   /** The limits of this gateway's lifecycle runs: a seam for tests */
   @volatile private[amoebas3] var lifecycleLimits: LifecycleLimits = LifecycleLimits()
 

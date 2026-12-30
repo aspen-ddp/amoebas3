@@ -18,7 +18,7 @@ private[amoebas3] object RecordChanges:
   final case class SettingChange(held: KeyValueObjectState, setting: BucketSetting, value: Array[Byte])
 
 /** Changes of a bucket's record that its owner makes over S3, alone or with a setting that must never differ from it:
-  * what `BucketPublicAccess` and `LifecycleRules` share
+  * what `BucketPublicAccess`, `BucketVersioning`, `BucketObjectLock` and `LifecycleRules` share
   */
 private[amoebas3] class RecordChanges(service: Service, buckets: BucketRegistry, settings: BucketSettings):
   import RecordChanges.*

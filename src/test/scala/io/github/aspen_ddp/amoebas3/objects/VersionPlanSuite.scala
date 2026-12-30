@@ -1,11 +1,13 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, ObjectVersion, Versioning}
 import io.github.aspen_ddp.amoebas3.codec.Versioning.{VERSIONING_ENABLED as Enabled, VERSIONING_NEVER as Never,
   VERSIONING_SUSPENDED as Suspended}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
-import io.github.aspen_ddp.asyncs3.storage.{ObjectAcl, ObjectMetadata, ObjectTags}
+import io.github.aspen_ddp.asyncs3.storage.{LegalHold, ObjectAcl, ObjectLock, ObjectMetadata, ObjectRetention,
+  ObjectTags, RetentionMode}
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 
@@ -13,6 +15,7 @@ import com.google.protobuf.ByteString
 import org.scalatest.Outcome
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.time.Instant
 import java.util.UUID
 import scala.collection.immutable.TreeMap
 import scala.collection.mutable
@@ -62,8 +65,13 @@ class VersionPlanSuite extends AnyFunSuite:
                    next: Option[(VersionId, Held)] = None): KeyView =
     KeyView(current, current.map(_.revision), archived, next)
 
-  private def plan(state: Versioning, view: KeyView, change: VersionChange, now: Long = Now): VersionPlan =
-    VersionPlan(state, view, change, now, counting())
+  private val NoLocks = LockTerms(bucketLocks = false, bypass = false)
+  private val Locks = LockTerms(bucketLocks = true, bypass = false)
+  private val Bypass = LockTerms(bucketLocks = true, bypass = true)
+
+  private def plan(state: Versioning, view: KeyView, change: VersionChange, now: Long = Now,
+                   terms: LockTerms = NoLocks, judgedAt: Long = Now): VersionPlan =
+    VersionPlan(state, view, change, now, counting(), terms, judgedAt)
 
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 
@@ -116,13 +124,13 @@ class VersionPlanSuite extends AnyFunSuite:
       assert(plan(Enabled, view(Some(versioned)), change) == VersionPlan(
         Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(Now, 71, nullVersion = bytes(NullId),
           lastPromotion = 44)))),
-        Some(VersionedId -> versionedArchived), Vector.empty, Vector.empty, Some(NewId)))
+        Some(VersionedId -> versionedArchived.toByteString), Vector.empty, Vector.empty, Some(NewId)))
 
     test(s"$what, Suspended, over a version with an id: archived, the archived null version freed"):
       assert(VersionPlan.needs(Suspended, Some(versioned), change) == Needs(Set(NullId), next = false))
       assert(plan(Suspended, view(Some(versioned), Map(NullId -> archivedNull)), change) == VersionPlan(
         Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(Now, 71, isNull = true, lastPromotion = 44)))),
-        Some(VersionedId -> versionedArchived), Vector(NullId -> revision(1)), Vector(archivedNull.value),
+        Some(VersionedId -> versionedArchived.toByteString), Vector(NullId -> revision(1)), Vector(archivedNull.value),
         Some(NewId)))
 
     test(s"$what, Suspended, over a version with an id and no null version: archived"):
@@ -130,7 +138,7 @@ class VersionPlanSuite extends AnyFunSuite:
       assert(VersionPlan.needs(Suspended, Some(alone), change) == Needs(Set.empty, next = false))
       assert(plan(Suspended, view(Some(alone)), change) == VersionPlan(
         Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(Now, 71, isNull = true, lastPromotion = 44)))),
-        Some(VersionedId -> versionedArchived), Vector.empty, Vector.empty, Some(NewId)))
+        Some(VersionedId -> versionedArchived.toByteString), Vector.empty, Vector.empty, Some(NewId)))
 
     // -- The null version --
 
@@ -140,7 +148,7 @@ class VersionPlanSuite extends AnyFunSuite:
         Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(Now, 71, nullVersion = bytes(CurrentNullId),
           lastPromotion = 44)))),
         Some(CurrentNullId -> Versions.withVersion(obj(3), ObjectVersion(1000, 7, isNull = true,
-          noncurrentMillis = Now))),
+          noncurrentMillis = Now)).toByteString),
         Vector.empty, Vector.empty, Some(NewId)))
 
     test(s"$what, Suspended, over the null version: replaced and freed"):
@@ -154,7 +162,7 @@ class VersionPlanSuite extends AnyFunSuite:
         Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(Now, 71,
           nullVersion = bytes(VersionId(800, 0)))))),
         Some(VersionId(800, 0) -> Versions.withVersion(obj(4, 800), ObjectVersion(800, 0, isNull = true,
-          noncurrentMillis = Now))),
+          noncurrentMillis = Now)).toByteString),
         Vector.empty, Vector.empty, Some(NewId)))
 
     test(s"$what, Suspended, over an object without a version: replaced and freed"):
@@ -357,7 +365,7 @@ class VersionPlanSuite extends AnyFunSuite:
     assert(VersionPlan.needs(Suspended, Some(versioned), write) == Needs(Set(NullId), next = false))
     assert(plan(Suspended, view(Some(versioned)), write) == VersionPlan(
       Some(NewIndex.Put(Versions.withVersion(obj(9), ObjectVersion(Now, 71, isNull = true, lastPromotion = 44)))),
-      Some(VersionedId -> versionedArchived), Vector.empty, Vector.empty, Some(NewId)))
+      Some(VersionedId -> versionedArchived.toByteString), Vector.empty, Vector.empty, Some(NewId)))
     for state <- List(Enabled, Suspended) do
       assert(plan(state, view(Some(versioned)), remove(NullId)) == Unchanged)
 
@@ -370,7 +378,7 @@ class VersionPlanSuite extends AnyFunSuite:
     assert(plan(Enabled, view(Some(current)), VersionChange.Write(entry(9))) == VersionPlan(
       Some(NewIndex.Put(Versions.withVersion(obj(9), ObjectVersion(Now, 71, nullVersion = bytes(NullId),
         lastPromotion = 44)))),
-      Some(OldId -> archived), Vector.empty, Vector.empty, Some(NewId)))
+      Some(OldId -> archived.toByteString), Vector.empty, Vector.empty, Some(NewId)))
     val again = Held.read("key", archived.toByteArray, revision(8))
     assert(plan(Enabled, view(Some(versioned), next = Some(OldId -> again)), remove(VersionedId)).index.contains(
       NewIndex.Put(IndexEntries.unreadable(ObjectVersion(OldId.ordinal, OldId.random, nullVersion = bytes(NullId),
@@ -389,6 +397,180 @@ class VersionPlanSuite extends AnyFunSuite:
     assert(Held.read("key", versioned.value.toByteArray, revision(2)) == versioned)
     assert(damaged(7).damaged.contains(DamagedBytes))
     assertThrows[IllegalArgumentException](Held(damaged(7).value, revision(7)))
+
+  // -- Locks --
+
+  private val OnHold = ObjectLock(hold = Some(LegalHold.On))
+  private def retained(mode: RetentionMode, until: Long): ObjectLock =
+    ObjectLock(Some(ObjectRetention(mode, Instant.ofEpochMilli(until))))
+
+  private val Compliance = retained(RetentionMode.Compliance, Now + 1)
+  private val Governance = retained(RetentionMode.Governance, Now + 1)
+
+  /** `held`, an object, with `lock` */
+  private def locked(held: Held, lock: ObjectLock = OnHold): Held =
+    held.copy(value = IndexValue().withEntry(EntryLocks.set(held.value.getEntry, lock)))
+
+  /** Each lock, and whether it keeps a version at `Now`, without bypass and with */
+  private val lockCases = List(
+    (ObjectLock.None, false, false),
+    (OnHold, true, true),
+    (ObjectLock(hold = Some(LegalHold.Off)), false, false),
+    (Compliance, true, true),
+    (Governance, true, false),
+    (Governance.copy(hold = Some(LegalHold.Off)), true, false),
+    (Governance.copy(hold = Some(LegalHold.On)), true, true),
+    (retained(RetentionMode.Compliance, Now), false, false),
+    (retained(RetentionMode.Governance, Now), false, false))
+
+  test("which versions are kept: those locked, whatever the bucket's record says, and no marker"):
+    for (lock, plainly, bypassed) <- lockCases; (bypass, isKept) <- List(false -> plainly, true -> bypassed) do
+      for bucketLocks <- List(false, true) do
+        val terms = LockTerms(bucketLocks, bypass)
+        withClue(s"$lock, $terms: "):
+          val seen = view(Some(locked(versioned, lock)), Map(OldId -> locked(old, lock), OldMarkerId -> oldMarker))
+          val some = Set(VersionedId, OldId, OldMarkerId, OtherId)
+          assert(VersionPlan.kept(seen, some, terms, Now) == (if isKept then Set(VersionedId, OldId) else Set.empty))
+          assert(VersionPlan.kept(seen, Set(OldId), terms, Now) == (if isKept then Set(OldId) else Set.empty))
+
+  test("a lock that cannot be read keeps its version, bypass or not"):
+    val entry = old.value.getEntry
+    for damagedLock <- List(entry.withRetainUntilMillis(1), entry.withLegalHold(codec.LegalHold.fromValue(7))) do
+      val seen = view(Some(versioned), Map(OldId -> old.copy(value = IndexValue().withEntry(damagedLock))))
+      for terms <- List(NoLocks, LockTerms(bucketLocks = false, bypass = true)) do
+        assert(plan(Enabled, seen, remove(OldId), terms = terms) == Unchanged.copy(kept = Set(OldId)))
+
+  test("locks are judged by their own time, not by that of the new version"):
+    val seen = view(Some(versioned), Map(OldId -> locked(old, Compliance)))
+    assert(plan(Enabled, seen, remove(OldId), now = Now + 5, judgedAt = Now).kept == Set(OldId))
+    assert(plan(Enabled, seen, remove(OldId), now = Now, judgedAt = Now + 1).kept.isEmpty)
+    val currentLocked = view(Some(locked(currentNull, Compliance)))
+    assertThrows[StaleRecord](plan(Suspended, currentLocked, VersionChange.Write(entry(9)), now = Now + 5))
+    assert(plan(Suspended, currentLocked, VersionChange.Write(entry(9)), judgedAt = Now + 1).freed.size == 1)
+
+  for state <- List(Enabled, Suspended) do
+
+    test(s"Remove, $state, of a locked current version and a free older one: only that goes, the index untouched"):
+      val seen = view(Some(locked(versioned)), Map(OldId -> old), Some(NullId -> archivedNull))
+      assert(plan(state, seen, remove(VersionedId, OldId), terms = Locks) ==
+        VersionPlan(None, None, Vector(OldId -> revision(5)), Vector(old.value), None, Set(VersionedId)))
+
+    test(s"Remove, $state, of a locked current version and the free null one: the index no longer names it"):
+      val current = locked(versioned)
+      assert(plan(state, view(Some(current), Map(NullId -> archivedNull)), remove(VersionedId, NullId)) == VersionPlan(
+        Some(NewIndex.Put(Versions.withoutNullVersion(current.value))), None, Vector(NullId -> revision(1)),
+        Vector(archivedNull.value), None, Set(VersionedId)))
+
+    test(s"Remove, $state, of a free current version and a locked older one: that comes back with its lock"):
+      val kept = locked(old, Compliance)
+      // `next` is the newest that was not named, older than the one kept
+      for next <- List(None, Some(VersionId(100, 1) -> old)) do
+        assert(plan(state, view(Some(versioned), Map(OldId -> kept), next), remove(VersionedId, OldId)) == VersionPlan(
+          Some(NewIndex.Put(Versions.withVersion(kept.value, ObjectVersion(300, 8, nullVersion = bytes(NullId),
+            lastPromotion = 71)))),
+          None, Vector(OldId -> revision(5)), Vector(versioned.value), None, Set(OldId)))
+
+    test(s"Remove, $state, of a free current version and a locked one: a newer one that was not named comes back"):
+      val newerId = VersionId(600, 1)
+      val newer = Held(Versions.withVersion(obj(8), ObjectVersion(600, 1, noncurrentMillis = 700)), revision(8))
+      val made = plan(state, view(Some(versioned), Map(OldId -> locked(old)), Some(newerId -> newer)),
+        remove(VersionedId, OldId))
+      assert(made.remove == Vector(newerId -> revision(8)) && made.kept == Set(OldId))
+      assert(made.freed == Vector(versioned.value))
+
+    test(s"Remove, $state, of the locked null version and the current one: that comes back and still names it"):
+      val made = plan(state, view(Some(versioned), Map(NullId -> locked(archivedNull)), Some(OldMarkerId -> oldMarker)),
+        remove(VersionedId, NullId))
+      // The null version is the newer of the two
+      assert(made.remove == Vector(NullId -> revision(1)) && made.kept == Set(NullId))
+      val older = plan(state, view(Some(versioned), Map(NullId -> locked(archivedNull)),
+        Some(VersionId(600, 1) -> old)), remove(VersionedId, NullId))
+      assert(older.index.exists { case NewIndex.Put(value) => Versions.nullVersion(value).contains(NullId); case _ =>
+        false })
+
+    test(s"Remove, $state, of locked versions alone: no change at all"):
+      val seen = view(Some(locked(versioned)), Map(OldId -> locked(old, Governance), NullId -> locked(archivedNull)),
+        Some(VersionId(1, 1) -> old))
+      assert(plan(state, seen, remove(VersionedId, OldId, NullId, OtherId)) ==
+        Unchanged.copy(kept = Set(VersionedId, OldId, NullId)))
+      // Bypass ends governance alone
+      val bypassed = plan(state, seen, remove(VersionedId, OldId, NullId), terms = Bypass)
+      assert(bypassed.kept == Set(VersionedId, NullId) && bypassed.remove == Vector(OldId -> revision(5)))
+
+    test(s"Remove, $state: a damaged version is kept where the bucket has Object Lock, bypass or not, else it goes"):
+      val unknownId = Versions.idOf(damaged(7).value)
+      val back = Held.read("key", IndexEntries.unreadable(ObjectVersion(1000, 6), DamagedBytes).toByteArray,
+        revision(2))
+      val cases = List(
+        (view(Some(damaged(7))), unknownId),
+        (view(Some(versioned), Map(OldId -> damaged(5))), OldId),
+        (view(Some(back)), VersionedId))
+      for (seen, id) <- cases do
+        for terms <- List(Locks, Bypass) do
+          assert(plan(state, seen, remove(id), terms = terms) == Unchanged.copy(kept = Set(id)))
+        for terms <- List(NoLocks, NoLocks.copy(bypass = true)) do
+          val made = plan(state, seen, remove(id), terms = terms)
+          assert(made.kept.isEmpty && (made.index.isDefined || made.remove.nonEmpty))
+
+    test(s"Remove, $state, under a damaged current value that is kept: the others go, and it is written as it is"):
+      val unknownId = Versions.idOf(damaged(7).value)
+      assert(plan(state, view(Some(damaged(7)), Map(NullId -> archivedNull)), remove(unknownId, NullId),
+        terms = Locks) == VersionPlan(Some(NewIndex.AsStored(DamagedBytes)), None, Vector(NullId -> revision(1)),
+          Vector(archivedNull.value), None, Set(unknownId)))
+
+  test("Never: a locked version is kept from its removal"):
+    val seen = view(Some(locked(unversioned)))
+    assert(plan(Never, seen, remove(VersionId(800, 0))) == Unchanged.copy(kept = Set(VersionId(800, 0))))
+    assert(plan(Never, view(Some(locked(unversioned, Governance))), remove(VersionId(800, 0)),
+      terms = NoLocks.copy(bypass = true)).index.contains(NewIndex.Tombstone))
+
+  for (what, change, value) <- changes do
+
+    test(s"$what over a locked null version, by a record that would destroy it: the record is stale, bypass or not"):
+      for (lock, plainly, _) <- lockCases; bypass <- List(false, true); bucketLocks <- List(false, true) do
+        val terms = LockTerms(bucketLocks, bypass)
+        val destroying = List(
+          Never -> view(Some(locked(unversioned, lock))),
+          Suspended -> view(Some(locked(unversioned, lock))),
+          Suspended -> view(Some(locked(currentNull, lock))),
+          Suspended -> view(Some(versioned), Map(NullId -> locked(archivedNull, lock))))
+        for (state, seen) <- destroying do
+          withClue(s"$lock, $terms, $state, $seen: "):
+            assert(VersionPlan.isStale(state, seen, change, terms, Now) == plainly)
+            if plainly then assertThrows[StaleRecord](plan(state, seen, change, terms = terms))
+            else assert(plan(state, seen, change, terms = terms).freed.size == 1)
+          // An up-to-date one archives it, or leaves it where it is
+          val made = plan(Enabled, seen, change, terms = terms)
+          assert(made.freed.isEmpty && made.remove.isEmpty && made.archive.isDefined && made.kept.isEmpty)
+
+    test(s"$what, Suspended, over a locked version with an id: archived with its lock"):
+      val current = locked(Held(Versions.withoutNullVersion(versioned.value), revision(2)))
+      val made = plan(Suspended, view(Some(current)), change)
+      assert(made.archive.exists((id, stored) => id == VersionedId &&
+        IndexValue.parseFrom(stored.toByteArray).getEntry.legalHold == codec.LegalHold.HOLD_ON))
+
+    test(s"$what, Enabled, over a damaged value in a bucket with Object Lock: archived as it is, just below the new"):
+      val AheadId = VersionId(Now + 10, 3)
+      val ahead = Held(Versions.withVersion(obj(7), ObjectVersion(Now + 10, 3)), revision(9))
+      val cases = List(
+        (Map.empty[VersionId, Held], Now, ByteString.EMPTY),
+        (Map(NullId -> archivedNull, OldId -> old), Now, bytes(NullId)),
+        (Map(NullId -> archivedNull, AheadId -> ahead), Now + 11, bytes(NullId)))
+      for (archived, ordinal, named) <- cases; terms <- List(Locks, Bypass) do
+        assert(VersionPlan.needs(Enabled, Some(damaged(7)), change) == Needs(Set.empty, next = false, all = true))
+        assert(plan(Enabled, view(Some(damaged(7)), archived), change, terms = terms) == VersionPlan(
+          Some(NewIndex.Put(Versions.withVersion(value, ObjectVersion(ordinal + 1, 71, nullVersion = named,
+            lastPromotion = 72)))),
+          Some(VersionId(ordinal, 73) -> DamagedBytes), Vector.empty, Vector.empty, Some(VersionId(ordinal + 1, 71))))
+
+    test(s"$what, by a record with Object Lock and no versioning, over a damaged value: the record is stale"):
+      assertThrows[StaleRecord](plan(Never, view(Some(damaged(7))), change, terms = Locks))
+
+  test("`archives` says of a damaged current value whether the bucket has Object Lock"):
+    for state <- List(Enabled, Suspended, Never); bucketLocks <- List(false, true) do
+      assert(VersionPlan.archives(state, Some(damaged(7)), bucketLocks) == (bucketLocks && state != Never))
+      assert(VersionPlan.archives(state, Some(versioned), bucketLocks) == (state != Never))
+      assert(!VersionPlan.archives(state, None, bucketLocks))
 
   // -- The model --
 
@@ -421,10 +603,15 @@ class VersionPlanSuite extends AnyFunSuite:
     value.value.entry.flatMap(_.version).orElse(value.value.marker.flatMap(_.version))
 
   /** One key: as the two trees hold it, changed by plans alone, and as the model has it, a list of versions, the newest
-    * first, changed as the design's table says
+    * first, changed as the design's table says. With `locks`, its bucket gets Object Lock once it is Enabled, which it
+    * then stays, and its versions get locks, that end as the clock goes on
     */
-  private class OneKey(random: Random, damage: Boolean):
+  private class OneKey(random: Random, damage: Boolean, locks: Boolean):
     private var state: Versioning = Never
+    private var bucketLocks = false
+    // What the plans met: how many versions were kept from a removal, went in one that kept others, and made a
+    // record stale by their locks, and how many damaged ones were archived
+    var kept, wentBesides, staleByLock, archivedAsStored = 0
     private var clock = 1_000_000L
     private var writes = 0L
     private var revisions = 0L
@@ -461,11 +648,45 @@ class VersionPlanSuite extends AnyFunSuite:
       clock += (if random.nextInt(5) == 0 then -random.nextInt(5000) else random.nextInt(1000))
       random.nextInt(20) match
         case 0 | 1 =>
-          state = if random.nextBoolean() then Enabled else Suspended
-          history += s"$state"
+          if state == Enabled && locks then
+            bucketLocks = true
+            history += "Object Lock"
+          else
+            state = if random.nextBoolean() then Enabled else Suspended
+            history += s"$state"
         case 2 if damage && model.nonEmpty => damageOne()
+        case 3 | 4 | 5 if bucketLocks => lockOne()
         case _ => change()
       check()
+
+    /** Gives a version that can be read a lock, or takes it away */
+    private def lockOne(): Unit =
+      val some = model.filter(version => !version.damaged && version.value.value.isEntry)
+      if some.nonEmpty then
+        val hit = some(random.nextInt(some.size))
+        val mode = if random.nextBoolean() then RetentionMode.Governance else RetentionMode.Compliance
+        val lock = ObjectLock(
+          Option.when(random.nextInt(3) > 0)(ObjectRetention(mode, Instant.ofEpochMilli(clock + random.nextInt(4000)))),
+          Option.when(random.nextInt(3) == 0)(LegalHold.values(random.nextInt(2))))
+        history += s"$lock on ${hit.id}"
+        // With its version, or without, as the tree or the model has it
+        def withLock(value: IndexValue) = IndexValue().withEntry(EntryLocks.set(value.getEntry, lock))
+        def rewritten(stored: (ByteString, ObjectRevision)) =
+          (withLock(IndexValue.parseFrom(stored._1.toByteArray)).toByteString, nextRevision())
+        if model.head eq hit then
+          index = index.map(rewritten)
+        else
+          versions = versions.updated(hit.id, rewritten(versions(hit.id)))
+        model = model.map(version => if version eq hit then hit.copy(value = withLock(hit.value)) else version)
+
+    /** Whether `version` must not be destroyed now. In the words of the rule, not by the planner's functions */
+    private def isProtected(version: Version, terms: LockTerms): Boolean =
+      if version.damaged then
+        terms.bucketLocks
+      else
+        val lock = version.value.value.entry.fold(ObjectLock.None)(EntryLocks.of(_, "the model's version"))
+        lock.hold.contains(LegalHold.On) || lock.retention.exists: retention =>
+          clock < retention.until.toEpochMilli && (retention.mode == RetentionMode.Compliance || !terms.bypass)
 
     private def damageOne(): Unit =
       val at = random.nextInt(model.size)
@@ -495,35 +716,66 @@ class VersionPlanSuite extends AnyFunSuite:
           val named = model.filter(_ => random.nextInt(each) == 0).map(nameOf)
           val nowhere = Option.when(random.nextInt(4) == 0)(VersionId(clock, random.nextLong()))
           VersionChange.Remove((named ++ nowhere).toSet)
-      // Now and then by a record read before versioning was set. Over a damaged value only an archived version tells
-      // that it is stale
-      val stale = state != Never && random.nextInt(15) == 0
-      val by = if stale then Never else state
-      history += s"$by at $clock: ${describe(change)}"
-      if by == Never && model.headOption.exists(head => if head.isUnknown then model.size > 1 else !head.plain) then
-        assertThrows[StaleRecord](VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong()))
+      // Now and then by a record read before versioning was set, or before a bucket with Object Lock was Enabled. Over
+      // a damaged value only an archived version tells that it is stale
+      val stale = state != Never && random.nextInt(if bucketLocks then 5 else 15) == 0
+      val by =
+        if !stale then state
+        else if bucketLocks && random.nextBoolean() then Suspended
+        else Never
+      val terms = LockTerms(bucketLocks && !stale, bypass = random.nextInt(3) == 0)
+      history += s"$by at $clock, $terms: ${describe(change)}"
+      def made() = VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong(), terms, clock)
+      val replaced = change match
+        case VersionChange.Remove(_) => None
+        case _ if by == Never => model.headOption
+        case _ if by == Suspended => model.find(_.isNull)
+        case _ => None
+      val destroysLocked = replaced.exists(isProtected(_, terms.copy(bypass = false)))
+      val isOld =
+        by == Never && model.headOption.exists(head => if head.isUnknown then model.size > 1 else !head.plain)
+      if isOld || destroysLocked then
+        assertThrows[StaleRecord](made())
+        if !isOld then staleByLock += 1
       else
-        val made = VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong())
-        val leaving = changeModel(by, change, made)
-        val freed = made.freed.map(Versions.writeId)
-        assert(freed.size == leaving.size && freed.toSet == leaving.toSet)
-        for id <- leaving do
-          assert(freedEver.add(id), s"$id is freed twice")
-        applyPlan(made)
+        val plan = made()
+        val asked = change match
+          case VersionChange.Remove(ids) => model.filter(version => ids(nameOf(version)))
+          case _ => Nil
+        val (stay, go) = asked.partition(isProtected(_, terms))
+        assert(plan.kept == stay.map(nameOf).toSet)
+        kept += stay.size
+        if stay.nonEmpty then wentBesides += go.size
+        val leaving = changeModel(by, change, plan, terms)
+        assert(stay.forall(version => model.exists(_.writeId == version.writeId)))
+        applyChange(plan, leaving)
+
+    private def applyChange(made: VersionPlan, leaving: List[UUID]): Unit =
+      val freed = made.freed.map(Versions.writeId)
+      assert(freed.size == leaving.size && freed.toSet == leaving.toSet)
+      for id <- leaving do
+        assert(freedEver.add(id), s"$id is freed twice")
+      applyPlan(made)
 
     private def describe(change: VersionChange): String = change match
       case VersionChange.Write(_) => s"write $writes"
       case VersionChange.Delete(_, _) => s"delete $writes"
       case VersionChange.Remove(ids) => s"remove $ids"
 
-    /** What `needs` asks for and nothing else, so that a plan never goes by what it did not ask for */
+    /** What `needs` asks for and nothing else, so that a plan never goes by what it did not ask for: of a walk, what
+      * `Needs` says must be kept of it
+      */
     private def viewFor(by: Versioning, change: VersionChange): KeyView =
       val current = currentHeld
       val needs = VersionPlan.needs(by, current, change)
       val removed = change match
         case VersionChange.Remove(ids) => ids
         case _ => Set.empty[VersionId]
-      val archived = versions.filter((id, _) => needs.all || needs.ids(id)).map((id, stored) => id -> held(stored))
+      val newestLeft = versions.keys.find(!removed(_))
+      def isMet(id: VersionId, held: Held): Boolean =
+        needs.all && (newestLeft.contains(id) || removed(id) || (!held.isUnknown && Versions.isNull(held.value)))
+      val archived = versions.map((id, stored) => id -> held(stored))
+        .filter((id, held) => needs.ids(id) || isMet(id, held))
       val next =
         if needs.next then
           versions.find((id, _) => !removed(id)).map((id, stored) => id -> held(stored))
@@ -539,21 +791,21 @@ class VersionPlanSuite extends AnyFunSuite:
       assert(made.remove.map(_._1).distinct == made.remove.map(_._1))
       for (id, value) <- made.archive do
         assert(!versions.contains(id), s"$id is archived twice")
-        versions = versions.updated(id, (value.toByteString, nextRevision()))
+        versions = versions.updated(id, (value, nextRevision()))
       made.index.foreach:
         case NewIndex.Put(value) => index = Some((value.toByteString, nextRevision()))
         case NewIndex.AsStored(bytes) => index = Some((bytes, nextRevision()))
         case NewIndex.Tombstone => index = Some((TombstoneBytes, nextRevision()))
 
     /** Changes the model, and answers the write ids of what leaves it with its data known */
-    private def changeModel(by: Versioning, change: VersionChange, made: VersionPlan): List[UUID] =
+    private def changeModel(by: Versioning, change: VersionChange, made: VersionPlan, terms: LockTerms): List[UUID] =
       val before = model
       change match
-        case VersionChange.Write(written) => add(by, IndexValue().withEntry(written), made)
+        case VersionChange.Write(written) => add(by, IndexValue().withEntry(written), made, terms)
         case VersionChange.Delete(_, writeId) if by == Never => model = Nil
-        case VersionChange.Delete(_, writeId) => add(by, Versions.marker(Owner, writeId, clock), made)
+        case VersionChange.Delete(_, writeId) => add(by, Versions.marker(Owner, writeId, clock), made, terms)
         case VersionChange.Remove(ids) =>
-          model = before.filterNot(version => ids(nameOf(version)))
+          model = before.filter(version => !ids(nameOf(version)) || isProtected(version, terms))
           if model.isEmpty then
             promotion = 0
           else if model.head.writeId != before.head.writeId then
@@ -566,15 +818,25 @@ class VersionPlanSuite extends AnyFunSuite:
       val left = model.map(_.writeId).toSet
       before.filterNot(version => left(version.writeId) || version.damaged).map(_.writeId)
 
-    private def add(by: Versioning, value: IndexValue, made: VersionPlan): Unit =
+    private def add(by: Versioning, value: IndexValue, made: VersionPlan, terms: LockTerms): Unit =
       if by == Never then
         assert(made.written.isEmpty)
         model = List(Version(value, VersionId(clock, 0), isNull = true, plain = true))
         promotion = 0
       else
-        // A current version damaged in the index is lost
-        val lost = model.headOption.exists(_.isUnknown)
-        val kept = if lost then model.tail else model
+        // A current version damaged in the index is lost, or, with Object Lock, archived under an id made up for it
+        val unknown = model.headOption.exists(_.isUnknown)
+        val lost = unknown && !terms.bucketLocks
+        val kept =
+          if lost then
+            model.tail
+          else if unknown then
+            val (id, _) = made.archive.get
+            assert(id.ordinal == model.tail.headOption.fold(clock)(newest => math.max(clock, newest.id.ordinal + 1)))
+            archivedAsStored += 1
+            model.head.copy(id = id) :: model.tail
+          else
+            model
         val ordinal = kept.headOption.fold(clock)(newest => math.max(clock, newest.id.ordinal + 1))
         val id = made.written.get
         assert(id.ordinal == ordinal)
@@ -583,7 +845,7 @@ class VersionPlanSuite extends AnyFunSuite:
           case all => all
         val stay = if by == Suspended then archived.filterNot(_.isNull) else archived
         model = Version(value, id, isNull = by == Suspended) :: stay
-        if lost then
+        if unknown then
           newPromotion()
 
     /** The current version has a mark that it did not have before: taken from the index once the plan is applied */
@@ -622,18 +884,29 @@ class VersionPlanSuite extends AnyFunSuite:
 
   private lazy val damagedValue: IndexValue = damaged(0).value
 
-  private def runModel(runs: Int, damage: Boolean): Unit =
+  private def runModel(runs: Int, damage: Boolean, locks: Boolean = false): Seq[OneKey] =
     val seed = givenSeed.getOrElse(System.nanoTime())
     info(s"seed $seed")
     val random = new Random(seed)
-    for run <- 1 to runs do
-      val key = new OneKey(random, damage)
+    for run <- 1 to runs yield
+      val key = new OneKey(random, damage, locks)
       for _ <- 1 to 40 do
         withClue(s"seed $seed, run $run, after ${key.history.mkString("\n  ", "\n  ", "\n")}"):
           key.step()
+      key
 
   test("the trees hold what a list of versions would, whatever is done to a key"):
     runModel(2000, damage = false)
 
   test("the same with values that get damaged"):
     runModel(500, damage = true)
+
+  test("no locked version is ever destroyed, and each that is not locked goes, whatever is done to a key"):
+    val keys = runModel(2000, damage = false, locks = true)
+    // The runs met what they are for
+    assert(keys.map(_.kept).sum > 100 && keys.map(_.wentBesides).sum > 100 && keys.map(_.staleByLock).sum > 20)
+
+  test("the same with values that get damaged, which count as locked"):
+    val keys = runModel(1000, damage = true, locks = true)
+    assert(keys.map(_.kept).sum > 100 && keys.map(_.wentBesides).sum > 100 && keys.map(_.staleByLock).sum > 5 &&
+      keys.map(_.archivedAsStored).sum > 100)

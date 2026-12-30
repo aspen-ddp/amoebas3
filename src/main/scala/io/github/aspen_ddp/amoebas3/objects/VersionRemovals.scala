@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketVersioning, Bu
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{DeleteCondition, DeleteResult}
+import io.github.aspen_ddp.asyncs3.storage.{DeleteCondition, DeleteResult, ObjectLockRules}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
@@ -26,14 +26,15 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
   private given ExecutionContext = client.clientContext
 
   /** What a DELETE finds at `key` where `record` says that versioning was never set, and a settled read of the index
-    * `held`. Fails as `VersionStore.planned` if the key has versions: they must not be deleted by such a record
+    * `held`. Fails as `VersionStore.planned` if the key has versions, or a lock: they must not be deleted by such a
+    * record
     */
   def unversioned(name: String, record: BucketRecord, key: String, held: Option[ValueState],
                   deleteId: UUID): Future[Option[Held]] =
     val change = VersionChange.Delete(Buckets.owner(name, record), deleteId)
     for
       seen <- reads.viewOver(name, record, key, change, held)
-      _ <- versions.planned(name, record, seen, change, System.currentTimeMillis())
+      _ <- versions.planned(name, record, key, seen, change, System.currentTimeMillis())
     yield
       seen.current
 
@@ -76,7 +77,7 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
         Future.failed(unmet.get)
       else
         val now = System.currentTimeMillis()
-        versions.planned(name, record, seen, change, now).flatMap: plan =>
+        versions.planned(name, record, key, seen, change, now).flatMap: plan =>
           // What is damaged counts too, though the plan frees nothing for it
           val destroys = plan.remove.nonEmpty || (seen.current.isDefined && plan.archive.isEmpty)
           if overtaken && destroys then
@@ -120,7 +121,8 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
   /** One attempt at the permanent delete of the version of `key` that `versionId` names, in one transaction: if it is
     * current, the newest one left takes its place. Neither a guard of the bucket, as for any delete that leaves no more
     * than was there, nor a write if the version is not there, which is success. The condition is judged on the version,
-    * at the revision that the transaction requires; a marker, which has no object to judge it on, is deleted.
+    * at the revision that the transaction requires; a marker, which has no object to judge it on, is deleted. A version
+    * that is locked then stays: `ObjectLockRules.refusal`, and nothing is written.
     *
     * `earlier` is the first attempt of the request whose outcome is unknown. Only its version is then deleted: another
     * null version was written since, and a value of an unknown version that changed may be another. That its version is
@@ -138,7 +140,8 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
     def commit(removal: Removal): Future[DeleteResult] =
       val now = System.currentTimeMillis()
       for
-        plan <- versions.planned(name, record, removal.view, VersionChange.Remove(Set(removal.id)), now)
+        plan <- versions.planned(name, record, key, removal.view, VersionChange.Remove(Set(removal.id)), now)
+        _ <- if plan.kept.isEmpty then Future.unit else Future.failed(ObjectLockRules.refusal)
         _ <- client.transact: tx =>
           given Transaction = tx
           for
@@ -164,7 +167,7 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
           // are walked. That the one asked for was not found tells nothing if the key has versions: the record is stale
           _ <-
             if removal.isEmpty && BucketVersioning.of(record).isVersioningNever then
-              versions.planned(name, record, view, change, System.currentTimeMillis())
+              versions.planned(name, record, key, view, change, System.currentTimeMillis())
             else
               Future.unit
         yield
