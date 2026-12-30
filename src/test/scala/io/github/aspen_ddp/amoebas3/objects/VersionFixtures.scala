@@ -5,7 +5,8 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEnt
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, WritePrecondition}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, DeleteCondition, DeleteObjectRequest,
+  DeleteResult, GetObjectRequest, HeadObjectRequest, ObjectData, ObjectInfo, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -30,6 +31,11 @@ trait VersionFixtures extends DeleteFixtures:
     val bytes = new Array[Byte](size)
     new Random(seed).nextBytes(bytes)
     bytes
+
+  /** Runs `f` over `values`, one after the other */
+  protected def each[A, B](values: Seq[A])(f: A => Future[B]): Future[Vector[B]] =
+    values.foldLeft(Future.successful(Vector.empty[B])): (done, value) =>
+      done.flatMap(all => f(value).map(all :+ _))
 
   /** A version as one of the two trees holds it. `current`: the index */
   case class Stored(id: VersionId, value: IndexValue, current: Boolean):
@@ -95,6 +101,23 @@ trait VersionFixtures extends DeleteFixtures:
         .set(Bucket, new AccessCheck(Authorize.Always), to)
 
     def through(store: ObjectStore): Fixture = f.copy(through = Some(store))
+
+    def get(key: String, id: Option[String] = None, part: Option[Int] = None,
+            range: Option[ByteRange] = None): Future[ObjectData] =
+      f.store.get(GetObjectRequest(Authorize.Always, Bucket, key, _ => Right(range), id, part))
+
+    /** The bytes that a GET answers */
+    def bytes(key: String, id: Option[String] = None, part: Option[Int] = None,
+              range: Option[ByteRange] = None): Future[Seq[Byte]] =
+      f.get(key, id, part, range).flatMap(data => ByteStream.readAll(data.body, 1L << 24)).map(_.toSeq)
+
+    def head(key: String, id: Option[String] = None): Future[ObjectInfo] =
+      f.store.head(HeadObjectRequest(Authorize.Always, Bucket, key, id))
+
+    /** A DELETE, of the version `id` if given */
+    def remove(key: String, id: Option[String] = None, condition: Option[DeleteCondition] = None)
+        : Future[DeleteResult] =
+      f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, id, condition))
 
     /** Every version of every key that is not a tombstone, the current one first, then the archived ones in the order
       * of their tree. Fails if they are not as they always must be

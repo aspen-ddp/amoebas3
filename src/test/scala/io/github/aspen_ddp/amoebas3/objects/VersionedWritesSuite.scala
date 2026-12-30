@@ -60,11 +60,6 @@ class VersionedWritesSuite extends VersionFixtures:
     ("a copy of one segment", OneSegment, copied(OneSegment)),
     ("a copy of a root object", Large, copied(Large)))
 
-  /** Runs `f` over `values`, one after the other */
-  private def each[A, B](values: Seq[A])(f: A => Future[B]): Future[Vector[B]] =
-    values.foldLeft(Future.successful(Vector.empty[B])): (done, value) =>
-      done.flatMap(all => f(value).map(all :+ _))
-
   private def writtenAt(entry: IndexValue.ObjectEntry): Long = entry.lastModifiedMillis
 
   for (what, size, write) <- writers do
