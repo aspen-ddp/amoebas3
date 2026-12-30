@@ -11,11 +11,13 @@ import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo, CannedAcl, ObjectOwnership, PublicAccessBlock,
-  PublicRules}
+import io.github.aspen_ddp.asyncs3.storage
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketInfo, CannedAcl, ObjectLockConfiguration, ObjectOwnership,
+  PublicAccessBlock, PublicRules}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import com.google.protobuf.ByteString
 
@@ -48,6 +50,14 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
 
   private val deleting =
     BucketState().withDeleting(BucketState.Deleting(requestId = ByteString.copyFrom(Array[Byte](1))))
+
+  /** Whether a transaction writes or requires the record of the bucket `name` */
+  private def names(name: String, txd: TransactionDescription): Boolean =
+    val key = Buckets.registryKey(name)
+    txd.requirements.collect { case update: KeyValueUpdate => update.requirements }.flatten.exists:
+      case KeyValueUpdate.KeyRevision(k, _) => k == key
+      case KeyValueUpdate.DoesNotExist(k) => k == key
+      case _ => false
 
   /** A content write guarded on the bucket: the guard, then an insert of `key` into its index tree */
   private def prepareGuardedWrite(buckets: BucketRegistry, name: String, key: String)
@@ -125,7 +135,7 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       records.map(Buckets.access("a bucket", _)).map(access => (access.ownership, access.acl)) shouldBe
         wanted.map(ownership => (Some(ownership), CannedAcl.Private))
 
-  atest("a create that found the name taken, and then free again, keeps the ownership asked for"):
+  atest("a create that found the name taken, and then free again, keeps the ownership and the lock asked for"):
     for
       (service, buckets) <- registry()
       gateway <- Gateway.start(client, GatewayConfig(service.name, UUID.randomUUID()))
@@ -138,12 +148,43 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
             buckets.delete(name, gateway, Authorize.Always).flatMap(_ => super.getUnchecked(name))
           else
             super.getUnchecked(name)
-      _ <- raced.create("bucket-a", Owner, ObjectOwnership.ObjectWriter)
+      _ <- raced.create("bucket-a", Owner, ObjectOwnership.ObjectWriter, objectLock = true)
       record <- buckets.getUnchecked("bucket-a").map(_.get)
     yield
       reads.get shouldBe 1
       record.owner shouldBe AccountIds.encode(Owner)
       record.ownership shouldBe codec.ObjectOwnership.OBJECT_WRITER
+      BucketLocks.isOn(record) shouldBe true
+
+  atest("a bucket created with Object Lock has it, without a default, and keeps versions, all in one transaction"):
+    audited: audit =>
+      for
+        (_, buckets) <- registry()
+        _ <- buckets.create("plain", Owner)
+        _ <- buckets.create("locked", Owner, objectLock = true)
+        plain <- buckets.getUnchecked("plain").map(_.get)
+        locked <- buckets.getUnchecked("locked").map(_.get)
+      yield
+        BucketLocks.of(locked) shouldBe Some(ObjectLockConfiguration())
+        BucketVersioning.shown(locked) shouldBe Some(storage.BucketVersioning.Enabled)
+        BucketLocks.of(plain) shouldBe None
+        BucketVersioning.shown(plain) shouldBe None
+        audit.builtExceptMarks.count(built => names("locked", built.description)) shouldBe 1
+
+  atest("a bucket created again by its owner stays as it is, whether it asks for Object Lock or not"):
+    audited: _ =>
+      for
+        (_, buckets) <- registry()
+        _ <- buckets.create("plain", Owner)
+        _ <- buckets.create("locked", Owner, objectLock = true)
+        names = List("plain", "locked")
+        before <- Future.traverse(names)(buckets.getUnchecked)
+        again <- Future.traverse(for name <- names; lock <- List(false, true) yield (name, lock)): (name, lock) =>
+          buckets.create(name, Owner, objectLock = lock).failed
+        after <- Future.traverse(names)(buckets.getUnchecked)
+      yield
+        again.foreach(_ shouldBe a[S3Error.BucketAlreadyOwnedByYou])
+        after shouldBe before
 
   atest("a bucket whose settings pointer is damaged is not a damaged bucket"):
     for
@@ -549,3 +590,22 @@ class BucketRegistrySuite extends AmoebaS3Suite, CleanupFixtures:
       one shouldBe None
       three should not be None
       listed shouldBe List("three")
+
+/** Buckets of a service whose index pool takes only small objects */
+class SmallPoolRegistrySuite extends AmoebaS3Suite:
+  override def testPoolMaxSliceSize: Option[Int] = Some(16 * 1024)
+
+  atest("Object Lock is InvalidRequest where versions have no room, and makes no bucket"):
+    audited: _ =>
+      for
+        service <- newService()
+        buckets = new BucketRegistry(service)
+        refused <- buckets.create("locked", Owner, objectLock = true).failed
+        none <- buckets.getUnchecked("locked")
+        // One's own bucket is still one's own
+        _ <- buckets.create("plain", Owner)
+        again <- buckets.create("plain", Owner, objectLock = true).failed
+      yield
+        refused shouldBe an[S3Error.InvalidRequest]
+        none shouldBe None
+        again shouldBe a[S3Error.BucketAlreadyOwnedByYou]

@@ -452,11 +452,14 @@ trait VersionFixtures extends DeleteFixtures:
     def parts(key: String, id: Option[String] = None): Future[ListObjectPartsResult] =
       f.store.listParts(ListObjectPartsRequest(Authorize.Always, Bucket, key, versionId = id))
 
-    /** Copies the version `id` of `from`, or the current one, to `to`, with the source's metadata and tags */
+    /** Copies the version `id` of `from`, or the current one, to `to`, with the source's metadata and tags, and with
+      * `lock`
+      */
     def copyVersion(from: String, id: Option[String], to: String, bucket: String = Bucket,
-                    select: ObjectInfo => Either[S3Error, Unit] = _ => Right(())): Future[ObjectInfo] =
+                    select: ObjectInfo => Either[S3Error, Unit] = _ => Right(()),
+                    lock: ObjectLock = ObjectLock.None): Future[ObjectInfo] =
       f.store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, bucket, to, CopySource(Bucket, from, id),
-        AmoebaS3Suite.Owner, None, select))
+        AmoebaS3Suite.Owner, None, select, lock = lock))
 
     /** Every version of every key that is not a tombstone, the current one first, then the archived ones in the order
       * of their tree. Fails if they are not as they always must be

@@ -2,7 +2,6 @@ package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketObjectLock, BucketRegistry, BucketSettings}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -17,8 +16,8 @@ import java.util.UUID
 import scala.concurrent.Future
 import scala.util.{Failure, Success}
 
-/** What AspenBackend takes and refuses of Object Lock: no bucket gets it over S3 yet, and only one that has it takes
-  * locks
+/** What AspenBackend takes and refuses of Object Lock beside the library's conformance tests: only a bucket that has it
+  * takes locks, by each request's own check, and each call on its configuration is checked on the record it goes by
   */
 class ObjectLockBackendSuite extends AmoebaS3Suite:
   private val Bucket = "bucket-a"
@@ -56,24 +55,23 @@ class ObjectLockBackendSuite extends AmoebaS3Suite:
       CopyObjectRequest(authorize, Always, Bucket, "k", CopySource(Bucket, "source"), Owner, lock = lock)),
     () => backend.createMultipartUpload(CreateUploadRequest(authorize, Bucket, "k", Owner, lock = lock)))
 
-  test("A bucket with Object Lock is NotImplemented, and not made"):
+  test("A bucket's configuration is read and put by the request's check, on the bucket's access"):
     audited: _ =>
+      val config = ObjectLockConfiguration(Some(DefaultRetention(RetentionMode.Governance, RetentionPeriod.Days(1))))
+      @volatile var shown = List.empty[BucketAccess]
+      val seeing: Authorize = access =>
+        shown = access :: shown
+        Right(())
       for
         backend <- newBackend()
-        _ <- refused[S3Error.NotImplemented](
-          backend.createBucket(CreateBucketRequest(Bucket, Owner, objectLock = true)))
-        _ <- refused[S3Error.NoSuchBucket](backend.headBucket(HeadBucketRequest(Always, Bucket)))
-      yield succeed
-
-  test("A bucket is not given Object Lock"):
-    audited: _ =>
-      for
-        backend <- newBackend()
-        _ <- backend.createBucket(CreateBucketRequest(Bucket, Owner))
-        _ <- backend.putBucketVersioning(PutBucketVersioningRequest(Always, Bucket, BucketVersioning.Enabled))
-        _ <- refused[S3Error.NotImplemented](backend.putObjectLockConfiguration(
-          PutObjectLockConfigurationRequest(Always, Bucket, ObjectLockConfiguration())))
-      yield succeed
+        _ <- backend.createBucket(CreateBucketRequest(Bucket, Owner, objectLock = true))
+        before <- backend.getObjectLockConfiguration(GetObjectLockConfigurationRequest(seeing, Bucket))
+        _ <- backend.putObjectLockConfiguration(PutObjectLockConfigurationRequest(seeing, Bucket, config))
+        after <- backend.getObjectLockConfiguration(GetObjectLockConfigurationRequest(seeing, Bucket))
+      yield
+        (before, after) shouldBe (Some(ObjectLockConfiguration()), Some(config))
+        shown.map(access => (access.owner, access.objectLock)).distinct shouldBe List((Owner, true))
+        shown.size shouldBe 3
 
   test("A write that asks for a lock goes by its own check: in a bucket without Object Lock it stores nothing"):
     audited: _ =>
@@ -91,13 +89,8 @@ class ObjectLockBackendSuite extends AmoebaS3Suite:
     audited: _ =>
       for
         backend <- newBackend()
-        _ <- backend.createBucket(CreateBucketRequest(Bucket, Owner))
+        _ <- backend.createBucket(CreateBucketRequest(Bucket, Owner, objectLock = true))
         _ <- backend.putObject(put("source", ObjectLock.None))
-        _ <- backend.putBucketVersioning(PutBucketVersioningRequest(Always, Bucket, BucketVersioning.Enabled))
-        service = gateway.get.service
-        buckets = new BucketRegistry(service)
-        _ <- new BucketObjectLock(service, buckets, new BucketSettings(service, buckets))
-          .set(Bucket, new AccessCheck(Always), ObjectLockConfiguration())
         lock = Locks.last
         made <- backend.putObject(put("k", lock, Authorization.takesLocks))
         copied <- backend.copyObject(CopyObjectRequest(Authorization.takesLocks, Always, Bucket, "copy",
@@ -120,10 +113,8 @@ class ObjectLockBackendSuite extends AmoebaS3Suite:
           () => backend.putObjectLegalHold(PutObjectLegalHoldRequest(authorize, Bucket, "k", LegalHold.On)))
         _ <- Future.traverse(changes)(change => refused[S3Error.InvalidRequest](change()))
         _ <- backend.putBucketVersioning(PutBucketVersioningRequest(Always, Bucket, BucketVersioning.Enabled))
-        service = gateway.get.service
-        buckets = new BucketRegistry(service)
-        _ <- new BucketObjectLock(service, buckets, new BucketSettings(service, buckets))
-          .set(Bucket, new AccessCheck(Always), ObjectLockConfiguration())
+        _ <- backend.putObjectLockConfiguration(
+          PutObjectLockConfigurationRequest(Always, Bucket, ObjectLockConfiguration()))
         _ <- changes(0)()
         _ <- changes(1)()
         head <- backend.headObject(HeadObjectRequest(Always, Bucket, "k"))

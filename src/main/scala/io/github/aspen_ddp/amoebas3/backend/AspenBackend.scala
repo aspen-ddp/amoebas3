@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketPublicAccess, BucketRegistry, BucketSetting,
-  BucketSettings, Buckets, BucketVersioning as Versioning, CorsRecords}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketObjectLock, BucketPublicAccess, BucketRegistry,
+  BucketSetting, BucketSettings, Buckets, BucketVersioning as Versioning, CorsRecords}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
@@ -16,12 +16,13 @@ import scala.concurrent.{ExecutionContext, Future}
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are kept
   * by BucketSettings, and read anew for every request that needs them; its policy, public access block, Object
   * Ownership and ACL by BucketPublicAccess; its lifecycle rules by LifecycleRules, the ObjectStore's, which tells by
-  * them when an object expires; whether it keeps versions by BucketVersioning; PUT, CopyObject, PutObjectAcl, the
-  * changes of tags, GET, HEAD, DELETE and DeleteObjects of objects, and of their versions, go to an ObjectStore;
-  * CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
-  * ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and `uploadPart`: a part
-  * copied is staged, committed and freed as one uploaded, and a source whose data is freed under a copy (one longer
-  * than `dataGracePeriod`) fails it. Futures run on the client's context.
+  * them when an object expires; whether it keeps versions by BucketVersioning, and its Object Lock settings by
+  * BucketObjectLock; PUT, CopyObject, PutObjectAcl, the changes of tags, retention and legal hold, GET, HEAD, DELETE
+  * and DeleteObjects of objects, and of their versions, go to an ObjectStore; CreateMultipartUpload, UploadPart,
+  * CompleteMultipartUpload, AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the
+  * library's own, over `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and
+  * a source whose data is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's
+  * context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
   * record it starts with, before anything else of the bucket is read or its body is. The other exception is the lookup
@@ -51,16 +52,14 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   private val versioning = new Versioning(gateway.service, buckets, settings)
 
+  private val objectLock = new BucketObjectLock(gateway.service, buckets, settings)
+
   /** `f`, its failure mapped to the S3 error it is answered with */
   private def answer[T](f: => Future[T]): Future[T] =
     Future.delegate(f).transform(identity, toS3Error)
 
-  /** Object Lock is not served on buckets yet: one that asks for it is refused */
   def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
-    if request.objectLock then
-      Future.failed(S3Error.NotImplemented("Object Lock is not implemented"))
-    else
-      answer(buckets.create(request.name, request.owner, request.ownership))
+    answer(buckets.create(request.name, request.owner, request.ownership, request.objectLock))
 
   def deleteBucket(request: DeleteBucketRequest): Future[Unit] =
     answer(buckets.delete(request.name, gateway, request.authorize))
@@ -109,6 +108,14 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   /** A bucket made before amoebas3 kept versions refuses it, InvalidRequest */
   override def putBucketVersioning(request: PutBucketVersioningRequest): Future[Unit] =
     answer(versioning.set(request.bucket, new AccessCheck(request.authorize), request.versioning))
+
+  /** A default retention that is damaged fails it, logged, until a put writes over it */
+  override def getObjectLockConfiguration(request: GetObjectLockConfigurationRequest)
+                                         (using ExecutionContext): Future[Option[ObjectLockConfiguration]] =
+    answer(objectLock.get(request.bucket, new AccessCheck(request.authorize)))
+
+  override def putObjectLockConfiguration(request: PutObjectLockConfigurationRequest): Future[Unit] =
+    answer(objectLock.set(request.bucket, new AccessCheck(request.authorize), request.configuration))
 
   /** A text that is damaged or lost fails it, logged, until a put or a delete writes over it */
   override def getBucketPolicy(request: GetBucketPolicyRequest)(using ExecutionContext): Future[Option[String]] =

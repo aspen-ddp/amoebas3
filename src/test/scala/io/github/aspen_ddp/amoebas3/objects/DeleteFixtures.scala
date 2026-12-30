@@ -56,10 +56,10 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
                      through: Option[ObjectStore] = None):
     val store: ObjectStore = through.getOrElse(new SmallTreeStore(gateway, buckets, Segment, 256))
 
-    def put(key: String, bytes: Array[Byte]): Future[ObjectInfo] =
+    def put(key: String, bytes: Array[Byte], lock: ObjectLock = ObjectLock.None): Future[ObjectInfo] =
       val digests = BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)
       store.put(PutObjectRequest(Authorize.Always, Bucket, key, bytes.length, ByteStream(bytes),
-        Future.successful(digests), Owner))
+        Future.successful(digests), Owner, lock = lock))
 
     def putAll(keys: Seq[String], size: Int = 10): Future[Unit] =
       keys.grouped(10).foldLeft(Future.unit): (done, some) =>

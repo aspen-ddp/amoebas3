@@ -9,9 +9,10 @@ import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleRuns
 import io.github.aspen_ddp.amoebas3.objects.VersionFixtures
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.{Permission, PutBucketVersioningRequest, StorageBackend}
-import io.github.aspen_ddp.asyncs3.testkit.{ConformanceSupport, LifecycleConformance, StorageBackendConformance,
-  VersioningConformance}
+import io.github.aspen_ddp.asyncs3.storage.{BucketInfo, CreateBucketRequest, Permission,
+  PutBucketVersioningRequest, StorageBackend}
+import io.github.aspen_ddp.asyncs3.testkit.{ConformanceSupport, LifecycleConformance, ObjectLockConformance,
+  StorageBackendConformance, VersioningConformance}
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.scalatest.Assertion
 
@@ -23,15 +24,24 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 /** All the library's conformance tests against AspenBackend */
 class AspenConformanceSuite extends AspenConformance with StorageBackendConformance
 
-/** Those of versions and of lifecycle rules, on trees whose nodes split at `VersionFixtures.SmallNode` bytes once a
-  * bucket's versioning is set: a few versions span several
+/** Those of versions, of locks and of lifecycle rules, on trees whose nodes split at `VersionFixtures.SmallNode` bytes
+  * once a bucket's versioning is set: a few versions span several
   */
-class SmallNodesConformanceSuite extends AspenConformance with LifecycleConformance with VersioningConformance:
+class SmallNodesConformanceSuite extends AspenConformance with LifecycleConformance
+    with VersioningConformance with ObjectLockConformance:
   override protected def newBackend(gateway: Gateway): StorageBackend =
     val buckets = new BucketRegistry(gateway.service)
     new AspenBackend(gateway, buckets):
       override def putBucketVersioning(request: PutBucketVersioningRequest): Future[Unit] =
-        VersionFixtures.onSmallNodes(gateway.service, buckets, request.bucket)(super.putBucketVersioning(request))
+        small(request.bucket)(super.putBucketVersioning(request))
+
+      /** One with Object Lock keeps versions from the start */
+      override def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
+        super.createBucket(request).flatMap: info =>
+          if request.objectLock then small(request.name)(Future.unit).map(_ => info) else Future.successful(info)
+
+      private def small(bucket: String)(set: => Future[Unit]): Future[Unit] =
+        VersionFixtures.onSmallNodes(gateway.service, buckets, bucket)(set)
 
 /** What a suite of the library's conformance tests needs to run them against AspenBackend, on a fresh Aspen system,
   * service and gateway per test, every transaction audited for its pin
@@ -115,6 +125,9 @@ abstract class AspenConformance extends AmoebaS3Suite with ConformanceSupport wi
 
   /** The copy tests write up to 16 MiB several times over, and settle in mid-test */
   override protected def conformanceTimeout: FiniteDuration = 2.minutes
+
+  /** A machine busy with other suites is slow to do what must come before the date */
+  override protected def retentionMargin: FiniteDuration = 10.seconds
 
   /** The body and the `settle()` after it, each of `conformanceTimeout` */
   override def testTimeout: FiniteDuration = 5.minutes

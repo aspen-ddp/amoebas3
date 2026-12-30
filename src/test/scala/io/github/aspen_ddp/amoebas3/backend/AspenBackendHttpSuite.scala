@@ -930,6 +930,57 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
           body should include("<Code>InternalError</Code>")
         current shouldBe "second"
 
+  atest("a bucket created with Object Lock: a version locked by headers is kept, and goes by the owner's bypass"):
+    val until = "2100-01-02T03:04:05.678Z"
+    val locks = Seq("x-amz-object-lock-mode" -> "GOVERNANCE", "x-amz-object-lock-retain-until-date" -> until,
+      "x-amz-object-lock-legal-hold" -> "OFF")
+    val bypass = Seq("x-amz-bypass-governance-retention" -> "true")
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- expect(200, port, credentials, "PUT", "/locked", extra = Seq("x-amz-bucket-object-lock-enabled" -> "true"))
+        configuration <- expect(200, port, credentials, "GET", "/locked", "object-lock")
+        versioning <- expect(200, port, credentials, "GET", "/locked", "versioning")
+        put <- sendBytes(port, "PUT", "/locked/key", credentials, Some("content".getBytes(UTF_8)), extra = locks)
+        id = put.headers().firstValue("x-amz-version-id").toScala.get
+        head <- sendBytes(port, "HEAD", "/locked/key", credentials)
+        refused <- expect(403, port, credentials, "DELETE", "/locked/key", s"versionId=$id")
+        content <- expect(200, port, credentials, "GET", "/locked/key", s"versionId=$id")
+        _ <- expect(204, port, credentials, "DELETE", "/locked/key", s"versionId=$id", extra = bypass)
+        gone <- expect(404, port, credentials, "GET", "/locked/key", s"versionId=$id")
+        _ <- expect(204, port, credentials, "DELETE", "/locked")
+      yield
+        configuration should include("<ObjectLockEnabled>Enabled</ObjectLockEnabled>")
+        configuration should not include "Rule"
+        elements("Status", versioning) shouldBe Vector("Enabled")
+        put.statusCode() shouldBe 200
+        for (name, value) <- locks do head.headers().firstValue(name).toScala shouldBe Some(value)
+        refused should include("<Code>AccessDenied</Code>")
+        content shouldBe "content"
+        gone should include("<Code>NoSuchVersion</Code>")
+
+  atest("Object Lock over HTTP: turned on with a default in a bucket that keeps versions, and versioning then stays"):
+    val body = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>" +
+      "<Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>"
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        _ <- expect(200, port, credentials, "PUT", "/plain")
+        none <- expect(404, port, credentials, "GET", "/plain", "object-lock")
+        early <- expect(409, port, credentials, "PUT", "/plain", "object-lock", body)
+        _ <- expect(200, port, credentials, "PUT", "/plain", "versioning", EnableVersioning)
+        _ <- expect(200, port, credentials, "PUT", "/plain", "object-lock", body)
+        shown <- expect(200, port, credentials, "GET", "/plain", "object-lock")
+        late <- expect(409, port, credentials, "PUT", "/plain", "versioning",
+          EnableVersioning.replace("Enabled", "Suspended"))
+        _ <- expect(200, port, credentials, "PUT", "/plain/key", body = "content")
+        head <- sendBytes(port, "HEAD", "/plain/key", credentials)
+      yield
+        none should include("<Code>ObjectLockConfigurationNotFoundError</Code>")
+        List(early, late).foreach(_ should include("<Code>InvalidBucketState</Code>"))
+        (elements("Mode", shown), elements("Days", shown)) shouldBe (Vector("COMPLIANCE"), Vector("1"))
+        head.headers().firstValue("x-amz-object-lock-mode").toScala shouldBe Some("COMPLIANCE")
+
   /** Writes `change` of the record of `bucket` in its place */
   private def changeRecord(gateway: Gateway, bucket: String)(change: BucketRecord => BucketRecord): Future[Unit] =
     val registry = gateway.service.tree(ServiceTree.Buckets, settled = false)

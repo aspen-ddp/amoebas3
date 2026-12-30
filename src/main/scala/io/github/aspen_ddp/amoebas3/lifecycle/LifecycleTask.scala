@@ -451,8 +451,8 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     since > 0 && hasCome(rules.noncurrentExpirationOf(version.key, content, Instant.ofEpochMilli(since), version.newer,
       gateway.config.lifecycleDay))
 
-  /** Whether the archived version `item` is locked. The page then leaves it, as the engine would keep it once it had
-    * read its key again, and it counts nowhere in the summary. It still counts among the newer ones of its key. What of
+  /** Whether the archived version `item` is locked. The page then passes over it, as the engine would keep it once it
+    * had read its key again, but does not count it as spared. It still counts among the newer ones of its key. What of
     * it cannot be read is logged
     */
   private def isLocked(round: Round, item: LifecycleWalk.Noncurrent): Boolean =

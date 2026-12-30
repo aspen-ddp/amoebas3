@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.backend
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.{AccountFixtures, AccountIds, Accounts}
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketNotDamaged, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketGrants, BucketNotDamaged, BucketRegistry, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.SeamStore
@@ -23,15 +23,16 @@ import com.google.protobuf.ByteString
 import org.scalatest.Assertion
 
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.Future
-import scala.util.Success
+import scala.util.{Success, Try}
 
 /** The checks of AspenBackend's operations: how many reads of a bucket's record they take, and what becomes of a
   * request whose grant is revoked, or whose bucket is recreated by another account, while it runs. Which operation asks
-  * for which right is the library's conformance suite's
+  * for which right is the library's conformance suite's, but for the rights of Object Lock, tried here with real grants
   */
 class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
   private val Bucket = "bucket-a"
@@ -188,6 +189,97 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
     yield
       val store = new SeamStore(started, registry, Segment, 16 * 1024)
       Fixture(service, started, registry, store, new AspenBackend(started, registry, store))
+
+  // Object Lock
+
+  /** A bucket of `Owner` with Object Lock */
+  private val Locked = "locked"
+  private val Writer = AccountId.hashOf("writer")
+  private val Both = AccountId.hashOf("both")
+
+  /** What is asked of `Locked`, whom it is allowed besides the owner, and how an account asks it */
+  private def lockRights(f: Fixture): List[(String, Set[AccountId], AccountId => Future[Any])] =
+    val b = f.backend
+    val governed = ObjectRetention(RetentionMode.Governance, Instant.parse("2100-01-01T00:00:00Z"))
+    val sooner = governed.copy(until = governed.until.minusSeconds(1))
+    val retained = ObjectLock(Some(governed))
+    val held = ObjectLock(hold = Some(LegalHold.On))
+    val lifted = ObjectLock(hold = Some(LegalHold.Off))
+    val not: BypassGovernance = _ => false
+
+    def put(authorize: Authorize, lock: ObjectLock): Future[ObjectInfo] =
+      val data = new Array[Byte](Small)
+      b.putObject(PutObjectRequest(authorize, Locked, "k", Small, ByteStream(data), digests(data), Owner, lock = lock))
+
+    /** A write of `account` that names `lock` */
+    def writing(lock: ObjectLock)(account: AccountId): Future[Any] =
+      val actions = Authorization.writing(None, None, ObjectTags.Empty, lock)
+      put(Authorization.authorizeAll(account, actions, Locked, None), lock)
+
+    /** `call` on the id of a new version with `lock` */
+    def on(lock: ObjectLock)(call: (AccountId, String) => Future[Any])(account: AccountId): Future[Any] =
+      put(Always, lock).flatMap(made => call(account, made.versionId.get))
+
+    def retain(to: ObjectRetention, bypass: AccountId => BypassGovernance)(account: AccountId, id: String) =
+      b.putObjectRetention(PutObjectRetentionRequest(by(account, S3Action.PutObjectRetention, Locked), Locked, "k", to,
+        bypass(account), Some(id)))
+
+    def hold(to: LegalHold)(account: AccountId, id: String) =
+      b.putObjectLegalHold(PutObjectLegalHoldRequest(by(account, Authorization.holding(to), Locked), Locked, "k", to,
+        Some(id)))
+
+    def see(action: S3Action)(account: AccountId, id: String) =
+      b.headObject(HeadObjectRequest(by(account, action, Locked), Locked, "k", Some(id)))
+
+    def delete(account: AccountId, id: String) =
+      b.deleteObject(DeleteObjectRequest(by(account, S3Action.DeleteObjectVersion, Locked), Locked, "k", Some(id), None,
+        bypassing(account)))
+
+    def bypassing(account: AccountId): BypassGovernance =
+      Authorization.allows(account, S3Action.BypassGovernanceRetention, _)
+
+    List(
+      ("a retention put", Set(Writer, Both), on(ObjectLock.None)(retain(governed, _ => not))),
+      ("a write that names a retention", Set(Writer, Both), writing(retained)),
+      ("a hold put on", Set(Writer, Both), on(ObjectLock.None)(hold(LegalHold.On))),
+      ("a write that names a hold, ON", Set(Writer, Both), writing(held)),
+      ("a write that names a hold, OFF", Set(Writer, Both), writing(lifted)),
+      ("a hold lifted", Set(), on(held)(hold(LegalHold.Off))),
+      ("a hold lifted, none being on", Set(), on(ObjectLock.None)(hold(LegalHold.Off))),
+      ("governance shortened by a bypass", Set(), on(retained)(retain(sooner, bypassing))),
+      ("a version deleted by a bypass", Set(), on(retained)(delete)),
+      ("the retention seen", Set(Grantee, Both), on(retained)(see(S3Action.GetObjectRetention))),
+      ("the hold seen", Set(Grantee, Both), on(held)(see(S3Action.GetObjectLegalHold))),
+      ("the configuration seen", Set(Grantee, Writer, Both), account =>
+        b.getObjectLockConfiguration(GetObjectLockConfigurationRequest(
+          by(account, S3Action.GetBucketObjectLockConfiguration, Locked), Locked))),
+      ("the configuration put", Set(), account =>
+        b.putObjectLockConfiguration(PutObjectLockConfigurationRequest(
+          by(account, S3Action.PutBucketObjectLockConfiguration, Locked), Locked, ObjectLockConfiguration()))))
+
+  atest("who may lock a version, lift, bypass and see its lock, and configure the bucket: its owner and grants"):
+    val accounts = List("the owner" -> Owner, "a Read grant" -> Grantee, "a Write grant" -> Writer,
+      "both grants" -> Both, "a stranger" -> Stranger)
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- new Accounts(f.service).create("writer", Writer)
+        _ <- new Accounts(f.service).create("both", Both)
+        _ <- f.backend.createBucket(CreateBucketRequest(Locked, Owner, objectLock = true))
+        grants = new BucketGrants(f.service)
+        _ <- grants.set(Locked, Grantee, Set(Read))
+        _ <- grants.set(Locked, Writer, Set(Write))
+        _ <- grants.set(Locked, Both, Set(Read, Write))
+        asked = for (what, allowed, ask) <- lockRights(f); (who, account) <- accounts yield
+          (s"$what by $who: ", account == Owner || allowed(account), () => ask(account))
+        // One after another: they change one key
+        answers <- asked.foldLeft(Future.successful(Vector.empty[Try[Any]])):
+          case (done, (_, _, ask)) => done.flatMap(all => ask().transform(answer => Success(all :+ answer)))
+      yield
+        for ((clue, may, _), answer) <- asked.zip(answers) do
+          withClue(clue):
+            if may then answer.get else answer.failed.get shouldBe an[S3Error.AccessDenied]
+        answers.size shouldBe 13 * 5
 
   // Reads
 

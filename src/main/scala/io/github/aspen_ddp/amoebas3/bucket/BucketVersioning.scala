@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage
 import io.github.aspen_ddp.asyncs3.storage.ObjectLockRules
-import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.Root
 
 import com.google.protobuf.ByteString
@@ -53,7 +53,7 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
       else
         for
           _ <- Future.fromTry(ObjectLockRules.takesVersioning(BucketLocks.isOn(record), to).toTry)
-          _ <- checkRoom(bucket, record)
+          _ <- checkRoom(client, bucket, record)
           rules <- rulesAsHeld(bucket, record)
           _ <- changes.commit(bucket, record, revision, retry, record.withVersioning(wanted), closes = false, rules):
             prepared()
@@ -76,10 +76,15 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
         val value = held.contents.get(setting.key).fold(Array.emptyByteArray)(_.value.bytes)
         settings.checkRoom(held, setting, value).map(_ => Some(RecordChanges.SettingChange(held, setting, value)))
 
+object BucketVersioning:
+  /** What an entry of the index can grow by in the versions tree: its key by up to 1,042 bytes, its version by a few */
+  private val ArchivedGrowth = 2048
+
   /** Fails InvalidRequest unless there is a versions tree that takes whatever the index does. A root that does not
     * decode fails: a write could not archive anything in it
     */
-  private def checkRoom(bucket: String, record: BucketRecord): Future[Unit] = Future.delegate:
+  private[bucket] def checkRoom(client: AspenClient, bucket: String, record: BucketRecord)
+                               (using ExecutionContext): Future[Unit] = Future.delegate:
     def most(root: ByteString, longestKey: Int): Int =
       EntryRoom.most(Root(client, root.toByteArray).nodeAllocator.getMaxNodeSize(0), longestKey)
     if record.versionsRoot.isEmpty then
@@ -95,10 +100,6 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
       Future.failed(S3Error.InvalidRequest("The objects of the service's metadata pool are too small to keep versions"))
     else
       Future.unit
-
-object BucketVersioning:
-  /** What an entry of the index can grow by in the versions tree: its key by up to 1,042 bytes, its version by a few */
-  private val ArchivedGrowth = 2048
 
   /** The versioning `record` holds. A value that is not known is logged, and counts as enabled, which destroys
     * nothing

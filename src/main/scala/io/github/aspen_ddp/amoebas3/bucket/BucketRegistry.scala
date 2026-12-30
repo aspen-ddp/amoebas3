@@ -2,14 +2,14 @@ package io.github.aspen_ddp.amoebas3.bucket
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountIds, Accounts, NoSuchAccount}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.amoebas3.tree.{EntryRootManager, HostEntryGone, PerReadSettledReader, RootField}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, CannedAcl, ObjectOwnership,
-  PublicAccessBlock}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketAccess, BucketInfo, CannedAcl,
+  ObjectLockConfiguration, ObjectOwnership, PublicAccessBlock}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{PutRequirement, Root, TierCache, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, ObjectRevision, Value}
@@ -79,9 +79,12 @@ class BucketRegistry(service: Service, accounts: Accounts):
   /** Creates the bucket `name` owned by `owner`, in one transaction: its state object (live), its settings object
     * (every setting's key, empty: not set, and the run key, empty too), its record, with three empty trees whose nodes
     * will come from the service's index allocator, under the name. Its Object Ownership is `ownership`, its ACL
-    * private; it has no policy and no lifecycle rules, its versioning was never set, and all of its public access block
-    * is on. Fails AccessDenied if there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if
-    * `owner` has a bucket of the name, BucketAlreadyExists if another owner has, or the owner on record is malformed.
+    * private; it has no policy and no lifecycle rules, and all of its public access block is on. With `objectLock` it
+    * has Object Lock on, without a default retention, and versioning `Enabled`, else its versioning was never set.
+    * Fails AccessDenied if there is no account `owner` or it is being removed, BucketAlreadyOwnedByYou if `owner` has a
+    * bucket of the name, which stays as it is, BucketAlreadyExists if another owner has, or the owner on record is
+    * malformed, and, for a bucket with Object Lock, InvalidRequest if the nodes of its versions tree would be too small
+    * (`BucketVersioning.checkRoom`).
     *
     * The owner's account is guarded as live (`Accounts.prepareGuardLive`), so that a removal finds every bucket of it.
     * Pinned by the record's insert, which requires the revision of the registry node it goes into
@@ -91,7 +94,8 @@ class BucketRegistry(service: Service, accounts: Accounts):
     * back, under the creation id of the deleted one.
     */
   def create(name: String, owner: AccountId,
-             ownership: ObjectOwnership = ObjectOwnership.BucketOwnerEnforced): Future[BucketInfo] =
+             ownership: ObjectOwnership = ObjectOwnership.BucketOwnerEnforced,
+             objectLock: Boolean = false): Future[BucketInfo] =
     val creationId = UUID.randomUUID()
 
     val retry = StopRetrying.collisionRetry()
@@ -123,11 +127,15 @@ class BucketRegistry(service: Service, accounts: Accounts):
           publicAccessBlock = Some(PublicAccessRecords.encode(PublicAccessBlock.All)),
           acl = AclRecords.encode(CannedAcl.Private),
           ownership = AclRecords.encode(Some(ownership)),
-          versionsRoot = ByteString.copyFrom(versionsRoot.encode()))
+          versionsRoot = ByteString.copyFrom(versionsRoot.encode()),
+          versioning = if objectLock then Versioning.VERSIONING_ENABLED else Versioning.VERSIONING_NEVER,
+          objectLock = Option.when(objectLock)(BucketLocks.encode(ObjectLockConfiguration())))
         _ <- service.tree(ServiceTree.Buckets, settled = false)
           .prepareSetPinned(registryKey(name), Value(record.toByteArray), PutRequirement.MustNotExist)
           .recover:
             case _: KeyAlreadyExists => throw NameTaken()
+        // Only now: a bucket that is there already stays as it is, whether versions have room or not
+        _ <- if objectLock then BucketVersioning.checkRoom(client, name, record) else Future.unit
       yield
         info(name, record)
 
@@ -149,7 +157,7 @@ class BucketRegistry(service: Service, accounts: Accounts):
           case None if retry.mayHaveCommitted => Future.failed(S3Error.ServiceUnavailable())
           // Deleted since the attempt found it: the name is free again. Unbounded in principle, but each round needs
           // another request to create the name and a DeleteBucket to finish in between
-          case None => create(name, owner, ownership)
+          case None => create(name, owner, ownership, objectLock)
 
   /** Deletes the bucket `name` if it holds no object, which only a tombstone may remain of. Fails NoSuchBucket if
     * there is no bucket of the name, `authorize`'s refusal before anything else of it is looked at, BucketNotEmpty if
