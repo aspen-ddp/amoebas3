@@ -7,9 +7,11 @@ import io.github.aspen_ddp.amoebas3.cleanup.{CleanupDrainer, CleanupFixtures}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleRuns
+import io.github.aspen_ddp.amoebas3.objects.VersionFixtures
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.storage.{Permission, StorageBackend}
-import io.github.aspen_ddp.asyncs3.testkit.StorageBackendConformance
+import io.github.aspen_ddp.asyncs3.storage.{Permission, PutBucketVersioningRequest, StorageBackend}
+import io.github.aspen_ddp.asyncs3.testkit.{ConformanceSupport, LifecycleConformance, StorageBackendConformance,
+  VersioningConformance}
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import org.scalatest.Assertion
 
@@ -18,10 +20,23 @@ import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-/** All the library's conformance tests against AspenBackend, on a fresh Aspen system, service and gateway per test,
-  * every transaction audited for its pin
+/** All the library's conformance tests against AspenBackend */
+class AspenConformanceSuite extends AspenConformance with StorageBackendConformance
+
+/** Those of versions and of lifecycle rules, on trees whose nodes split at `VersionFixtures.SmallNode` bytes once a
+  * bucket's versioning is set: a few versions span several
   */
-class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance with CleanupFixtures:
+class SmallNodesConformanceSuite extends AspenConformance with LifecycleConformance with VersioningConformance:
+  override protected def newBackend(gateway: Gateway): StorageBackend =
+    val buckets = new BucketRegistry(gateway.service)
+    new AspenBackend(gateway, buckets):
+      override def putBucketVersioning(request: PutBucketVersioningRequest): Future[Unit] =
+        VersionFixtures.onSmallNodes(gateway.service, buckets, request.bucket)(super.putBucketVersioning(request))
+
+/** What a suite of the library's conformance tests needs to run them against AspenBackend, on a fresh Aspen system,
+  * service and gateway per test, every transaction audited for its pin
+  */
+abstract class AspenConformance extends AmoebaS3Suite with ConformanceSupport with CleanupFixtures:
   private var gateway: Option[Gateway] = None
   private var drainer: Option[CleanupDrainer] = None
   /** The drainer's clock: past every due time, and moved on past the backoff of an entry skipped */
@@ -55,7 +70,7 @@ class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance
     val started = gateway.getOrElse(throw IllegalStateException("an account asked for outside a test"))
     new Accounts(started.service).create(s"account-${UUID.randomUUID()}").map(_.id)
 
-  override protected def setGrants(bucket: String, grants: Map[AccountId, Set[Permission]]): Future[Unit] =
+  protected def setGrants(bucket: String, grants: Map[AccountId, Set[Permission]]): Future[Unit] =
     val started = gateway.getOrElse(throw IllegalStateException("grants set outside a test"))
     val granted = new BucketGrants(started.service)
     granted.list(bucket).flatMap: access =>
@@ -97,9 +112,6 @@ class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance
     gateway = None
     drainer = None
     current = None
-
-  /** No request may name a version yet */
-  override protected def keepsVersions: Boolean = false
 
   /** The copy tests write up to 16 MiB several times over, and settle in mid-test */
   override protected def conformanceTimeout: FiniteDuration = 2.minutes

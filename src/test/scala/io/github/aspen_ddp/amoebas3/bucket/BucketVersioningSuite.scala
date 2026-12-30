@@ -382,6 +382,21 @@ class BucketVersioningSuite extends AmoebaS3Suite, VersioningFixtures:
         versioning.prepares.get shouldBe 0
         now shouldBe Versioning.VERSIONING_NEVER
 
+  atest("a bucket of before there were versions trees says so, stays never set, and serves as it did"):
+    audited: _ =>
+      for
+        (service, buckets, _) <- setup()
+        _ <- change(service)(_.withVersionsRoot(ByteString.EMPTY))
+        versioning = new SeamVersioning(service, buckets)
+        failures <- Future.traverse(List(Enabled, Suspended))(turn(versioning, _).failed)
+        now <- versioning.get(Bucket, always)
+      yield
+        failures.foreach: err =>
+          err shouldBe an[S3Error.InvalidRequest]
+          err.getMessage should include("created before")
+        versioning.prepares.get shouldBe 0
+        now shouldBe None
+
 /** Versioning in a service whose index pool takes only small objects */
 class SmallPoolVersioningSuite extends AmoebaS3Suite, VersioningFixtures:
   override def testPoolMaxSliceSize: Option[Int] = Some(16 * 1024)

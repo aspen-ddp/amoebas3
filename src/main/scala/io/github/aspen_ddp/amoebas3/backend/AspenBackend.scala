@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketPublicAccess, BucketRegistry, BucketSetting,
-  BucketSettings, Buckets, CorsRecords}
+  BucketSettings, Buckets, BucketVersioning as Versioning, CorsRecords}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
@@ -16,11 +16,12 @@ import scala.concurrent.{ExecutionContext, Future}
   * service's bucket registry, and DeleteBucket runs as a task in the gateway's executor; a bucket's CORS rules are kept
   * by BucketSettings, and read anew for every request that needs them; its policy, public access block, Object
   * Ownership and ACL by BucketPublicAccess; its lifecycle rules by LifecycleRules, the ObjectStore's, which tells by
-  * them when an object expires; PUT, CopyObject, PutObjectAcl, the changes of tags, GET, HEAD, DELETE and
-  * DeleteObjects of objects go to an ObjectStore; CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
-  * AbortMultipartUpload, ListParts and ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over
-  * `getObject` and `uploadPart`: a part copied is staged, committed and freed as one uploaded, and a source whose data
-  * is freed under a copy (one longer than `dataGracePeriod`) fails it. Futures run on the client's context.
+  * them when an object expires; whether it keeps versions by BucketVersioning; PUT, CopyObject, PutObjectAcl, the
+  * changes of tags, GET, HEAD, DELETE and DeleteObjects of objects, and of their versions, go to an ObjectStore;
+  * CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts and
+  * ListMultipartUploads to Uploads. UploadPartCopy is the library's own, over `getObject` and `uploadPart`: a part
+  * copied is staged, committed and freed as one uploaded, and a source whose data is freed under a copy (one longer
+  * than `dataGracePeriod`) fails it. Futures run on the client's context.
   *
   * Every request that names a bucket, but CreateBucket, is checked (`AccessCheck`) on the settled read of the bucket's
   * record it starts with, before anything else of the bucket is read or its body is. The other exception is the lookup
@@ -48,18 +49,11 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   private val publicAccess = new BucketPublicAccess(gateway.service, buckets, settings)
 
+  private val versioning = new Versioning(gateway.service, buckets, settings)
+
   /** `f`, its failure mapped to the S3 error it is answered with */
   private def answer[T](f: => Future[T]): Future[T] =
     Future.delegate(f).transform(identity, toS3Error)
-
-  /** `f`, unless the request names a version, `null` included: NotImplemented, as no client can have a bucket keep
-    * versions yet. The ObjectStore knows them
-    */
-  private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
-    if versionId.isDefined then
-      Future.failed(S3Error.NotImplemented("Versioning is not implemented"))
-    else
-      f
 
   def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
     answer(buckets.create(request.name, request.owner, request.ownership))
@@ -104,6 +98,14 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def deleteBucketLifecycle(request: DeleteBucketLifecycleRequest): Future[Unit] =
     answer(lifecycle.set(request.bucket, new AccessCheck(request.authorize), None))
 
+  override def getBucketVersioning(request: GetBucketVersioningRequest)
+                                  (using ExecutionContext): Future[Option[BucketVersioning]] =
+    answer(versioning.get(request.bucket, new AccessCheck(request.authorize)))
+
+  /** A bucket made before amoebas3 kept versions refuses it, InvalidRequest */
+  override def putBucketVersioning(request: PutBucketVersioningRequest): Future[Unit] =
+    answer(versioning.set(request.bucket, new AccessCheck(request.authorize), request.versioning))
+
   /** A text that is damaged or lost fails it, logged, until a put or a delete writes over it */
   override def getBucketPolicy(request: GetBucketPolicyRequest)(using ExecutionContext): Future[Option[String]] =
     answer(publicAccess.policy(request.bucket, new AccessCheck(request.authorize)))
@@ -139,29 +141,23 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 
-  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] =
-    refuseVersion(request.source.versionId)(answer(objects.copy(request)))
+  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
 
-  override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] =
-    refuseVersion(request.versionId)(answer(objects.putAcl(request)))
+  override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] = answer(objects.putAcl(request))
 
-  override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =
-    refuseVersion(request.versionId)(answer(objects.putTags(request)))
+  override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] = answer(objects.putTags(request))
 
-  def getObject(request: GetObjectRequest): Future[ObjectData] =
-    refuseVersion(request.versionId)(answer(objects.get(request)))
+  def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
 
-  def headObject(request: HeadObjectRequest): Future[ObjectInfo] =
-    refuseVersion(request.versionId)(answer(objects.head(request)))
+  def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
 
   override def listObjectParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
-    refuseVersion(request.versionId)(answer(objects.listParts(request)))
+    answer(objects.listParts(request))
 
-  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] =
-    refuseVersion(request.versionId)(answer(objects.delete(request)))
+  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
 
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    refuseVersion(request.objects.flatMap(_.versionId).headOption)(answer(objects.deleteMany(request)))
+    answer(objects.deleteMany(request))
 
   def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = answer(objects.list(request))
 

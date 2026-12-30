@@ -2,12 +2,12 @@ package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore}
-import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.auth.{Credentials, SigV4}
 import io.github.aspen_ddp.asyncs3.http.Headers
 import io.github.aspen_ddp.asyncs3.netty.NettyServer
@@ -19,17 +19,20 @@ import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
 
+import com.google.protobuf.ByteString
+
 import java.net.{URI, URLEncoder}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.security.MessageDigest
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
-import java.util.UUID
+import java.util.{Base64, UUID}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
 import scala.jdk.FutureConverters.*
+import scala.jdk.OptionConverters.*
 
 /** AspenBackend behind the library's S3Handler and Netty server, authenticating against the service's access keys,
   * driven by SigV4-signed requests from an HTTP client
@@ -787,3 +790,88 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
       yield
         off.statusCode() shouldBe 403
         (on.statusCode(), on.body()) shouldBe (200, "content")
+
+  // Versions
+
+  private val EnableVersioning = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+
+  private def elements(name: String, xml: String): Vector[String] =
+    s"<$name>(.*?)</$name>".r.findAllMatchIn(xml).map(_.group(1)).toVector
+
+  atest("versioning turned on, an object overwritten, read by id, listed, and its versions deleted by id"):
+    audited: _ =>
+      for
+        (port, credentials, _) <- serve(new AspenBackend(_))
+        ask = (method: String, path: String, query: String, body: String) =>
+          send(port, method, path, credentials, body.getBytes(UTF_8), query)
+        idOf = (answer: HttpResponse[String]) => answer.headers().firstValue("x-amz-version-id").toScala
+        _ <- expect(200, port, credentials, "PUT", "/versions")
+        never <- expect(200, port, credentials, "GET", "/versions", "versioning")
+        before <- ask("PUT", "/versions/key", "", "before")
+        _ <- expect(200, port, credentials, "PUT", "/versions", "versioning", EnableVersioning)
+        enabled <- expect(200, port, credentials, "GET", "/versions", "versioning")
+        first <- ask("PUT", "/versions/key", "", "first").map(idOf(_).get)
+        second <- ask("PUT", "/versions/key", "", "second").map(idOf(_).get)
+        byNull <- expect(200, port, credentials, "GET", "/versions/key", "versionId=null")
+        byId <- ask("GET", "/versions/key", s"versionId=$first", "")
+        head <- ask("HEAD", "/versions/key", "", "")
+        deleted <- ask("DELETE", "/versions/key", "", "")
+        gone <- ask("GET", "/versions/key", "", "")
+        listed <- expect(200, port, credentials, "GET", "/versions", "versions")
+        marker = idOf(deleted).get
+        byMarker <- ask("GET", "/versions/key", s"versionId=$marker", "")
+        unmarked <- ask("DELETE", "/versions/key", s"versionId=$marker", "")
+        back <- expect(200, port, credentials, "GET", "/versions/key")
+        bucketHeld <- ask("DELETE", "/versions", "", "")
+        _ <- expect(204, port, credentials, "DELETE", "/versions/key", s"versionId=$second")
+        under <- expect(200, port, credentials, "GET", "/versions/key")
+        names = Seq(first, "null").map(id => s"<Object><Key>key</Key><VersionId>$id</VersionId></Object>")
+          .mkString("<Delete>", "", "</Delete>")
+        md5 = Base64.getEncoder.encodeToString(MessageDigest.getInstance("MD5").digest(names.getBytes(UTF_8)))
+        both <- expect(200, port, credentials, "POST", "/versions", "delete", names, Seq("content-md5" -> md5))
+        none <- expect(200, port, credentials, "GET", "/versions", "versions")
+        missing <- ask("GET", "/versions/key", s"versionId=$first", "")
+        _ <- expect(204, port, credentials, "DELETE", "/versions")
+      yield
+        never should not include "Status"
+        idOf(before) shouldBe None
+        elements("Status", enabled) shouldBe Vector("Enabled")
+        byNull shouldBe "before"
+        (byId.statusCode(), byId.body(), idOf(byId)) shouldBe (200, "first", Some(first))
+        idOf(head) shouldBe Some(second)
+        (deleted.statusCode(), deleted.headers().firstValue("x-amz-delete-marker").toScala) shouldBe (204, Some("true"))
+        (gone.statusCode(), gone.headers().firstValue("x-amz-delete-marker").toScala) shouldBe (404, Some("true"))
+        elements("VersionId", listed).toSet shouldBe Set(marker, second, first, "null")
+        elements("IsLatest", listed).count(_ == "true") shouldBe 1
+        byMarker.statusCode() shouldBe 405
+        (unmarked.statusCode(), idOf(unmarked)) shouldBe (204, Some(marker))
+        back shouldBe "second"
+        bucketHeld.statusCode() shouldBe 409
+        under shouldBe "first"
+        both should not include "<Error>"
+        elements("VersionId", none) shouldBe empty
+        missing.statusCode() shouldBe 404
+        missing.body() should include("NoSuchVersion")
+
+  atest("a bucket of before there were versions: 400 to turn them on, and never set to who asks"):
+    audited: _ =>
+      for
+        (port, credentials, gateway) <- serve(new AspenBackend(_))
+        _ <- expect(200, port, credentials, "PUT", "/old-bucket")
+        _ <- expect(200, port, credentials, "PUT", "/old-bucket/key", body = "content")
+        registry = gateway.service.tree(ServiceTree.Buckets, settled = false)
+        held <- registry.get(Buckets.registryKey("old-bucket")).map(_.get)
+        record = BucketRecord.parseFrom(held.value.bytes).withVersionsRoot(ByteString.EMPTY)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          registry.prepareUpdates(List(TKVLInsert(Buckets.registryKey("old-bucket"), Value(record.toByteArray),
+            requiredRevision = Some(held.revision))), Nil)
+        refused <- expect(400, port, credentials, "PUT", "/old-bucket", "versioning", EnableVersioning)
+        never <- expect(200, port, credentials, "GET", "/old-bucket", "versioning")
+        listed <- expect(200, port, credentials, "GET", "/old-bucket", "versions")
+        content <- expect(200, port, credentials, "GET", "/old-bucket/key")
+      yield
+        refused should (include("<Code>InvalidRequest</Code>") and include("created before"))
+        never should not include "Status"
+        elements("VersionId", listed) shouldBe Vector("null")
+        content shouldBe "content"

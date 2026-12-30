@@ -31,8 +31,9 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
       case _ => Some(storage.BucketVersioning.Enabled)
 
   /** Sets the versioning of `bucket` to `to`. One that is so already is left alone. Fails as `BucketRegistry.get`,
-    * OperationAborted while the bucket is being deleted, and InvalidRequest if the nodes of its versions tree are too
-    * small for what its index may hold, so that no write ever finds that it cannot archive what it replaces.
+    * OperationAborted while the bucket is being deleted, and InvalidRequest if it was created before buckets had
+    * a versions tree, or if the nodes of that are too small for what its index may hold, so that no write ever finds
+    * that it cannot archive what it replaces.
     *
     * One transaction guards the bucket live, rewrites the record at the revision read, its pin, and writes the key of
     * the lifecycle rules anew, its value as it was. The deletions of a lifecycle run guard that key at the revision
@@ -75,12 +76,15 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
         val value = held.contents.get(setting.key).fold(Array.emptyByteArray)(_.value.bytes)
         settings.checkRoom(held, setting, value).map(_ => Some(RecordChanges.SettingChange(held, setting, value)))
 
-  /** Fails InvalidRequest unless the versions tree takes whatever the index does. A root that does not decode fails: a
-    * write could not archive anything in it
+  /** Fails InvalidRequest unless there is a versions tree that takes whatever the index does. A root that does not
+    * decode fails: a write could not archive anything in it
     */
   private def checkRoom(bucket: String, record: BucketRecord): Future[Unit] = Future.delegate:
     def most(root: ByteString, longestKey: Int): Int =
       EntryRoom.most(Root(client, root.toByteArray).nodeAllocator.getMaxNodeSize(0), longestKey)
+    if record.versionsRoot.isEmpty then
+      throw S3Error.InvalidRequest("This bucket was created before the service could keep versions, and cannot keep " +
+        "any. Create a new bucket and copy the objects to it")
     val indexed = most(record.indexRoot, EntryRoom.IndexKeyBytes)
     val archived =
       try most(record.versionsRoot, EntryRoom.VersionKeyBytes)
