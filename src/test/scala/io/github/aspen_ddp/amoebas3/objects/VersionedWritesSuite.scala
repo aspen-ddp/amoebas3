@@ -13,7 +13,6 @@ import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.Value
-import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import java.security.MessageDigest
 import java.util.UUID
@@ -246,14 +245,6 @@ class VersionedWritesSuite extends VersionFixtures:
 
   // -- Unknown outcomes --
 
-  /** Whether a transaction writes or requires `key` of the index: the commit of a write of it */
-  private def writes(key: String)(txd: TransactionDescription): Boolean =
-    val indexKey = IndexEntries.indexKey(key)
-    txd.requirements.collect { case update: KeyValueUpdate => update.requirements }.flatten.exists:
-      case KeyValueUpdate.KeyRevision(k, _) => k == indexKey
-      case KeyValueUpdate.DoesNotExist(k) => k == indexKey
-      case _ => false
-
   for (what, size, write) <- writers do
     atest(s"$what of unknown outcome that committed answers its own id, though it be overwritten since"):
       audited: _ =>
@@ -381,8 +372,7 @@ class VersionedWritesSuite extends VersionFixtures:
   /** Deletes the bucket and creates it again, turned to `state` */
   private def recreate(f: Fixture, state: BucketVersioning): Future[Fixture] =
     for
-      left <- f.objects
-      _ <- Future.traverse(left)(f.delete)
+      _ <- f.removeAll()
       _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
       _ <- f.buckets.create(Bucket, Owner)
       record <- f.buckets.getUnchecked(Bucket).map(_.get)
@@ -401,7 +391,7 @@ class VersionedWritesSuite extends VersionFixtures:
     (there, prepare, older) <- List[(String, Fixture => Future[Any], Vector[Int])](
       ("nothing", _ => Future.unit, Vector.empty),
       ("an object", _.put("k", bytesOf(OneSegment, 2)), Vector(2)),
-      ("a tombstone", f => f.put("k", bytesOf(OneSegment, 2)).flatMap(_ => f.delete("k")), Vector.empty))
+      ("a tombstone", f => f.put("k", bytesOf(OneSegment, 2)).flatMap(_ => f.removeAll(Some("k"))), Vector.empty))
   do
     atest(s"$what of unknown outcome whose bucket is recreated, $state, with $there at the key, is made there once"):
       audited: _ =>

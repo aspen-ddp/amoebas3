@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebas3.repack
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketSettings, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.cleanup.{CleanupHandlers, Finish, Frees, QueueEntry, RacingHandlers, Walked}
 import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, OtherProcess}
@@ -961,3 +962,50 @@ class RepackSuite extends RepackFixtures:
           gone should contain only false
           info.count shouldBe 1
           read.sameElements(content(sizes*)) shouldBe true
+
+  // -- Versions --
+
+  atest("multipart versions, current, archived and null, read whole, by range and by part, also once rewritten"):
+    audited: _ =>
+      val first = Seq(5 * MiB, 1000)
+      val second = Seq(5 * MiB, 2000)
+      val third = Seq(5 * MiB, 3000)
+      for
+        f <- setup(segment = 2 * MiB)
+        _ <- f.upload("k", first*)
+        _ <- new Versioning(f.gateway.service, f.buckets, new BucketSettings(f.gateway.service, f.buckets))
+          .set(Bucket, new AccessCheck(Authorize.Always), BucketVersioning.Enabled)
+        archived <- f.upload("k", second*)
+        current <- f.upload("k", third*)
+        versions = List(Some(VersionIds.Null) -> first, archived.versionId -> second, current.versionId -> third,
+          None -> third)
+        check = () => versions.foldLeft(Future.unit): (done, version) =>
+          val (id, sizes) = version
+          val whole = content(sizes*)
+          def read(part: Option[Int] = None, range: Option[ByteRange] = None): Future[Array[Byte]] =
+            f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k", _ => Right(range), id, part))
+              .flatMap(data => ByteStream.readAll(data.body, 64L * MiB))
+          for
+            _ <- done
+            all <- read()
+            across <- read(range = Some(ByteRange(5 * MiB - 10, 5 * MiB + 9)))
+            one <- read(part = Some(1))
+            two <- read(part = Some(2))
+          yield
+            withClue(s"$id: "):
+              java.util.Arrays.equals(all, whole) shouldBe true
+              across.toSeq shouldBe whole.slice(5 * MiB - 10, 5 * MiB + 10).toSeq
+              java.util.Arrays.equals(one, whole.take(5 * MiB)) shouldBe true
+              two.toSeq shouldBe whole.drop(5 * MiB).toSeq
+        _ <- check()
+        waiting <- f.waitingEntries
+        _ = f.now += 3 * f.grace
+        _ <- Repacker.create(f.gateway, f.store, () => f.now).runDue()
+        left <- f.waitingEntries
+        _ <- check()
+        _ = f.now += 3 * f.grace
+        _ <- f.drain()
+        _ <- check()
+      yield
+        waiting should have size 3
+        left shouldBe empty

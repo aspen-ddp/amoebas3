@@ -43,10 +43,12 @@ class AspenConformanceSuite extends AmoebaS3Suite with StorageBackendConformance
           _ = gateway = Some(started)
           _ = drainerTime = System.currentTimeMillis() + 1.day.toMillis
           _ = drainer = Some(CleanupDrainer.create(started, new BucketRegistry(started.service), () => drainerTime))
-          _ = current = Some(new AspenBackend(started))
+          _ = current = Some(newBackend(started))
           result <- body
         yield
           result
+
+  protected def newBackend(gateway: Gateway): StorageBackend = new AspenBackend(gateway)
 
   /** An account of the service, under a name of its own */
   override protected def newAccount(): Future[AccountId] =

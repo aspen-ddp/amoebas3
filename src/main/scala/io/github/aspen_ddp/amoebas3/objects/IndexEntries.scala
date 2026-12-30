@@ -117,10 +117,11 @@ object IndexEntries:
       tags = tagsFromProto(entry.tags))
 
   /** `info` with the version id, as clients see it: None in a bucket whose versioning was never set. `record` is the
-    * bucket's
+    * bucket's. An entry that says which version it is was written since versioning was set, though `record` was read
+    * before
     */
   def info(key: String, entry: IndexValue.ObjectEntry, record: BucketRecord): ObjectInfo =
-    val shown = Option.unless(BucketVersioning.of(record).isVersioningNever):
+    val shown = Option.unless(entry.version.isEmpty && BucketVersioning.of(record).isVersioningNever):
       Versions.shownId(IndexValue().withEntry(entry))
     info(key, entry).copy(versionId = shown)
 

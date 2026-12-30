@@ -1,18 +1,20 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning as Versioning}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, BucketSettings, Buckets,
+  BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, DeleteCondition, DeleteObjectRequest,
-  DeleteResult, GetObjectRequest, HeadObjectRequest, ObjectData, ObjectInfo, WritePrecondition}
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, DeleteCondition,
+  DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest, ObjectData, ObjectInfo, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
 import io.github.aspen_ddp.aspen.client.tkvl.{TieredKeyValueList, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import com.google.protobuf.ByteString
 
@@ -44,8 +46,10 @@ trait VersionFixtures extends DeleteFixtures:
 
   /** An ObjectStore that a test looks into and disturbs: what each write staged, the latest first, and calls before the
     * index is written, once a write's entry is staged, once a PUT or a copy is, before the key is read settled for a
-    * write, and before a retry reads what an attempt of unknown outcome did, of a large PUT its root object. Each is
-    * told how often it was called, from 1
+    * write, and before a retry reads what an attempt of unknown outcome did, of a large PUT its root object. A DELETE
+    * calls `atPrepared` too, and one without a version `beforeView`. `betweenTrees` is called when a request that names
+    * a version has read the index, before it reads the versions tree, and `beforeIndexRead` before each of its reads of
+    * the index. Each is told how often it was called, from 1
     */
   class VersionSeams(gateway: Gateway, buckets: BucketRegistry)
       extends SmallTreeStore(gateway, buckets, Segment, 256):
@@ -55,9 +59,26 @@ trait VersionFixtures extends DeleteFixtures:
     @volatile var beforeStagingRead: Int => Future[Any] = _ => Future.unit
     @volatile var atPrepared: Int => Future[Any] = _ => Future.unit
     @volatile var beforeRecognition: Int => Future[Any] = _ => Future.unit
+    @volatile var betweenTrees: Int => Future[Any] = _ => Future.unit
+    @volatile var beforeIndexRead: Int => Future[Any] = _ => Future.unit
     @volatile var staged: List[VersionStore.StagedWrite] = Nil
     @volatile private var writing = Set.empty[Key]
+    /** What each write of the index put there, the latest first */
+    @volatile var inserted: List[List[TKVLInsert]] = Nil
     private val indexWrites, views, stagings, stagingReads, prepares, recognitions = new AtomicInteger
+
+    private val indexReads = new AtomicInteger
+
+    /** How often a request has gone from the index to the versions tree, and how many deletes were staged */
+    val rounds, deletes = new AtomicInteger
+
+    override private[amoebas3] lazy val versions: VersionStore =
+      new VersionStore(gateway, buckets, this):
+        override private[objects] def indexRead(): Future[Unit] =
+          betweenTrees(rounds.incrementAndGet()).map(_ => ())
+        override private[objects] def readIndex(name: String, record: BucketRecord, key: String)
+            : Future[Option[ValueState]] =
+          beforeIndexRead(indexReads.incrementAndGet()).flatMap(_ => super.readIndex(name, record, key))
 
     /** Whether the latest call of `beforeIndexWrite` is for a write of `key` */
     def stagesNow(key: String): Boolean = writing(IndexEntries.indexKey(key))
@@ -65,6 +86,7 @@ trait VersionFixtures extends DeleteFixtures:
     override private[objects] def indexWriteAll(name: String, record: BucketRecord, inserts: List[TKVLInsert])
                                                (using Transaction): Future[Map[Key, Option[ValueState]]] =
       writing = inserts.map(_.key).toSet
+      inserted = inserts :: inserted
       beforeIndexWrite(indexWrites.incrementAndGet()).flatMap(_ => super.indexWriteAll(name, record, inserts))
 
     override private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key)
@@ -87,6 +109,9 @@ trait VersionFixtures extends DeleteFixtures:
     private def prepared(): Future[Unit] = atPrepared(prepares.incrementAndGet()).map(_ => ())
     override private[objects] def putPrepared(): Future[Unit] = prepared()
     override private[objects] def copyPrepared(): Future[Unit] = prepared()
+    override private[objects] def deletePrepared(): Future[Unit] =
+      deletes.incrementAndGet()
+      prepared()
 
     override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
                                                 required: Option[ObjectRevision])
@@ -94,7 +119,104 @@ trait VersionFixtures extends DeleteFixtures:
       beforeRecognition(recognitions.incrementAndGet())
         .flatMap(_ => super.recognisedPut(name, record, key, writeId, required))
 
+  /** A test of a bucket whose versions keep to their rules when it is over (`Fixture.versions`), and that then, once
+    * the cleanup queue is empty, holds the data of those versions, and no other that was written through its fixture
+    */
+  protected def tested(name: String)(body: Fixture => Future[Any]): Unit =
+    atest(name):
+      audited: _ =>
+        for
+          base <- setup()
+          store = new VersionSeams(base.gateway, base.buckets)
+          f = base.through(store)
+          _ <- body(f)
+          _ <- f.holdsItsVersionsData(store.staged.flatMap(write => dataOf(write.entry)).toSet)
+        yield succeed
+
+  /** Whether a transaction writes or requires `key` of the index: the commit of a write of it */
+  protected def writes(key: String)(txd: TransactionDescription): Boolean =
+    names(IndexEntries.indexKey(key), txd)
+
+  /** Whether a transaction writes or requires `key` of the index or its archived version `id` */
+  protected def removes(key: String, id: VersionId)(txd: TransactionDescription): Boolean =
+    writes(key)(txd) || names(VersionId.treeKey(key, id), txd)
+
+  private def names(key: Key, txd: TransactionDescription): Boolean =
+    txd.requirements.collect { case update: KeyValueUpdate => update.requirements }.flatten.exists:
+      case KeyValueUpdate.KeyRevision(k, _) => k == key
+      case KeyValueUpdate.DoesNotExist(k) => k == key
+      case _ => false
+
   extension (f: Fixture)
+    /** Empties the cleanup queue. Fails unless every version then reads whole, and all else of `written` is freed */
+    def holdsItsVersionsData(written: Set[ByteString]): Future[Unit] =
+      for
+        _ <- f.drain()
+        versions <- f.versions
+        entries = versions.values.flatten.flatMap(_.value.value.entry).toVector
+        contents <- each(entries)(entry => f.content(entry).map(_.size.toLong))
+        gone = (written -- entries.flatMap(dataOf)).toSeq
+        gonePointers = gone.map(bytes => ObjectPointer(bytes.toByteArray))
+        proven <- freed(gonePointers)
+      yield
+        contents shouldBe entries.map(_.size)
+        withClue(s"of ${gonePointers.zip(proven)}: "):
+          proven.forall(identity) shouldBe true
+        ()
+
+    /** Marks the bucket as one that is being deleted */
+    def markDeleting(): Future[Unit] =
+      f.buckets.readState(f.record).flatMap: (_, revision) =>
+        client.transact: tx =>
+          given Transaction = tx
+          Buckets.prepareSetState(f.record, BucketDeletionTask.deleting(UUID.randomUUID()), revision)
+          Future.unit
+
+    /** Marks the bucket live again */
+    def markLive(): Future[Unit] =
+      f.buckets.readState(f.record).flatMap: (_, revision) =>
+        client.transact: tx =>
+          given Transaction = tx
+          Buckets.prepareSetState(f.record, BucketState().withLive(BucketState.Live()), revision)
+          Future.unit
+
+    /** Makes the writes `inserts` of the index: a transaction that arrives late */
+    def arrive(inserts: List[TKVLInsert]): Future[Unit] =
+      client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test: a key absent until now")
+        f.buckets.indexTree(Bucket, f.record, settled = false).prepareUpdates(inserts, Nil)
+      .map(_ => ())
+
+    /** Deletes every version of every key, or of `key`, for good */
+    def removeAll(key: Option[String] = None): Future[Unit] =
+      f.versions.flatMap: all =>
+        each(all.toSeq.filter((k, _) => key.forall(_ == k))): (k, versions) =>
+          f.change(k, VersionChange.Remove(versions.map(_.id).toSet))
+        .map(_ => ())
+
+    /** What the versions of `key` are, the newest first: `null` or `id`, and the seed of their content, 0 of a marker.
+      * By `seeds`, the content of each seed
+      */
+    def shape(key: String, seeds: Map[Seq[Byte], Int]): Future[Vector[(String, Int)]] =
+      for
+        versions <- f.versionsOf(key)
+        contents <- each(versions): v =>
+          v.value.value.entry.fold(Future.successful(0))(entry => f.content(entry).map(seeds))
+      yield
+        versions.map(v => if Versions.isNull(v.value) then "null" else "id").zip(contents)
+
+    /** Writes `bytes` over the archived version `id` of `key` */
+    def overwriteArchived(key: String, id: VersionId, bytes: Array[Byte]): Future[Unit] =
+      val treeKey = VersionId.treeKey(key, id)
+      for
+        held <- f.buckets.versionsTree(Bucket, f.record).get(treeKey).map(_.get)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          f.buckets.versionsTree(Bucket, f.record, settled = false)
+            .prepareUpdates(List(TKVLInsert(treeKey, Value(bytes), requiredRevision = Some(held.revision))), Nil)
+      yield ()
+
     def turn(to: BucketVersioning): Future[Unit] =
       val service = f.gateway.service
       new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))

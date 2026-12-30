@@ -2,7 +2,8 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.S3Errors
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, StaleWritePath}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning,
+  StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, StagingState}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.lifecycle.LifecycleRules
@@ -56,18 +57,27 @@ object ObjectStore:
     case Gone
     /** Another object: the attempt may or may not have committed before it was written */
     case Replaced
+    /** Another object, written since the bucket keeps versions: the one the attempt was to delete may be archived */
+    case Overwritten
 
-  /** An attempt at a delete whose outcome is unknown: the record it went by, and the write id of its object */
-  private[objects] final case class UncertainDelete(record: BucketRecord, writeId: UUID)
+  /** An attempt at a delete whose outcome is unknown: the record it went by, and the write id of the object it was to
+    * delete or, if it was to put a delete marker over what is there, of that `marker`
+    */
+  private[objects] final case class UncertainDelete(record: BucketRecord, writeId: UUID,
+                                                    marker: Option[VersionStore.StagedMarker] = None)
 
   /** A write's precondition is false on settled state. `error` is what the request answers unless its caller knows
     * better
     */
   private[amoebas3] final case class ConditionFailed(error: S3Error) extends Exception(error.getMessage)
 
-  /** An object's index entry at `revision`, as a settled read found it through the bucket's `record` */
+  /** An object's entry at `revision`, as a settled read found it in the tree that `place` names, through the bucket's
+    * `record`
+    */
   private[objects] final case class HeldEntry(record: BucketRecord, entry: IndexValue.ObjectEntry,
-                                              revision: ObjectRevision)
+                                              revision: ObjectRevision, place: Place):
+    /** What S3 reports of it, stored under `key` */
+    def info(key: String): ObjectInfo = IndexEntries.info(key, entry, record)
 
   /** One buffer, read-only, then the end */
   private final class BufferStream(buffer: ByteBuffer) extends ByteStream:
@@ -110,7 +120,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   private given ExecutionContext = client.clientContext
 
-  private[amoebas3] val versions = new VersionStore(gateway, buckets, this)
+  /** Lazy, so that tests may override it */
+  private[amoebas3] lazy val versions: VersionStore = new VersionStore(gateway, buckets, this)
 
   /** Stores the object `request` names, replacing any object or tombstone at its key: see `put(request, writeId)` */
   def put(request: PutObjectRequest): Future[ObjectInfo] = put(request, UUID.randomUUID())
@@ -238,7 +249,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     *
     * InternalError is left for a version that was deleted before the first look, or one that is becoming current again
     * just then. One that committed only after that look, and was deleted before the next, is not told from one that
-    * never committed: the object is written again, as if the request had come after the delete.
+    * never committed: the object is written again, as if the request had come after the delete. When Suspended, another
+    * writer's PUT that replaces the late null version has the same effect as its deletion.
     *
     * A refusal of a later attempt, for its condition or its entry's size, may be due to the object itself, committed
     * late: it is the answer only if a look does not find that. An attempt may commit even after that look
@@ -421,6 +433,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     */
   private[objects] def copyPrepared(): Future[Unit] = Future.unit
 
+  /** Called once an attempt at a delete is staged, before its transaction is sent. A seam: tests change the key or fail
+    * the attempt here
+    */
+  private[objects] def deletePrepared(): Future[Unit] = Future.unit
+
   /** Called once a change of an ACL or of tags is staged, before its transaction is sent. A seam: tests change the
     * entry or fail the attempt here
     */
@@ -467,90 +484,135 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
         case found if found.map(_._2) == required => PutRecognition.NotCommitted
         case _ => PutRecognition.Unknowable
 
-  /** Deletes the object `request` names: see `delete(request, deleteId)` */
+  /** Deletes what `request` names: see `delete(request, deleteId)` */
   def delete(request: DeleteObjectRequest): Future[DeleteResult] = delete(request, UUID.randomUUID())
 
-  /** Deletes the object, its tombstone marked with `deleteId`. Fails NotImplemented for a version, NoSuchBucket,
-    * with `authorize`'s refusal (ServiceUnavailable once an attempt ended TransactionOutcomeUnknown), and as
-    * `DeleteCondition.check` for a condition false on the object, which writes nothing. An absent key or a tombstone is
-    * success whatever the condition, with no write. A damaged entry is deleted as an empty object would be, leaking
-    * what it named (`IndexEntries.parseOrDamaged`): otherwise nothing could empty its bucket.
+  /** Deletes the object, or the version `request` names, with a tombstone or a delete marker marked `deleteId` if one
+    * is written. Fails NoSuchBucket, with `authorize`'s refusal (ServiceUnavailable once an attempt ended
+    * TransactionOutcomeUnknown), and as `DeleteCondition.check` for a condition false on the object, which writes
+    * nothing. By what the request names and the bucket's versioning, as each attempt reads it:
+    *  - a version: it is removed for good (`VersionStore.remove`), in any bucket
+    *  - none, in a bucket that keeps versions: a delete marker becomes the current version (`VersionStore.addMarker`)
+    *  - none, in a bucket whose versioning was never set: the rest of this
+    *
+    * An absent key or a tombstone is success whatever the condition, with no write. A damaged entry is deleted as an
+    * empty object would be, leaking what it named (`IndexEntries.parseOrDamaged`): otherwise nothing could empty its
+    * bucket.
     *
     * An object entry is replaced by a tombstone in one transaction, requiring the key's revision as read (settled; a
     * pin), which queues the tombstone's purge (due after `IndexEntries.TombstonePurgeDelay`) and the free data of a
     * segment (due after the gateway's `dataGracePeriod`). The condition is judged on that same read, so on the entry
     * the transaction requires; an entry changed since is read and judged again. No bucket guard: a delete adds nothing,
     * and a tombstone does not make a bucket being deleted non-empty. A tree found gone (HostEntryGone) is answered by
-    * `BucketRegistry.whyGone`, and tried again if the bucket is live.
+    * `BucketRegistry.whyGone`, and tried again if the bucket is live. A key found to have versions says that versioning
+    * was set since the record was read: the attempt starts again with the record read anew.
     *
     * An attempt that ended TransactionOutcomeUnknown may still commit after a read found it had not. So from the first
     * one on, every retry goes by the object that attempt was to delete, told by its write id, and never deletes another
-    * (`recognisedDelete`). While that object is there, the retry deletes it at the very revision the recognition read:
-    * a key read again could hold an object written since. A tombstone or an absent key is success, as the object is
-    * gone. Another object is success without a condition, the client's view being that of this delete followed by
-    * another request's PUT; with one it fails InternalError, never the condition's error, as whether the object the
-    * condition held on was deleted is unknown. A bucket deleted since, or deleted and created again, is success too,
-    * where a fresh DELETE would answer NoSuchBucket or go by the new bucket: the object went with its bucket
+    * (`recognisedDelete`). While that object is there, the retry deletes it at the very revision the recognition read,
+    * or puts a marker over it if versioning was set since: a key read again could hold an object written since. A
+    * tombstone or an absent key is success, as the object is gone. Another object is success without a condition, the
+    * client's view being that of this delete followed by another request's PUT; with one it fails InternalError, never
+    * the condition's error, as whether the object the condition held on was deleted is unknown. It is InternalError
+    * without one too if that object was written since versioning was set, as the first may then be archived. A bucket
+    * deleted since, or deleted and created again, is success too, where a fresh DELETE would answer NoSuchBucket or go
+    * by the new bucket: the object went with its bucket
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID): Future[DeleteResult] =
     delete(request, deleteId, new AccessCheck(request.authorize), None)
 
-  /** `delete(request, deleteId)`, going on from an earlier attempt at it: `check` is the request's, and `uncertain`
+  /** `delete(request, deleteId)`, going on from an earlier attempt at it: `check` is the request's, and `earlier`
     * that attempt, if its outcome is unknown. A bucket created again since is then success, but for one that refuses
     * the caller: that is ServiceUnavailable
     */
   private[objects] def delete(request: DeleteObjectRequest, deleteId: UUID, check: AccessCheck,
-                              uncertain: Option[UncertainDelete]): Future[DeleteResult] =
-    refuseVersion(request.versionId):
-      val name = request.bucket
-      val key = IndexEntries.indexKey(request.key)
-      // The first attempt whose outcome is unknown: never cleared, as it may commit at any later time
-      @volatile var mayCommit = uncertain
+                              earlier: Option[UncertainDelete]): Future[DeleteResult] =
+    val name = request.bucket
+    val key = request.key
+    // The attempts whose outcome is unknown, the latest first: never cleared, as each may commit at any later time
+    @volatile var uncertain = earlier.toList
+    // The same of the permanent delete of a version, the first alone: those after it are of the same version
+    @volatile var uncertainRemoval: Option[(BucketRecord, VersionStore.Removal)] = None
+    // What the latest attempt staged
+    @volatile var attempted: Option[UncertainDelete] = None
+    @volatile var removing: Option[(BucketRecord, VersionStore.Removal)] = None
 
-      /** Deletes `entry`, at `revision`, if the request's condition holds on it */
-      def deleteHeld(record: BucketRecord, entry: IndexValue.ObjectEntry, revision: ObjectRevision): Future[Unit] =
-        request.condition.map(_.check(IndexEntries.info(request.key, entry))) match
-          case Some(Left(err)) => Future.failed(err)
-          case _ =>
-            tombstone(name, record, request.key, entry, revision, deleteId).recoverWith:
-              case err: TransactionOutcomeUnknown =>
-                mayCommit = mayCommit.orElse(Some(UncertainDelete(record, IndexEntries.writeId(entry))))
-                Future.failed(err)
+    /** `f` in the bucket as it is now. Once an attempt in the bucket `before` may have committed, success if that one
+      * is gone
+      */
+    def inBucket(before: Option[BucketRecord])(f: BucketRecord => Future[DeleteResult]): Future[DeleteResult] =
+      buckets.get(name, check).flatMap: record =>
+        if before.exists(_.creationId != record.creationId) then
+          Future.successful(DeleteResult())
+        else
+          buckets.answeringGone(name, record)(f(record))
+      .recover:
+        case _: S3Error.NoSuchBucket if before.isDefined => DeleteResult()
 
-      def attempt(): Future[Unit] =
-        buckets.get(name, check).flatMap: record =>
-          buckets.answeringGone(name, record):
-            buckets.indexTree(name, record).get(key).flatMap: held =>
-              held.map(vs => (IndexEntries.parseOrDamaged(request.key, vs.value.bytes).value, vs.revision)) match
-                case Some((IndexValue.Value.Entry(entry), revision)) => deleteHeld(record, entry, revision)
-                case _ => Future.unit
+    /** Deletes `entry`, at `revision`, for good if the request's condition holds on it */
+    def deleteHeld(record: BucketRecord, entry: IndexValue.ObjectEntry, revision: ObjectRevision)
+        : Future[DeleteResult] =
+      request.condition.map(_.check(IndexEntries.info(key, entry))) match
+        case Some(Left(err)) => Future.failed(err)
+        case _ =>
+          attempted = Some(UncertainDelete(record, IndexEntries.writeId(entry)))
+          tombstone(name, record, key, entry, revision, deleteId).map(_ => DeleteResult())
 
-      def attemptAfter(earlier: UncertainDelete): Future[Unit] =
-        recognisedDelete(name, earlier.record, request.key, earlier.writeId).flatMap:
-          case DeleteRecognition.Gone => Future.unit
-          case DeleteRecognition.Replaced =>
-            if request.condition.isEmpty then
-              Future.unit
-            else
-              Future.failed(S3Error.InternalError())
+    /** `expected` as `VersionStore.addMarker` has it */
+    def mark(record: BucketRecord, expected: Option[Option[ObjectRevision]]): Future[DeleteResult] =
+      versions.addMarker(name, record, key, request.condition, deleteId, uncertain, expected): staged =>
+        attempted = Some(staged)
+
+    def keepsVersions(record: BucketRecord): Boolean = !BucketVersioning.of(record).isVersioningNever
+
+    def attempt(): Future[DeleteResult] =
+      inBucket(None): record =>
+        if keepsVersions(record) then
+          mark(record, None)
+        else
+          for
+            held <- versions.readIndex(name, record, key)
+            current <- versions.unversioned(name, record, key, held, deleteId)
+            result <- current.flatMap(found => found.value.value.entry.map(_ -> found.revision)) match
+              case Some((entry, revision)) => deleteHeld(record, entry, revision)
+              case None => Future.successful(DeleteResult())
+          yield
+            result
+
+    def attemptAfter(latest: UncertainDelete): Future[DeleteResult] = latest.marker match
+      case Some(marker) => inBucket(Some(latest.record))(mark(_, Some(marker.over)))
+      case None =>
+        recognisedDelete(name, latest.record, key, latest.writeId).flatMap:
+          case DeleteRecognition.Gone => Future.successful(DeleteResult())
+          case DeleteRecognition.Replaced if request.condition.isEmpty => Future.successful(DeleteResult())
+          case DeleteRecognition.Replaced | DeleteRecognition.Overwritten => Future.failed(S3Error.InternalError())
           case DeleteRecognition.NotCommitted(entry, revision) =>
-            buckets.get(name, check).flatMap: record =>
-              if record.creationId != earlier.record.creationId then
-                Future.unit
-              else
-                buckets.answeringGone(name, record)(deleteHeld(record, entry, revision))
-            .recover:
-              case _: S3Error.NoSuchBucket => ()
+            inBucket(Some(latest.record)): record =>
+              if keepsVersions(record) then mark(record, Some(Some(revision)))
+              else deleteHeld(record, entry, revision)
 
-      def onFailure(err: Throwable): Future[Unit] = err match
-        case _: TransactionOutcomeUnknown | _: TransactionAborted | _: StaleWritePath => Future.unit
-        // The queue's first node created by another write since this one read that queue empty
-        case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
-        case _ => Future.failed(StopRetrying(err))
+    def removeVersion(versionId: String): Future[DeleteResult] =
+      inBucket(uncertainRemoval.map(_._1)): record =>
+        versions.remove(name, record, key, versionId, request.condition, deleteId, uncertainRemoval.map(_._2)):
+          staged => removing = Some(record -> staged)
 
-      AccessCheck.unlessUncertain(mayCommit.isDefined):
-        client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
-          mayCommit.fold(attempt())(attemptAfter).map(_ => DeleteResult())
+    def onFailure(err: Throwable): Future[Unit] = err match
+      case _: TransactionOutcomeUnknown =>
+        uncertain = attempted.toList ::: uncertain
+        uncertainRemoval = uncertainRemoval.orElse(removing)
+        Future.unit
+      case _: TransactionAborted | _: StaleWritePath | _: VersionPlan.StaleRecord => Future.unit
+      // The queue's first node created by another write since this one read that queue empty, among others
+      case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
+      case _ => Future.failed(StopRetrying(err))
+
+    AccessCheck.unlessUncertain(uncertain.nonEmpty || uncertainRemoval.isDefined):
+      client.retryStrategy.retryUntilSuccessful(RetryCounters.counting("object.delete")(onFailure)):
+        attempted = None
+        removing = None
+        request.versionId match
+          case Some(versionId) => removeVersion(versionId)
+          case None => uncertain.headOption.fold(attempt())(attemptAfter)
 
   /** The transaction of `delete`: replaces `entry`, at `revision` of `key`, by a tombstone and queues its cleanup */
   private def tombstone(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
@@ -565,6 +627,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       for
         _ <- indexWrite(name, record, insert)
         _ <- gateway.prepareQueueAll(cleanup)
+        _ <- deletePrepared()
       yield ()
 
   /** What a retry of a delete of the object that `writeId` marks finds at `key` of the bucket `record` describes (a
@@ -576,6 +639,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry.map((_, vs.revision))) match
         case Some((entry, revision)) if IndexEntries.writeId(entry) == writeId =>
           DeleteRecognition.NotCommitted(entry, revision)
+        case Some((entry, _)) if entry.version.isDefined => DeleteRecognition.Overwritten
         case Some(_) => DeleteRecognition.Replaced
         case None => DeleteRecognition.Gone
 
@@ -605,29 +669,34 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** What deletes the batches of `deleteMany`: a seam for tests */
   private[objects] def bulkDelete: BulkDelete = new BulkDelete(gateway, buckets, this)
 
-  /** The object, or the part or range `request` selects. A segmented object's root object is read once (settled),
-    * before its first segment, for the layout and the part table. Fails NoSuchBucket, with `authorize`'s refusal,
-    * NoSuchKey for an absent or deleted key, NotImplemented for a version, and as `select` and the library's rules for
-    * parts and ranges say
+  /** The object, or the version named, or the part or range of it that `request` selects. A segmented object's root
+    * object is read once (settled), before its first segment, for the layout and the part table. Fails NoSuchBucket,
+    * with `authorize`'s refusal, as `VersionStore.read` if there is no such object, and as `select` and the library's
+    * rules for parts and ranges say
     */
   def get(request: GetObjectRequest): Future[ObjectData] =
-    refuseVersion(request.versionId):
-      readHeld(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: held =>
-        val entry = held.entry
-        val info = IndexEntries.info(request.key, entry)
-        request.select(info) match
-          case Left(err) => Future.failed(err)
-          case Right(selected) =>
-            for
-              root <- rootOf(entry)
-              (range, partChecksum) <- request.partNumber match
-                case None => Future.successful((selected.map(within(_, info.size)), None))
-                case Some(n) => partOf(entry, root.map(_._2), n)
-              body <- served(entry, root, range)
-              // Last: the body is open by now, and if a later step failed, nobody would cancel it. This one never fails
-              expiring <- lifecycle.withExpiration(request.bucket, held.record, info)
-            yield
-              ObjectData(expiring, range, body, partChecksum)
+    readHeld(request.bucket, request.key, new AccessCheck(request.authorize), request.versionId).flatMap: held =>
+      val entry = held.entry
+      val info = held.info(request.key)
+      request.select(info) match
+        case Left(err) => Future.failed(err)
+        case Right(selected) =>
+          for
+            root <- rootOf(entry)
+            (range, partChecksum) <- request.partNumber match
+              case None => Future.successful((selected.map(within(_, info.size)), None))
+              case Some(n) => partOf(entry, root.map(_._2), n)
+            body <- served(entry, root, range)
+            // Last: the body is open by now, and if a later step failed, nobody would cancel it. This one never fails
+            expiring <- withExpiration(request.bucket, held, info)
+          yield
+            ObjectData(expiring, range, body, partChecksum)
+
+  /** `info`, of `held`, with its expiration if it is a current version: no other expires by the rules it tells of */
+  private def withExpiration(bucket: String, held: HeldEntry, info: ObjectInfo): Future[ObjectInfo] =
+    held.place match
+      case Place.Index => lifecycle.withExpiration(bucket, held.record, info)
+      case Place.Archive(_) => Future.successful(info)
 
   /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
     * those of the entry the info is read from, its own or in the part table of the root object it names, which no
@@ -708,13 +777,12 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
             throw S3Error.InvalidRange(s"partNumber=$n", entry.size)
           (Some(ByteRange(first, first + size - 1)), checksum)
 
-  /** The object's info. Fails NoSuchBucket, with `authorize`'s refusal, NoSuchKey for an absent or deleted key, and
-    * NotImplemented for a version
+  /** The info of the object, or of the version named. Fails NoSuchBucket, with `authorize`'s refusal, and as
+    * `VersionStore.read` if there is no such object
     */
   def head(request: HeadObjectRequest): Future[ObjectInfo] =
-    refuseVersion(request.versionId):
-      readHeld(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: held =>
-        lifecycle.withExpiration(request.bucket, held.record, IndexEntries.info(request.key, held.entry))
+    readHeld(request.bucket, request.key, new AccessCheck(request.authorize), request.versionId).flatMap: held =>
+      withExpiration(request.bucket, held, held.info(request.key))
 
   /** A page of the bucket's listing (the library's `ListObjectsRequest` contract), from settled reads of the record
     * and of the index tree, each node read with its own deadline (a page may read many); tombstones read as absent.
@@ -755,18 +823,17 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private def readEntry(bucket: String, key: String, check: AccessCheck): Future[IndexValue.ObjectEntry] =
     readHeld(bucket, key, check).map(_.entry)
 
-  /** The entry at `key` with its revision and the bucket's record (settled reads of the record and the key). Fails
-    * NoSuchBucket, with `check`'s refusal before the key is read, and NoSuchKey for an absent or deleted key
+  /** The entry of the version `versionId` names (None: the current one) of `key`, with its place, its revision and the
+    * bucket's record, from settled reads of the record and the key. Fails NoSuchBucket, with `check`'s refusal before
+    * the key is read, and as `VersionStore.read` if there is no such object
     */
-  private[objects] def readHeld(bucket: String, key: String, check: AccessCheck): Future[HeldEntry] =
-    buckets.get(bucket, check).flatMap(readHeld(bucket, _, key))
+  private[objects] def readHeld(bucket: String, key: String, check: AccessCheck,
+                                versionId: Option[String] = None): Future[HeldEntry] =
+    buckets.get(bucket, check).flatMap(versions.read(bucket, _, key, versionId))
 
-  /** `readHeld` in the bucket `record` describes, which the request was checked on: a settled read of the key */
+  /** `readHeld` of the current version in the bucket `record` describes, which the request was checked on */
   private[objects] def readHeld(bucket: String, record: BucketRecord, key: String): Future[HeldEntry] =
-    buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key)).map:
-      _.map(vs => (IndexEntries.parse(vs.value.bytes).value, vs.revision)) match
-        case Some((IndexValue.Value.Entry(entry), revision)) => HeldEntry(record, entry, revision)
-        case _ => throw S3Error.NoSuchKey(key)
+    versions.read(bucket, record, key, None)
 
   private def within(range: ByteRange, size: Long): ByteRange =
     if range.first < 0 || range.first > range.last || range.last >= size then

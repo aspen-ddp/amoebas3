@@ -318,16 +318,6 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         headNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
         putNoBucket shouldBe S3Error.NoSuchBucket("no-bucket")
 
-  atest("GET and HEAD with a versionId are NotImplemented"):
-    audited: _ =>
-      for
-        f <- setup()
-        versioned <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
-        versionedHead <- f.store.head(HeadObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
-      yield
-        versioned shouldBe a [S3Error.NotImplemented]
-        versionedHead shouldBe a [S3Error.NotImplemented]
-
   atest("a PUT whose digests fail or disagree with its length commits nothing"):
     audited: _ =>
       val original = bytesOf(20, 1)
@@ -1127,16 +1117,6 @@ class ObjectStoreSuite extends AmoebaS3Suite:
         after shouldBe before
         absentAfter shouldBe None
         queue shouldBe empty
-
-  atest("a DELETE with a versionId is NotImplemented"):
-    audited: _ =>
-      for
-        f <- setup()
-        _ <- f.store.put(putRequest("k", bytesOf(10)))
-        err <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, "k", versionId = Some("v1"))).failed
-        _ <- f.entry("k")
-      yield
-        err shouldBe a [S3Error.NotImplemented]
 
   private def deleteIf(key: String, condition: DeleteCondition): DeleteObjectRequest =
     DeleteObjectRequest(Authorize.Always, Bucket, key, condition = Some(condition))

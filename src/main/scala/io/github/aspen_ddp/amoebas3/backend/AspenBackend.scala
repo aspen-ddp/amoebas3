@@ -52,6 +52,15 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   private def answer[T](f: => Future[T]): Future[T] =
     Future.delegate(f).transform(identity, toS3Error)
 
+  /** `f`, unless the request names a version, `null` included: NotImplemented, as no client can have a bucket keep
+    * versions yet. The ObjectStore knows them
+    */
+  private def refuseVersion[T](versionId: Option[String])(f: => Future[T]): Future[T] =
+    if versionId.isDefined then
+      Future.failed(S3Error.NotImplemented("Versioning is not implemented"))
+    else
+      f
+
   def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
     answer(buckets.create(request.name, request.owner, request.ownership))
 
@@ -138,14 +147,17 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =
     answer(objects.putTags(request))
 
-  def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
+  def getObject(request: GetObjectRequest): Future[ObjectData] =
+    refuseVersion(request.versionId)(answer(objects.get(request)))
 
-  def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
+  def headObject(request: HeadObjectRequest): Future[ObjectInfo] =
+    refuseVersion(request.versionId)(answer(objects.head(request)))
 
   override def listObjectParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
     answer(objects.listParts(request))
 
-  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
+  def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] =
+    refuseVersion(request.versionId)(answer(objects.delete(request)))
 
   def deleteObjects(request: DeleteObjectsRequest): Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
     answer(objects.deleteMany(request))

@@ -43,21 +43,25 @@ class MarkedKeySuite extends VersionFixtures:
         listed shouldBe Vector("k0", "k2")
         now shouldBe Some(value)
 
-  atest("a delete of a marked key, alone or in a batch, succeeds and leaves the marker"):
+  atest("a delete of a marked key puts another marker over it; one in a batch succeeds and leaves the marker"):
     val value = marker
     audited: _ =>
       for
         f <- marked(value)
-        _ <- f.delete(Marked)
-        alone <- held(f)
         results <- f.store.deleteMany(DeleteObjectsRequest(_ => Authorize.Always, Bucket,
           Vector("k0", Marked, "k2").map(ObjectIdentifier(_))))
         batch <- held(f)
         left <- f.objects
+        // Only a bucket that keeps versions has markers
+        _ <- f.turn(BucketVersioning.Enabled)
+        _ <- f.delete(Marked)
+        alone <- f.versionsOf(Marked)
       yield
         results.map(_._2.isRight) shouldBe Vector(true, true, true)
-        (alone, batch) shouldBe (Some(value), Some(value))
+        batch shouldBe Some(value)
         left shouldBe empty
+        alone.map(_.value.value.isMarker) shouldBe Vector(true, true)
+        alone.last.id shouldBe Versions.idOf(value)
 
   atest("a bulk delete of an object that a marker replaced since leaves the marker"):
     val value = marker
