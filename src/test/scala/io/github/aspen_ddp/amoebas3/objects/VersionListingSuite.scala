@@ -6,6 +6,7 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 import io.github.aspen_ddp.aspen.common.objects.ByteArrayKeyOrdering
 
+import com.google.protobuf.ByteString
 import org.scalatest.Assertion
 
 import scala.concurrent.Future
@@ -438,6 +439,62 @@ class VersionListingSuite extends VersionFixtures:
     yield
       listed shouldBe after
       listed.size shouldBe 2
+
+  /** Deletes every version as a client does that deletes each page of one before it asks for the next */
+  private def removeAsListed(f: Fixture): Future[Any] =
+    f.pages(1)(page => each(page.versions.map(row))(r => f.remove(r.key, Some(r.id))))
+
+  /** Makes `k` a key of an object with an id, a null version, two more with ids, and a current one that is the null
+    * version too, by damage, or else, if not `isNull`, has an id. It `names` the null version, or not. Answers what a
+    * listing has
+    */
+  private def twoNulls(f: Fixture, isNull: Boolean, names: Boolean = false): Future[Vector[Row]] =
+    for
+      _ <- f.turn(Enabled)
+      first <- f.putId("k")
+      _ <- f.putNull("k")
+      others <- each(1 to 3)(f.putId("k", _))
+      last <- f.putId("l")
+      current <- f.versionsOf("k").map(_.head)
+      named = if names then current.message.nullVersion else ByteString.EMPTY
+      damaged = ObjectVersion(current.id.ordinal, current.id.random, isNull, named)
+      _ <- f.overwrite("k", Versions.withVersion(current.value, damaged).toByteArray)
+    yield
+      Vector(Row("k", if isNull then Null else others(2), true, false), Row("k", others(1), false, false),
+        Row("k", others(0), false, false), Row("k", Null, false, false), Row("k", first, false, false),
+        Row("l", last, true, false))
+
+  for (what, isNull, names) <- List(("besides a current one", true, false),
+      ("besides a current one that names it", true, true), ("that the current version does not name", false, false)) do
+    tested(s"an archived null version $what, by damage: pages of any size end, and list each version once"): f =>
+      for
+        expected <- twoNulls(f, isNull, names)
+        paged <- each(List(1, 2, 3, 4, 5, 1000))(f.pages(_)())
+        // Of two null versions the first deleted may leave the marker `null` to the other, further on: hence twice
+        _ <- each(1 to 2)(_ => removeAsListed(f))
+        left <- f.stored
+      yield
+        for pages <- paged do pages.flatMap(_.versions.map(row)) shouldBe expected
+        left shouldBe empty
+
+  tested("two null versions of a key, by damage, that is written under every read: it is read again once"): f =>
+    for
+      expected <- twoNulls(f, isNull = true)
+      _ <- f.turn(Suspended)
+      // The null version replaced by another, its revision and not its last promotion being changed
+      _ = f.seams.versionsWalked = n => if n > 10 then fail("the key is read for ever") else f.put("k", small(n))
+      whole <- f.rows()
+      reads = f.seams.versionsListings.getAndSet(0)
+      within <- f.rows(after = Some("k"), afterId = Some(Null))
+      readsWithin = f.seams.versionsListings.getAndSet(0)
+      _ = f.noLongerDisturbed()
+      _ <- removeAsListed(f)
+    yield
+      whole shouldBe expected
+      within shouldBe expected.tail
+      reads shouldBe 2
+      // The key, again, and then the page of what follows
+      readsWithin shouldBe 3
 
   tested("two null versions of a key, by damage, are listed, and not read for ever"): f =>
     for
