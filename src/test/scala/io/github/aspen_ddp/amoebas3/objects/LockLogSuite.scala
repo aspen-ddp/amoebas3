@@ -16,6 +16,7 @@ class LockLogSuite extends AnyFunSuite with Matchers:
   import LockLog.Weakening
 
   private val Version = "k" -> "1"
+  private val Another = "k" -> "2"
   private val Now = 1000L
   private val OnHold = ObjectLock(hold = Some(LegalHold.On))
   private val Lifted = ObjectLock(hold = Some(LegalHold.Off))
@@ -30,8 +31,9 @@ class LockLogSuite extends AnyFunSuite with Matchers:
     val wrong = new ConcurrentLinkedQueue[String]
     val log = new LockLog(wrong)
 
-    def request(answer: Try[Any], weakens: Option[Weakening] = None, sets: ObjectLock = ObjectLock.None): Unit =
-      log.end(log.begin(Version, weakens, sets), answer)
+    def request(answer: Try[Any], weakens: Option[Weakening] = None, sets: ObjectLock = ObjectLock.None,
+                of: (String, String) = Version): Unit =
+      log.end(log.begin(of, weakens, sets), answer)
 
     /** What is broken if `Version` is stored with `lock`, or is gone */
     def broken(lock: Option[ObjectLock], removedAt: Option[Long] = None): Int =
@@ -119,6 +121,21 @@ class LockLogSuite extends AnyFunSuite with Matchers:
     f.request(Done, sets = retained(Governance, Now + 1))
     f.log.end(bypass, Done)
     f.broken(None) shouldBe 0
+
+  test("a bypass and a lift on one version excuse nothing of another"):
+    for (lock, how) <- List(retained(Governance, Now + 1) -> Weakening.Bypass, OnHold -> Weakening.Lift) do
+      val f = new Fixture
+      f.request(Done, sets = lock)
+      f.request(Done, weakens = Some(how), of = Another)
+      f.broken(None) shouldBe 1
+      f.log.inForce(Now) shouldBe 1
+
+  test("a lock on one version explains no refusal of another"):
+    for lock <- locks do
+      val f = new Fixture
+      f.request(Done, sets = lock, of = Another)
+      f.request(Denied)
+      f.wrong should have size 1
 
   test("a refusal is reported unless another request set, or may have set, a lock that explains it"):
     val governed = retained(Governance, Now + 1)
