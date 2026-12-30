@@ -14,9 +14,9 @@ import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRan
   PutObjectTagsRequest, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
-import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root, TieredKeyValueList, TKVLInsert}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, NodeAllocator, Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
@@ -52,16 +52,22 @@ object VersionFixtures:
       val nodes = new NodeAllocator(client, List(decoded.nodeAllocator.tiers.head._1 -> nodeSize))
       ByteString.copyFrom(decoded.copy(nodeAllocator = nodes).encode())
 
-    for
-      (record, revision) <- buckets.getRevised(name, new AccessCheck(Authorize.Always))
-      changed = record.copy(indexRoot = resized(record.indexRoot, index),
-        versionsRoot = resized(record.versionsRoot, versions))
-      _ <- client.transact: tx =>
-        given Transaction = tx
-        service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(
-          List(TKVLInsert(Buckets.registryKey(name), Value(changed.toByteArray), requiredRevision = Some(revision))),
-          Nil)
-    yield ()
+    def onFailure(err: Throwable): Future[Unit] = err match
+      case _: TransactionAborted | _: KeyNotAtRevision => Future.unit
+      case _ => Future.failed(StopRetrying(err))
+
+    // The split of a node of either tree may write its root into the record meanwhile
+    client.retryStrategy.retryUntilSuccessful(onFailure):
+      for
+        (record, revision) <- buckets.getRevised(name, new AccessCheck(Authorize.Always))
+        changed = record.copy(indexRoot = resized(record.indexRoot, index),
+          versionsRoot = resized(record.versionsRoot, versions))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(
+            List(TKVLInsert(Buckets.registryKey(name), Value(changed.toByteArray), requiredRevision = Some(revision))),
+            Nil)
+      yield ()
 
 /** What the suites of versioned buckets share, over `DeleteFixtures` */
 trait VersionFixtures extends DeleteFixtures:
