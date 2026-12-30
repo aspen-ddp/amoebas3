@@ -10,15 +10,15 @@ import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.Value
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import scala.concurrent.Future
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.{Future, Promise}
 
 /** PUT, Complete and copy as versions have changed them */
 class VersionedWritesSuite extends VersionFixtures:
@@ -309,13 +309,8 @@ class VersionedWritesSuite extends VersionFixtures:
           _ = seams.beforeView = n =>
             if n != 2 then Future.unit
             else
-              val late = Value(IndexValue().withEntry(seams.staged.last.entry).toByteArray)
               for
-                _ <- client.transact: tx =>
-                  given Transaction = tx
-                  tx.replaySafe("test: a key absent until now")
-                  f.buckets.indexTree(Bucket, f.record, settled = false).prepareUpdates(
-                    List(TKVLInsert(IndexEntries.indexKey("k"), late, requireDoesNotExist = true)), Nil)
+                _ <- arriveLate(f, seams, "k")
                 _ <- if overwritten then f.put("k", bytesOf(Inline, 3)) else Future.unit
               yield ()
           info <- f.through(seams).put("k", bytesOf(Inline, 2))
@@ -385,6 +380,390 @@ class VersionedWritesSuite extends VersionFixtures:
       uploads.answers should have size 2
       uploads.answers.map(_.versionId).distinct should have size 2
       info.versionId shouldBe uploads.answers.last.versionId
+
+  // -- A bucket recreated under a write --
+
+  /** Deletes the bucket and creates it again, turned to `state` */
+  private def recreate(f: Fixture, state: BucketVersioning): Future[Fixture] =
+    for
+      left <- f.objects
+      _ <- Future.traverse(left)(f.delete)
+      _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+      _ <- f.buckets.create(Bucket, Owner)
+      record <- f.buckets.getUnchecked(Bucket).map(_.get)
+      now = Fixture(f.gateway, f.buckets, record)
+      _ <- now.turn(state)
+    yield now
+
+  /** Ends a write that would be tried again for ever */
+  private def atMost(attempts: Int)(n: Int, tx: Transaction): Unit =
+    if n > attempts then throw new IllegalStateException(s"attempt $n: it does not end")
+
+  for
+    (what, write) <- List[(String, (Fixture, String) => Future[ObjectInfo])](
+      "a PUT" -> (_.put(_, bytesOf(OneSegment, 3))), "a copy" -> (_.copy("source", _)))
+    state <- List(Enabled, Suspended)
+    (there, prepare, older) <- List[(String, Fixture => Future[Any], Vector[Int])](
+      ("nothing", _ => Future.unit, Vector.empty),
+      ("an object", _.put("k", bytesOf(OneSegment, 2)), Vector(2)),
+      ("a tombstone", f => f.put("k", bytesOf(OneSegment, 2)).flatMap(_ => f.delete("k")), Vector.empty))
+  do
+    atest(s"$what of unknown outcome whose bucket is recreated, $state, with $there at the key, is made there once"):
+      audited: _ =>
+        for
+          base <- setup()
+          _ <- base.turn(Enabled)
+          _ <- base.put("source", bytesOf(OneSegment, 3))
+          recreated = Promise[Fixture]()
+          seams = new VersionSeams(base.gateway, base.buckets)
+          _ = seams.onStaged = atMost(5)
+          _ = seams.atPrepared = n =>
+            if n > 1 then Future.unit
+            else
+              for
+                now <- recreate(base, state)
+                _ <- now.put("source", bytesOf(OneSegment, 3))
+                _ <- prepare(now)
+                _ = recreated.success(now)
+                _ <- Future.failed(unknown())
+              yield ()
+          info <- write(base.through(seams), "k")
+          now <- recreated.future
+          versions <- now.versionsOf("k")
+          contents <- now.contents("k")
+        yield
+          seams.staged should have size 2
+          info.versionId shouldBe Some(if state == Enabled then versions.head.id.render else "null")
+          val kept = if state == Enabled then older else Vector.empty
+          contents shouldBe (3 +: kept).map(bytesOf(OneSegment, _).toSeq)
+
+  atest("a PUT of unknown outcome whose bucket is recreated is checked against the new one, and may not write there"):
+    for
+      base <- setup()
+      _ <- base.turn(Enabled)
+      _ <- base.put("other", bytesOf(Inline, 1))
+      recreated = Promise[Fixture]()
+      seams = new VersionSeams(base.gateway, base.buckets)
+      _ = seams.onStaged = atMost(5)
+      _ = seams.atPrepared = _ =>
+        for
+          now <- recreate(base, Enabled)
+          _ <- now.put("k", bytesOf(Inline, 2))
+          _ = recreated.success(now)
+          _ <- Future.failed(unknown())
+        yield ()
+      // Whoever may write to the first bucket and not to the next
+      checks = new AtomicInteger
+      authorize = ((_: BucketAccess) =>
+        if checks.incrementAndGet() == 1 then Right(()) else Left(S3Error.AccessDenied())): Authorize
+      bytes = bytesOf(Inline, 3)
+      digests = BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)
+      err <- seams.put(PutObjectRequest(authorize, Bucket, "k", bytes.length, ByteStream(bytes),
+        Future.successful(digests), Owner)).failed
+      now <- recreated.future
+      contents <- now.contents("k")
+    yield
+      checks.get shouldBe 2
+      err shouldBe a[S3Error.ServiceUnavailable]
+      contents shouldBe Vector(bytesOf(Inline, 2).toSeq)
+
+  for
+    (what, write, gone) <- List[(String, (Fixture, String, Int) => Future[ObjectInfo], Throwable => Boolean)](
+      ("a large PUT", put(Large), _.isInstanceOf[S3Error.NoSuchBucket]),
+      ("a Complete", complete(Large), _.isInstanceOf[S3Error.NoSuchUpload]))
+  do
+    atest(s"$what of unknown outcome whose bucket is recreated fails, as it belongs to the one before"):
+      for
+        base <- setup()
+        _ <- base.turn(Enabled)
+        _ <- base.put("other", bytesOf(Inline, 1))
+        recreated = Promise[Fixture]()
+        seams = new VersionSeams(base.gateway, base.buckets)
+        _ = seams.onStaged = (n, tx) =>
+          atMost(5)(n, tx)
+          tx.abort(unknown())
+        _ = seams.beforeStagingRead = n =>
+          if n > 1 then Future.unit
+          else
+            for
+              now <- recreate(base, Enabled)
+              _ <- now.put("k", bytesOf(Inline, 2))
+            yield recreated.success(now)
+        err <- write(base.through(seams), "k", 3).failed
+        now <- recreated.future
+        contents <- now.contents("k")
+      yield
+        withClue(s"$err: "):
+          gone(err) shouldBe true
+        contents shouldBe Vector(bytesOf(Inline, 2).toSeq)
+
+  // -- Versions deleted after an unknown outcome --
+
+  /** Stores what `seams` staged first at `key`, which is absent: its transaction, arriving late */
+  private def arriveLate(f: Fixture, seams: VersionSeams, key: String): Future[Unit] =
+    val late = Value(IndexValue().withEntry(seams.staged.last.entry).toByteArray)
+    client.transact: tx =>
+      given Transaction = tx
+      tx.replaySafe("test: a key absent until now")
+      f.buckets.indexTree(Bucket, f.record, settled = false).prepareUpdates(
+        List(TKVLInsert(IndexEntries.indexKey(key), late, requireDoesNotExist = true)), Nil)
+    .map(_ => ())
+
+  for there <- List(false, true) do
+    atest(s"a PUT of unknown outcome that committed over ${if there then "a version" else "nothing"}, its version " +
+        "deleted before the look, fails and is not made again"):
+      audited: _ =>
+        for
+          f <- setup()
+          _ <- f.turn(Enabled)
+          _ <- f.put(if there then "k" else "other", bytesOf(Inline, 1))
+          seams = new VersionSeams(f.gateway, f.buckets)
+          _ = net.reportCommitAsUnknown(writes("k"))
+          _ = seams.beforeRecognition = _ =>
+            f.change("k", VersionChange.Remove(Set(Versions.idOf(IndexValue().withEntry(seams.staged.head.entry)))))
+          err <- f.through(seams).put("k", bytesOf(Inline, 2)).failed
+          contents <- f.contents("k")
+        yield
+          err shouldBe a[S3Error.InternalError]
+          seams.staged should have size 1
+          contents shouldBe (if there then Vector(bytesOf(Inline, 1).toSeq) else Vector.empty)
+
+  atest("a PUT of unknown outcome that commits after the look, its version deleted at once, is made again, once"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.turn(Enabled)
+        _ <- f.put("other", bytesOf(Inline, 1))
+        seams = new VersionSeams(f.gateway, f.buckets)
+        _ = seams.onStaged = atMost(5)
+        _ = seams.atPrepared = n => if n == 1 then Future.failed(unknown()) else Future.unit
+        _ = seams.beforeView = n =>
+          if n != 2 then Future.unit
+          else
+            arriveLate(f, seams, "k").flatMap: _ =>
+              f.change("k", VersionChange.Remove(Set(Versions.idOf(IndexValue().withEntry(seams.staged.last.entry)))))
+        info <- f.through(seams).put("k", bytesOf(Inline, 2))
+        versions <- f.versionsOf("k")
+      yield
+        versions.map(_.id.render) shouldBe info.versionId.toVector
+        info.versionId should not be seams.staged.last.info.versionId
+
+  for overwritten <- List(false, true) do
+    atest("a PUT with If-None-Match of unknown outcome that commits late is not refused for its own object" +
+        (if overwritten then ", overwritten since" else "")):
+      audited: _ =>
+        for
+          f <- setup()
+          _ <- f.turn(Enabled)
+          _ <- f.put("other", bytesOf(Inline, 1))
+          seams = new VersionSeams(f.gateway, f.buckets)
+          _ = seams.atPrepared = n => if n == 1 then Future.failed(unknown()) else Future.unit
+          _ = seams.beforeView = n =>
+            if n != 2 then Future.unit
+            else
+              arriveLate(f, seams, "k").flatMap(_ =>
+                if overwritten then f.put("k", bytesOf(Inline, 3)) else Future.unit)
+          bytes = bytesOf(Inline, 2)
+          digests = BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)
+          info <- seams.put(PutObjectRequest(Authorize.Always, Bucket, "k", bytes.length, ByteStream(bytes),
+            Future.successful(digests), Owner, precondition = Some(WritePrecondition.IfNoneMatch)))
+          contents <- f.contents("k")
+        yield
+          info.versionId shouldBe seams.staged.last.info.versionId
+          contents shouldBe (if overwritten then Vector(3, 2) else Vector(2)).map(bytesOf(Inline, _).toSeq)
+
+  // -- The null version, raced --
+
+  /** A key `k` with the null version 1, archived under 2 if `archived` */
+  private def withNull(archived: Boolean): Future[Fixture] =
+    for
+      f <- setup()
+      _ <- f.put("k", bytesOf(OneSegment, 1))
+      _ <- f.turn(Enabled)
+      _ <- if archived then f.put("k", bytesOf(OneSegment, 2)) else Future.unit
+    yield f
+
+  private def segments(seeds: Int*): Vector[Seq[Byte]] = seeds.toVector.map(bytesOf(OneSegment, _).toSeq)
+
+  for
+    archived <- List(false, true)
+    staged <- List(false, true)
+  do
+    atest(s"two writers when Suspended, the null version ${if archived then "archived" else "current"}, one written " +
+        s"${if staged then "once" else "before"} the other is staged: each null version replaced is freed once"):
+      audited: _ =>
+        for
+          f <- withNull(archived)
+          _ <- f.turn(Suspended)
+          first <- f.versionsOf("k")
+          seams = new VersionSeams(f.gateway, f.buckets)
+          between = Promise[Vector[Stored]]()
+          race = (n: Int) =>
+            if n > 1 then Future.unit
+            else f.put("k", bytesOf(OneSegment, 3)).flatMap(_ => f.versionsOf("k")).map(between.success)
+          _ = if staged then seams.atPrepared = race else seams.beforeIndexWrite = race
+          info <- f.through(seams).put("k", bytesOf(OneSegment, 4))
+          second <- between.future
+          frees <- f.frees
+          _ <- f.drain()
+          contents <- f.contents("k")
+        yield
+          info.versionId shouldBe Some("null")
+          frees should contain theSameElementsAs (dataOf(first.last.entry) ::: dataOf(second.head.entry))
+          contents shouldBe (if archived then segments(4, 2) else segments(4))
+
+  atest("many writers at once when Suspended leave one null version, and free each other's once"):
+    audited: _ =>
+      for
+        f <- withNull(archived = true)
+        _ <- f.turn(Suspended)
+        _ <- Future.traverse((3 to 8).toList)(seed => f.put("k", bytesOf(OneSegment, seed)))
+        frees <- f.frees
+        _ <- f.drain()
+        contents <- f.contents("k")
+      yield
+        frees should have size 6
+        frees.distinct should have size 6
+        contents should have size 2
+        contents.last shouldBe bytesOf(OneSegment, 2).toSeq
+
+  for state <- List(Enabled, Suspended) do
+    for staged <- List(false, true) do
+      atest(s"the archived null version removed ${if staged then "once" else "before"} a write is staged, $state: " +
+          "it is freed once, and nothing names it"):
+        audited: _ =>
+          for
+            f <- withNull(archived = true)
+            _ <- f.turn(state)
+            before <- f.versionsOf("k")
+            seams = new VersionSeams(f.gateway, f.buckets)
+            race = (n: Int) =>
+              if n == 1 then f.change("k", VersionChange.Remove(Set(before.last.id))) else Future.unit
+            _ = if staged then seams.atPrepared = race else seams.beforeIndexWrite = race
+            _ <- f.through(seams).put("k", bytesOf(OneSegment, 3))
+            frees <- f.frees
+            _ <- f.drain()
+            contents <- f.contents("k")
+          yield
+            frees shouldBe dataOf(before.last.entry)
+            contents shouldBe segments(3, 2)
+
+    atest(s"a write that commits under the removal of the archived null version, $state: the removal starts again"):
+      audited: _ =>
+        for
+          f <- withNull(archived = true)
+          _ <- f.turn(state)
+          before <- f.versionsOf("k")
+          removal = VersionChange.Remove(Set(before.last.id))
+          failed <- f.change("k", removal, () => f.put("k", bytesOf(OneSegment, 3))).failed
+          between <- f.versionsOf("k")
+          _ <- f.change("k", removal)
+          frees <- f.frees
+          _ <- f.drain()
+          contents <- f.contents("k")
+        yield
+          failed shouldBe a[TransactionAborted]
+          between should have size (if state == Enabled then 3 else 2)
+          frees shouldBe dataOf(before.last.entry)
+          contents shouldBe segments(3, 2)
+
+  // -- Versioning set under a write that read another state --
+
+  for archived <- List(false, true) do
+    val where = if archived then "archived" else "current"
+
+    atest(s"Enabled under a PUT that read Suspended: the null version, $where, is replaced as if the PUT came first"):
+      audited: _ =>
+        for
+          f <- withNull(archived)
+          _ <- f.turn(Suspended)
+          before <- f.versionsOf("k")
+          seams = new VersionSeams(f.gateway, f.buckets)
+          _ = seams.beforeView = n => if n == 1 then f.turn(Enabled) else Future.unit
+          info <- f.through(seams).put("k", bytesOf(OneSegment, 3))
+          frees <- f.frees
+          _ <- f.put("k", bytesOf(OneSegment, 4))
+          _ <- f.drain()
+          contents <- f.contents("k")
+        yield
+          info.versionId shouldBe Some("null")
+          frees shouldBe dataOf(before.last.entry)
+          contents shouldBe (if archived then segments(4, 3, 2) else segments(4, 3))
+
+    atest(s"Suspended under a PUT that read Enabled: it has an id, and the null version, $where, stays"):
+      audited: _ =>
+        for
+          f <- withNull(archived)
+          before <- f.versionsOf("k")
+          seams = new VersionSeams(f.gateway, f.buckets)
+          _ = seams.beforeView = n => if n == 1 then f.turn(Suspended) else Future.unit
+          info <- f.through(seams).put("k", bytesOf(OneSegment, 3))
+          versions <- f.versionsOf("k")
+          kept <- f.frees
+          _ <- f.put("k", bytesOf(OneSegment, 4))
+          frees <- f.frees
+          _ <- f.drain()
+          contents <- f.contents("k")
+        yield
+          info.versionId shouldBe Some(versions.head.id.render)
+          info.versionId should not be Some("null")
+          kept shouldBe empty
+          // The next PUT is the first by the new state
+          frees shouldBe dataOf(before.last.entry)
+          contents shouldBe (if archived then segments(4, 3, 2) else segments(4, 3))
+
+  for
+    (from, to) <- List(Suspended -> Enabled, Enabled -> Suspended)
+    named <- List(false, true)
+    late <- List(false, true)
+  do
+    val what = if named then "a version with an id" else "the null version"
+    val when = if late then "commits" else "stages its entry"
+    atest(s"$from to $to before a copy of $what onto itself $when: the root object counts the versions"):
+      audited: _ =>
+        for
+          f <- setup()
+          _ <- if named then Future.unit else f.put("k", bytesOf(Large, 1))
+          _ <- f.turn(Enabled)
+          // The versions tree has a node: its first is recorded in the bucket's record, and would collide with `turn`
+          _ <- each(1 to 2)(seed => f.put("other", bytesOf(Inline, seed)))
+          _ <- if named then f.put("k", bytesOf(Large, 1)) else Future.unit
+          _ <- f.turn(from)
+          done = new AtomicBoolean
+          turnOnce = () => if done.compareAndSet(false, true) then f.turn(to) else Future.unit
+          seams = new VersionSeams(f.gateway, f.buckets):
+            override private[objects] def copyRead(): Future[Unit] = if late then Future.unit else turnOnce()
+          _ = if late then seams.atPrepared = _ => turnOnce()
+          _ <- f.through(seams).copyOntoItself("k")
+          _ <- f.drain()
+          versions <- f.versionsOf("k")
+          counts <- countsOf(versions)
+          contents <- f.contents("k")
+        yield
+          // The state that the copy's transaction read decides
+          val state = if late then from else to
+          val left = if !named && state == Suspended then 1 else 2
+          contents shouldBe Vector.fill(left)(bytesOf(Large, 1).toSeq)
+          counts shouldBe Set(left.toLong)
+
+  // -- What stage refuses --
+
+  atest("an archived version found under the id to archive is a collision as any other"):
+    for
+      f <- withNull(archived = true)
+      versions <- f.versionsOf("k")
+      record <- f.buckets.getUnchecked(Bucket).map(_.get)
+      change = VersionChange.Write(versions.head.entry)
+      view <- f.store.versions.view(Bucket, record, "k", change)
+      plan = VersionPlan(record.versioning, view, change, 1, () => 1L)
+        .copy(archive = Some(versions.last.id -> versions.last.value))
+      err <- client.transact: tx =>
+        given Transaction = tx
+        f.store.versions.stage(Bucket, record, Vector(("k", view, plan)), UUID.randomUUID(), 1)
+      .failed
+    yield
+      err shouldBe a[KeyNotAtRevision]
+      err.asInstanceOf[KeyNotAtRevision].key shouldBe VersionId.treeKey("k", versions.last.id)
 
   // -- Copies of an object onto itself --
 

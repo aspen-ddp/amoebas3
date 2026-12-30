@@ -180,30 +180,39 @@ private[amoebas3] final class VersionStore(gateway: Gateway, buckets: BucketRegi
     * the transaction with ConditionFailed. An entry too large for the index (`EntryRoom`) aborts it with
     * InvalidRequest, unless it is no larger than the one it replaces. Both are judged on settled values only, the
     * precondition first. Either refusal may follow an attempt of unknown outcome that recognition did not find
-    * committed, but that committed since and was overwritten: it says that this attempt writes nothing, not that no
-    * earlier one did.
+    * committed, but that committed since: it says that this attempt writes nothing, not that no earlier one did
+    * (`ObjectStore.retriedPut` looks for one).
+    *
+    * With `takesOver`, `entry` has the data of the version it replaces, whose data is then not freed. The caller must
+    * make sure that it does replace that version, and not archive it (`VersionPlan.replaces`).
     *
     * A key found changed since it was read fails KeyNotAtRevision, and a bucket whose versioning was set since `record`
     * was read StaleRecord: the caller starts again, with the record read anew
     */
   def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
-                 precondition: Option[WritePrecondition])(using Transaction): Future[StagedWrite] =
+                 precondition: Option[WritePrecondition], takesOver: Boolean)
+                (using Transaction): Future[StagedWrite] =
     val state = BucketVersioning.of(record)
     if state.isVersioningNever then
-      stageUnversioned(name, record, key, entry, precondition)
+      stageUnversioned(name, record, key, entry, precondition, takesOver)
     else
-      stageVersion(name, record, state, key, entry, precondition)
+      stageVersion(name, record, state, key, entry, precondition, takesOver)
+
+  /** What `plan` frees, but for the current version of `seen` if the write takes its data over */
+  private def freedBy(plan: VersionPlan, seen: KeyView, takesOver: Boolean): Vector[IndexValue] =
+    if takesOver then plan.freed.filterNot(value => seen.current.exists(_.value == value)) else plan.freed
 
   /** `stageWrite` in a bucket that keeps versions. The key is read settled first, though it be new, as the version's
     * ordinal depends on what is there
     */
   private def stageVersion(name: String, record: BucketRecord, state: Versioning, key: String,
-                           entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition])
+                           entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition], takesOver: Boolean)
                           (using tx: Transaction): Future[StagedWrite] =
     val change = VersionChange.Write(entry)
     for
       seen <- view(name, record, key, change)
-      plan = VersionPlan(state, seen, change, entry.lastModifiedMillis, () => random.nextLong())
+      decided = VersionPlan(state, seen, change, entry.lastModifiedMillis, () => random.nextLong())
+      plan = decided.copy(freed = freedBy(decided, seen, takesOver))
       written = plan.index match
         case Some(VersionPlan.NewIndex.Put(value)) => value
         case other => throw new IllegalStateException(s"A write of an object is planned as $other")
@@ -238,7 +247,7 @@ private[amoebas3] final class VersionStore(gateway: Gateway, buckets: BucketRegi
     * unless that value is damaged
     */
   private def stageUnversioned(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
-                               precondition: Option[WritePrecondition])
+                               precondition: Option[WritePrecondition], takesOver: Boolean)
                               (using tx: Transaction): Future[StagedWrite] =
     val change = VersionChange.Write(entry)
     val indexKey = IndexEntries.indexKey(key)
@@ -269,7 +278,7 @@ private[amoebas3] final class VersionStore(gateway: Gateway, buckets: BucketRegi
               case (Some(_), _) | (None, None) => refusedOver(confirmed)
       plan <- planned(name, record, seen, change, entry.lastModifiedMillis)
     yield
-      val frees = BulkDelete.frees(plan.freed.flatMap(_.value.entry), System.currentTimeMillis(),
+      val frees = BulkDelete.frees(freedBy(plan, seen, takesOver).flatMap(_.value.entry), System.currentTimeMillis(),
         gateway.config.dataGracePeriod)
       StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, frees)
 

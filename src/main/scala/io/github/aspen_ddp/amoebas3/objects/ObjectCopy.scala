@@ -100,7 +100,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, request.tags,
             writeId, now, data)
           written <- buckets.answeringGone(request.bucket, record):
-            store.stageWrite(request.bucket, record, request.key, entry, request.precondition)
+            store.stageWrite(request.bucket, record, request.key, entry, request.precondition, takesOver)
           _ =
             if ontoItself && !written.replaced.contains(source.revision) then
               tx.abortAndThrow(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
@@ -116,8 +116,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
               if written.replaced.isEmpty then
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
               Future.unit
-          kept = if takesOver then IndexEntries.dataCleanup(source.entry) else Nil
-          _ <- store.prepareCleanups(written.cleanups.filterNot((cleanup, _) => kept.contains(cleanup)))
+          _ <- store.prepareCleanups(written.cleanups)
           _ <- store.copyPrepared()
         yield
           written.info

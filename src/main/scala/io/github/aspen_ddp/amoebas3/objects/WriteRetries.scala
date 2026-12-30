@@ -15,14 +15,14 @@ private[amoebas3] object WriteRetries:
   /** `attempt` until it succeeds, under `client`'s retry strategy. Aborts try again; so do the failures of a write that
     * found its key or tree changed since its read, a collision creating a tree's first node, a live bucket's tree
     * found gone (StaleWritePath, a stale read), and a bucket's record read before its versioning was set (StaleRecord),
-    * as an abort would. After TransactionOutcomeUnknown or KeyAlreadyExists
-    * (which may be the attempt's own insert, replayed), `recognise` comes first: the result of the write that
-    * committed, or `None` if none did, and `attempt` runs again. Where the keys have one writer, that write is an
-    * attempt of this call. Where they have several, as a repack step's offset in the new tree or its switch, it may be
-    * another process's: `recognise` must accept either's, so either's must do for the caller, and what this call's own
-    * attempt allocated must not matter. Anything else, a failure of `recognise` included, ends the request: a refusal
-    * (AccessDenied, of a bucket recreated meanwhile) as ServiceUnavailable if an attempt ever ended so, as what
-    * `recognise` reads of a bucket deleted since does not prove that it did not commit
+    * as an abort would. After TransactionOutcomeUnknown or KeyAlreadyExists (which may be the attempt's own insert,
+    * replayed), `recognise` comes first: the result of the write that committed, or `None` if none did, and `attempt`
+    * runs again. Where the keys have one writer, that write is an attempt of this call. Where they have several, as a
+    * repack step's offset in the new tree or its switch, it may be another process's: `recognise` must accept
+    * either's, so either's must do for the caller, and what this call's own attempt allocated must not matter. Anything
+    * else, a failure of `recognise` included, ends the request: a refusal (AccessDenied, of a bucket recreated
+    * meanwhile) as ServiceUnavailable if an attempt ever ended so, as what `recognise` reads of a bucket deleted since
+    * does not prove that it did not commit
     */
   def retried[T](client: AspenClient, site: String)(recognise: () => Future[Option[T]])
                 (attempt: () => Future[T]): Future[T] =

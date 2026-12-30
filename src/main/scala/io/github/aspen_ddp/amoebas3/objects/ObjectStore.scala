@@ -232,8 +232,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     * In a bucket that keeps versions, a version written by an attempt of unknown outcome is also looked for among those
     * archived since. An attempt found not to have committed may still do so, and another one would then make a second
     * version of the same object. So every attempt after it must replace what a look for that version found at the key;
-    * if not, there is another look first. InternalError is left for a version that was deleted since, or one that is
-    * becoming current again just then
+    * if not, there is another look first. That holds within one incarnation of the bucket: an attempt made in one
+    * deleted since cannot commit into the bucket recreated, whose key is written as any other, once the request passed
+    * its access check.
+    *
+    * InternalError is left for a version that was deleted before the first look, or one that is becoming current again
+    * just then. One that committed only after that look, and was deleted before the next, is not told from one that
+    * never committed: the object is written again, as if the request had come after the delete.
+    *
+    * A refusal of a later attempt, for its condition or its entry's size, may be due to the object itself, committed
+    * late: it is the answer only if a look does not find that. An attempt may commit even after that look
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
                                  (attempt: (Long, (BucketRecord, StagedWrite) => Unit) => Future[ObjectInfo])
@@ -245,14 +253,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     @volatile var uncertain: List[(BucketRecord, StagedWrite)] = Nil
     // The time given to the latest attempt
     @volatile var latest = 0L
-    // The key's revision (None: absent) at the last look for what the uncertain attempts wrote. None before the first
+    // The key's revision (None: absent) at the last look for what the uncertain attempts wrote, in the incarnation of
+    // the bucket that the latest of them was made in. None before the first
     @volatile var looked: Option[Option[ObjectRevision]] = None
-    // Whether an attempt found that the bucket keeps versions
-    @volatile var versioned = false
+    // Whether the next attempt is to look first: the latest one staged found the bucket to keep versions, and to be the
+    // incarnation in which an uncertain attempt may still commit
+    @volatile var looksFirst = false
 
     def onceStaged(record: BucketRecord, staged: StagedWrite): Unit =
-      versioned = staged.info.versionId.isDefined
-      if versioned then
+      looksFirst = staged.info.versionId.isDefined && uncertain.headOption.exists(_._1.creationId == record.creationId)
+      if looksFirst then
         for
           seen <- looked
           if seen != staged.replaced
@@ -260,14 +270,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
           // An uncertain attempt may have committed since that look
           throw KeyNotAtRevision(IndexEntries.indexKey(key), seen.orElse(staged.replaced).get)
       attempted = Some((record, staged))
-
-    // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
-    // earlier attempt read: an attempt that fails before then never reaches its commit
-    def freshAttempt(): Future[ObjectInfo] =
-      attempted = None
-      // No two alike, even if the clock steps back
-      latest = math.max(System.currentTimeMillis(), latest + 1)
-      attempt(latest, onceStaged)
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -280,7 +282,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       uncertain.map(_._2.info).find(_.lastModified == info.lastModified)
         .fold(info)(written => info.copy(tags = written.tags))
 
-    /** The version that an uncertain attempt wrote, current or archived by now */
+    /** The object that an uncertain attempt wrote, current or archived by now, in the incarnation of the bucket that
+      * the latest of them was made in: one deleted since reads as empty
+      */
     def look(): Future[Option[ObjectInfo]] =
       val record = uncertain.head._1
       buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).flatMap: held =>
@@ -293,6 +297,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
             val ids = uncertain.map((_, staged) => Versions.idOf(IndexValue().withEntry(staged.entry))).toSet
             versions.archivedWrite(name, record, key, writeId, ids)
         found.map(_.map(entry => asWritten(IndexEntries.info(key, entry, record))))
+
+    // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
+    // earlier attempt read: an attempt that fails before then never reaches its commit
+    def freshAttempt(): Future[ObjectInfo] =
+      attempted = None
+      // No two alike, even if the clock steps back
+      latest = math.max(System.currentTimeMillis(), latest + 1)
+      attempt(latest, onceStaged).recoverWith:
+        case refusal @ (_: ConditionFailed | _: S3Error.InvalidRequest) if uncertain.nonEmpty =>
+          look().flatMap(_.fold(Future.failed(refusal))(Future.successful))
 
     /** Aborts and Unknown outcomes try again; so does a write that found the key, the tree or the bucket's versioning
       * changed since its read, or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the
@@ -319,9 +333,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
                 looked = Some(last.replaced)
                 freshAttempt()
               case PutRecognition.Unknowable =>
-                val found = if versioned then look() else Future.successful(None)
+                val found = if last.info.versionId.isDefined then look() else Future.successful(None)
                 found.map(_.getOrElse(throw S3Error.InternalError()))
-          case _ if versioned && uncertain.nonEmpty =>
+          case _ if looksFirst =>
             look().flatMap(_.fold(freshAttempt())(Future.successful))
           case _ => freshAttempt()
     .flatMap: info =>
@@ -351,8 +365,9 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   /** Stages `entry` as the current version of `key` in the bucket `record` describes: see `VersionStore.stageWrite` */
   private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
-                                   precondition: Option[WritePrecondition])(using Transaction): Future[StagedWrite] =
-    versions.stageWrite(name, record, key, entry, precondition)
+                                   precondition: Option[WritePrecondition], takesOver: Boolean = false)
+                                  (using Transaction): Future[StagedWrite] =
+    versions.stageWrite(name, record, key, entry, precondition, takesOver)
 
   /** Fails ConditionFailed if `precondition` is false now, from a settled read of `key` in the index of the bucket
     * `record` describes; no read without one. What it finds may change before the write commits: `stageWrite` decides.

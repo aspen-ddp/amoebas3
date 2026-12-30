@@ -111,7 +111,11 @@ object VersionPlan:
 
   /** `random` makes the new version's id and a promotion's mark, `now` is the time of the change. In a bucket that
     * never had versioning a current value with a version is `StaleRecord`, and so is any archived version. A state that
-    * is not known counts as enabled, which destroys nothing
+    * is not known counts as enabled, which destroys nothing.
+    *
+    * `state` may be out of date otherwise too, and nothing notices. A write that read Suspended, and commits after
+    * Enabled was acknowledged, still replaces the null version, as if it had come first. No version with an id is
+    * affected
     */
   def apply(state: Versioning, view: KeyView, change: VersionChange, now: Long, random: () => Long): VersionPlan =
     if state.isVersioningNever then

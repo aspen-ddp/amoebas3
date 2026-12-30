@@ -66,9 +66,10 @@ trait VersionFixtures extends DeleteFixtures:
       beforeView(views.incrementAndGet()).flatMap(_ => super.confirmHeld(name, record, key))
 
     override private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String,
-                                              entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition])
+                                              entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition],
+                                              takesOver: Boolean)
                                              (using tx: Transaction): Future[VersionStore.StagedWrite] =
-      super.stageWrite(name, record, key, entry, precondition).map: write =>
+      super.stageWrite(name, record, key, entry, precondition, takesOver).map: write =>
         staged = write :: staged
         onStaged(stagings.incrementAndGet(), tx)
         write
@@ -152,8 +153,9 @@ trait VersionFixtures extends DeleteFixtures:
         case CleanupEntry.Entry.FreeObject(freed) => List(freed.rootObject)
       .map(_.toList).flatten)
 
-    /** Makes `change` of `key` in one transaction, as the planner says */
-    def change(key: String, change: VersionChange): Future[VersionPlan] =
+    /** Makes `change` of `key` in one transaction, as the planner says. `beforeCommit` runs once it is staged */
+    def change(key: String, change: VersionChange, beforeCommit: () => Future[Any] = () => Future.unit)
+        : Future[VersionPlan] =
       val now = System.currentTimeMillis()
       for
         record <- f.buckets.getUnchecked(Bucket).map(_.get)
@@ -164,6 +166,7 @@ trait VersionFixtures extends DeleteFixtures:
           tx.replaySafe("test: a key without a version")
           f.store.versions.stage(Bucket, record, Vector((key, view, plan)), UUID.randomUUID(), now)
             .flatMap(f.store.prepareCleanups)
+            .flatMap(_ => beforeCommit())
       yield plan
 
   /** The segment or root object that holds the data of `entry`, if any */
