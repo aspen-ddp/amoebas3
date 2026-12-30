@@ -158,6 +158,27 @@ class VersionedBatchDeleteSuite extends VersionFixtures:
         store.inserted should have size 1
         left.map(_.id) shouldBe Vector(kept.id)
 
+  tested("a key of up to 100 versions is not divided, one of more fills up the batch before it"): f =>
+    val versions = Vector("a" -> 1, "b" -> 100, "c" -> 1, "d" -> 150)
+    for
+      _ <- f.turn(Enabled)
+      _ <- each(versions): (key, n) =>
+        f.put(key, bytesOf(10, 1)).flatMap(_ => fill(f, key, n - 1))
+      before <- f.versions
+      store = new Batches(f)
+      sizes = new ConcurrentLinkedQueue[Int]
+      _ = store.atBatch = _ => f.versions.map(some => sizes.add(some.values.map(_.size).sum))
+      ids = versions.flatMap((key, _) => before(key)).map: v =>
+        mention(before.find(_._2.contains(v)).get._1, Some(shown(v)))
+      answers <- deleteMany(store, ids)
+      left <- f.versions
+    yield
+      answers shouldBe ids.map(id => removed(id.versionId))
+      store.batches shouldBe List(Seq("a"), Seq("b"), Seq("c", "d"), Seq("d"))
+      // What was there as each was staged
+      sizes.asScala.toList shouldBe List(252, 251, 151, 51)
+      left shouldBe empty
+
   tested("10,000 versions of a key, deleted page by page as they are listed, are all gone in 10 transactions a page"):
     f =>
       val total = 10000
@@ -622,6 +643,25 @@ class VersionedBatchDeleteSuite extends VersionFixtures:
         _ <- f.overwriteArchived(k, before.last.id, Garbage)
         _ <- f.remove(k, Some(shown(before.head)))
       yield ()))
+
+  tested("null and the readable id of a damaged current value, where a batch is full after one of them"): f =>
+    // 99 names before those of `k`, or of `l`
+    val fillers = Vector.tabulate(99)(i => mention(f"a$i%02d", NoVersion))
+    for
+      _ <- each(List("k", "l"))(putAll(f, _, List(1)))
+      _ <- f.turn(Enabled)
+      _ <- each(List("k", "l"))(putAll(f, _, List(2)))
+      made <- f.versions
+      _ <- each(List("k", "l"))(k => damageWriteId(f, k, made(k)))
+      readable = (k: String) => mention(k, Some(made(k).head.id.render))
+      nullFirst <- deleteMany(f.store, fillers ++ Vector(mention("k", Null), readable("k")))
+      idFirst <- deleteMany(f.store, fillers ++ Vector(readable("l"), mention("l", Null)))
+      left <- each(List("k", "l"))(f.shape(_, seeds))
+    yield
+      // Null is the damaged value while that is there, and then the version under it
+      nullFirst.drop(99) shouldBe Vector(removed(Null), ok)
+      idFirst.drop(99) shouldBe Vector(removed(readable("l").versionId), removed(Null))
+      left shouldBe Vector(Vector("null" -> 1), Vector.empty)
 
   for (what, n, damage) <- aliases; nullFirst <- List(false, true) do
     tested(s"null ${if nullFirst then "before" else "after"} $what: answered, and left, as by single DELETEs"): f =>

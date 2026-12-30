@@ -69,7 +69,7 @@ private[objects] object BatchDelete:
         Success(result)
 
   /** What one batch is to do at one key: `mentions`, all of them without a version, or each with one. Those of one
-    * version are all in one batch
+    * version are all in one batch, and those of all versions of the key too, if they are no more than a batch takes
     */
   private final case class KeyMentions(key: String, mentions: Vector[Mention]):
     /** The mentions of each version named, in the order of the request */
@@ -101,9 +101,11 @@ private[objects] object BatchDelete:
   *
   * The versions named of one key are removed together, up to a batch's worth in one transaction, the oldest first, so
   * that the current version, if it is named, goes last, and one version at most is brought back. But `null` comes after
-  * all ids, wherever its version is. If they fill their batches it goes in the next one: when it is archived, and all
-  * newer versions went before it, it is current until then, and stays so if that batch fails, which its mention is
-  * answered. If it is current itself, one version is brought back as it goes.
+  * all ids, wherever its version is. A key of up to a batch's worth of versions is done in one batch, and what is set
+  * aside of it in the order of the request. Only a key of more goes over several, in the order above, not the
+  * request's. `null` may then go in a later batch than the ids: when it is archived, and all newer versions went before
+  * it, it is current until then, and stays so if that batch fails, which its mention is answered. If it is current
+  * itself, one version is brought back as it goes.
   *
   * The mentions of one version are judged in order on it, and those after the first that passes find nothing. Two names
   * of one version, `null` and an id, which only damage can give it, set the key aside: once the first removed it the
@@ -146,15 +148,21 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
     .flatMap(_ => aside.finishAll())
     .map(_ => mentions.map(_.result))
 
-  /** `keys`, with their mentions, in batches of `BulkDelete.MaxBatch` versions, each as full as it can be */
+  /** `keys`, with their mentions, in batches of up to `BulkDelete.MaxBatch` versions. A key of no more versions than
+    * that is not divided, though the batch before it be not full then: its mentions may have to be finished in the
+    * order of the request. One of more fills up the batch before it and goes on in the next ones
+    */
   private def batches(keys: Vector[(String, Vector[Mention])]): Vector[Vector[KeyMentions]] =
-    // Each as many as a batch has room for: a key of more versions goes over several
     val pieces = keys.flatMap: (key, mentions) =>
       val whole = KeyMentions(key, mentions)
-      if whole.isPlain then Vector(whole)
+      if whole.size <= BulkDelete.MaxBatch then Vector(whole)
       else whole.versions.sortBy(_._1)(using oldestFirst).map((_, some) => KeyMentions(key, some))
-    pieces.grouped(BulkDelete.MaxBatch).toVector.map: batch =>
-      // In the order of the request again: if the key is set aside they are finished in it
+    pieces.foldLeft(List.empty[Vector[KeyMentions]]):
+      case (last :: full, piece) if last.map(_.size).sum + piece.size <= BulkDelete.MaxBatch =>
+        (last :+ piece) :: full
+      case (all, piece) => Vector(piece) :: all
+    .reverse.toVector.map: batch =>
+      // The pieces of one key together, in the order of the request again
       batch.map(_.key).distinct.map: key =>
         KeyMentions(key, batch.filter(_.key == key).flatMap(_.mentions).sortBy(_.place))
 
