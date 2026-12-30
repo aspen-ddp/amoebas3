@@ -1,7 +1,8 @@
 # Object versioning
 
-Date: 2026-12-29. Status: approved, not yet built. The first item of Phase 3
-(`../aspen/docs/potential_integrations/s3.md`).
+Date: 2026-12-29. Status: implemented. The first item of Phase 3
+(`../aspen/docs/potential_integrations/s3.md`). Where the code came to differ from what was approved, this says what the
+code does; what remains open is in `Backlog.txt`.
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided, "shown" what was proposed to
 the user, who did not object, "my call" a choice made while writing this, open to correction.
@@ -63,13 +64,15 @@ included (`EntryRoom`), and one version's may take most of that.
 **The bucket's record** gets `versions_root`, the encoded Root of the versions tree, and `versioning`: `NEVER` (0),
 `ENABLED`, `SUSPENDED`. A value that is not known is logged and read as `ENABLED`, which destroys nothing. CreateBucket
 writes the root of an empty tree, which allocates nothing. `RootField` gets `BucketVersions(3)`. `FreeBucket` gets the
-root.
+root. A bucket made before this has no such root and cannot be given versions: PutBucketVersioning answers
+`InvalidRequest`.
 
 **An index value** gets a third case, `DeleteMarker`: owner (the bucket's, whoever deletes; my call), time in ms, write
 id and version.
 
 **A version**, a message in `ObjectEntry` (field 16) and in `DeleteMarker`. Fields 17 to 19 stay free for Object Lock's
-retention mode, retention date and legal hold.
+retention mode, retention date and legal hold. Field 20 of `ObjectEntry`, `unreadable`, has the bytes of a version that
+does not parse and became current again (see Damage).
 
 | Field | Meaning |
 |---|---|
@@ -132,21 +135,34 @@ A `Delete` writes a delete marker as its new version, over a missing key and ove
 
 **What a write replaces decides, not only what the record says.** A request that read the record as `Never` and then
 finds a current value with a version message is made again with a fresh record. So a PUT under way while versioning is
-turned on never destroys a version with an id. It may still replace a null version, as if it had come first: it began
-before PutBucketVersioning ended.
+turned on never destroys a version with an id. It may still replace or delete the null version, as if it had come
+first: it began before PutBucketVersioning ended. The same holds for a write that read `Suspended` and commits after
+`Enabled` was answered. It replaces the null version, also one that another write archived meanwhile, and no other.
 
 **Requirements of the transaction**: the index key at the revision read whenever the plan writes it; each version
 removed at its revision; and what is archived is inserted under `DoesNotExist`. That is enough for "none is left", too:
-every archiving rewrites the index key. A new current version guards the bucket live, a delete marker as well, as it
-makes the bucket non-empty; `Remove` needs no guard, as a delete today. All changes to one tree go into one
-`prepareUpdates`.
+every archiving rewrites the index key. A new current version guards the bucket live and the same that was checked
+(`prepareGuardSame`), a delete marker as well, as it makes the bucket non-empty; `Remove` needs no guard, as a delete
+today. All changes to one tree go into one `prepareUpdates`.
 
 **The pin** is the index key's revision or that of a version removed. A new key is replay safe as today.
 
 **Damage.** An index value that does not parse is replaced as today, its data leaked and logged. As it may have named
 the null version, the plan is then given the key's archived versions by a walk, takes the null version and the greatest
-ordinal from them, and so keeps the rules. A damaged archived version is listed as an empty object under the id in its
-tree key, and can be deleted by that id. When it is to become current it is moved as it is.
+ordinal from them, and so keeps the rules. While it is current it is called `null`, whatever version it was: a DELETE of
+`null` removes it, and brings back what is archived. A write over it chooses a new `last_promotion`. A DELETE by the id
+of a version that is not found, and that the damaged value may be, fails with a `500`, rather than say that it is gone.
+
+A damaged archived version is listed as an empty object under the id in its tree key, and can be deleted by that id.
+When it becomes current it keeps that id: the index gets an entry with its version message, and in `unreadable` the
+bytes that do not parse. From then on it is a version like any other, but for its content: it is archived and brought
+back under its id, and its data is leaked when it goes. If the index has no room for the bytes they are left out. Reads
+of it fail while it is current, also if some of it could be read while it was archived.
+
+If the root of the versions tree in the bucket's record is damaged, the tree reads as empty: archived versions are not
+found nor listed, and a DELETE by id of a current version over them brings none back but leaves the key without any.
+Reads of current versions and the PUT of a new key work. A write that must archive never overwrites instead: it is tried
+again until its client gives up, as every write is over a damaged index root.
 
 ## Requests (A)
 
@@ -170,18 +186,22 @@ used again.
 A delete racing with a read of the version it brings back thus never makes that version seem gone, and a stream of
 writes to the key does not hold the read up.
 
-**A copy** may have a version as its source. It guards the source's entry in the tree it was read from. The root
-object's reference count is as today: one for each entry that names it, in either tree. Moving an entry changes no
-count. Onto itself, a copy takes over the old entry's data only if that entry is replaced, not if it is archived: then
-it is an ordinary copy.
+**A copy** may have a version as its source. If the two share a root object, it guards the source's entry in the tree it
+was read from. A source stored inline or in one segment is copied, not guarded, as its bytes were read whole from one
+version. A delete marker is no source: the backend fails `DeleteMarkerRead`, which L answers with `InvalidRequest` if
+the request named the marker, else with `NoSuchKey`. The root object's reference count is as today: one for each entry
+that names it, in either tree. Moving an entry changes no count. Onto itself, a copy takes over the old entry's data
+only if that entry is replaced, not if it is archived: then it is an ordinary copy.
 
 **Tags and ACL** of a version change its entry where it is, at its revision.
 
 **DeleteObjects** goes on in batches of up to 100 changes a transaction (`BulkDelete`), as a versioned bucket is emptied
-by it. Its batches hold keys with their plans instead of entries. The mentions of one key are planned together where
-their order allows, so the current version is replaced once however many are deleted. A key with more mentions than fit
-is done over several transactions, the archived ones first. A batch is also limited to 256 KiB of moved entries (my
-call). What cannot be done in a batch goes, as today, to the single delete.
+by it. Its batches hold keys with their plans instead of entries. The versions named of one key are planned together, so
+the current version is replaced once however many are deleted. A key with more than 100 is done over several
+transactions, the oldest first and `null` last, whatever the order of the request. A key named both with and without a
+version, or more than once without in a bucket that is not `Never`, goes to the single delete, in the request's order. A
+batch is also limited to 256 KiB of moved entries (my call). What cannot be done in a batch goes, as today, to the
+single delete.
 
 **ListObjectVersions** reads a page of the index, then the same key range of the versions tree, then the index again.
 The index comes first, so an archiving in between shows a version twice, which is dropped, never not at all. Only a
@@ -190,6 +210,11 @@ two reads of the index is read anew by itself, until they are unchanged over the
 that, so a busy key does not hold up a listing. A page costs about twice its index leaves: accepted (my call). A
 `version-id-marker` need not exist any more, as its place is in the id. For `null` it is looked up; if it is gone, the
 key is listed from its newest version again, twice rather than not at all (my call).
+
+An archived null version under a current value that was damaged in the index is not listed, nor found by a GET of
+`null`, while that value is there: both would be `null`, and a listing could not tell where to go on. A page that lists
+the damaged value ends before it, so whoever deletes what each page lists gets to it. A backup made of listings misses
+it without a sign.
 
 **Plain listings** pass over delete markers as over tombstones.
 
@@ -200,7 +225,8 @@ after the settings object, and judge by this second read: today it reads the rec
 with the new revision. Setting the state that is there writes nothing.
 
 **DeleteBucket** finds a bucket empty if its index has only tombstones and its versions tree has no entry. The first
-implies the second, unless there was damage; checking both destroys nothing that a client could still list.
+implies the second, unless there was damage; checking both destroys nothing that a client could still list. A versions
+tree whose root has no node, as that of every `Never` bucket, is not read.
 
 ## Lifecycle (L judges, A carries out)
 
@@ -246,7 +272,8 @@ ListObjects. A `Never` bucket lists its objects with the id `null`.
 | No such version: DELETE | `204` |
 | GET or HEAD of a delete marker by its id | `405 MethodNotAllowed`, `x-amz-delete-marker: true`, `Last-Modified` |
 | GET or HEAD without an id, the current version a marker | `404 NoSuchKey`, `x-amz-delete-marker: true` and `x-amz-version-id` |
-| Tags, ACL or attributes of a marker, or a marker as a copy's source | `405`; without an id `NoSuchKey`; a copy's source by id `InvalidRequest` |
+| Tags, ACL or attributes of a marker | `405`; without an id `NoSuchKey` |
+| A marker as a copy's source, of CopyObject or UploadPartCopy | `400 InvalidRequest`; without an id `NoSuchKey` |
 
 Who may not list a bucket's versions gets `AccessDenied` for `NoSuchVersion`, and none of the marker headers, as for
 `NoSuchKey` today.
@@ -269,12 +296,13 @@ A copy of an object onto itself without new metadata stays `InvalidRequest`, but
 |---|---|
 | `s3:GetObjectVersion`, `s3:GetObjectVersionTagging`, `s3:GetObjectVersionAttributes`, `s3:ListBucketVersions` | The owner and a `Read` grant |
 | `s3:PutObjectVersionTagging`, `s3:DeleteObjectVersionTagging` | The owner and a `Write` grant |
-| `s3:DeleteObjectVersion`: any DELETE with a `versionId` | The owner alone (decided) |
+| `s3:DeleteObjectVersion`: DeleteObject, or a key of DeleteObjects, with a `versionId` | The owner alone (decided) |
 | `s3:PutBucketVersioning`, `s3:GetObjectVersionAcl`, `s3:PutObjectVersionAcl` | The owner alone |
 
-With a `Write` grant one can thus overwrite and delete, but not destroy history. That includes `versionId=null` in a
-`Never` bucket, which a `Write` grant allows today. A version's own ACL gives reading it as an object's does. A policy
-that lets everyone read objects does not cover old versions, as on AWS.
+With a `Write` grant one can thus overwrite and delete, but not destroy a version that has an id; the null version one
+can replace, unless the bucket is `Enabled`. To delete `versionId=null` takes the owner in a `Never` bucket too, where a
+`Write` grant allowed it before. A version's own ACL gives reading it as an object's does. A policy that lets everyone
+read objects does not cover old versions, as on AWS.
 
 **`StorageBackend`** gets `getBucketVersioning`, `putBucketVersioning` and `listObjectVersions`, with defaults as for
 lifecycle; `versionId` in the requests that lack it; and the id of the version changed as the answer of `putObjectAcl`

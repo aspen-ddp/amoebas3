@@ -55,12 +55,13 @@ Work in progress. Implemented so far:
 - Lifecycle rules: objects expire by age or date, and unfinished multipart uploads are given up (see Lifecycle rules
   below). Validated on three real host processes with `scripts/lifecycle.sh`, which kills the gateway that runs the
   rules, and the s3-tests of the library's Phase 1 and Phase 2 lists, 23 of them lifecycle tests
+- Object versioning: a bucket can keep every version of its objects (see Versioning below). Validated on three real host
+  processes on 2026-12-30 with `scripts/versioning.sh`, which kills a gateway amid writes and deletes of a few keys, the
+  rclone and mc smoke tests, and the s3-tests of the library's three lists: 460 of all 998 passed
 - Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
   0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
   cycle with small data on three real host processes on 2026-12-29, as did the library's other eight clients. All
-  passed; what was noticed on the way (waits of 5 s among it) is in `ValidationFindings.txt`. Of ceph's
-  s3-tests 402 of 998 (40.3%) passed that day, all those on the library's two lists among them; most of the others
-  need features that it does not have
+  passed; what was noticed on the way (waits of 5 s among it) is in `ValidationFindings.txt`
 
 The `amoebas3` program creates services, manages accounts, access keys and grants, and serves a gateway: see Running
 below.
@@ -177,13 +178,14 @@ The bucket is created over S3, with any client, while the gateway of the steps a
 `grant` sets what the account may do in the bucket, in place of what it could do before. A grant holds for the whole
 bucket:
 
-- `read`: GET and HEAD of objects, their tags and attributes, listing them, and HeadBucket
+- `read`: GET and HEAD of objects, their tags and attributes, listing them, and HeadBucket, old versions included
 - `write`: PUT, multipart uploads, DELETE, and setting and removing tags. It does not include read. As on AWS, a write
   with `If-Match` needs read too, and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and
-  a delete with `If-Match: *`, do not
+  a delete with `If-Match: *`, do not. It does not include deleting a version by its id (see Versioning below)
 - a copy needs read where its source is and write where its target is
 - either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
-- deleting the bucket, the ACL calls, and a write that asks for a public ACL stay the owner's alone
+- deleting the bucket, setting its versioning, the ACL calls, and a write that asks for a public ACL stay the owner's
+  alone
 
 Anything else is answered `403 AccessDenied`. The bucket's owner has every right on every object in it, whoever wrote
 it; having written an object gives no right to it. There are no users within accounts, and no ACL or policy shares a
@@ -248,6 +250,51 @@ ACLs opened, objects included.
   that the bucket already has take effect again
 - An ACL or an ownership with a value this version does not know counts as private, and as ACLs off. So does a
   missing one. Only `delete-bucket-ownership-controls`, `ObjectWriter` or `BucketOwnerPreferred` turns ACLs on
+
+### Versioning
+
+A bucket can keep every version of its objects, so that an overwrite or a delete loses nothing. Its owner turns that on
+over S3, and can later suspend it, but not turn it off:
+
+```
+aws s3api put-bucket-versioning --endpoint-url http://localhost:9000 --bucket photos \
+  --versioning-configuration Status=Enabled                         # or Suspended
+aws s3api list-object-versions --endpoint-url http://localhost:9000 --bucket photos
+aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key a.jpg --version-id <id> a.jpg
+```
+
+- A PUT, copy or CompleteMultipartUpload while `Enabled` adds a version with an id of its own. While `Suspended` it
+  makes the version `null`, in place of the `null` version the key had, if any; versions with an id stay. What was
+  written before versioning was set is the `null` version too
+- **A DELETE without a `versionId` destroys nothing while `Enabled`**: it puts a delete marker on top, and the object
+  reads as gone. While `Suspended` the marker takes the place of the `null` version. **A DELETE with a `versionId`
+  removes that version for good**, or that marker. If it was the current one, the one before it becomes current again:
+  so deleting the marker brings a deleted object back
+- Copying an old version onto its own key also brings it back, as the current version
+- **Only the bucket's owner can delete a version by its id**, `null` included, also in a bucket without versioning,
+  where `write` is enough for the same DELETE without the id. So an account with `write` can overwrite and delete, but
+  destroy no version that has an id. Old versions can be read by whoever the owner granted `read`, but not through a
+  policy or bucket ACL that makes the bucket public
+- A DELETE without a `versionId` but with a condition, `If-Match: *` too, over a delete marker is `412`: there is no
+  object
+- Versions take space until they are deleted, by hand or by a lifecycle rule (below). DeleteBucket needs every version
+  and marker gone
+- **A bucket created before this version of amoebas3 cannot keep versions**: turning it on is `400 InvalidRequest`.
+  Create a new bucket and copy the objects
+- A request that is under way when versioning is first set may still replace or delete an object as before. Let such
+  requests finish before you rely on it. Likewise one under way when `Suspended` becomes `Enabled` may still replace the
+  `null` version
+- **Turn versioning on only when every gateway of the service, and every Aspen host, runs a version that knows it.** An
+  older gateway would overwrite and delete as if there were none, and an older host cannot finish the splits of the tree
+  that old versions are kept in
+- A request to a bucket whose versioning was never set makes no more reads or writes than before. While `Enabled`, 32
+  writers overwriting small objects managed about three quarters of what they did in such a bucket
+- A version whose entry is damaged is listed as an empty object, and can be deleted by the id shown. If that is the
+  current one and shown as `null`, an older `null` version of the same key is neither listed nor found until it is
+  deleted
+
+[async-s3-server's README](../async-s3-server/README.md#versioning) has the details: the headers, the rights and what
+is refused.
 
 ### Tags and attributes
 
@@ -363,8 +410,14 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
 - Expired objects are deleted by a run, one a day for each bucket with rules, soon after midnight UTC, when objects fall
   due. New rules get a run of their own within about a quarter of an hour. Either comes later if the gateways are busy
   with other buckets' runs. Until its run reaches it, an expired object can still be read
-- A deletion is for good, as there are no versions. An object overwritten, or whose tags changed, before its deletion
-  commits is judged anew. Once a put or delete of the rules has been answered, nothing more is deleted by the old ones
+- In a bucket whose versioning was never set a deletion is for good. In others an object that expires gets a delete
+  marker, as from a DELETE without a `versionId`, and what removes old versions for good is
+  `NoncurrentVersionExpiration`: a version goes `NoncurrentDays` after another took its place, if at least
+  `NewerNoncurrentVersions` old ones, if given, are newer. A delete marker with no version left under it goes by
+  `ExpiredObjectDeleteMarker`, or once it is as old as an `Expiration` says. While versioning is
+  `Enabled`, a rule with only an `Expiration` thus frees no space: give it a `NoncurrentVersionExpiration` too
+- An object overwritten, or whose tags changed, before its deletion commits is judged anew. Once a put or delete of the
+  rules has been answered, nothing more is deleted by the old ones
 - **Keep the gateways' clocks in step.** An object's age runs from the clock of the gateway that wrote it to that of the
   gateway that runs the rules: if the second is ahead of the first, the object is deleted early by as much
 - Any gateway of the service may run a bucket's rules, one at a time. If the one that does dies, the run goes on where
@@ -373,7 +426,6 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
   `--data-grace-period`, as for any delete
 - An object that cannot be deleted in five attempts is logged and left to the next run. So is the rest of a bucket whose
   run could not go on for 10 minutes
-- Rules on versions (`ExpiredObjectDeleteMarker`, `NoncurrentVersionExpiration`) are kept and shown, but do nothing yet
 - A request to a bucket without rules makes no more reads than before. With rules, GET, HEAD, PUT, copy and
   CompleteMultipartUpload cost one more settled read if the gateway does not have the rules in memory
 - If the rules are damaged or lost, `get-bucket-lifecycle-configuration` fails, nothing expires, and answers go without
@@ -431,10 +483,12 @@ scripts/takeover.sh                           # a gateway killed amid its work, 
                                               # and its removal (needs uv)
 scripts/lifecycle.sh                          # 10,020 objects expire though the gateway deleting them is killed,
                                               # and others stay (needs uv)
+scripts/versioning.sh                         # every version kept that nobody deleted, though a gateway is killed amid
+                                              # writes and deletes of a few keys (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 
-`scripts/s3-tests.sh` passes when every test of the library's pass lists (Phase 1 and Phase 2) passes, except those
+`scripts/s3-tests.sh` passes when every test of the library's pass lists (Phases 1, 2 and 3) passes, except those
 listed in `scripts/s3-tests/exceptions.txt`: known gaps of amoebas3 on real hosts, each with its reason. A day of a
 lifecycle rule lasts 10 s in that run.
 

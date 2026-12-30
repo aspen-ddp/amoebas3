@@ -9,18 +9,17 @@ FreeObject entries of one root object that fall due together collide
   measured. No data is at risk: each entry is handled in the end.
   Possible fix: handle the entries of one root object in sequence.
 
-InFlightSweepSuite "a long sweep does not make the stamp's holder exit" fails now and then
-  It asserts that its first sweep is slow enough to span several stamps (over 2000 ms, four stamp intervals), which a
-  fast or idle machine can beat. A failure of that assertion says nothing about the sweep itself.
-  It has a second way of failing, `exits.get shouldBe 0` with 1, seen twice on 2026-12-26 (once in a full run, once
-  alone just after), then not in three runs alone. There the gateway gave up its stamp during the sweep. The cause is
-  not proven.
+InFlightSweepSuite "a long sweep does not make the stamp's holder exit" may still fail now and then
+  `exits.get shouldBe 0` with 1, seen twice on 2026-12-26 (once in a full run, once alone just after), then not in three
+  runs alone: the gateway gave up its stamp during the sweep. The cause is not proven. It stamps every 500 ms, so a
+  pause of the JVM may do it, as it did in the tests repaired since. Its other way of failing, on a fast machine, is
+  repaired.
 
 ServeSuite "a write of the first process survives a forced start of the second" timed out once (120 s)
   Seen once in five full runs, never alone; the cause is not proven. Likely the test's timing: its first gateway stamps
   every 300 ms and exits if no stamp commits for 600 ms. A stall that long before it settles leaves the test waiting
-  for a settling that never comes. Make the test fail at once when that gateway exits first, or give it a longer
-  interval.
+  for a settling that never comes. A pause of the JVM was shown to do just that to a test of LivenessSuite. Make this
+  test fail at once when that gateway exits first, or give it a longer interval, as those were given.
 
 The drainer frees each entry in transactions of its own
   An entry's end is a commit of its queue, whatever the entry frees. Ending several entries of one queue in one
@@ -35,13 +34,14 @@ FreeBucket stalls on a part whose data cannot be read
 
 A bucket with a lost tree node, or a state object that cannot be read, cannot be deleted
   A damaged value or a lost state never blocks a deletion, but these do: DeleteBucket and its task read the bucket's
-  state object and its index and uploads trees, and fail or retry for ever without them. A lost node of the bucket
-  registry itself does the same to every bucket in it. A state object that
-  cannot be read, but is not proven deleted, may come back, and a write may then still commit.
+  state object and its index, uploads and versions trees, and fail or retry for ever without them. A lost node of the
+  bucket registry itself does the same to every bucket in it. A state object that cannot be read, but is not proven
+  deleted, may come back, and a write may then still commit.
 
-scripts/cluster.sh failed once at service-create
+scripts/cluster.sh fails now and then at service-create
   On 2026-12-25 the lookup of the pool validation-data, created about two seconds before by another process, found no
-  such name; the next run passed. Not investigated. Perhaps a read served by a host that had not yet applied the commit.
+  such name; the next run passed. Again on 2026-12-30, in one of eight starts, three seconds after pool-create had
+  reported the pool. The cause is not known. Perhaps a read served by a host that had not yet applied the commit.
 
 A gateway started right after scripts/cluster.sh up may fail to start (Aspen)
   On 2026-12-27 a second gateway, started a second after "up" ended, waited 60 s for a read of Aspen's bootstrap object
@@ -55,6 +55,10 @@ Bucket records damaged in ways that still decode
     cannot be told from a pool that is only unavailable
   - A root with another tree kind or key ordering than every bucket root has: could be counted as damaged
   - An unreadable index root: a PUT is retried until the client gives up (whyGone finds the bucket live)
+  - An unreadable versions root: likewise every write that must archive the version it replaces. No write overwrites
+    instead, and a PUT of a new key succeeds. But the tree reads as empty: archived versions are not found, and a DELETE
+    by id of a current version over them leaves a tombstone, so the key seems to have no version. An expiry that must
+    archive is given up after five attempts, until the next run
 
 DeleteBucket retries on a bucket without a state object
   There is no mark to join, so each enrolls another deletion task with its own scan. Harmless, and over once one removes
@@ -96,31 +100,22 @@ A lifecycle run may queue much cleanup before it notices that cleanup is behind
   What it queues falls due only after a minute (tombstones) or `--data-grace-period` (data), and it pauses only once
   entries are over a minute overdue. Clients' deletes then wait behind that much in the gateway's queue.
 
-scripts/lifecycle.sh, takeover.sh, repack.sh and accounts.sh repeat much of the same shell and Python
+scripts/versioning.sh, lifecycle.sh, takeover.sh, repack.sh and accounts.sh repeat much of the same shell and Python
   Bringing the cluster up and down, the signals, the check for uv and boto3, and in some the reading of gateway-list and
   the waiting. A shared helper would do.
 
-Ten more tests fail now and then
-  - LivenessSuite "a stamp that fails while this process holds the stamp...": also before the repack work,
-    and in two of three full runs on 2026-12-27 (passed alone)
-  - LivenessSuite "a start over a moving stamp is refused": once in a full run on 2026-12-26 under load, then passed 3
-    of 3 alone; again on 2026-12-27
+Four more tests fail now and then
   - LivenessSuite "--force takes over at once and the old holder exits within one interval": timed out (120 s) once in a
     full run on 2026-12-26, then passed alone
-  - LivenessSuite "a holder whose stamps cannot commit exits after two intervals": once in a full run on 2026-12-27,
-    then passed alone
   - LivenessSuite "a start over a caretaker's stamp takes it at once, and settles three intervals later": once on
     2026-12-27, on a loaded machine, then passed alone
   - ServeSuite "serve answers requests before its background work starts": likewise
-  - LivenessSuite "a caretaker that stamps between the read and the first stamp does not refuse the start": timed out
-    (120 s) in two of several full runs on 2026-12-27, passed on reruns
-  - PatternsSuite "every pattern runs": 1 of 9 full runs before the last repack change; seen after it too
-    (delete-objects: 100 of 100 operations failed at once)
-  - RunnerSuite "warm-up operations are not counted": often on a loaded machine (13 to 37 operations of the 40 wanted),
-    in two of three full runs on 2026-12-27; passed alone
   - BenchSuite "a pattern with a shortest window measures that, and says so": 1 of several full runs (one window
     measured as 0.0 s)
-  The causes are not proven.
+  The causes are not proven. Of the tests repaired on 2026-12-29 and 30, most failed when the JVM paused for longer than
+  their stamp interval allows. sbt runs the tests in its own JVM of 1 GB, which a full run nearly fills: 53 pauses over
+  100 ms in one, 4 with 4 GB. The LivenessSuite tests of a holder "whose stamps cannot commit" would need two long
+  pauses, or one over about 400 ms, to fail.
 
 A command may not say that its change may have been made
   If the settled read after an attempt of unknown outcome fails (a timeout), the grant, account and key commands show
@@ -226,3 +221,35 @@ Several hundred tiny metadata headers together with ten full tags may be refused
 A large PUT whose entry is too large is refused only at its commit
   Its headers, metadata and tags are known before the body, but EntryRoom judges the entry as it is written, so the
   whole body is received and staged, then freed.
+
+No reliable test that a gateway stamps no more after it exited
+  Liveness.nextStamp looks at `halted` again after its delay, since an overdue task of the scheduler still runs after
+  its shutdown. The only test that covers it, LivenessSuite "a holder whose stamps cannot commit exits after two
+  intervals", passes without that check too unless the JVM pauses at the right moment: 2 of 12 runs with a pause aimed
+  there failed.
+  Possible fix: a seam that holds the retry until after the exit.
+
+Bucket policies cannot name the actions on versions
+  `s3:GetObjectVersion`, `s3:GetObjectVersionTagging`, `s3:ListBucketVersions` and the others are refused in a policy
+  (NotImplemented, in async-s3-server), so a policy cannot open old versions to everyone.
+
+An archived null version can be hidden by a damaged current one
+  A value damaged in the index does not say which version it is and goes by the id `null`. An older version `null` of
+  that key is then neither listed nor found by a GET of `null`, until the damaged one is deleted, as two of one id could
+  not be told apart in a listing's pages. A backup made of listings misses it without a sign; only the gateway's log
+  has the damage.
+
+No unanswered write that had committed was met on real hosts
+  scripts/versioning.sh allows for a write that got no answer, as its gateway was killed, and committed all the same. No
+  such write had committed in any of its runs, so that case is tested in memory only.
+
+Single requests on hot keys can take a minute
+  With 8 writers on 5 keys on three hosts a request took up to 58 s, in a bucket without versions (one run), and up to
+  52 s in ones that keep them. By reading, not proven: Aspen's retry waits up to 60 s after a failure other than a stale
+  read. A client with a shorter timeout sees an error.
+
+Object Lock, the next project: where it attaches
+  A removal is refused in one place, the `Remove` of `VersionPlan`, which clients' DELETEs, DeleteObjects and lifecycle
+  runs all go through in a bucket that keeps versions. Fields 17 to 19 of `ObjectEntry` are free for the retention mode,
+  the retention date and the legal hold. S3 has it only in buckets that keep versions, and does not let their versioning
+  be suspended: a write would then replace the null version, locked or not (`VersionPlan.replaces`).
