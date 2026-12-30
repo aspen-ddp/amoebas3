@@ -58,9 +58,10 @@ object BulkDelete:
     * attempt of unknown outcome deleted, if nothing proves it: an object no longer wanted was written over it, and over
     * every other item of that attempt, before they were read again. `failed`: given up on. `stopped`: `proceed`
     * answered false, and the items not yet deleted were left. If the attempt before it had an unknown outcome, its
-    * items may be deleted though they are not counted. Of `BulkDelete.change` it counts the changes, not the versions
+    * items may be deleted though they are not counted. Of `BulkDelete.change` it counts the changes, and `removed`
+    * how many versions those of them that are a `Remove` removed for good
     */
-  final case class Result(deleted: Int, spared: Int, failed: Vector[String], stopped: Boolean)
+  final case class Result(deleted: Int, spared: Int, failed: Vector[String], stopped: Boolean, removed: Int = 0)
 
   /** What the last attempt of this call was to change at a key: the current version, which `writeId` marks (all zeros
     * if there was none), in the bucket that `record` describes. `unchanged`: the index has the key now at the revision
@@ -350,7 +351,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           finished =>
             val made = policy.result
             val all = Result(before.deleted + made.deleted, before.spared + made.spared, before.failed ++ made.failed,
-              stopped = !finished)
+              stopped = !finished, before.removed + made.removed)
             if finished then next(left.drop(batch.size), all) else Future.successful(all)
 
     next(changes, Result(0, 0, Vector.empty, stopped = false))

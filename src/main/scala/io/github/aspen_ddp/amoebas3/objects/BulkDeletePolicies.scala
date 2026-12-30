@@ -8,7 +8,7 @@ import scala.concurrent.Future
 
 /** The policies of `BulkDelete` for background work */
 private[objects] object BulkDeletePolicies:
-  import BulkDelete.{Decision, DeleteCurrent, Fate, KeyChange, Policy, Previous, Result, Target}
+  import BulkDelete.{Attempt, Decision, DeleteCurrent, Fate, KeyChange, Policy, Previous, Result, Target}
 
   /** What the policies of background work share: they count what became of the keys */
   abstract class Counting(guarding: Transaction ?=> Unit, goOn: () => Future[Boolean]) extends Policy:
@@ -17,6 +17,10 @@ private[objects] object BulkDeletePolicies:
     def result: Result = counts
 
     def site: String = "object.bulkDelete"
+
+    override def committed(key: String, attempt: Attempt): Unit = countRemoved(attempt.target.removals.size)
+
+    protected def countRemoved(versions: Int): Unit = counts = counts.copy(removed = counts.removed + versions)
 
     def settled(key: String, fate: Fate): Unit =
       counts = fate match
@@ -59,8 +63,8 @@ private[objects] object BulkDeletePolicies:
                        isSame: BucketRecord => Boolean, isWanted: (KeyChange, KeyView) => Boolean,
                        guarding: Transaction ?=> Unit, goOn: () => Future[Boolean])
       extends Counting(guarding, goOn):
-    /** The keys whose versions are gone since an attempt of unknown outcome was to remove them */
-    @volatile private var gone = Set.empty[String]
+    /** The keys whose versions are gone since attempts of unknown outcome were to remove them, and how many */
+    @volatile private var gone = Map.empty[String, Int]
 
     def record(): Future[BucketRecord] = latest()
 
@@ -73,7 +77,7 @@ private[objects] object BulkDeletePolicies:
         Decision.Leave
       else if !Target(record, view, asked.change).isNeeded then
         if asked.change.isInstanceOf[VersionChange.Remove] && previous.exists(_.uncertain) then
-          gone += key
+          gone += key -> previous.flatMap(_.unknown).toList.flatMap(_.all).flatMap(_.removed).map(_.id).distinct.size
         Decision.Leave
       else if isWanted(asked, view) then
         Decision.Do(asked.change)
@@ -81,4 +85,8 @@ private[objects] object BulkDeletePolicies:
         Decision.Leave
 
     override def settled(key: String, fate: Fate): Unit =
-      super.settled(key, if fate == Fate.Spared && gone(key) then Fate.Deleted else fate)
+      gone.get(key).filter(_ => fate == Fate.Spared) match
+        case Some(versions) =>
+          countRemoved(versions)
+          super.settled(key, Fate.Deleted)
+        case None => super.settled(key, fate)

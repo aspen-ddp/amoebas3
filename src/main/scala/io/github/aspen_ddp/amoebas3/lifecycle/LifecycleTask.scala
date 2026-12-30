@@ -8,11 +8,12 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRu
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, Held, IndexEntries, KeyView, ObjectStore, VersionChange,
   VersionId, Versions}
+import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectExpiration}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -195,7 +196,11 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
   @volatile private var spared = 0L
   @volatile private var failed = 0L
   @volatile private var aborted = 0L
-  @volatile private var removals = 0L
+  @volatile private var markersPut = 0L
+  @volatile private var markersRemoved = 0L
+  @volatile private var versionsRemoved = 0L
+  /** Whether it was logged that the versions tree cannot be read */
+  @volatile private var toldOfVersions = false
 
   private def limits = gateway.lifecycleLimits
 
@@ -357,18 +362,39 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       (work, after(page), page.passed)
 
   /** Of the index of a bucket that keeps versions: an object that has expired gets a delete marker over it, and a
-    * marker that has goes, if nothing is under it
+    * marker that has goes, if nothing is under it. Markers over versions are left out, and counted nowhere: they may
+    * be many, expired in every run, and `expireAll` reads under each by itself
     */
   private def currentPage(round: Round, prefixes: Vector[String]): Future[Planned] =
     val tree = buckets.indexTree(bucket, round.record, deadlinePerRead = true)
-    LifecycleWalk.current(tree, prefixes, position.after, limits.page).map: page =>
-      val changes = page.items.filter(item => isExpired(round.rules, item.key, item.value)).map: item =>
+    for
+      page <- LifecycleWalk.current(tree, prefixes, position.after, limits.page)
+      expired = page.items.filter(item => isExpired(round.rules, item.key, item.value))
+      kept <- overVersions(round, expired.filter(_.value.value.isMarker).map(_.key))
+    yield
+      val changes = expired.filterNot(item => item.value.value.isMarker && kept(item.key)).map: item =>
         BulkDelete.KeyChange(item.key,
           if item.value.value.isMarker then VersionChange.Remove(Set(Versions.idOf(item.value)))
           else BulkDelete.DeleteCurrent)
       val work = changes.grouped(BulkDelete.MaxBatch).toList.map: batch =>
         Work(IndexEntries.indexKey(batch.last.key), () => expireAll(round, batch))
       (work, after(page), page.passed)
+
+  /** Those of `markers`, keys whose current version is a delete marker, that have versions under them, from one look.
+    * One that is not among them may have some by the time it is to go, which `expireAll` finds. All of them if the
+    * record has no root of the versions tree that can be read: the tree reads as empty then, and what is in it would
+    * have no marker left to go under once the root is repaired
+    */
+  private def overVersions(round: Round, markers: Vector[String]): Future[Set[String]] =
+    if markers.isEmpty then
+      Future.successful(Set.empty)
+    else if RootField.BucketVersions.read(Value(round.record.toByteArray), client).isEmpty then
+      if !toldOfVersions then
+        toldOfVersions = true
+        scribe.error(s"$what leaves every delete marker: the root of the bucket's versions tree is damaged")
+      Future.successful(markers.toSet)
+    else
+      LifecycleWalk.withVersions(buckets.versionsTree(bucket, round.record, deadlinePerRead = true), markers)
 
   /** Of the index of a bucket that never had versioning: an object that has expired is deleted */
   private def indexPage(round: Round, prefixes: Vector[String]): Future[Planned] =
@@ -482,7 +508,7 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
         view.archived.forall((id, held) => itemOf(id).forall(isAsJudged(_, held)))
 
     changeAll(round, changes)(wanted).map: result =>
-      removals += result.deleted
+      versionsRemoved += result.removed
       !result.stopped
 
   /** Makes `changes`, each the expiry of the current version of a key: as `deleteAll`. Each key is read again first,
@@ -502,7 +528,9 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
           case _ => held.value.value.isEntry)
 
     changeAll(round, changes)(wanted).map: result =>
-      deleted += result.deleted
+      // Each change that removes anything removes one marker
+      markersRemoved += result.removed
+      markersPut += result.deleted - result.removed
       !result.stopped
 
   private def changeAll(round: Round, changes: Vector[BulkDelete.KeyChange])
@@ -645,5 +673,5 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   private def summarize(how: String): Unit =
     scribe.info(s"$what $how. Since it was last started: $passed entries passed over, " +
-      s"$deleted objects deleted, $spared entries spared, $failed failed, $aborted uploads aborted, " +
-      s"$removals removals of old versions of a key")
+      s"$deleted objects deleted, $markersPut delete markers put, $markersRemoved lone markers and " +
+      s"$versionsRemoved old versions removed, $spared entries spared, $failed failed, $aborted uploads aborted")

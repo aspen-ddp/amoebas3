@@ -2,15 +2,17 @@ package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, UploadRecord}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionId, Versions}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionFixtures, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key}
 
 import com.google.protobuf.ByteString
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.Future
+import scala.jdk.CollectionConverters.*
 
 /** The pages of the walks: which keys they pass over, and what they make items of */
 class LifecycleWalkSuite extends LifecycleFixtures:
@@ -244,3 +246,39 @@ class LifecycleWalkSuite extends LifecycleFixtures:
     LifecycleWalk.merged(Vector("b", "a/x", "é", "a/", "b", "z\u0000")) shouldBe Vector("a/", "b", "z\u0000", "é")
     LifecycleWalk.merged(Vector("b", "")) shouldBe Vector("")
     LifecycleWalk.merged(Vector.empty) shouldBe empty
+
+  atest("which keys have versions, by at most two reads of a leaf, those whose versions begin in the next one too"):
+    audited: _ =>
+      val keys = Vector("a", "a\u0000", "a\u0000b", "a\u0001") ++ Vector.tabulate(40)(i => f"b$i%02d") :+ "c"
+      val over = keys.zipWithIndex.collect { case (key, i) if i % 5 != 0 => key }
+      for
+        f <- lifecycleSetup()()
+        _ <- VersionFixtures.onSmallNodes(f.gateway.service, f.buckets, Bucket)(f.turn(BucketVersioning.Enabled))
+        _ <- over.zipWithIndex.foldLeft(Future.unit): (done, key) =>
+          done.flatMap(_ => f.putSizes(key._1, 0 to 1 + key._2 % 3*))
+        _ <- waitForTransactionsToComplete()
+        nodes <- f.archiveNodes
+        record <- f.record
+        look = (some: Vector[String]) =>
+          net.countReads(LifecycleWalk.withVersions(f.buckets.versionsTree(Bucket, record), some))
+        (all, reads) <- look(keys)
+        (few, readsOfFew) <- look(Vector("a", "c"))
+        (none, _) <- look(Vector.empty)
+        alone <- Future.traverse(keys)(key => look(Vector(key)).map((found, _) => key -> found.contains(key)))
+        starts = new ConcurrentLinkedQueue[Key]
+        _ <- f.buckets.versionsTree(Bucket, record).foreachFrom(Key.AbsoluteMinimum, (node, _, _) =>
+          starts.add(node.minimum)
+          Future.unit)
+      yield
+        val leaves = nodes(0)
+        leaves.size should be > 10
+        // The start of some key's versions is in one leaf, and its versions are in the next
+        over.count(key => starts.asScala.exists(minimum => ByteArrayKeyOrdering.compare(Key(VersionId.keyStart(key)),
+          minimum) < 0 && minimum.bytes.startsWith(VersionId.keyStart(key)))) should be > 0
+        all shouldBe over.toSet
+        alone.filter(_._2).map(_._1) shouldBe over
+        few shouldBe over.toSet.intersect(Set("a", "c"))
+        none shouldBe empty
+        leaves.toList.map(reads.getOrElse(_, 0)).max should be <= 2
+        (nodes - 0).values.flatten.map(reads.getOrElse(_, 0)).foreach(_ should be <= 2)
+        leaves.count(readsOfFew.contains) should be <= 4

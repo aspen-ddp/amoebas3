@@ -13,7 +13,7 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectId, Value}
 import io.github.aspen_ddp.aspen.compute.impl.SimpleTaskExecutor
 
 import com.google.protobuf.ByteString
@@ -61,10 +61,18 @@ trait LifecycleFixtures extends CaretakingFixtures:
     LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.lifecycle.LifecycleTask", handler):
       body(gateway => lines.asScala.toList.filter(_.contains(gateway.id.toString)))
 
-  /** The numbers of the summaries in `lines`: entries passed over, deleted, spared, failed on and aborted */
+  /** The numbers of the summaries in `lines`: entries passed over, objects deleted, entries spared, failed on, and
+    * uploads aborted
+    */
   protected def summaries(lines: List[String]): List[List[Int]] =
-    val pattern = (raw"(\d+) entries passed over, (\d+) objects deleted, (\d+) entries spared, " +
-      raw"(\d+) failed, (\d+) uploads").r
+    allNumbers(lines).map(numbers => List(0, 1, 5, 6, 7).map(numbers))
+
+  /** Others of them: objects deleted, delete markers put, lone markers removed, old versions removed */
+  protected def versionSummaries(lines: List[String]): List[List[Int]] = allNumbers(lines).map(_.slice(1, 5))
+
+  private def allNumbers(lines: List[String]): List[List[Int]] =
+    val pattern = (raw"(\d+) entries passed over, (\d+) objects deleted, (\d+) delete markers put, " +
+      raw"(\d+) lone markers and (\d+) old versions removed, (\d+) entries spared, (\d+) failed, (\d+) uploads").r
     lines.flatMap(pattern.findFirstMatchIn).map(_.subgroups.map(_.toInt))
 
   protected class LifecycleFixture(gateway: Gateway, buckets: BucketRegistry)
@@ -140,6 +148,25 @@ trait LifecycleFixtures extends CaretakingFixtures:
         _ <- overwrite(tree, VersionId.treeKey(key, id), change(value))
       yield ()
 
+    /** The nodes of the versions tree, by tier */
+    def archiveNodes: Future[Map[Int, Set[ObjectId]]] =
+      val nodes = new ConcurrentLinkedQueue[(Int, ObjectId)]
+      for
+        r <- record
+        _ <- buckets.versionsTree(Bucket, r).foreachNode: (tier, pointer) =>
+          nodes.add(tier -> pointer.id)
+          Future.unit
+      yield nodes.asScala.toList.groupMap(_._1)(_._2).view.mapValues(_.toSet).toMap
+
+    /** Puts what the current version of `from` holds into the versions tree, as an older version of `key` */
+    def forgeArchived(key: String, from: String): Future[Unit] =
+      for
+        all <- versions
+        (id, value) = all(from).head
+        tree <- archive
+        _ <- overwrite(tree, VersionId.treeKey(key, id), Versions.archived(value, 1).toByteArray)
+      yield ()
+
     /** The same of its current version */
     def alterCurrent(key: String)(change: IndexValue => Array[Byte]): Future[Unit] =
       for
@@ -156,6 +183,12 @@ trait LifecycleFixtures extends CaretakingFixtures:
         _ <- done()
         _ <- idle()
       yield ()
+
+    /** Has the bucket's next run come due, by this gateway's clock */
+    def nextDay(): Future[Unit] =
+      val before = gateway.lifecycleClock
+      gateway.lifecycleClock = () => before() + 1.day.toMillis
+      Future.unit
 
     def claim(): Future[Boolean] = LifecycleRuns.claim(gateway, buckets, settings, Bucket)
 

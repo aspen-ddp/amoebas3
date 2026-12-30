@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.lifecycle
 import io.github.aspen_ddp.amoebas3.bucket.Buckets
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, LifecycleLimits, OtherProcess}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Versions}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
@@ -347,24 +347,105 @@ class VersionedLifecycleTaskSuite extends LifecycleFixtures:
       logging(scribe.Level.Info): logged =>
         for
           f <- lifecycleSetup(noncurrent("old", ""), loneMarkers("markers", ""), abortUploads("uploads", ""))()
-          _ <- f.putAll(keys(3))
-          // Whoever opens the tree fails
-          _ <- changeRecord(f)(_.withVersionsRoot(ByteString.copyFrom(Array[Byte](1, 2, 3))))
+          _ <- f.putAll(keys(3) :+ "z")
+          // No request puts a version there. Without one the tree has no node to be read
+          tree <- f.archive
+          _ <- overwrite(tree, VersionId.treeKey("other", VersionId(1, 1)), Array[Byte](1))
+          nodes <- f.archiveNodes.map(_.values.flatten.toSet)
           pages = new AtomicInteger
           _ = f.gateway.beforeLifecyclePage = _ =>
             pages.incrementAndGet()
             Future.unit
-          _ <- f.runOnce()
+          (_, first) <- net.countReads(f.runOnce())
           objects <- f.objects
-          _ <- f.setRules(noncurrent("old", ""), All)
-          _ <- f.runOnce()
+          _ <- f.setRules(noncurrent("old", ""), loneMarkers("markers", ""), All)
+          (_, second) <- net.countReads(f.runOnce())
           none <- f.objects
+          (_, control) <- net.countReads(tree.get(VersionId.treeKey("other", VersionId(1, 2))))
         yield
-          objects shouldBe keys(3)
+          nodes should have size 1
+          (first.keySet ++ second.keySet).intersect(nodes) shouldBe empty
+          control.keySet.intersect(nodes) shouldBe nodes
+          objects shouldBe keys(3) :+ "z"
           none shouldBe empty
           // The uploads, and then the index
           pages.get shouldBe 2
-          summaries(logged(f.gateway)) shouldBe List(List(0, 0, 0, 0, 0), List(3, 3, 0, 0, 0))
+          summaries(logged(f.gateway)) shouldBe List(List(0, 0, 0, 0, 0), List(4, 4, 0, 0, 0))
+
+  // Markers over versions
+
+  atest("100 markers over versions that stay cost one read of the leaf that holds those, and no batch"):
+    ending: _ =>
+      logging(scribe.Level.Info): logged =>
+        for
+          f <- lifecycleSetup(loneMarkers("markers", ""))()
+          _ <- f.turn(Enabled)
+          _ <- each(keys(100))(key => f.put(key, 1).flatMap(_ => f.delete(key)))
+          nodes <- f.archiveNodes
+          batches = new AtomicInteger
+          _ = f.gateway.beforeLifecycleCommit = _ =>
+            batches.incrementAndGet()
+            Future.unit
+          (_, reads) <- net.countReads(f.runOnce())
+          left <- f.shapes
+        yield
+          nodes.keySet shouldBe Set(0)
+          nodes(0) should have size 1
+          nodes(0).toList.map(reads.getOrElse(_, 0)) shouldBe List(1)
+          // All of the run, its claim and end, and the bucket's record and settings included: none is for one marker
+          reads.values.sum should be < 60
+          batches.get shouldBe 0
+          left shouldBe keys(100).map(_ -> List(0, 1)).toMap
+          summaries(logged(f.gateway)) shouldBe List(List(100, 0, 0, 0, 0))
+
+  /** Once the page was looked at, before the keys of its batch are read */
+  private def onceLooked(g: Gateway)(change: => Future[Any]): Unit =
+    val at = atCall(2)(change)
+    g.betweenLifecycleReads = n => if n == 2 then at() else Future.unit
+
+  atest("the last version under a marker removed after the look: the marker goes in the next run"):
+    ending: _ =>
+      for
+        f <- lifecycleSetup(loneMarkers("markers", ""))()
+        _ <- f.turn(Enabled)
+        _ <- f.put("a", 1)
+        _ <- each(List("a", "b"))(f.delete)
+        _ = onceLooked(f.gateway)(f.removeVersion("a", 1))
+        _ <- f.runOnce()
+        left <- f.shapes
+        _ <- f.nextDay()
+        _ <- f.runOnce()
+        none <- f.shapes
+      yield
+        left shouldBe Map("a" -> List(0))
+        none shouldBe empty
+
+  atest("a version under a marker that the look did not show keeps it"):
+    ending: _ =>
+      for
+        f <- lifecycleSetup(loneMarkers("markers", ""))()
+        _ <- f.turn(Enabled)
+        _ <- f.put("source", 7)
+        _ <- each(List("a", "b"))(f.delete)
+        _ = onceLooked(f.gateway)(f.forgeArchived("a", "source"))
+        _ <- f.runOnce()
+        left <- f.shapes
+      yield
+        left shouldBe Map("a" -> List(0, 7), "source" -> List(7))
+
+  atest("the summary tells objects, markers put, lone markers and old versions apart"):
+    ending: _ =>
+      logging(scribe.Level.Info): logged =>
+        for
+          f <- lifecycleSetup(noncurrent("old", "old/"), expire("all", "all/"), loneMarkers("markers", "m"))()
+          _ <- f.turn(Enabled)
+          _ <- f.putSizes("old/1", 1, 2, 3, 4)
+          _ <- f.putSizes("old/2", 1, 2)
+          _ <- f.putAll(List("all/1", "all/2"))
+          _ <- each(List("m1", "m2", "m3"))(f.delete)
+          _ <- f.runOnce()
+        yield
+          versionSummaries(logged(f.gateway)) shouldBe List(List(0, 2, 3, 4))
 
   // Damage
 
@@ -407,6 +488,31 @@ class VersionedLifecycleTaskSuite extends LifecycleFixtures:
         left <- f.shapes
       yield
         left shouldBe Map("v/1" -> List(5, 0, 3), "c/1" -> List(0, 1), "m/1" -> List(0, 0), "c/2" -> List(0))
+
+  for (what, damaged) <- List("damaged" -> Array[Byte](1, 2, 3), "lost" -> Array.emptyByteArray) do
+    atest(s"a versions root that is $what leaves every marker, logged once, and once repaired brings back"):
+      ending: _ =>
+        logging(scribe.Level.Error): logged =>
+          for
+            f <- lifecycleSetup(loneMarkers("markers", ""))()
+            _ = f.gateway.lifecycleLimits = LifecycleLimits(page = 1)
+            _ <- f.turn(Enabled)
+            _ <- each(List("a", "b"))(key => f.put(key, 1).flatMap(_ => f.delete(key)))
+            _ <- f.delete("lone")
+            sound <- f.record.map(_.versionsRoot)
+            _ <- changeRecord(f)(_.withVersionsRoot(ByteString.copyFrom(damaged)))
+            _ <- f.runOnce()
+            errors = logged(f.gateway)
+            _ <- changeRecord(f)(_.withVersionsRoot(sound))
+            left <- f.shapes
+            _ <- f.nextDay()
+            _ <- f.runOnce()
+            later <- f.shapes
+          yield
+            errors should have size 1
+            errors.head should include("versions tree is damaged")
+            left shouldBe Map("a" -> List(0, 1), "b" -> List(0, 1), "lone" -> List(0))
+            later shouldBe Map("a" -> List(0, 1), "b" -> List(0, 1))
 
   // Two processes
 

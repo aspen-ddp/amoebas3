@@ -38,7 +38,9 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
 
   private val always = () => Future.successful(true)
 
-  private def all(deleted: Int): Result = Result(deleted, 0, Vector.empty, stopped = false)
+  /** Every change made, and `removed` versions removed by them */
+  private def all(deleted: Int, removed: Int = 0): Result =
+    Result(deleted, 0, Vector.empty, stopped = false, removed)
 
   /** The removal of the versions of `key` at `places`, the newest first */
   private def removal(f: Fixture, key: String, places: Int*): Future[KeyChange] =
@@ -60,7 +62,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       left <- shapes(f, List("a", "b", "c"))
       marker <- f.versionsOf("a").map(_.head)
     yield
-      result shouldBe all(3)
+      result shouldBe all(3, removed = 3)
       engine.attempts shouldBe List(Seq("a", "b", "c"))
       asked.asScala.toList.map(_._1) shouldBe List(KeyChange("a", DeleteCurrent), b, c)
       left shouldBe Vector(Vector("id" -> 0, "id" -> 3, "id" -> 2, "id" -> 1), Vector("id" -> 2),
@@ -92,7 +94,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       result <- engine.change(Bucket, f.record, Vector(a, b, c1, c2))((_, _) => true, (), always)
       left <- f.versions
     yield
-      result shouldBe all(4)
+      result shouldBe all(4, removed = 122)
       engine.attempts shouldBe List(Seq("a"), Seq("b", "c"), Seq("c"))
       left.view.mapValues(_.size).toMap shouldBe Map("c" -> 58)
 
@@ -144,7 +146,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
         left <- f.versionsOf("a")
         other <- f.shape("b", seeds)
       yield
-        result shouldBe Result(1, 1, Vector.empty, stopped = false)
+        result shouldBe Result(1, 1, Vector.empty, stopped = false, removed = 1)
         engine.attempts shouldBe List(Seq("a", "b"), Seq("b"))
         left should have size shape.size
         other shouldBe Vector("id" -> 2)
@@ -193,7 +195,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
         left <- shapes(f, List("a", "b"))
       yield
         net.pendingUnknownCommits shouldBe 0
-        result shouldBe all(2)
+        result shouldBe all(2, removed = 2)
         engine.attempts should have size (if committed then 1 else 2)
         left shouldBe Vector(Vector("id" -> 0, "id" -> 3, "id" -> 2, "id" -> 1), Vector("id" -> 2))
 
@@ -209,7 +211,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       left <- shapes(f, List("a", "b"))
     yield
       net.pendingUnknownCommits shouldBe 0
-      result shouldBe all(2)
+      result shouldBe all(2, removed = 2)
       engine.attempts should have size 1
       left shouldBe Vector.fill(2)(Vector("id" -> 3, "id" -> 1))
 

@@ -5,18 +5,18 @@ import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, VersionId
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.asyncs3.storage.Listing
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, ObjectRevision}
 
 import java.nio.charset.StandardCharsets.UTF_8
+import scala.collection.immutable.SortedSet
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
 /** The walks of a lifecycle run over a bucket's versions tree, index and uploads tree, a page at a time, in key order.
   * Each page reads only what lies under the prefixes given, none of which is a prefix of another, in the order of their
-  * UTF-8
-  * (`LifecycleConfiguration.expiringPrefixes`). The trees are settled by the caller.
+  * UTF-8 (`LifecycleConfiguration.expiringPrefixes`). The trees are settled by the caller.
   *
   * A value that is damaged is logged and never an item, nor is one that holds no time, which reads as 1970: nothing may
   * be judged by a time, or by tags, that nobody wrote
@@ -84,6 +84,34 @@ private[amoebas3] object LifecycleWalk:
           Future.unit
         tree.foreachFrom(Key(VersionId.keyStart(key)), (_, treeKey, _) => visit(treeKey), () => past || count >= most)
           .map(_ => Some((key, count)))
+
+  /** Those of `keys`, in order, that have an archived version, damaged or not. Each leaf of the versions tree answers
+    * for all the keys that lie before its end, so the reads are as many as the leaves that hold versions of `keys` or
+    * follow one of them, and twice that at most
+    */
+  def withVersions(tree: TieredKeyValueList, keys: Vector[String]): Future[Set[String]] =
+    given ExecutionContext = tree.client.clientContext
+
+    def next(left: Vector[String], found: Set[String]): Future[Set[String]] =
+      if left.isEmpty then
+        Future.successful(found)
+      else
+        // The leaf of the first version at or after those of the first key left. Without one no key left has any
+        @volatile var leaf: Option[KeyValueListNode] = None
+        def visit(node: KeyValueListNode): Future[Unit] =
+          leaf = Some(node)
+          Future.unit
+        tree.foreachFrom(Key(VersionId.keyStart(left.head)), (node, _, _) => visit(node), () => leaf.isDefined).flatMap:
+          _ => leaf.fold(Future.successful(found)): node =>
+            val held = SortedSet.from(node.contents.keys)(using ByteArrayKeyOrdering)
+            // Whether the first version at or after `key`'s is one of its own. None if the leaf has none there
+            def answer(key: String): Option[Boolean] =
+              val start = VersionId.keyStart(key)
+              held.minAfter(Key(start)).map(_.bytes.startsWith(start))
+            val answers = left.iterator.map(key => key -> answer(key)).takeWhile(_._2.isDefined).toVector
+            next(left.drop(answers.size), found ++ answers.collect { case (key, Some(true)) => key })
+
+    next(keys, Set.empty)
 
   /** The next current versions after `after` under the merged `prefixes`, at most `limit` passed over: objects and
     * delete markers
