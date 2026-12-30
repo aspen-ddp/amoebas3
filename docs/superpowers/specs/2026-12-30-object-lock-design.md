@@ -102,7 +102,9 @@ with plain deletes too, which must not fail for it.
 ## The API (L)
 
 - **CreateBucket** with `x-amz-bucket-object-lock-enabled: true`: a bucket with Object Lock on and versioning `Enabled`,
-  from its first moment. Creating one's own bucket again changes nothing, as today
+  from its first moment. Creating one's own bucket again changes nothing, as today; but
+  if it has no Object Lock, asking for it is `409 BucketAlreadyOwnedByYou`, also in `us-east-1` (decided after the final
+  review: a `200` would let its owner believe that it locks)
 - **`PUT ?object-lock`**: `ObjectLockConfiguration` with `ObjectLockEnabled` `Enabled` and at most one `Rule` with a
   `DefaultRetention`: a `Mode` and either `Days` or `Years`. It turns Object Lock on if it was off. Without a `Rule`
   there is no default from then on. A missing or other `ObjectLockEnabled`, both or neither period, or another mode:

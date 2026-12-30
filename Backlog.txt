@@ -38,12 +38,17 @@ A bucket with a lost tree node, or a state object that cannot be read, cannot be
   bucket registry itself does the same to every bucket in it. A state object that cannot be read, but is not proven
   deleted, may come back, and a write may then still commit.
 
-scripts/cluster.sh fails now and then at service-create
-  On 2026-12-25 the lookup of the pool validation-data, created about two seconds before by another process, found no
-  such name; the next run passed. Again on 2026-12-30, in one of eight starts, three seconds after pool-create had
-  reported the pool; and once more that day. That time create-pool had logged a transaction over 35 objects, 2 s before
-  the lookup, as committed by the votes but still waiting for its leader. So probably the lookup was served by hosts
-  that had not yet applied the commit.
+scripts/cluster.sh fails now and then at service-create (Aspen)
+  "No storage pool or allocation group has the name or UUID 'validation-data'", one to three seconds after another
+  process created the pool: on 2026-12-25, and twice on 2026-12-30.
+  Cause: `create-pool` learns from the votes that its transaction committed and exits, while the stores still wait for
+  the transaction's leader and have not applied it. `service-create` finds the pool by `CommandSupport.allocatorId`,
+  which lists all pools: Aspen's `Registry.scan`, an ordinary read, which then does not show the new name.
+  `Registry.get` had the same fault and confirms a miss by a settled read since 2026-12-12; `scan` was left out. A test
+  after the one of `get` in Aspen's FastCommitIntegrationSuite shows it: the scan answers an empty list. No data is
+  lost, and the command works when run again.
+  Fix, tried in a copy of Aspen: `scan` reads through `settledTkvl`. Every list of pools, hosts, groups and device sets
+  then waits for transactions under way on the nodes it reads, a client's list of known hosts at its start included.
 
 A gateway started right after scripts/cluster.sh up may fail to start (Aspen)
   On 2026-12-27 a second gateway, started a second after "up" ended, waited 60 s for a read of Aspen's bootstrap object
