@@ -7,13 +7,12 @@ import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, Held, IndexEntries, KeyView, ObjectStore, VersionChange,
-  VersionId, Versions}
-import io.github.aspen_ddp.amoebas3.tree.RootField
+  VersionId, VersionPlan, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectExpiration}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
@@ -127,7 +126,8 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   * The walks: the versions tree, for versions that are no longer current; the index, for objects and delete markers;
   * and the uploads. In a bucket that keeps versions the expiry of an object is a DELETE without a version id: it puts a
   * delete marker there. A marker goes only once no version is left under it. In a bucket that never had versioning the
-  * versions tree is not read, and objects are deleted for good.
+  * versions tree is not read, and objects are deleted for good. If the record of one that keeps versions does not lead
+  * to that tree any more, the run leaves all that needs it, logged, and does the rest.
   *
   * A run that is over writes `Done` under the run key, which ends the task.
   *
@@ -312,10 +312,22 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
   private def prefixesOf(round: Round): Vector[String] =
     val rules = round.rules
     position.walk match
-      case VersionsWalk => if round.keepsVersions then rules.noncurrentPrefixes else Vector.empty
+      case VersionsWalk if round.keepsVersions && !lacksVersions(round) => rules.noncurrentPrefixes
+      case VersionsWalk => Vector.empty
       case IndexWalk if round.keepsVersions => LifecycleWalk.merged(rules.expiringPrefixes ++ rules.markerPrefixes)
       case IndexWalk => rules.expiringPrefixes
       case _ => rules.abortingPrefixes
+
+  /** Whether the bucket's versions tree cannot be reached, which is logged once. Nothing then goes, or is archived,
+    * whose judgement or change needs that tree
+    */
+  private def lacksVersions(round: Round): Boolean =
+    val lacks = buckets.lacksVersions(round.record)
+    if lacks && !toldOfVersions then
+      toldOfVersions = true
+      scribe.error(s"$what leaves every old version, every delete marker, and every object its expiry would make " +
+        "an old version: the root of the bucket's versions tree is damaged")
+    lacks
 
   /** Moves the position past the walks that have nothing to do. That is not saved, as it costs nothing to do again.
     * Answers whether a walk is left
@@ -363,7 +375,8 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   /** Of the index of a bucket that keeps versions: an object that has expired gets a delete marker over it, and a
     * marker that has goes, if nothing is under it. Markers over versions are left out, and counted nowhere: they may
-    * be many, expired in every run, and `expireAll` reads under each by itself
+    * be many, expired in every run, and `expireAll` reads under each by itself. So are, if the versions tree cannot be
+    * reached, the objects that would be archived
     */
   private def currentPage(round: Round, prefixes: Vector[String]): Future[Planned] =
     val tree = buckets.indexTree(bucket, round.record, deadlinePerRead = true)
@@ -372,7 +385,11 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       expired = page.items.filter(item => isExpired(round.rules, item.key, item.value))
       kept <- overVersions(round, expired.filter(_.value.value.isMarker).map(_.key))
     yield
-      val changes = expired.filterNot(item => item.value.value.isMarker && kept(item.key)).map: item =>
+      val state = BucketVersioning.of(round.record)
+      def isLeft(item: LifecycleWalk.Current): Boolean =
+        if item.value.value.isMarker then kept(item.key)
+        else !VersionPlan.replaces(state, item.value) && lacksVersions(round)
+      val changes = expired.filterNot(isLeft).map: item =>
         BulkDelete.KeyChange(item.key,
           if item.value.value.isMarker then VersionChange.Remove(Set(Versions.idOf(item.value)))
           else BulkDelete.DeleteCurrent)
@@ -382,16 +399,12 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   /** Those of `markers`, keys whose current version is a delete marker, that have versions under them, from one look.
     * One that is not among them may have some by the time it is to go, which `expireAll` finds. All of them if the
-    * record has no root of the versions tree that can be read: the tree reads as empty then, and what is in it would
-    * have no marker left to go under once the root is repaired
+    * versions tree cannot be reached, as nobody can tell
     */
   private def overVersions(round: Round, markers: Vector[String]): Future[Set[String]] =
     if markers.isEmpty then
       Future.successful(Set.empty)
-    else if RootField.BucketVersions.read(Value(round.record.toByteArray), client).isEmpty then
-      if !toldOfVersions then
-        toldOfVersions = true
-        scribe.error(s"$what leaves every delete marker: the root of the bucket's versions tree is damaged")
+    else if lacksVersions(round) then
       Future.successful(markers.toSet)
     else
       LifecycleWalk.withVersions(buckets.versionsTree(bucket, round.record, deadlinePerRead = true), markers)

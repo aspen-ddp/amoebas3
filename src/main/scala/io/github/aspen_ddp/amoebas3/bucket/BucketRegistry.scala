@@ -30,10 +30,19 @@ import scala.util.{Failure, Success, Try}
   */
 private[amoebas3] final case class StaleWritePath() extends Exception("A write path read its bucket's record stale")
 
+/** The root of the bucket's versions tree does not decode (`Buckets.lacksVersions`), so nobody can tell which old
+  * versions there are. It ends a request, which no retry would help
+  */
+case class VersionsUnreadable(name: String)
+  extends IllegalStateException(s"The old versions of bucket $name cannot be reached: the root of its versions tree " +
+    "is damaged")
+
 /** The registry holds nothing under this name */
 case class NoBucketRecord(name: String) extends Exception(s"No bucket $name")
 
-/** The bucket's record leads to its objects and names its owner, who can empty and delete the bucket over S3 */
+/** The bucket's record leads to its objects and their versions and names its owner, who can empty and delete the bucket
+  * over S3
+  */
 case class BucketNotDamaged(name: String)
   extends Exception(s"The record of bucket $name is not damaged: its owner can empty and delete the bucket over S3")
 
@@ -310,10 +319,11 @@ class BucketRegistry(service: Service, accounts: Accounts):
     .map(_ => taken.toVector)
 
   /** Removes the bucket `name`, whose record is damaged (`Buckets.isDamagedRecord`), from the registry, whatever it
-    * holds: its record no longer says where its trees are, or whose it is, so that nobody may delete it. Its objects
-    * are lost, those that accounts granted access can still read included, and their space leaks. For an administrator
-    * only. Fails NoBucketRecord if there is no such name, BucketNotDamaged if the record leads to its objects and names
-    * its owner.
+    * holds: its record no longer says where its trees are, or whose it is, so that nobody may delete it. All of its
+    * objects are lost, those that can still be read included (by accounts granted access, or the current ones where
+    * only the old versions are out of reach), and so are its unfinished uploads. Nothing is freed: their space leaks.
+    * For an administrator only. Fails NoBucketRecord if there is no such name, BucketNotDamaged if the record leads to
+    * its objects and names its owner.
     *
     * Pinned by the record's revision, so a record replaced since it was judged is not removed. A deletion task of the
     * bucket still enrolled finds no record of its bucket, and ends
@@ -375,11 +385,19 @@ class BucketRegistry(service: Service, accounts: Accounts):
     hostedTree(name, record, RootField.BucketUploads, settled, deadlinePerRead)
 
   /** The bucket's archived versions, as `indexTree`: every version of a key but the current one, under
-    * `VersionId.treeKey`
+    * `VersionId.treeKey`. Throws VersionsUnreadable, logged, if the tree's root is damaged, as the tree would read as
+    * empty: its versions would seem to be gone, and the deletion of a current one would bring none back
     */
   def versionsTree(name: String, record: BucketRecord, settled: Boolean = true,
                    deadlinePerRead: Boolean = false): TieredKeyValueList =
+    if lacksVersions(record) then
+      val err = VersionsUnreadable(name)
+      scribe.error(err.getMessage)
+      throw err
     hostedTree(name, record, RootField.BucketVersions, settled, deadlinePerRead)
+
+  /** `Buckets.lacksVersions` */
+  def lacksVersions(record: BucketRecord): Boolean = Buckets.lacksVersions(record, client)
 
   /** The tier caches of write-path trees, one per bucket incarnation and tree: a recreated bucket has a new creation
     * id, so it never meets its predecessor's nodes

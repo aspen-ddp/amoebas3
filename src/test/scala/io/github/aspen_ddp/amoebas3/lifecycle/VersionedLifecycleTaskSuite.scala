@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, LifecycleLimits, OtherProcess}
 import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
+import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, UploadRecords}
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 
@@ -513,6 +514,41 @@ class VersionedLifecycleTaskSuite extends LifecycleFixtures:
             errors.head should include("versions tree is damaged")
             left shouldBe Map("a" -> List(0, 1), "b" -> List(0, 1), "lone" -> List(0))
             later shouldBe Map("a" -> List(0, 1), "b" -> List(0, 1))
+
+  for
+    state <- List(Enabled, Suspended)
+    (what, damaged) <- List("damaged" -> Array[Byte](1, 2, 3), "lost" -> Array.emptyByteArray)
+  do
+    atest(s"a versions root that is $what, when $state: a run ends, and expires only what needs no versions tree"):
+      ending: _ =>
+        logging(scribe.Level.Error): logged =>
+          for
+            f <- lifecycleSetup(expire("all", ""), noncurrent("old", ""), abortUploads("uploads", ""))()
+            _ = f.gateway.lifecycleLimits = LifecycleLimits(page = 2)
+            _ <- f.put("null", 7)
+            _ <- f.turn(Enabled)
+            _ <- each(List("a", "b", "c"))(f.putSizes(_, 1, 2, 3))
+            _ <- f.begin("upload")
+            _ <- f.turn(state)
+            sound <- f.record.map(_.versionsRoot)
+            _ <- changeRecord(f)(_.withVersionsRoot(ByteString.copyFrom(damaged)))
+            _ <- f.runOnce()
+            errors = logged(f.gateway)
+            uploads <- f.record.flatMap(f.buckets.uploadsTree(Bucket, _).foldLeft(0)((n, some) => n + some.count:
+              (key, vs) => !UploadKeys.isPartKey(key) && UploadRecords.parse(vs.value.bytes).value.isLive))
+            _ <- changeRecord(f)(_.withVersionsRoot(sound))
+            left <- f.shapes
+            _ <- f.nextDay()
+            _ <- f.runOnce()
+            later <- f.shapes
+          yield
+            errors should have size 1
+            errors.head should include("versions tree is damaged")
+            uploads shouldBe 0
+            val kept = List("a", "b", "c").map(_ -> List(3, 2, 1)).toMap
+            left shouldBe kept + ("null" -> List(if state == Enabled then 7 else 0))
+            later("a").head shouldBe 0
+            later("a") should not contain 1
 
   // Two processes
 

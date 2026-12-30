@@ -316,8 +316,9 @@ object Main extends CommandLineProgram[AmoebaS3Args]("amoebas3"):
       oneGatewayArgs,
       c => admin(c)(Admin.removeGateway(_, c.service, c.gatewayName))),
     Command("bucket-delete-damaged",
-      "Permanently removes a bucket whose registry record is so damaged that its objects cannot be reached, or that " +
-        "it has no owner",
+      "Permanently removes a bucket whose registry record is so damaged that its objects or their old versions " +
+        "cannot be reached, or that it has no owner. All of its objects are lost, those that can still be read too: " +
+        "copy them out first. The space of all it held is never reclaimed",
       bucketArgs,
       c => admin(c)(Admin.deleteDamagedBucket(_, c.service, c.bucket))),
     Command("bench", "Runs the collision benchmarks against a service", benchArgs, runBench),

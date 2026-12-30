@@ -144,6 +144,10 @@ object VersionPlan:
   def replaces(state: Versioning, current: IndexValue): Boolean =
     state.isVersioningNever || (state.isVersioningSuspended && Versions.isNull(current))
 
+  /** Whether a new version over `current` puts that into the versions tree */
+  def archives(state: Versioning, current: Option[Held]): Boolean =
+    current.exists(held => !held.isUnknown && !replaces(state, held.value))
+
   /** `random` makes the new version's id and a promotion's mark, `now` is the time of the change. In a bucket that
     * never had versioning a current value with a version is `StaleRecord`, and so is any archived version. A state that
     * is not known counts as enabled, which destroys nothing.

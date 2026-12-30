@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
-import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, BucketVersioning}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets, BucketVersioning, VersionsUnreadable}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore.UncertainDelete
@@ -212,6 +212,11 @@ object BulkDelete:
       case VersionChange.Remove(_) => removals.nonEmpty
       case _ => view.current.isDefined || !BucketVersioning.of(record).isVersioningNever
 
+    /** Whether it moves the current version into the versions tree */
+    def archives: Boolean = change match
+      case VersionChange.Remove(_) => false
+      case _ => VersionPlan.archives(BucketVersioning.of(record), view.current)
+
   /** One attempt at a key: what it was to do, and what its transaction staged for that under its `deleteId`, the id of
     * the tombstone or the write id of the marker that it puts there, if it puts one
     */
@@ -389,7 +394,8 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     *
     * A key found to have versions, where the record says that versioning was never set, says that the record is out of
     * date: it is read again, and the keys by it, which is no failure. If it still says so it is damaged, and the key is
-    * set aside or given up on at once, the others going on.
+    * set aside or given up on at once, the others going on. So is a key whose current version would have to be archived
+    * in a versions tree that cannot be reached (`BucketRegistry.lacksVersions`): it would fail the others with it.
     *
     * Every attempt has a delete id of its own, which is the write id of its markers too. So a tombstone or a marker
     * tells which attempt wrote it, and as an attempt makes all of its changes or none, it proves each of them made,
@@ -556,8 +562,12 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
 
     /** The key has versions, and the bucket's record says for good that it never had versioning */
     private def ofDamagedRecord(pending: Pending): Outcome =
-      scribe.error(s"The record of bucket $bucket says that it never had versioning, and ${pending.key} has " +
-        "versions: it is not deleted with others")
+      unattempted(pending, s"The record of bucket $bucket says that it never had versioning, and ${pending.key} has " +
+        "versions")
+
+    /** No attempt can be made at the key, for good, because of `why` */
+    private def unattempted(pending: Pending, why: String): Outcome =
+      scribe.error(s"$why: ${pending.key} is not deleted with others")
       left(pending, if policy.setsAside then Fate.SetAside(pending.uncertain) else Fate.GivenUp)
 
     /** What `tree` holds at `keys`, and the failures of those that could not be read, which fail it unless the policy
@@ -585,7 +595,12 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           val target = change match
             case VersionChange.Remove(ids) => Target(record, view.leaving(ids), change)
             case _ => Target(record, view, change)
-          if target.isNeeded then Right(pending.copy(target = Some(target))) else left(pending, Fate.Spared)
+          if !target.isNeeded then
+            left(pending, Fate.Spared)
+          else if target.archives && buckets.lacksVersions(record) then
+            unattempted(pending, VersionsUnreadable(bucket).getMessage)
+          else
+            Right(pending.copy(target = Some(target)))
         case Decision.Leave => left(pending, Fate.Spared)
         case Decision.SetAside => left(pending, Fate.SetAside(pending.uncertain))
 

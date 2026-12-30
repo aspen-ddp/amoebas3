@@ -55,10 +55,12 @@ Bucket records damaged in ways that still decode
     cannot be told from a pool that is only unavailable
   - A root with another tree kind or key ordering than every bucket root has: could be counted as damaged
   - An unreadable index root: a PUT is retried until the client gives up (whyGone finds the bucket live)
-  - An unreadable versions root: likewise every write that must archive the version it replaces. No write overwrites
-    instead, and a PUT of a new key succeeds. But the tree reads as empty: archived versions are not found, and a DELETE
-    by id of a current version over them leaves a tombstone, so the key seems to have no version. An expiry that must
-    archive is given up after five attempts, until the next run
+
+A bucket whose versions root is damaged cannot be repaired or emptied, only removed
+  If it keeps versions, all that needs the old ones is refused with a 500 (the design of object versioning, Damage), so
+  its owner cannot empty it. `bucket-delete-damaged` removes it, with its current objects, and all of its space leaks.
+  No tool finds the versions tree again, or frees what the index still leads to.
+  Possible fix: find the tree's root by a scan of the pool; free the index and uploads trees of a bucket removed so.
 
 DeleteBucket retries on a bucket without a state object
   There is no mark to join, so each enrolls another deletion task with its own scan. Harmless, and over once one removes

@@ -108,11 +108,12 @@ private[objects] final class VersionViews(buckets: BucketRegistry, store: Versio
     if ids.isEmpty then
       Future.successful(Map.empty)
     else
-      val tree = buckets.versionsTree(name, record, deadlinePerRead = true)
+      // A tree that cannot be had fails the keys that need it, not the others
+      val tree = Try(buckets.versionsTree(name, record, deadlinePerRead = true))
       val sorted = ids.map((key, id) => (VersionId.treeKey(key, id), key, id)).sortBy(_._1)(using ByteArrayKeyOrdering)
       val runs = sorted.grouped(math.max(1, (sorted.size + lanes - 1) / lanes)).toVector
       Future.traverse(runs): run =>
-        BulkDelete.held(tree, run.map(_._1)).transform: outcome =>
+        Future.delegate(BulkDelete.held(tree.get, run.map(_._1))).transform: outcome =>
           Success(run.map((treeKey, key, id) => (key, id, outcome.map(_.get(treeKey)))))
       .map: read =>
         read.flatten.groupMap(_._1)((_, id, held) => id -> held).map: (key, found) =>

@@ -291,7 +291,7 @@ class AdminSuite extends AmoebaS3Suite with GrantFixtures:
       intact <- Admin.deleteDamagedBucket(client, ServiceName, "good").failed
       still <- buckets.getUnchecked("good")
     yield
-      out should include("broken")
+      out should (include("broken") and include("everything in it") and include("never reclaimed"))
       again.getMessage should include("broken")
       intact.getMessage should include("good")
       still should not be None

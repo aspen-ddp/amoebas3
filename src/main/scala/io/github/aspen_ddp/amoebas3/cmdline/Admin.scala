@@ -226,8 +226,8 @@ object Admin:
           case Some(id) => Gateway.registration(service, id).map(_.fold(throw NoSuchGateway(gateway))(_ => id))
           case None => Future.failed(NoSuchGateway(gateway))
 
-  /** Removes the bucket `bucket`, whose registry record is so damaged that its objects cannot be reached or that it has
-    * no owner, with everything in it. Fails for any other bucket
+  /** Removes the bucket `bucket`, whose registry record is so damaged that its objects or their old versions cannot be
+    * reached, or that it has no owner, with everything in it. Fails for any other bucket
     */
   def deleteDamagedBucket(client: AspenClient, service: String, bucket: String): Future[String] =
     given ExecutionContext = client.clientContext
@@ -235,7 +235,8 @@ object Admin:
       loaded <- Service.load(client, service)
       _ <- new BucketRegistry(loaded).removeDamaged(bucket)
     yield
-      s"Removed bucket $bucket. What it held is lost, and its space is not reclaimed"
+      s"Removed bucket $bucket with everything in it: its objects, their old versions and its unfinished uploads are " +
+        "lost, those that could still be read too, and the space they took is never reclaimed"
 
   private def accounts(client: AspenClient, service: String): Future[Accounts] =
     given ExecutionContext = client.clientContext

@@ -159,10 +159,20 @@ bytes that do not parse. From then on it is a version like any other, but for it
 back under its id, and its data is leaked when it goes. If the index has no room for the bytes they are left out. Reads
 of it fail while it is current, also if some of it could be read while it was archived.
 
-If the root of the versions tree in the bucket's record is damaged, the tree reads as empty: archived versions are not
-found nor listed, and a DELETE by id of a current version over them brings none back but leaves the key without any.
-Reads of current versions and the PUT of a new key work. A write that must archive never overwrites instead: it is tried
-again until its client gives up, as every write is over a damaged index root.
+If the root of the versions tree in the bucket's record is damaged, and the bucket is not `Never`, whatever needs that
+tree fails with a `500`, logged, at once: an empty tree in its place would answer that versions are gone, or deleted,
+that are stored. So fail a read, tags, ACL or copy of an archived version, ListObjectVersions, a DELETE by a version's
+id, and a PUT, copy, Complete or DELETE that must archive. In DeleteObjects only the keys concerned fail. The rest
+works: GET, HEAD and listing of current versions, copying them elsewhere, a write of a new key, and, when `Suspended`,
+one over the null version. A lifecycle run leaves archived versions, delete markers and the objects that it would
+archive, logs that once, and does the rest. Nothing is lost by any of that: once the root is repaired, by hand, every
+version is there.
+
+The price is that such a bucket cannot be emptied over S3. DeleteBucket answers BucketNotEmpty while the index holds a
+version; if it holds none there was none in the tree either, and the bucket goes, the tree itself leaked and logged.
+Else an administrator removes it with `bucket-delete-damaged`, which counts it as damaged: all of its objects are lost
+with it, and their space leaks. The current ones can be copied out before. A bucket that is `Never` has no archived
+version, and is served whatever its root is: that of one made before there were versions is empty.
 
 ## Requests (A)
 
@@ -225,8 +235,8 @@ after the settings object, and judge by this second read: today it reads the rec
 with the new revision. Setting the state that is there writes nothing.
 
 **DeleteBucket** finds a bucket empty if its index has only tombstones and its versions tree has no entry. The first
-implies the second, unless there was damage; checking both destroys nothing that a client could still list. A versions
-tree whose root has no node, as that of every `Never` bucket, is not read.
+implies the second, unless there was damage; checking both destroys nothing that a client could still read by its id. A
+versions tree whose root has no node, as that of every `Never` bucket, or does not decode (see Damage), is not read.
 
 ## Lifecycle (L judges, A carries out)
 

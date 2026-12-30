@@ -92,8 +92,9 @@ by id. `account-remove` removes the account's keys with it, and refuses an accou
 it takes grows with the service's buckets and keys. If it is interrupted, run it again. `key-add` (a key
 of a given id and secret), `key-disable`, `key-enable`, `key-remove` and `key-list` manage the rest of a service's keys;
 `service-list` lists services. `bucket-delete-damaged <service> <bucket>` permanently removes a bucket, with everything
-in it, whose registry record is so damaged that its objects cannot be reached, or that it has no owner; it refuses any
-other bucket.
+in it, whose registry record is so damaged that its objects, or the old versions of them, cannot be reached, or that it
+has no owner; it refuses any other bucket. All of its objects are lost, those that can still be read too, so copy them
+out first, and the space of all it held is never reclaimed.
 
 A service created before there were accounts cannot be used any more: every command on it says so, and a new
 one must be created, under another name.
@@ -295,6 +296,11 @@ aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key 
 - A version whose entry is damaged is listed as an empty object, and can be deleted by the id shown. If that is the
   current one and shown as `null`, an older `null` version of the same key is neither listed nor found until it is
   deleted
+- If a bucket's record no longer leads to its old versions, all that needs them is answered `500` and logged: reading or
+  deleting versions by id, listing them, and every overwrite or DELETE that would keep the version before it. Nothing is
+  said to be gone that is not. Current objects can still be read, listed and copied to another bucket, and new keys
+  written. The bucket cannot be emptied then: once its objects are copied, an administrator removes it with
+  `bucket-delete-damaged`
 
 [async-s3-server's README](../async-s3-server/README.md#versioning) has the details: the headers, the rights and what
 is refused.
@@ -433,6 +439,8 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
   run could not go on for 10 minutes
 - A request to a bucket without rules makes no more reads than before. With rules, GET, HEAD, PUT, copy and
   CompleteMultipartUpload cost one more settled read if the gateway does not have the rules in memory
+- If a bucket's record no longer leads to its old versions, a run leaves these, all delete markers, and the objects that
+  it would make old versions, and logs that
 - If the rules are damaged or lost, `get-bucket-lifecycle-configuration` fails, nothing expires, and answers go without
   `x-amz-expiration`, unless the gateway still has the rules in memory. Putting or deleting the rules mends that, unless
   the bucket's whole settings object is lost

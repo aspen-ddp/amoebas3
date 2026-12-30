@@ -7,6 +7,7 @@ import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.storage.{BucketAccess, BucketInfo, Permission}
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.Root
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
@@ -15,6 +16,7 @@ import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+import scala.util.Try
 
 /** Where a settled read found a bucket's state. The state object always holds the state key, unless it was damaged or
   * lost: the bucket then has no state (`Buckets.isDamaged`), which must not keep it from being deleted
@@ -89,14 +91,24 @@ object Buckets:
   def info(name: String, record: BucketRecord): BucketInfo =
     BucketInfo(name, owner(name, record), Instant.ofEpochMilli(record.createdMillis))
 
-  /** Whether the registry's value `value` no longer leads to the bucket's objects, or names no owner who could delete
-    * it: it does not parse, lacks a creation id or an index root that can be decoded, or its owner is malformed. (A
-    * value of no bytes parses, as a record with nothing in it.) Only then may `BucketRegistry.removeDamaged` remove the
-    * bucket. With any other field damaged the owner can still empty and delete it
+  /** Whether the registry's value `value` no longer leads to the bucket's objects or their old versions, or names no
+    * owner who could delete it: it does not parse, lacks a creation id or an index root that can be decoded, its owner
+    * is malformed, or it `lacksVersions`. (A value of no bytes parses, as a record with nothing in it.) Only then may
+    * `BucketRegistry.removeDamaged` remove the bucket. With any other field damaged the owner can still empty and
+    * delete it
     */
   def isDamagedRecord(value: Value, client: AspenClient): Boolean =
-    RootField.BucketIndex.read(value, client).isEmpty ||
-      !AccountIds.isKnown(BucketRecord.parseFrom(value.bytes).owner)
+    RootField.BucketIndex.read(value, client).isEmpty || {
+      val record = BucketRecord.parseFrom(value.bytes)
+      !AccountIds.isKnown(record.owner) || lacksVersions(record, client)
+    }
+
+  /** Whether the bucket `record` describes may have archived versions, and the root of the tree that holds them does
+    * not decode: that must not be taken for a bucket without any. It costs no read. A bucket whose versioning was never
+    * set has none, whatever its root is: that of one from before there were versions is empty
+    */
+  def lacksVersions(record: BucketRecord, client: AspenClient): Boolean =
+    !record.versioning.isVersioningNever && Try(Root(client, record.versionsRoot.toByteArray)).isFailure
 
   /** The state in the bytes `bytes`, logged and without a case if they do not parse */
   def parseState(record: BucketRecord, bytes: Array[Byte]): BucketState =
