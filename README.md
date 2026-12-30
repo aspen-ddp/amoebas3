@@ -58,6 +58,10 @@ Work in progress. Implemented so far:
 - Object versioning: a bucket can keep every version of its objects (see Versioning below). Validated on three real host
   processes on 2026-12-30 with `scripts/versioning.sh`, which kills a gateway amid writes and deletes of a few keys, the
   rclone and mc smoke tests, and the s3-tests of the library's three lists: 460 of all 998 passed
+- Object Lock: a bucket can refuse to destroy a version until its retention ends or its legal hold is lifted (see Object
+  Lock below). Validated on three real host processes on 2026-12-30 with `scripts/object-lock.sh`, which kills a gateway
+  amid writes, locks and deletes of a few keys, the mc smoke test, and the s3-tests of the library's three lists:
+  521 of all 998 passed
 - Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
   0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
   cycle with small data on three real host processes on 2026-12-29, as did the library's other eight clients. All
@@ -179,14 +183,16 @@ The bucket is created over S3, with any client, while the gateway of the steps a
 `grant` sets what the account may do in the bucket, in place of what it could do before. A grant holds for the whole
 bucket:
 
-- `read`: GET and HEAD of objects, their tags and attributes, listing them, and HeadBucket, old versions included
-- `write`: PUT, multipart uploads, DELETE, and setting and removing tags. It does not include read. As on AWS, a write
-  with `If-Match` needs read too, and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and
-  a delete with `If-Match: *`, do not. It does not include deleting a version by its id (see Versioning below)
+- `read`: GET and HEAD of objects, their tags, attributes and locks, listing them, and HeadBucket, old versions included
+- `write`: PUT, multipart uploads, DELETE, setting and removing tags, and [locking](#object-lock) versions, but not
+  lifting a hold or bypassing governance. It does not include read. As on AWS, a write with `If-Match` needs read too,
+  and so does a delete with an ETag, a size or a date to match; `If-None-Match: *`, and a delete with `If-Match: *`, do
+  not. It does not include deleting a version by its id (see Versioning below)
 - a copy needs read where its source is and write where its target is
-- either is enough to list the uploads in progress, and to ask for the bucket's location and versioning state
-- deleting the bucket, setting its versioning, the ACL calls, and a write that asks for a public ACL stay the owner's
-  alone
+- either is enough to list the uploads in progress, and to ask for the bucket's location, versioning state and Object
+  Lock settings
+- deleting the bucket, setting its versioning or Object Lock, the ACL calls, and a write that asks for a public ACL stay
+  the owner's alone
 
 Anything else is answered `403 AccessDenied`. The bucket's owner has every right on every object in it, whoever wrote
 it; having written an object gives no right to it. There are no users within accounts, and no ACL or policy shares a
@@ -294,9 +300,9 @@ aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key 
   that old versions are kept in
 - A request to a bucket whose versioning was never set makes no more reads or writes than before. While `Enabled`, 32
   writers overwriting small objects managed about three quarters of what they did in such a bucket
-- A version whose entry is damaged is listed as an empty object, and can be deleted by the id shown. If that is the
-  current one and shown as `null`, an older `null` version of the same key is neither listed nor found until it is
-  deleted
+- A version whose entry is damaged is listed as an empty object, and can be deleted by the id shown, but not in a bucket
+  with [Object Lock](#object-lock). If that is the current one and shown as `null`, an older `null` version of the same
+  key is neither listed nor found until it is deleted
 - If a bucket's record no longer leads to its old versions, all that needs them is answered `500` and logged: reading or
   deleting versions by id, listing them, and every overwrite or DELETE that would keep the version before it. Nothing is
   said to be gone that is not. Current objects can still be read, listed and copied to another bucket, and new keys
@@ -305,6 +311,53 @@ aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key 
 
 [async-s3-server's README](../async-s3-server/README.md#versioning) has the details: the headers, the rights and what
 is refused.
+
+### Object Lock
+
+A bucket with Object Lock refuses to destroy a version until its retention has ended and its legal hold is lifted:
+**no S3 request, whoever signs it, destroys a version that is locked against it.** Backup tools that want immutable
+backups use it. It is turned on as the bucket is created, or later while its versioning is `Enabled`, and never off:
+
+```
+aws s3api create-bucket --endpoint-url http://localhost:9000 --bucket backups --object-lock-enabled-for-bucket
+aws s3api put-object-lock-configuration --endpoint-url http://localhost:9000 --bucket backups \
+  --object-lock-configuration \
+  '{"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 30}}}'
+aws s3api put-object-retention --endpoint-url http://localhost:9000 --bucket backups --key db.dump \
+  --retention '{"Mode": "COMPLIANCE", "RetainUntilDate": "2027-12-31T00:00:00Z"}' --bypass-governance-retention
+aws s3api put-object-legal-hold --endpoint-url http://localhost:9000 --bucket backups --key db.dump \
+  --legal-hold Status=ON
+```
+
+- **Governance** holds against all but those who may bypass it and ask to (`--bypass-governance-retention`).
+  **Compliance** holds against everyone, the owner too, and can only be made longer. **A legal hold** holds until it is
+  lifted, whatever the retention
+- **Who may lock, lift and bypass.** The owner and an account with `write` may put a retention or a hold on any version
+  of the bucket, and lengthen a retention. Only the owner may lift a hold, bypass governance, and set the bucket's
+  Object Lock. So an account with `write` can make the owner keep data, and pay for it, for as long as it likes
+- A new version gets the retention its write names, else the bucket's default, if there is one. The default never
+  changes versions that exist. A copy gets no lock from its source
+- Only the version is locked, not its key: an overwrite, or a DELETE without a `versionId`, puts a new version or a
+  delete marker on top, as in any bucket that keeps versions. DELETE and DeleteObjects of a locked version are `403
+  AccessDenied`
+- To delete versions by their id stays the owner's alone. A backup tool that prunes its own old versions needs the
+  owner's key, or leaves that to a lifecycle rule. Lifecycle runs pass over locked versions, governance included, and
+  remove them in the first run after their lock ends
+- **Every gateway of the service must run a version that knows Object Lock before a bucket gets it.** An older one knows
+  no locks, and would destroy locked versions
+- **Keep the gateways' clocks right.** Each judges a retention by its own, so one that is ahead ends it early
+- It covers S3 only: administrators' commands (`bucket-delete-damaged`), a gateway whose clock is wrong, and whoever has
+  access to Aspen are not held by it
+- What cannot be read counts as locked. A damaged version is kept, bypass or not, and so is one whose retention, or part
+  of whose entry, is not understood; a hold that is not understood can be lifted. So a bucket with such a version can
+  neither be emptied nor deleted over S3, and there is no administrator's command for it yet. If the bucket's default
+  retention is damaged, writes that name none are answered `500` until the owner sets the configuration again
+- An object that was written before Object Lock was on, and whose headers, metadata and tags nearly fill its entry, may
+  have no room for a lock: `400 InvalidRequest`. Write it anew, smaller, to lock it
+- A request makes no more reads or writes for any of this
+
+[async-s3-server's README](../async-s3-server/README.md#object-lock) has the details: the headers, how a retention may
+be changed, the rights and what is refused.
 
 ### Tags and attributes
 
@@ -424,10 +477,11 @@ filters by tags and size, dates, the `x-amz-expiration` header, and what is refu
   marker, as from a DELETE without a `versionId`. While `Enabled` that destroys nothing. **While `Suspended` the marker
   is the `null` version, so an `Expiration` also destroys the key's `null` version for good**, whether that is the
   object that expires or an old version under one with an id. Of the rules, only `NoncurrentVersionExpiration` removes
-  old versions that have an id; it takes an old `null` version too: a version goes `NoncurrentDays` after another took
-  its place, if at least `NewerNoncurrentVersions` old ones, if given, are newer. A delete marker with no version left
-  under it goes by `ExpiredObjectDeleteMarker`, or once it is as old as an `Expiration` says. While versioning is
-  `Enabled`, a rule with only an `Expiration` thus frees no space: give it a `NoncurrentVersionExpiration` too
+  old versions that have an id, but none that is [locked](#object-lock); it takes an old `null` version too: a version
+  goes `NoncurrentDays` after another took its place, if at least `NewerNoncurrentVersions` old ones, if given, are
+  newer. A delete marker with no version left under it goes by `ExpiredObjectDeleteMarker`, or once it is as old as an
+  `Expiration` says. While versioning is `Enabled`, a rule with only an `Expiration` thus frees no space: give it a
+  `NoncurrentVersionExpiration` too
 - An object overwritten, or whose tags changed, before its deletion commits is judged anew. Once a put or delete of the
   rules has been answered, nothing more is deleted by the old ones
 - **Keep the gateways' clocks in step.** An object's age runs from the clock of the gateway that wrote it to that of the
@@ -499,6 +553,8 @@ scripts/lifecycle.sh                          # 10,020 objects expire though the
                                               # and others stay (needs uv)
 scripts/versioning.sh                         # every version kept that nobody deleted, though a gateway is killed amid
                                               # writes and deletes of a few keys (needs uv)
+scripts/object-lock.sh                        # no locked version lost, and no other kept, though a gateway is killed
+                                              # amid writes, locks and deletes of a few keys (needs uv)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 

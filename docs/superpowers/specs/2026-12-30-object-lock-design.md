@@ -1,7 +1,8 @@
 # Object Lock
 
-Date: 2026-12-30. Status: proposed. The second item of Phase 3 (`../aspen/docs/potential_integrations/s3.md`), on top of
-`2026-12-29-object-versioning-design.md`, whose terms (current, archived, null version, `Never`) are used here.
+Date: 2026-12-30. Status: implemented (see As built, at the end). The second item of Phase 3
+(`../aspen/docs/potential_integrations/s3.md`), on top of `2026-12-29-object-versioning-design.md`, whose terms
+(current, archived, null version, `Never`) are used here.
 
 "L" is `../async-s3-server`, "A" is this repository. "Decided" marks what the user decided, "shown" what was proposed to
 the user, who did not object, "my call" a choice made while writing this, open to correction.
@@ -257,3 +258,34 @@ was kept, and the seam by which tests set the clock.
 
 Not confirmed against AWS: the upper bounds of a default retention, `NoSuchObjectLockConfiguration` for a hold never
 set, and the default of a multipart upload being counted from its Complete.
+
+## As built
+
+Where the build differs from the above, or settles what it leaves open:
+
+- **`x-amz-bucket-object-lock-enabled`** with a value other than `true` or `false` is `400 InvalidArgument`: a client
+  must not get a bucket without locks when it asked for one with them
+- **Fields that are not known count as damage.** In a bucket with Object Lock a value of the index or the versions tree
+  counts as locked if it, or any message in it, has a protobuf field that is not known: a damaged tag or length may have
+  hidden the lock's. A change of tags, ACL, retention or hold that would remove the last such field fails with a `500`,
+  so a version with one in a tag alone cannot be tagged anew. A copy does not take such fields over. So a field added to
+  these messages later has to be known to every gateway before one writes it
+- **CompleteMultipartUpload** of an upload whose record has such fields, in a bucket with Object Lock, fails with a
+  `500` and changes nothing: the lock asked for may be one of them. The upload can be aborted
+- **A damaged version that would become current again**, as the one above it is removed, and whose bytes the index has
+  no room for, makes that removal fail with a `500`. Without Object Lock its bytes are left out, as before
+- **Room.** With Object Lock on, a new version must fit with a lock at full length even if it is no larger than the one
+  it replaces, which is otherwise enough. So an overwrite of an entry over the limit can be `InvalidRequest`
+- **A damaged retention** takes no change at all, whatever date is asked for: `AccessDenied`
+- **PutObjectRetention** of unknown outcome, whose date passes before it is tried again, is `ServiceUnavailable`, though
+  it may have been made
+- **Damage that leaves a valid entry is not noticed**, beyond a field lost cleanly: one byte can turn the hold's tag
+  into the date's, grow the length of inline content over the lock, or make the entry a tombstone. The stores' checksums
+  lie beneath: FSIF's CRC and RocksDB's block checksums, both checked on reads. `Backlog.txt` has a checksum over the
+  entry
+- **`VersionStore`** became `VersionReads`, `VersionStore` (staging), `VersionRemovals` and `WriteRecognition`. The lock
+  in an entry is `EntryLocks`', the bucket's settings `BucketLocks`' and `BucketObjectLock`'s. `BulkDelete` takes locked
+  versions out of a removal as it judges it, and tells its policy (`kept`). Tests set `Gateway.lockClock`; a lifecycle
+  run judges locks by it too, not by the clock it judges ages by
+- **s3-tests**: all tests marked `object_lock` pass but test_object_lock_bypass_denied_by_bucket_policy, which needs
+  `Deny`, and test_lifecycle_cloud_transition_object_lock, which is skipped without a cloud storage class

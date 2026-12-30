@@ -22,8 +22,8 @@ Rules for every item
 
 Not in Phase 2
 --------------
-Phase 3: Object Lock (next), bucket policies beyond public reads, quotas, encryption and event notifications. Its first
-item, versioning, is done.
+Phase 3: bucket policies beyond public reads, quotas, encryption and event notifications. Its first two items,
+versioning and Object Lock, are done.
 Browser uploads by POST form are in neither phase of the outline; presigned PUT with CORS (both done) covers uploads
 from a browser.
 

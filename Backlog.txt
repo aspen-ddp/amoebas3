@@ -41,7 +41,9 @@ A bucket with a lost tree node, or a state object that cannot be read, cannot be
 scripts/cluster.sh fails now and then at service-create
   On 2026-12-25 the lookup of the pool validation-data, created about two seconds before by another process, found no
   such name; the next run passed. Again on 2026-12-30, in one of eight starts, three seconds after pool-create had
-  reported the pool. The cause is not known. Perhaps a read served by a host that had not yet applied the commit.
+  reported the pool; and once more that day. That time create-pool had logged a transaction over 35 objects, 2 s before
+  the lookup, as committed by the votes but still waiting for its leader. So probably the lookup was served by hosts
+  that had not yet applied the commit.
 
 A gateway started right after scripts/cluster.sh up may fail to start (Aspen)
   On 2026-12-27 a second gateway, started a second after "up" ended, waited 60 s for a read of Aspen's bootstrap object
@@ -76,12 +78,6 @@ VersionRaceSuite could notice more
   It does not require that some versions were left that nobody asked to remove; a false NoSuchVersion on a copy or a
   change of tags passes as "deleted meanwhile"; a third of the requests may fail, where 2 to 15 of 480 did; and a fault
   planted in a narrow race of a read by id was missed in 2 runs.
-
-VersionStore does too much
-  Over 700 lines, and the recognition of a write after an unknown outcome is written twice. Split it before Object Lock
-  adds to it. For Object Lock also: a damaged version, whose lock is unknown, must not be removed; a copy must not take
-  its source's lock (IndexEntries.copyEntry); and the null version that a write destroys while Suspended needs the check
-  as a DELETE by id does.
 
 DeleteBucket retries on a bucket without a state object
   There is no mark to join, so each enrolls another deletion task with its own scan. Harmless, and over once one removes
@@ -123,16 +119,22 @@ A lifecycle run may queue much cleanup before it notices that cleanup is behind
   What it queues falls due only after a minute (tombstones) or `--data-grace-period` (data), and it pauses only once
   entries are over a minute overdue. Clients' deletes then wait behind that much in the gateway's queue.
 
-scripts/versioning.sh, lifecycle.sh, takeover.sh, repack.sh and accounts.sh repeat much of the same shell and Python
+The scripts for real hosts that use boto3 repeat much of the same shell and Python
+  versioning.sh, object-lock.sh, lifecycle.sh, takeover.sh, repack.sh and accounts.sh.
   Bringing the cluster up and down, the signals, the check for uv and boto3, and in some the reading of gateway-list and
   the waiting. A shared helper would do.
 
-Four more tests fail now and then
+More tests that go by the wall clock fail now and then
   - LivenessSuite "--force takes over at once and the old holder exits within one interval": timed out (120 s) once in a
     full run on 2026-12-26, then passed alone
   - LivenessSuite "a start over a caretaker's stamp takes it at once, and settles three intervals later": once on
     2026-12-27, on a loaded machine, then passed alone
   - ServeSuite "serve answers requests before its background work starts": likewise
+  - ServeSuite "background work that fails to start exits": once under load on 2026-12-30, with a stamp interval of
+    200 ms, then passed alone and in the next full run
+  - LivenessSuite "a holder whose third stamp fails exits two intervals after its second", 1466 ms of at most 1400, and
+    "a holder whose stamps cannot commit exits after two intervals", 838 of 800: each once in a full run on 2026-12-30,
+    then passed alone
   - BenchSuite "a pattern with a shortest window measures that, and says so": 1 of several full runs (one window
     measured as 0.0 s)
   The causes are not proven. Of the tests repaired on 2026-12-29 and 30, most failed when the JVM paused for longer than
@@ -271,8 +273,28 @@ Single requests on hot keys can take a minute
   52 s in ones that keep them. By reading, not proven: Aspen's retry waits up to 60 s after a failure other than a stale
   read. A client with a shorter timeout sees an error.
 
-Object Lock, the next project: where it attaches
-  A removal is refused in one place, the `Remove` of `VersionPlan`, which clients' DELETEs, DeleteObjects and lifecycle
-  runs all go through in a bucket that keeps versions. Fields 17 to 19 of `ObjectEntry` are free for the retention mode,
-  the retention date and the legal hold. S3 has it only in buckets that keep versions, and does not let their versioning
-  be suspended: a write would then replace the null version, locked or not (`VersionPlan.replaces`).
+A bucket with Object Lock and a damaged version cannot be emptied over S3
+  What cannot be read counts as locked, for ever: a version whose entry does not parse, one whose entry has fields that
+  are not known, and a retention that cannot be read. No request removes them, bypass or not, and no lifecycle run, so
+  the bucket cannot be deleted. A hold that cannot be read is the exception: its owner lifts it. Nor is a version
+  repaired over S3: a retention that cannot be read takes no change, and a change that would remove the last field that
+  is not known is refused, as that one may be the lock's. So a version with such a field in a tag alone, which has
+  nothing to do with its lock, cannot be tagged anew either.
+  Possible fix: an administrator's command that shows such versions of a bucket, and removes one, or clears what is not
+  known in it, by its id.
+
+Damage of one byte can turn a locked entry into another valid value, and its lock is lost
+  Not noticed, by calculation: the tag of the hold becomes that of the retention's date, the length of inline content
+  grows over the lock's fields, or the entry's own tag becomes a tombstone's. A field lost cleanly, tag and value, is
+  not noticed either (the design of Object Lock, Damage). What lies beneath should catch such damage on a disk: FSIF
+  checks the CRC of each slot it reads, and RocksDB the checksum of each block it reads from a file, by the defaults
+  that Aspen leaves on (`RocksDBBackend.openDatabase` sets neither the checksum type, XXH3, nor
+  `ReadOptions.verifyChecksums`, true). Tried with the same version and table options: a bit flipped in a table file
+  fails the read with the status Corruption, which `RocksDBBackend.read` reports as a corrupted object. Neither covers
+  what is damaged in memory, the caches of RocksDB and of the host included, or before it was written.
+  Possible fix: a checksum over each index entry, written and checked by amoebas3; one that fails makes it damaged.
+
+`Deny` in bucket policies
+  Refused (NotImplemented, in async-s3-server), so a policy cannot forbid what a grant or the owner's rights allow, the
+  bypass of governance for one: of s3-tests, test_object_lock_bypass_denied_by_bucket_policy fails. Nor are the
+  policy's conditions on retention served.
