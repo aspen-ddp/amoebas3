@@ -27,7 +27,7 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
     * is written. Fails NoSuchBucket, with `authorize`'s refusal (ServiceUnavailable once an attempt ended
     * TransactionOutcomeUnknown), and as `DeleteCondition.check` for a condition false on the object, which writes
     * nothing. By what the request names and the bucket's versioning, as each attempt reads it:
-    *  - a version: it is removed for good (`VersionRemovals.remove`), in any bucket
+    *  - a version: it is removed for good (`VersionRemovals.remove`), in any bucket, unless it is locked
     *  - none, in a bucket that keeps versions: a delete marker becomes the current version
     *    (`VersionRemovals.addMarker`)
     *  - none, in a bucket whose versioning was never set: the rest of this
@@ -90,14 +90,20 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
       .recover:
         case _: S3Error.NoSuchBucket if before.isDefined => DeleteResult()
 
-    /** Deletes `entry`, at `revision`, for good if the request's condition holds on it */
-    def deleteHeld(record: BucketRecord, entry: IndexValue.ObjectEntry, revision: ObjectRevision)
-        : Future[DeleteResult] =
-      request.condition.map(_.check(IndexEntries.info(key, entry))) match
-        case Some(Left(err)) => Future.failed(err)
-        case _ =>
-          attempted = Some(UncertainDelete(record, IndexEntries.writeId(entry)))
-          tombstone(name, record, key, entry, revision, deleteId).map(_ => DeleteResult())
+    /** Deletes `held` for good, in a bucket whose versioning was never set, if the request's condition holds on it.
+      * Whether the key has versions or a lock, which it cannot have in such a bucket, is judged first, on what the
+      * tombstone replaces
+      */
+    def deleteHeld(record: BucketRecord, held: Held): Future[DeleteResult] =
+      versions.removals.judgeUnversioned(name, record, key, held, deleteId).flatMap: _ =>
+        held.value.value.entry match
+          case None => Future.successful(DeleteResult())
+          case Some(entry) =>
+            request.condition.map(_.check(IndexEntries.info(key, entry))) match
+              case Some(Left(err)) => Future.failed(err)
+              case _ =>
+                attempted = Some(UncertainDelete(record, IndexEntries.writeId(entry)))
+                tombstone(name, record, key, entry, held.revision, deleteId).map(_ => DeleteResult())
 
     /** `expected` as `VersionRemovals.addMarker` has it */
     def mark(record: BucketRecord, expected: Option[Option[ObjectRevision]]): Future[DeleteResult] =
@@ -112,11 +118,9 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
           mark(record, None)
         else
           for
-            held <- versions.reads.readIndex(name, record, key)
-            current <- versions.removals.unversioned(name, record, key, held, deleteId)
-            result <- current.flatMap(found => found.value.value.entry.map(_ -> found.revision)) match
-              case Some((entry, revision)) => deleteHeld(record, entry, revision)
-              case None => Future.successful(DeleteResult())
+            found <- versions.reads.readIndex(name, record, key)
+            result <- versions.reads.currentOf(key, found)
+              .fold(Future.successful(DeleteResult()))(deleteHeld(record, _))
           yield
             result
 
@@ -127,15 +131,16 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
           case DeleteRecognition.Gone => Future.successful(DeleteResult())
           case DeleteRecognition.Replaced if request.condition.isEmpty => Future.successful(DeleteResult())
           case DeleteRecognition.Replaced | DeleteRecognition.Overwritten => Future.failed(S3Error.InternalError())
-          case DeleteRecognition.NotCommitted(entry, revision) =>
+          case DeleteRecognition.NotCommitted(held) =>
             inBucket(Some(latest.record)): record =>
-              if keepsVersions(record) then mark(record, Some(Some(revision)))
-              else deleteHeld(record, entry, revision)
+              if keepsVersions(record) then mark(record, Some(Some(held.revision)))
+              else deleteHeld(record, held)
 
     def removeVersion(versionId: String): Future[DeleteResult] =
       inBucket(uncertainRemoval.map(_._1)): record =>
-        versions.removals.remove(name, record, key, versionId, request.condition, deleteId, uncertainRemoval.map(_._2)):
-          staged => removing = Some(record -> staged)
+        versions.removals.remove(name, record, key, versionId, request.condition, request.bypassGovernance, deleteId,
+            uncertainRemoval.map(_._2)): staged =>
+          removing = Some(record -> staged)
 
     def onFailure(err: Throwable): Future[Unit] = err match
       case _: TransactionOutcomeUnknown =>
@@ -175,11 +180,13 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
     * settled read)
     */
   def recognised(name: String, record: BucketRecord, key: String, writeId: UUID): Future[DeleteRecognition] =
-    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
-      held.map(vs => (IndexEntries.parseOrDamaged(key, vs.value.bytes).value, vs.revision)) match
-        case Some((IndexValue.Value.Entry(entry), revision)) =>
-          if IndexEntries.writeId(entry) == writeId then DeleteRecognition.NotCommitted(entry, revision)
-          else if entry.version.isDefined then DeleteRecognition.Overwritten
-          else DeleteRecognition.Replaced
-        case Some((IndexValue.Value.Marker(_), _)) => DeleteRecognition.Replaced
-        case _ => DeleteRecognition.Gone
+    buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: found =>
+      versions.reads.currentOf(key, found) match
+        case None => DeleteRecognition.Gone
+        case Some(held) =>
+          held.value.value.entry match
+            case None => DeleteRecognition.Replaced
+            case Some(entry) =>
+              if IndexEntries.writeId(entry) == writeId then DeleteRecognition.NotCommitted(held)
+              else if entry.version.isDefined then DeleteRecognition.Overwritten
+              else DeleteRecognition.Replaced

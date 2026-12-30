@@ -14,6 +14,7 @@ import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import com.google.protobuf.ByteString
 import org.scalatest.Outcome
 import org.scalatest.funsuite.AnyFunSuite
+import scalapb.UnknownFieldSet
 
 import java.time.Instant
 import java.util.UUID
@@ -518,6 +519,22 @@ class VersionPlanSuite extends AnyFunSuite:
         terms = Locks) == VersionPlan(Some(NewIndex.AsStored(DamagedBytes)), None, Vector(NullId -> revision(1)),
           Vector(archivedNull.value), None, Set(unknownId)))
 
+  test("where the bucket has Object Lock, a version whose entry has unknown fields counts as locked, bypass or not"):
+    val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
+    def changed(held: Held)(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry): Held =
+      Held(IndexValue().withEntry(change(held.value.getEntry)), held.revision)
+    val cases = List[IndexValue.ObjectEntry => IndexValue.ObjectEntry](
+      _.copy(unknownFields = unknown),
+      entry => entry.copy(version = entry.version.map(_.copy(unknownFields = unknown))))
+    for change <- cases do
+      val seen = view(Some(changed(versioned)(change)))
+      for terms <- List(Locks, Bypass) do
+        assert(plan(Enabled, seen, remove(VersionedId), terms = terms) == Unchanged.copy(kept = Set(VersionedId)))
+      assert(plan(Enabled, seen, remove(VersionedId)).index.contains(NewIndex.Tombstone))
+      val overNull = view(Some(changed(currentNull)(change)))
+      assertThrows[StaleRecord](plan(Suspended, overNull, VersionChange.Write(entry(9)), terms = Locks))
+      assert(plan(Suspended, overNull, VersionChange.Write(entry(9))).freed.size == 1)
+
   test("Never: a locked version is kept from its removal"):
     val seen = view(Some(locked(unversioned)))
     assert(plan(Never, seen, remove(VersionId(800, 0))) == Unchanged.copy(kept = Set(VersionId(800, 0))))
@@ -684,7 +701,7 @@ class VersionPlanSuite extends AnyFunSuite:
       if version.damaged then
         terms.bucketLocks
       else
-        val lock = version.value.value.entry.fold(ObjectLock.None)(EntryLocks.of(_, "the model's version"))
+        val lock = version.value.value.entry.fold(ObjectLock.None)(EntryLocks.of)
         lock.hold.contains(LegalHold.On) || lock.retention.exists: retention =>
           clock < retention.until.toEpochMilli && (retention.mode == RetentionMode.Compliance || !terms.bypass)
 

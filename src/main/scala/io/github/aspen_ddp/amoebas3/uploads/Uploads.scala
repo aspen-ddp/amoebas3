@@ -5,8 +5,8 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, RepackEntry,
   StagingState, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, PartTables, SameAllocator, StagedRoot,
-  Staging, StagingTarget, WriteRetries}
+import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, IndexEntries, ObjectStore, PartTables, SameAllocator,
+  StagedRoot, Staging, StagingTarget, WriteRetries}
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.{BodyTooLarge, ByteStream}
@@ -72,7 +72,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   /** Starts an upload of `r.key`: see `create(r, id)` */
   def create(r: CreateUploadRequest): Future[UploadInfo] = create(r, UploadKeys.newUploadId())
 
-  /** Starts the upload `id` of `r.key`, holding the request's metadata, checksum settings, ACL and tags. Fails
+  /** Starts the upload `id` of `r.key`, holding the request's metadata, checksum settings, ACL, tags and lock. Fails
     * NoSuchBucket, with `authorize`'s refusal, OperationAborted while the bucket is being deleted, and InvalidRequest
     * for a record too large for the uploads tree (`EntryRoom`). The object's entry, which may be larger, is checked by
     * Complete.
@@ -86,7 +86,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     val name = r.bucket
     val key = UploadKeys.uploadKey(r.key, id)
     val info = UploadInfo(r.key, UploadKeys.render(id), Instant.ofEpochMilli(System.currentTimeMillis()), r.owner,
-      r.metadata, r.checksumAlgorithm, r.checksumType, r.acl, r.tags)
+      r.metadata, r.checksumAlgorithm, r.checksumType, r.acl, r.tags, r.lock)
     val value = Value(UploadRecords.live(info).toByteArray)
     val check = new AccessCheck(r.authorize)
     // The record the latest attempt wrote through: what a retry reads the key through
@@ -279,6 +279,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         buckets.uploadsTree(r.bucket, record).get(UploadKeys.uploadKey(r.key, id)).flatMap:
           _.map(vs => (UploadRecords.parse(vs.value.bytes).value, vs.revision)) match
             case Some((UploadRecord.Value.Live(live), revision)) =>
+              EntryLocks.logDamage(live.retentionMode, live.retainUntilMillis, live.legalHold,
+                s"upload ${r.uploadId} of ${r.key} in bucket ${r.bucket}")
               val upload = UploadRecords.info(r.key, id, live)
               walkParts(r.bucket, record, id, 1)(_ => false).map: found =>
                 val parts = found.map((n, part, rev) => n -> (part, rev)).toMap
@@ -322,7 +324,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *    other object has one part, whose checksum its entry holds
     *  - for an assembled object to be rewritten, its entry in the waiting list (`enrollRewrite`), which the caller
     *    names in the root object
-    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageWrite`), over an
+    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says, its lock by the bucket's settings as
+    *    `live` has them, `EntryLocks.onWrite`; `ObjectStore.stageWrite`), over an
     *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
     *    DoesNotExist (the upload record's pin makes the transaction safe to replay), with what becomes of the version
     *    replaced. The request's precondition false
@@ -357,7 +360,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         case Layout.Assembled(rootObject, true) => enrollRewrite(live, rootObject, c.size, now).map(Some(_))
         case _ => Future.successful(None)
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data)
-      staged <- objects.stageWrite(name, live, r.key, entry, r.precondition)
+      locked = EntryLocks.onWrite(entry, read.upload.lock, live)
+      staged <- objects.stageWrite(name, live, r.key, locked, r.precondition)
     yield
       val remainder = UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now
       StagedRoot.Staged(staged.info, remainder :: staged.cleanups, table, rewrite)

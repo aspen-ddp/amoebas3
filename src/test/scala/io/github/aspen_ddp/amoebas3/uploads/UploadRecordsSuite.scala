@@ -5,10 +5,10 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, PartRecord, UploadRecord}
-import io.github.aspen_ddp.amoebas3.objects.PartTables
+import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, PartTables}
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
-import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, ObjectAcl, ObjectMetadata, ObjectTags,
-  PartInfo, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, LegalHold, ObjectAcl, ObjectLock,
+  ObjectMetadata, ObjectRetention, ObjectTags, PartInfo, RetentionMode, UploadInfo}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 import org.scalatest.funsuite.AnyFunSuite
@@ -67,6 +67,19 @@ class UploadRecordsSuite extends AnyFunSuite:
     for size <- Seq(0, 31, 33) do
       val info = UploadRecords.info("k", id, live.withOwner(ByteString.copyFrom(Array.fill[Byte](size)(1))))
       assert(info.owner == AccountIds.Unknown)
+
+  test("a live upload record keeps the lock it asked for, and one that cannot be read counts as locked"):
+    val id = UploadKeys.newUploadId()
+    val date = Instant.parse("2020-01-02T03:04:05.678Z")
+    val retentions = None :: RetentionMode.values.toList.map(mode => Some(ObjectRetention(mode, date)))
+    for retention <- retentions; hold <- None :: LegalHold.values.toList.map(Some(_)) do
+      val info = UploadInfo("k", UploadKeys.render(id), Instant.EPOCH, Owner, lock = ObjectLock(retention, hold))
+      assert(UploadRecords.info("k", id, UploadRecords.parse(UploadRecords.live(info).toByteArray).getLive) == info)
+    // A date without a mode, and a hold that is not known
+    val live = UploadRecords.live(UploadInfo("k", UploadKeys.render(id), Instant.EPOCH, Owner)).getLive
+      .copy(retainUntilMillis = 5, legalHold = codec.LegalHold.fromValue(9))
+    assert(UploadRecords.info("k", id, live).lock == ObjectLock(
+      Some(ObjectRetention(RetentionMode.Compliance, EntryLocks.NoEnd)), Some(LegalHold.On)))
 
   test("a live upload record keeps its ACL, and one that is not known is private"):
     val id = UploadKeys.newUploadId()

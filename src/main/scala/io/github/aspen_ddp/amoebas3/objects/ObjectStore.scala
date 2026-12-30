@@ -51,7 +51,7 @@ object ObjectStore:
     /** The object the attempt was to delete, as it is now: its ACL or tags may have been changed since (`putAcl`,
       * `putTags`, which keep its write id). The attempt may still commit
       */
-    case NotCommitted(entry: IndexValue.ObjectEntry, revision: ObjectRevision)
+    case NotCommitted(held: Held)
     /** A tombstone or an absent key, so no version of the key is left, archived or not: the object is gone, by this
       * delete or another
       */
@@ -214,7 +214,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
         request.acl, request.tags, writeId, now,
         IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
-      stageWrite(name, live, request.key, entry, request.precondition).map: staged =>
+      val locked = EntryLocks.onWrite(entry, request.lock, live)
+      stageWrite(name, live, request.key, locked, request.precondition).map: staged =>
         StagedRoot.Staged(staged.info, staged.cleanups)
 
   /** The transaction of `put` and its retry. Each attempt holds the bucket `check` passes: one recreated since `put`
@@ -232,7 +233,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
               data <- content(record, bytes)
               entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
                 request.metadata, request.acl, request.tags, writeId, now, data)
-              written <- stageWrite(name, record, request.key, entry, request.precondition)
+              locked = EntryLocks.onWrite(entry, request.lock, record)
+              written <- stageWrite(name, record, request.key, locked, request.precondition)
               _ =
                 if written.replaced.isEmpty then
                   tx.replaySafe("tombstones: a key is absent only after its replay window closed")
@@ -693,11 +695,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   /** The entry of the version `versionId` names (None: the current one) of `key`, with its place, its revision and the
     * bucket's record, from settled reads of the record and the key. Fails NoSuchBucket, with `check`'s refusal before
-    * the key is read, and as `VersionReads.read` if there is no such object
+    * the key is read, and as `VersionReads.read` if there is no such object. A lock that cannot be read is logged
     */
   private[objects] def readHeld(bucket: String, key: String, check: AccessCheck,
                                 versionId: Option[String] = None): Future[HeldEntry] =
-    buckets.get(bucket, check).flatMap(versions.reads.read(bucket, _, key, versionId))
+    buckets.get(bucket, check).flatMap(versions.reads.read(bucket, _, key, versionId)).map: held =>
+      EntryLocks.logDamage(held.entry, s"object $key of bucket $bucket")
+      held
 
   private def within(range: ByteRange, size: Long): ByteRange =
     if range.first < 0 || range.first > range.last || range.last >= size then

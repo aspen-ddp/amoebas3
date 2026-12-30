@@ -7,10 +7,11 @@ import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, ObjectVersi
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
-import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, Completion, ObjectAcl, ObjectMetadata,
-  ObjectTags, PartInfo, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{CannedAcl, Checksum, ChecksumType, Completion, LegalHold, ObjectAcl,
+  ObjectLock, ObjectMetadata, ObjectTags, PartInfo, UploadInfo}
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
+import scalapb.UnknownFieldSet
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
@@ -225,6 +226,15 @@ class IndexEntriesSuite extends AnyFunSuite:
     val copy = IndexEntries.copyEntry(entryWith(inline).withVersion(version), Stranger, None, ObjectAcl(), None,
       UUID.randomUUID(), 2L, inline)
     assert(reread(copy).version.isEmpty)
+
+  test("a copy has nothing of its source's lock, fields that are not known included"):
+    val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
+    val source = EntryLocks.atFullLength(entryWith(inline)).copy(unknownFields = unknown)
+    val copy = IndexEntries.copyEntry(source, Owner, None, ObjectAcl(), None, UUID.randomUUID(), 2L, inline)
+    assert(copy == copy.copy(retentionMode = codec.RetentionMode.RETENTION_NONE, retainUntilMillis = 0,
+      legalHold = codec.LegalHold.HOLD_UNSET, unknownFields = UnknownFieldSet.empty))
+    assert(IndexEntries.info("k", reread(copy)).lock == ObjectLock.None)
+    assert(IndexEntries.info("k", source).lock.hold.contains(LegalHold.On))
 
   test("an ACL that is not known is private, and its entry is not damaged"):
     for number <- List(-1, 3, 1000) do

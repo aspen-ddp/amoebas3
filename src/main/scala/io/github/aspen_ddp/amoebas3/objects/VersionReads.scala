@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
-import io.github.aspen_ddp.aspen.common.objects.Key
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 
 import java.time.Instant
 import scala.concurrent.{ExecutionContext, Future}
@@ -31,7 +31,11 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
   /** `view`, where a settled read of the index found `held` */
   private[objects] def viewOver(name: String, record: BucketRecord, key: String, change: VersionChange,
                                 held: Option[ValueState]): Future[KeyView] =
-    val current = currentOf(key, held)
+    viewOf(name, record, key, change, currentOf(key, held), held.map(_.revision))
+
+  /** `view`, where a settled read of the index found the current version `current`, and `revision` */
+  private[objects] def viewOf(name: String, record: BucketRecord, key: String, change: VersionChange,
+                              current: Option[Held], revision: Option[ObjectRevision]): Future[KeyView] =
     val needs = VersionPlan.needs(BucketVersioning.of(record), current, change)
     for
       (archived, next) <-
@@ -44,7 +48,7 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
           yield
             (asked, next)
     yield
-      KeyView(current, held.map(_.revision), archived, next)
+      KeyView(current, revision, archived, next)
 
   /** The versions that `change` removes for good */
   private[objects] def removed(change: VersionChange): Set[VersionId] = change match

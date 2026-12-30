@@ -3,8 +3,9 @@ package io.github.aspen_ddp.amoebas3.uploads
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.bucket.AclRecords
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, PartRecord, UploadRecord}
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, IndexValue, PartRecord,
+  UploadRecord}
+import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, IndexEntries}
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
 import io.github.aspen_ddp.asyncs3.storage.{ChecksumType, ObjectAcl, ObjectMetadata, PartInfo, UploadInfo}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -21,6 +22,7 @@ import scala.util.{Failure, Success, Try}
 /** The formats of the values in a bucket's uploads tree, and the cleanups of what they hold */
 object UploadRecords:
   def live(info: UploadInfo): UploadRecord =
+    val lock = EntryLocks.set(IndexValue.ObjectEntry(), info.lock)
     UploadRecord(UploadRecord.Value.Live(UploadRecord.Live(
       initiatedMillis = info.initiated.toEpochMilli,
       owner = AccountIds.encode(info.owner),
@@ -32,7 +34,10 @@ object UploadRecords:
         case Some(ChecksumType.Composite) => ChecksumKind.COMPOSITE,
       acl = AclRecords.encode(info.acl.canned),
       bucketOwnerFullControl = info.acl.bucketOwnerFullControl,
-      tags = IndexEntries.tagsToProto(info.tags))))
+      tags = IndexEntries.tagsToProto(info.tags),
+      retentionMode = lock.retentionMode,
+      retainUntilMillis = lock.retainUntilMillis,
+      legalHold = lock.legalHold)))
 
   /** The tombstone of an upload ended by the Complete or Abort request `endId`. `taken` are the parts (1 to 10000)
     * whose segments the completed object took
@@ -41,7 +46,9 @@ object UploadRecords:
     UploadRecord(UploadRecord.Value.Ended(UploadRecord.Ended(millis, ByteString.copyFrom(uuid2byte(endId)), completed,
       takenBitmap(taken))))
 
-  /** What S3 reports of the live upload `id` of `key`. An ACL that is not known is private */
+  /** What S3 reports of the live upload `id` of `key`. An ACL that is not known is private, and a lock that cannot be
+    * read as an entry's (`EntryLocks.decode`)
+    */
   def info(key: String, id: UUID, live: UploadRecord.Live): UploadInfo =
     UploadInfo(
       key = key,
@@ -60,7 +67,8 @@ object UploadRecords:
         case _ => None,
       acl = ObjectAcl(AclRecords.decode(live.acl, s"upload ${UploadKeys.render(id)} of $key"),
         live.bucketOwnerFullControl),
-      tags = IndexEntries.tagsFromProto(live.tags))
+      tags = IndexEntries.tagsFromProto(live.tags),
+      lock = EntryLocks.decode(live.retentionMode, live.retainUntilMillis, live.legalHold))
 
   /** Anything that does not parse, or sets no case, is `IllegalStateException`: a damaged or newer value is never
     * "absent"

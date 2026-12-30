@@ -395,8 +395,8 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * A key found to have versions, where the record says that versioning was never set, or a locked version that a
     * deletion by the record would replace, says that the record is out of date: it is read again, and the keys by it,
     * which is no failure. If it still says the same it is damaged, and the key is set aside or given up on at once, the
-    * others going on. So is a key whose current version would have to be archived
-    * in a versions tree that cannot be reached (`BucketRegistry.lacksVersions`): it would fail the others with it.
+    * others going on. So is a key whose current version would have to be archived in a versions tree that cannot be
+    * reached (`BucketRegistry.lacksVersions`): it would fail the others with it.
     *
     * Every attempt has a delete id of its own, which is the write id of its markers too. So a tombstone or a marker
     * tells which attempt wrote it, and as an attempt makes all of its changes or none, it proves each of them made,
@@ -482,7 +482,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           else
             val deleteId = UUID.randomUUID()
             val now = System.currentTimeMillis()
-            val attempts = left.map(p => p.key -> planned(p.target.get, deleteId, now))
+            val attempts = left.map(p => p.key -> planned(p.key, p.target.get, deleteId, now))
             if left.size > 1 && attempts.map((key, attempt) => attempt.movedBytes(key)).sum > MaxMovedBytes then
               // As they were just judged
               Future.successful(End.Halved(Batch(left, read = false).halves(read = false)))
@@ -513,12 +513,13 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     /** An attempt at `target`, made at `now`. Fails IllegalStateException if a version that it is to remove is locked:
       * it must not count as deleted
       */
-    private def planned(target: Target, deleteId: UUID, now: Long): Attempt =
+    private def planned(key: String, target: Target, deleteId: UUID, now: Long): Attempt =
       val change = target.change match
         case VersionChange.Delete(_, _) => VersionChange.Delete(Buckets.owner(bucket, target.record), deleteId)
         case other => other
       val plan = versions.planOf(target.record, target.view, change, now)
       if plan.kept.nonEmpty then
+        versions.logUnreadable(bucket, key, target.view, plan.kept)
         throw new IllegalStateException(s"${plan.kept.size} versions that are locked were to be removed")
       Attempt(target, plan, deleteId)
 

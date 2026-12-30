@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.codec
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ObjectLockSettings}
 import io.github.aspen_ddp.amoebas3.codec.IndexValue.ObjectEntry
 import io.github.aspen_ddp.asyncs3.storage.{LegalHold, ObjectLock, ObjectRetention, RetentionMode}
 import io.github.aspen_ddp.aspen.LogCapture
@@ -19,7 +20,7 @@ class EntryLocksSuite extends AnyFunSuite, Matchers:
 
   private def stored(entry: ObjectEntry): ObjectEntry = ObjectEntry.parseFrom(entry.toByteArray)
 
-  private def read(entry: ObjectEntry): ObjectLock = EntryLocks.of(stored(entry), "the test's object")
+  private def read(entry: ObjectEntry): ObjectLock = EntryLocks.of(stored(entry))
 
   test("every lock comes back, and replaces the one before, and nothing else changes"):
     val retentions = None :: RetentionMode.values.toList.map(mode => Some(ObjectRetention(mode, Date)))
@@ -65,14 +66,30 @@ class EntryLocksSuite extends AnyFunSuite, Matchers:
       EntryLocks.set(ObjectEntry(size = 7), ObjectLock(Some(ObjectRetention(mode, until)), Some(hold)))
         .serializedSize should be <= full.serializedSize
 
+  test("a new version has the retention it asks for, else the bucket's default from its time, and its hold"):
+    val entry = ObjectEntry(size = 7, lastModifiedMillis = Date.toEpochMilli)
+    def bucket(settings: Option[ObjectLockSettings]) = BucketRecord(objectLock = settings)
+    val daily = bucket(Some(ObjectLockSettings(codec.RetentionMode.RETENTION_GOVERNANCE, defaultDays = 1)))
+    val hold = Some(LegalHold.Off)
+    // Its date has passed when it is counted from the entry's time
+    val own = Some(ObjectRetention(RetentionMode.Compliance, Date.minusSeconds(1)))
+    val default = Some(ObjectRetention(RetentionMode.Governance, Date.plusSeconds(24 * 3600)))
+    def made(asked: ObjectLock, record: BucketRecord) = EntryLocks.of(EntryLocks.onWrite(entry, asked, record))
+    made(ObjectLock.None, bucket(None)) shouldBe ObjectLock.None
+    made(ObjectLock(hold = hold), bucket(Some(ObjectLockSettings()))) shouldBe ObjectLock(hold = hold)
+    made(ObjectLock(hold = hold), daily) shouldBe ObjectLock(default, hold)
+    made(ObjectLock(own), daily) shouldBe ObjectLock(own)
+    val damaged = bucket(Some(ObjectLockSettings(defaultDays = 1)))
+    made(ObjectLock(own, hold), damaged) shouldBe ObjectLock(own, hold)
+    an[IllegalStateException] should be thrownBy made(ObjectLock(hold = hold), damaged)
+
   test("what is damaged is logged with what it is of, and a sound lock is not"):
     val lines = new ConcurrentLinkedQueue[String]()
     val errors = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
     LogCapture.during("io.github.aspen_ddp.amoebas3.objects.EntryLocks", errors):
-      EntryLocks.of(ObjectEntry(retainUntilMillis = 5), "version logged-here")
-      EntryLocks.of(ObjectEntry(legalHold = codec.LegalHold.fromValue(9)), "version logged-here")
-      EntryLocks.of(EntryLocks.atFullLength(ObjectEntry()), "version logged-here")
-      EntryLocks.of(ObjectEntry(), "version logged-here")
+      for entry <- List(ObjectEntry(retainUntilMillis = 5), ObjectEntry(legalHold = codec.LegalHold.fromValue(9)),
+          EntryLocks.atFullLength(ObjectEntry()), ObjectEntry()) do
+        EntryLocks.logDamage(entry, "version logged-here")
     // Other suites may log at the same time
     lines.asScala.filter(_.contains("version logged-here")).toList.map(_.contains("retention")) shouldBe
       List(true, false)

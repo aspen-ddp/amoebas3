@@ -135,8 +135,9 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           data <- dataOf(content, source, record)
           entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, request.tags,
             writeId, now, data)
+          locked = EntryLocks.onWrite(entry, request.lock, record)
           written <- buckets.answeringGone(request.bucket, record):
-            store.stageWrite(request.bucket, record, request.key, entry, request.precondition, takesOver)
+            store.stageWrite(request.bucket, record, request.key, locked, request.precondition, takesOver)
           isHeld = isOntoItself(request) && holdsSource(source, from.key, record, written, takesOver)
           _ = staged(record, written)
           _ <- content match

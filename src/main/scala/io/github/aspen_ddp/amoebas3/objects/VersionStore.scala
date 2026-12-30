@@ -163,7 +163,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     *
     * A plan that writes the index requires its key as the view has it, and every version removed is required at its
     * revision: pins, both, but for a key that is absent. What is archived must not be there. A key found otherwise
-    * already as it is staged fails KeyNotAtRevision, and the caller reads anew
+    * already as it is staged fails KeyNotAtRevision, and the caller reads anew. Fails IllegalStateException, logged,
+    * for a damaged version that becomes current, whose bytes the index has no room for, if the bucket has Object Lock
     */
   def stage(name: String, record: BucketRecord, plans: Vector[(String, KeyView, VersionPlan)], deleteId: UUID,
             now: Long)(using tx: Transaction): Future[List[(CleanupEntry, Long)]] =
@@ -173,7 +174,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         index <- plan.index
       yield
         val bytes = index match
-          case VersionPlan.NewIndex.Put(value) => fitting(record, key, value).toByteArray
+          case VersionPlan.NewIndex.Put(value) => fitting(name, record, key, value).toByteArray
           case VersionPlan.NewIndex.AsStored(stored) => stored.toByteArray
           case VersionPlan.NewIndex.Tombstone => IndexEntries.tombstone(deleteId, now).toByteArray
         TKVLInsert(IndexEntries.indexKey(key), Value(bytes), requiredRevision = view.indexRevision)
@@ -211,14 +212,23 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         tx.abortAndThrow(KeyNotAtRevision(insert.key, found.revision))
 
   /** Whether the index has room for `changed` in place of `held`, a version of `key` in either tree: an archived one
-    * may become current again, and must fit then. As in `stageVersion`, both count with the fields that they may get by
-    * that, in a bucket that keeps versions
+    * may become current again, and must fit then. As in `stageVersion`, it counts with the fields that it may get
+    * later, in a bucket that keeps versions. One that takes no more than `held`, each with its own lock, always has
+    * room
     */
   private[objects] def roomForChange(record: BucketRecord, key: String, changed: IndexValue,
                                      held: IndexValue): Either[S3Error, Unit] =
-    def counted(value: IndexValue): IndexValue =
+    def current(value: IndexValue): IndexValue =
       if BucketVersioning.of(record).isVersioningNever then value else Versions.atFullLength(value)
-    room(record, key, counted(changed), Some(counted(held).toByteArray))
+    if current(changed).serializedSize <= current(held).serializedSize then
+      Right(())
+    else
+      room(record, key, withRoomForLock(record, current(changed)), None)
+
+  /** `value` with a lock at its full length if the bucket has Object Lock: it may be given one at any time */
+  private def withRoomForLock(record: BucketRecord, value: IndexValue): IndexValue =
+    value.value.entry.filter(_ => BucketLocks.isOn(record))
+      .fold(value)(entry => value.withEntry(EntryLocks.atFullLength(entry)))
 
   /** Stages `value` in place of the version of `key` that a settled read found at `revision` in the tree that `place`
     * names, which is required (the pin): one found otherwise already fails KeyNotAtRevision. The other tree is not
@@ -294,9 +304,10 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         case other => throw new IllegalStateException(s"A write of an object is planned as $other")
       _ =
         judge(key, seen.current.map(_.value), precondition).foreach(failed => tx.abortAndThrow(failed))
-        // It may get both fields later, by becoming current again, which must not fail then
+        // What it may get later, by becoming current again and by a lock, which must not fail then
+        val largest = withRoomForLock(record, Versions.atFullLength(written))
         val replaced = seen.current.map(_.stored.toByteArray)
-        room(record, key, Versions.atFullLength(written), replaced).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
+        room(record, key, largest, replaced).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
       cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
     yield
@@ -360,28 +371,30 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, currentId(seen), plan.remove,
         frees)
 
-  private def termsOf(record: BucketRecord): LockTerms = LockTerms(BucketLocks.isOn(record), bypass = false)
-
-  /** `VersionPlan` of `change`, made at `now` in the bucket `record` describes. Locks are judged by the gateway's
-    * `lockClock`
+  /** `VersionPlan` of `change`, made at `now` in the bucket `record` describes by a request that bypasses governance or
+    * not. Locks are judged by the gateway's `lockClock`
     */
-  private[objects] def planOf(record: BucketRecord, seen: KeyView, change: VersionChange, now: Long): VersionPlan =
-    VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong(), termsOf(record),
-      gateway.lockClock())
+  private[objects] def planOf(record: BucketRecord, seen: KeyView, change: VersionChange, now: Long,
+                              bypass: Boolean = false): VersionPlan =
+    VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong(),
+      LockTerms(BucketLocks.isOn(record), bypass), gateway.lockClock())
 
   /** Whether `planOf` would fail StaleRecord */
   private[objects] def isStale(record: BucketRecord, seen: KeyView, change: VersionChange): Boolean =
-    VersionPlan.isStale(BucketVersioning.of(record), seen, change, termsOf(record), gateway.lockClock())
+    VersionPlan.isStale(BucketVersioning.of(record), seen, change, LockTerms(BucketLocks.isOn(record), bypass = false),
+      gateway.lockClock())
 
   /** The plan of `change` of `key` by `record`. If the key says that versioning was set since the record was read
     * (`VersionPlan.StaleRecord`), that was before `seen` was read: a record read now must say so too, and the caller
     * starts again (StaleRecord). One that does not is damaged, and starting again would never end:
-    * IllegalStateException
+    * IllegalStateException. What the plan keeps as it cannot be read is logged
     */
   private[objects] def planned(name: String, record: BucketRecord, key: String, seen: KeyView, change: VersionChange,
-                               now: Long): Future[VersionPlan] =
+                               now: Long, bypass: Boolean = false): Future[VersionPlan] =
     Future.delegate:
-      Future.successful(planOf(record, seen, change, now))
+      val plan = planOf(record, seen, change, now, bypass)
+      logUnreadable(name, key, seen, plan.kept)
+      Future.successful(plan)
     .recoverWith:
       case stale: VersionPlan.StaleRecord =>
         store.recordNow(name).flatMap: latest =>
@@ -389,6 +402,20 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
             Future.failed(new IllegalStateException(damagedRecord(name, record, key)))
           else
             Future.failed(stale)
+
+  /** Logs, as an error, which of the versions `kept` of `seen` count as locked as they, or their locks, cannot be read
+    */
+  private[objects] def logUnreadable(name: String, key: String, seen: KeyView, kept: Set[VersionId]): Unit =
+    val versions = seen.current.map(held => Versions.idOf(held.value) -> held) ++ seen.archived
+    for (id, held) <- versions if kept(id) do
+      val what = s"version ${id.render} of $key in bucket $name"
+      if held.damaged.isDefined then
+        scribe.error(s"The $what is damaged, and kept as if it were locked")
+      else
+        held.value.value.entry.foreach: entry =>
+          EntryLocks.logDamage(entry, what)
+          if EntryLocks.mayHideOne(entry) then
+            scribe.error(s"The $what has fields that are not known, and is kept as if it were locked")
 
   /** The failure of `precondition` on `current`, what a settled read found at `key`: no object if absent, a tombstone
     * or a delete marker, an empty one if damaged (`IndexEntries.parseOrDamaged`)
@@ -405,11 +432,17 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     EntryRoom.checkIn(client, record.indexRoot, EntryRoom.IndexKeyBytes, IndexEntries.indexKey(key),
       value.toByteArray, replaced)
 
-  /** `value` for the index at `key`. That of an unreadable version leaves its bytes out if the index has no room for
-    * them: it can never be read, and must not keep the version before it from being deleted
+  /** `value` for the index at `key` of the bucket `name`. That of an unreadable version leaves its bytes out if the
+    * index has no room for them: it can never be read, and must not keep the version before it from being deleted. But
+    * where the bucket has Object Lock it counts as locked, so its bytes must stay: IllegalStateException
     */
-  private def fitting(record: BucketRecord, key: String, value: IndexValue): IndexValue =
+  private def fitting(name: String, record: BucketRecord, key: String, value: IndexValue): IndexValue =
     IndexEntries.unreadableOf(value) match
+      case Some((_, bytes)) if BucketLocks.isOn(record) && room(record, key, value, None).isLeft =>
+        val err = new IllegalStateException(s"A damaged version of $key in bucket $name, which has Object Lock, " +
+          s"cannot become current again: its ${bytes.size} bytes are too large for the index")
+        scribe.error(err.getMessage)
+        throw err
       case Some((version, bytes)) if room(record, key, value, None).isLeft =>
         scribe.error(s"A damaged version of $key becomes current again, without its ${bytes.size} bytes: they are " +
           "too large for the index")

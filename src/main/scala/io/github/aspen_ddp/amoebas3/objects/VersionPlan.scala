@@ -74,7 +74,8 @@ enum VersionChange:
 /** What a change goes by besides the locks in the entries, which count whatever is here.
   *
   * @param bucketLocks
-  *   whether the bucket's record says that Object Lock is on: a version that cannot be read then counts as locked
+  *   whether the bucket's record says that Object Lock is on: a version that cannot be read, or whose entry has fields
+  *   that are not known, then counts as locked
   * @param bypass
   *   whether the request bypasses governance. Only a `Remove` can
   */
@@ -157,16 +158,16 @@ object VersionPlan:
     (view.current.map(held => Versions.idOf(held.value) -> held) ++ view.archived)
       .collect { case (id, held) if ids(id) && isLocked(held, terms, now) => id }.toSet
 
-  /** Whether `held` must not be destroyed at `now`: by the lock in its entry, or as it cannot be read. A delete marker
-    * has no lock
+  /** Whether `held` must not be destroyed at `now`: by the lock in its entry, or as that, or all of it, cannot be read.
+    * A delete marker has no lock
     */
   private def isLocked(held: Held, terms: LockTerms, now: Long): Boolean =
     if held.damaged.isDefined then
       terms.bucketLocks
     else
       held.value.value.entry.exists: entry =>
-        val lock = EntryLocks.of(entry, s"the version ${Versions.idOf(held.value).render}")
-        ObjectLockRules.protects(lock, Instant.ofEpochMilli(now), terms.bypass)
+        (terms.bucketLocks && EntryLocks.mayHideOne(entry)) ||
+          ObjectLockRules.protects(EntryLocks.of(entry), Instant.ofEpochMilli(now), terms.bypass)
 
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 

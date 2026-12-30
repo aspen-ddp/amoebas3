@@ -3,17 +3,12 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
-import io.github.aspen_ddp.amoebas3.codec.BucketRecord
-import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.Value
 
 import com.google.protobuf.ByteString
 
@@ -34,27 +29,13 @@ class DamagedVersionsRootSuite extends VersionFixtures:
 
   private def small(seed: Int): Array[Byte] = bytesOf(10, seed)
 
-  private def changeRecord(f: Fixture)(change: BucketRecord => BucketRecord): Future[Unit] =
-    val registry = f.gateway.service.tree(ServiceTree.Buckets, settled = false)
-    val key = Buckets.registryKey(Bucket)
-    for
-      _ <- waitForTransactionsToComplete()
-      held <- registry.get(key).map(_.get)
-      changed = change(BucketRecord.parseFrom(held.value.bytes))
-      _ <- client.transact: tx =>
-        given Transaction = tx
-        val insert = TKVLInsert(key, Value(changed.toByteArray), requiredRevision = Some(held.revision))
-        registry.prepareUpdates(List(insert), Nil)
-      _ <- waitForTransactionsToComplete()
-    yield ()
-
   /** Runs `body` while the root of the versions tree is `root`, and puts the sound one back */
   private def damaged[A](f: Fixture, root: ByteString = Garbage)(body: => Future[A]): Future[A] =
     for
       sound <- f.buckets.getUnchecked(Bucket).map(_.get.versionsRoot)
-      _ <- changeRecord(f)(_.withVersionsRoot(root))
+      _ <- f.changeRecord(_.withVersionsRoot(root))
       result <- body
-      _ <- changeRecord(f)(_.withVersionsRoot(sound))
+      _ <- f.changeRecord(_.withVersionsRoot(sound))
     yield result
 
   private case class Ids(a1: Option[String], a2: Option[String], marker: Option[String], c2: Option[String],
@@ -236,7 +217,7 @@ class DamagedVersionsRootSuite extends VersionFixtures:
       for
         _ <- f.put("a", small(1))
         _ <- f.put("b", small(1))
-        _ <- changeRecord(f)(_.withVersionsRoot(root))
+        _ <- f.changeRecord(_.withVersionsRoot(root))
         _ <- f.put("a", small(2))
         held <- f.bytes("a", Null)
         all <- listed(f)
@@ -273,7 +254,7 @@ class DamagedVersionsRootSuite extends VersionFixtures:
       put <- f.put("a", small(1))
       _ <- f.remove("a", put.versionId)
       record <- f.buckets.getUnchecked(Bucket).map(_.get)
-      _ <- changeRecord(f)(_.withVersionsRoot(Garbage))
+      _ <- f.changeRecord(_.withVersionsRoot(Garbage))
       _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
       gone <- f.buckets.getUnchecked(Bucket)
       _ <- f.drain()
@@ -288,7 +269,7 @@ class DamagedVersionsRootSuite extends VersionFixtures:
         f <- setup()
         _ <- fill(f)
         sound <- f.buckets.removeDamaged(Bucket).failed
-        _ <- changeRecord(f)(_.withVersionsRoot(root))
+        _ <- f.changeRecord(_.withVersionsRoot(root))
         _ <- f.buckets.removeDamaged(Bucket)
         gone <- f.buckets.getUnchecked(Bucket)
         again <- new BucketRegistry(f.gateway.service).create(Bucket, Owner)

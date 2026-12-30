@@ -29,6 +29,7 @@ import org.scalatest.Inspectors.forAll
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -481,6 +482,25 @@ class CompleteSuite extends AmoebaS3Suite:
         yield
           reported() shouldBe true
           List(info.tags, done.tags) shouldBe List(tags, tags)
+          List(again, head) shouldBe List(done, done)
+
+    atest(s"an object of $what completed, its outcome unknown, and completed again, has the lock its upload asked for"):
+      audited: _ =>
+        // Its date has passed
+        val lock = ObjectLock(Some(ObjectRetention(RetentionMode.Compliance, Instant.parse("2020-01-01T00:00:00Z"))),
+          Some(LegalHold.On))
+        for
+          f <- setup()
+          info <- f.uploads.create(createRequest("k").copy(lock = lock))
+          parts <- Future.sequence(sizes.zipWithIndex.map((size, i) =>
+            f.uploads.uploadPart(partRequest("k", info.uploadId, i + 1, bytesOf(size)))))
+          reported <- nextReportedUnknown(isCommitOf("k", info.uploadId))
+          done <- f.uploads.complete(completeRequest("k", info.uploadId, parts*))
+          again <- f.uploads.complete(completeRequest("k", info.uploadId, parts*))
+          head <- f.objects.head(HeadObjectRequest(Authorize.Always, Bucket, "k"))
+        yield
+          reported() shouldBe true
+          List(info.lock, done.lock) shouldBe List(lock, lock)
           List(again, head) shouldBe List(done, done)
 
   atest("a complete reported Unknown though it committed, its key overwritten by a PUT before the retry, answers the " +

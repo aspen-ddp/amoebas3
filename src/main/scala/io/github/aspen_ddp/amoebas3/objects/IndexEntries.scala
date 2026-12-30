@@ -7,10 +7,11 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum,
   ObjectVersion, Tag}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
-import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectAcl, ObjectInfo, ObjectMetadata,
-  ObjectTags, UploadInfo}
+import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectAcl, ObjectInfo, ObjectLock,
+  ObjectMetadata, ObjectTags, UploadInfo}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
+import scalapb.UnknownFieldSet
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
@@ -81,12 +82,13 @@ object IndexEntries:
   /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
     * count are the source's, its metadata `metadata` and its tags `tags` or, with `None`, the source's, as stored. Its
     * ACL is `acl`, never the source's: a copy of a public object would otherwise be public unasked. Nor has it the
-    * source's version, which is one of the source's key: it has none yet
+    * source's version, which is one of the source's key: it has none yet. Nor its lock, fields that are not known
+    * included, as one of them may be the lock's (`EntryLocks.mayHideOne`)
     */
   def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], acl: ObjectAcl,
                 tags: Option[ObjectTags], writeId: UUID, millis: Long, data: IndexValue.ObjectEntry.Data)
       : IndexValue.ObjectEntry =
-    source.copy(
+    EntryLocks.set(source, ObjectLock.None).copy(
       metadata = metadata.map(toProto).orElse(source.metadata),
       lastModifiedMillis = millis,
       owner = AccountIds.encode(owner),
@@ -96,13 +98,15 @@ object IndexEntries:
       bucketOwnerFullControl = acl.bucketOwnerFullControl,
       tags = tags.fold(source.tags)(tagsToProto),
       version = None,
-      unreadable = None)
+      unreadable = None,
+      unknownFields = UnknownFieldSet.empty)
 
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
 
   /** What S3 reports of `entry`, stored under `key`. A malformed owner is shown as `AccountIds.Unknown`, and an ACL
-    * that is not known as private; tags are taken as stored, whatever the rules for new ones
+    * that is not known as private; tags are taken as stored, whatever the rules for new ones, and a lock as
+    * `EntryLocks.of` reads it
     */
   def info(key: String, entry: IndexValue.ObjectEntry): ObjectInfo =
     val hex = entry.md5.toByteArray.map(b => f"${b & 0xFF}%02x").mkString
@@ -116,7 +120,8 @@ object IndexEntries:
       metadata = entry.metadata.fold(ObjectMetadata())(fromProto),
       checksum = entry.checksum.map(fromProto),
       acl = ObjectAcl(AclRecords.decode(entry.acl, s"object $key"), entry.bucketOwnerFullControl),
-      tags = tagsFromProto(entry.tags))
+      tags = tagsFromProto(entry.tags),
+      lock = EntryLocks.of(entry))
 
   /** `info` with the version id, as clients see it: None in a bucket whose versioning was never set. `record` is the
     * bucket's. An entry that says which version it is was written since versioning was set, though `record` was read

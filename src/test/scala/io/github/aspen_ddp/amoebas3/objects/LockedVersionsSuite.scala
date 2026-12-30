@@ -1,15 +1,10 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.Buckets
 import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Versioning}
-import io.github.aspen_ddp.amoebas3.service.ServiceTree
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
-import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.Value
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -45,16 +40,7 @@ class LockedVersionsSuite extends VersionFixtures:
 
   /** Damages the record: its versioning becomes `versioning`, whatever else it says */
   private def setVersioning(f: Fixture, versioning: Versioning): Future[Unit] =
-    val key = Buckets.registryKey(Bucket)
-    val service = f.gateway.service
-    for
-      held <- service.tree(ServiceTree.Buckets).get(key).map(_.get)
-      changed = BucketRecord.parseFrom(held.value.bytes).withVersioning(versioning)
-      _ <- client.transact: tx =>
-        given Transaction = tx
-        val insert = TKVLInsert(key, Value(changed.toByteArray), requiredRevision = Some(held.revision))
-        service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(List(insert), Nil)
-    yield ()
+    f.changeRecord(_.withVersioning(versioning))
 
   private def bulk(f: Fixture): SeamDelete = new SeamDelete(f)
 

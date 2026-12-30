@@ -8,11 +8,11 @@ import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, CannedAcl, CopyObjectRequest,
-  CopySource, DeleteCondition, DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest,
-  ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo, ObjectLock, ObjectLockConfiguration,
-  ObjectTags, PutObjectAclRequest, PutObjectTagsRequest, WritePrecondition}
-import io.github.aspen_ddp.aspen.PinAudit
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, BypassGovernance, ByteRange, CannedAcl,
+  CopyObjectRequest, CopySource, DefaultRetention, DeleteCondition, DeleteObjectRequest, DeleteResult,
+  GetObjectRequest, HeadObjectRequest, ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo,
+  ObjectLock, ObjectLockConfiguration, ObjectTags, PutObjectAclRequest, PutObjectTagsRequest, WritePrecondition}
+import io.github.aspen_ddp.aspen.{LogCapture, PinAudit}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
@@ -23,8 +23,10 @@ import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, Transaction
 import com.google.protobuf.ByteString
 
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
 import scala.util.Random
 
 object VersionFixtures:
@@ -84,6 +86,15 @@ trait VersionFixtures extends DeleteFixtures:
   protected def each[A, B](values: Seq[A])(f: A => Future[B]): Future[Vector[B]] =
     values.foldLeft(Future.successful(Vector.empty[B])): (done, value) =>
       done.flatMap(all => f(value).map(all :+ _))
+
+  /** What `f` answers, and the errors that it logged in the package `objects` with `word` in them. Other suites may log
+    * at the same time
+    */
+  protected def errorsWith[A](word: String)(f: => Future[A]): Future[(A, List[String])] =
+    val lines = new ConcurrentLinkedQueue[String]
+    val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.objects", handler)(f)
+      .map((_, lines.asScala.toList.filter(_.contains(word))))
 
   /** A version as one of the two trees holds it. `current`: the index */
   case class Stored(id: VersionId, value: IndexValue, current: Boolean):
@@ -313,21 +324,41 @@ trait VersionFixtures extends DeleteFixtures:
       new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))
         .set(Bucket, new AccessCheck(Authorize.Always), to)
 
-    /** Turns Object Lock on, in a bucket whose versioning is Enabled */
-    def turnLocksOn(): Future[Unit] =
+    /** Turns Object Lock on, in a bucket whose versioning is Enabled, with the default retention `default` */
+    def turnLocksOn(default: Option[DefaultRetention] = None): Future[Unit] =
       val service = f.gateway.service
       new BucketObjectLock(service, f.buckets, new BucketSettings(service, f.buckets))
-        .set(Bucket, new AccessCheck(Authorize.Always), ObjectLockConfiguration())
+        .set(Bucket, new AccessCheck(Authorize.Always), ObjectLockConfiguration(default))
+
+    /** Makes `change` of the bucket's record, past every rule: to damage it */
+    def changeRecord(change: BucketRecord => BucketRecord): Future[Unit] =
+      val key = Buckets.registryKey(Bucket)
+      val service = f.gateway.service
+      for
+        _ <- waitForTransactionsToComplete()
+        held <- service.tree(ServiceTree.Buckets).get(key).map(_.get)
+        changed = change(BucketRecord.parseFrom(held.value.bytes))
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          val insert = TKVLInsert(key, Value(changed.toByteArray), requiredRevision = Some(held.revision))
+          service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(List(insert), Nil)
+        _ <- waitForTransactionsToComplete()
+      yield ()
 
     /** Gives `version`, an object of `key`, the lock `lock`, past every rule */
     def lock(key: String, version: Stored, lock: ObjectLock): Future[Unit] =
+      f.changeEntry(key, version)(EntryLocks.set(_, lock))
+
+    /** Makes `change` of the entry of `version`, an object of `key`, past every rule */
+    def changeEntry(key: String, version: Stored)(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry)
+        : Future[Unit] =
       val place = if version.current then Place.Index else Place.Archive(version.id)
       val (tree, treeKey) =
         if version.current then (f.buckets.indexTree(Bucket, f.record), IndexEntries.indexKey(key))
         else (f.buckets.versionsTree(Bucket, f.record), VersionId.treeKey(key, version.id))
       for
         held <- tree.get(treeKey).map(_.get)
-        value = IndexValue().withEntry(EntryLocks.set(IndexEntries.parse(held.value.bytes).getEntry, lock))
+        value = IndexValue().withEntry(change(IndexEntries.parse(held.value.bytes).getEntry))
         _ <- client.transact: tx =>
           given Transaction = tx
           f.store.versions.stageChange(Bucket, f.record, key, place, value, held.revision)
@@ -352,9 +383,9 @@ trait VersionFixtures extends DeleteFixtures:
       f.store.head(HeadObjectRequest(Authorize.Always, Bucket, key, id))
 
     /** A DELETE, of the version `id` if given */
-    def remove(key: String, id: Option[String] = None, condition: Option[DeleteCondition] = None)
-        : Future[DeleteResult] =
-      f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, id, condition))
+    def remove(key: String, id: Option[String] = None, condition: Option[DeleteCondition] = None,
+               bypass: BypassGovernance = _ => false): Future[DeleteResult] =
+      f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, id, condition, bypass))
 
     /** Gives the version `id` of `key`, or the current one, the tags `tags`, and answers what the request does */
     def tagged(key: String, id: Option[String], tags: (String, String)*): Future[Option[String]] =
