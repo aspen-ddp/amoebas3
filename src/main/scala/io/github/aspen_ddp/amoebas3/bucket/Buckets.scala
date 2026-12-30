@@ -106,10 +106,12 @@ object Buckets:
 
   /** Whether the bucket `record` describes may have archived versions, and the root of the tree that holds them does
     * not decode: that must not be taken for a bucket without any. It costs no read. A bucket whose versioning was never
-    * set has none, whatever its root is: that of one from before there were versions is empty
+    * set has none, whatever its root is: that of one from before there were versions is empty. But with Object Lock on
+    * it was set, whatever the record says
     */
   def lacksVersions(record: BucketRecord, client: AspenClient): Boolean =
-    !record.versioning.isVersioningNever && Try(Root(client, record.versionsRoot.toByteArray)).isFailure
+    (!record.versioning.isVersioningNever || BucketLocks.isOn(record)) &&
+      Try(Root(client, record.versionsRoot.toByteArray)).isFailure
 
   /** The state in the bytes `bytes`, logged and without a case if they do not parse */
   def parseState(record: BucketRecord, bytes: Array[Byte]): BucketState =

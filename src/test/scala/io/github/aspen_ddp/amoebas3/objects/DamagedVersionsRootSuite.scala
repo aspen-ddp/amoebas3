@@ -3,21 +3,28 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.S3Errors
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Versioning}
 import io.github.aspen_ddp.amoebas3.uploads.Uploads
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
+import io.github.aspen_ddp.aspen.LogCapture
 
 import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
+import java.time.Instant
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.Future
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 /** A bucket whose record does not lead to its versions tree any more: what needs the tree fails, rather than take it
-  * for empty, and the rest goes on. Once the root is repaired nothing is lost
+  * for empty, and the rest goes on. Once the root is repaired nothing is lost. And the deletion of a bucket either of
+  * whose roots, of the index or the versions tree, cannot be read: refused with Object Lock on, as what they led to may
+  * be locked
   */
 class DamagedVersionsRootSuite extends VersionFixtures:
   // A write that is tried again without end fails its test
@@ -279,3 +286,65 @@ class DamagedVersionsRootSuite extends VersionFixtures:
         sound.getMessage should include("not damaged")
         gone shouldBe None
         again.name shouldBe Bucket
+
+  // -- The deletion of a bucket whose roots cannot be read --
+
+  /** What is damaged, how many versions of a key the bucket holds, and the damage done with a root of given bytes. A
+    * bucket without Object Lock is deleted for all of it
+    */
+  private val unreadable = List[(String, Int, ByteString => BucketRecord => BucketRecord)](
+    ("index root", 1, root => _.withIndexRoot(root)),
+    ("index and versions roots", 2, root => _.withIndexRoot(root).withVersionsRoot(root)),
+    ("versions root", 0, root => _.withVersionsRoot(root)),
+    ("versions root and versioning", 0,
+      root => _.withVersionsRoot(root).withVersioning(Versioning.VERSIONING_NEVER)))
+
+  /** Leaves `count` versions of one key in a bucket that keeps versions, with Object Lock and each under compliance if
+    * `locked`
+    */
+  private def fillLocked(f: Fixture, count: Int, locked: Boolean): Future[Unit] =
+    val retention = ObjectRetention(RetentionMode.Compliance, Instant.now().plusSeconds(3600))
+    for
+      _ <- f.turn(Enabled)
+      _ <- if locked then f.turnLocksOn() else Future.unit
+      _ <- each(1 to count)(seed => f.put("a", small(seed)))
+      versions <- f.versionsOf("a")
+      _ <- if locked then each(versions)(f.lock("a", _, ObjectLock(Some(retention)))) else Future.unit
+    yield
+      versions should have size count
+
+  for
+    (damage, root) <- Damages
+    (what, count, change) <- unreadable
+  do
+    atest(s"a bucket with Object Lock and $count versions, its $what $damage, is not deleted but by an administrator"):
+      val logged = new ConcurrentLinkedQueue[String]
+      val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => logged.add(r.logOutput.plainText))
+      for
+        f <- setup()
+        _ <- fillLocked(f, count, locked = true)
+        _ <- f.changeRecord(change(root))
+        before <- f.buckets.getUnchecked(Bucket).map(_.get)
+        refused <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.bucket", handler):
+          f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+            .transform(outcome => scala.util.Success(outcome.failed.toOption))
+        _ = refused shouldBe Some(S3Error.BucketNotEmpty(Bucket))
+        after <- f.buckets.getUnchecked(Bucket)
+        (state, _) <- f.buckets.readState(before)
+        _ <- f.buckets.removeDamaged(Bucket)
+        gone <- f.buckets.getUnchecked(Bucket)
+      yield
+        logged.asScala.filter(_.contains("Object Lock")) should not be empty
+        after shouldBe Some(before)
+        state.state.isLive shouldBe true
+        gone shouldBe None
+
+    atest(s"a bucket without Object Lock and with $count versions, its $what $damage, is deleted"):
+      for
+        f <- setup()
+        _ <- fillLocked(f, count, locked = false)
+        _ <- f.changeRecord(change(root))
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        gone <- f.buckets.getUnchecked(Bucket)
+      yield
+        gone shouldBe None

@@ -225,9 +225,10 @@ BucketSettings.checkRoom restates how Aspen's stores size a KV entry
 BucketSettingsSuite "content writes and changes of settings do not collide" does not show that they overlapped
   The puts and the changes are only started together. Start the changes from a PUT's seam.
 
-A small PUT or a copy of unknown outcome over an object whose ACL or tags changed can answer InternalError
-  PutObjectAcl, PutObjectTagging and DeleteObjectTagging move the revision of the object's index entry. If the attempt
-  did not commit, the retry then finds neither its own entry nor the revision it required (PutRecognition.Unknowable).
+A small PUT or a copy of unknown outcome over an object whose ACL, tags or lock changed can answer InternalError
+  PutObjectAcl, PutObjectTagging, DeleteObjectTagging, PutObjectRetention and PutObjectLegalHold move the revision of
+  the object's index entry. If the attempt did not commit, the retry then finds neither its own entry nor the revision
+  it required (PutRecognition.Unknowable).
   Rare, loses nothing, and the client can try again.
   Possible fix: recognise the entry to be replaced by its write id too, as recognisedDelete does.
 
@@ -280,8 +281,20 @@ A bucket with Object Lock and a damaged version cannot be emptied over S3
   repaired over S3: a retention that cannot be read takes no change, and a change that would remove the last field that
   is not known is refused, as that one may be the lock's. So a version with such a field in a tag alone, which has
   nothing to do with its lock, cannot be tagged anew either.
+  Nor is a bucket with Object Lock deleted while the root of its index or versions tree does not decode, empty or not:
+  that one `bucket-delete-damaged` removes.
   Possible fix: an administrator's command that shows such versions of a bucket, and removes one, or clears what is not
   known in it, by its id.
+
+Every GET or HEAD of a version whose lock is damaged logs an error
+  So whoever may read it, which is everyone if the object is public, can fill the log of a gateway.
+  Possible fix: log it once per version, or at a limited rate.
+
+scripts/object-lock.sh forgets what its first look settles about requests without an answer
+  A request that got no answer may or may not have been made. The first look finds out which, but does not carry it
+  forward: each later look allows both again. So a change between the later looks to versions of the interrupted
+  requests is missed.
+  Possible fix: after the first look, count each such request as made or not made, as it was found.
 
 Damage of one byte can turn a locked entry into another valid value, and its lock is lost
   Not noticed, by calculation: the tag of the hold becomes that of the retention's date, the length of inline content

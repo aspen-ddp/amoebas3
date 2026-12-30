@@ -32,7 +32,9 @@ object AccessCheck:
         passed = Some(record.creationId)
 
   /** `result` of a request, but a refusal is ServiceUnavailable if an earlier attempt of the request may have
-    * committed: what the request did is then not known, and AccessDenied would say that it did nothing
+    * committed: what the request did is then not known, and AccessDenied would say that it did nothing.
+    * Only AccessDenied is mapped: a PUT that names a lock, whose bucket was recreated without Object Lock after an
+    * attempt of unknown outcome, ends with InvalidRequest, though that attempt may have committed in the old bucket
     */
   def unlessUncertain[T](mayHaveCommitted: => Boolean)(result: Future[T])(using ExecutionContext): Future[T] =
     result.recoverWith:

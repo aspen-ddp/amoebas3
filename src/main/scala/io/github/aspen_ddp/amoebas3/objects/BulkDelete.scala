@@ -503,7 +503,8 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
             val now = System.currentTimeMillis()
             val attempts = left.map(p => p.key -> planned(p.target.get, deleteId, now))
             if attempts.exists((_, attempt) => attempt.plan.kept.nonEmpty) then
-              // Locked, though they were not as they were judged
+              // Locked, though they were not as they were judged. The keys are read again without a pause or a bound:
+              // only a clock that steps back and forth can repeat this
               read = true
               attempt()
             else if left.size > 1 && attempts.map((key, attempt) => attempt.movedBytes(key)).sum > MaxMovedBytes then

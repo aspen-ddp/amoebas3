@@ -41,15 +41,15 @@ object ObjectStore:
     /** The state the attempt required: it did not commit, and the request tries again */
     case NotCommitted
     /** Anything else: the attempt may have committed and been overwritten, and must not be redone. Also the entry the
-      * attempt was to replace, if its ACL or tags were changed meanwhile (`putAcl`, `putTags`, which move its
-      * revision)
+      * attempt was to replace, if its ACL, tags, retention or hold were changed meanwhile (`putAcl`, `putTags`,
+      * `putRetention`, `putLegalHold`, which move its revision)
       */
     case Unknowable
 
   /** What a delete's retry after TransactionOutcomeUnknown finds at its key */
   enum DeleteRecognition:
-    /** The object the attempt was to delete, as it is now: its ACL or tags may have been changed since (`putAcl`,
-      * `putTags`, which keep its write id). The attempt may still commit
+    /** The object the attempt was to delete, as it is now: its ACL, tags, retention or hold may have been changed since
+      * (`putAcl`, `putTags`, `putRetention`, `putLegalHold`, which keep its write id). The attempt may still commit
       */
     case NotCommitted(held: Held)
     /** A tombstone or an absent key, so no version of the key is left, archived or not: the object is gone, by this
@@ -464,8 +464,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     */
   private[objects] def deletePrepared(): Future[Unit] = Future.unit
 
-  /** Called once a change of an ACL or of tags is staged, before its transaction is sent. A seam: tests change the
-    * entry or fail the attempt here
+  /** Called once a change of an ACL, of tags, of a retention or of a hold is staged, before its transaction is sent. A
+    * seam: tests change the entry or fail the attempt here
     */
   private[objects] def changePrepared(): Future[Unit] = Future.unit
 

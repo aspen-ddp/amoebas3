@@ -4,13 +4,14 @@ import io.github.aspen_ddp.amoebas3.cleanup.CleanupHandlers
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayNotStarted}
 import io.github.aspen_ddp.amoebas3.service.ServiceTree
+import io.github.aspen_ddp.amoebas3.tree.RootField
 import io.github.aspen_ddp.amoebas3.uploads.UploadRecords
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, Root}
 import io.github.aspen_ddp.aspen.common.network.Codec
-import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, SteppedDurableTask,
   TaskExecutor}
@@ -31,7 +32,8 @@ import scala.util.{Success, Try}
   * Three steps, each committed with the task's step key under its `KeyRevision` (the pin):
   *  1. inspect: a settled read of the record. Absent or of another creation id, the deletion already finished.
   *     Otherwise a settled scan of the index tree for an entry that is not a tombstone, a delete marker included, and
-  *     of the versions tree for any at all. The mark came first, so every content write either committed before it, and
+  *     of the versions tree for any at all. With Object Lock on, a root of either that does not decode counts as an
+  *     entry found. The mark came first, so every content write either committed before it, and
   *     the scan sees it, or fails on the state key (the bucket guard)
   *  1. settle uploads: no entry found -> for every completed upload whose tombstone is left, its part records
   *     deleted and the free of what its object did not take queued (`CleanupHandlers.queueParts`), as the upload's
@@ -179,21 +181,33 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
     * either, unless there was damage: the versions under a key without a current one are not listed, but can be read
     * and deleted by their ids, and an administrator may bring them back, so they must not go. The versions tree is read
     * only if the record, read after the mark, says that it has a node, so a bucket that never kept versions costs no
-    * read. A root that does not decode does not keep the bucket: by the index there is no version, and what the root
-    * led to after all is leaked, not freed
+    * read. A root that does not decode, of either tree, reads as an empty tree and does not keep the bucket: what it
+    * led to after all is leaked, not freed. But with Object Lock on it does (`hidesLocked`)
     */
   private def holdsVersion(name: String, record: BucketRecord): Future[Boolean] =
     val client = gateway.service.client
     val versioned = Try(Root(client, record.versionsRoot.toByteArray)).toOption.exists(_.orootObject.isDefined)
-    holdsObject(name, record).flatMap: found =>
-      if found || !versioned then
-        Future.successful(found)
-      else
-        @volatile var archived = false
-        def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
-          archived = true
-          Future.unit
-        buckets.versionsTree(name, record, deadlinePerRead = true).foreach(visit, () => archived).map(_ => archived)
+    if hidesLocked(record) then
+      scribe.error(s"Bucket $name has Object Lock, and the root of its index or versions tree is damaged: it is not " +
+        "deleted, as it may hold locked versions (bucket-delete-damaged removes it)")
+      Future.successful(true)
+    else
+      holdsObject(name, record).flatMap: found =>
+        if found || !versioned then
+          Future.successful(found)
+        else
+          @volatile var archived = false
+          def visit(node: KeyValueListNode, key: Key, vs: ValueState): Future[Unit] =
+            archived = true
+            Future.unit
+          buckets.versionsTree(name, record, deadlinePerRead = true).foreach(visit, () => archived).map(_ => archived)
+
+  /** Whether the bucket has Object Lock and the root of its index or versions tree does not decode: nobody can tell
+    * then which locked versions it holds. Costs no read
+    */
+  private def hidesLocked(record: BucketRecord): Boolean =
+    BucketLocks.isOn(record) && (buckets.lacksVersions(record) ||
+      RootField.BucketIndex.read(Value(record.toByteArray), gateway.service.client).isEmpty)
 
   /** Whether the bucket's index holds an entry that is not a tombstone, from a scan in pages of `ScanPage` keys. Each
     * page reads through a tree built for it, as a settled tree's read deadline starts when it is built, so no one

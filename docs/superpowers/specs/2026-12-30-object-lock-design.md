@@ -192,7 +192,9 @@ does.
 
 **A copy** clears the source's lock (`IndexEntries.copyEntry`), then gets its own as a PUT does.
 
-**DeleteBucket** needs no change: a bucket with a locked version is not empty.
+**DeleteBucket** answers BucketNotEmpty for a bucket with a locked version, as for any other version. If the bucket has
+Object Lock and the root of its index or versions tree does not decode, it does so too, logged: such a tree reads as
+empty, and what it led to may be locked. An administrator can still remove that bucket (`bucket-delete-damaged`).
 
 ## Damage
 
@@ -279,6 +281,9 @@ Where the build differs from the above, or settles what it leaves open:
 - **A damaged retention** takes no change at all, whatever date is asked for: `AccessDenied`
 - **PutObjectRetention** of unknown outcome, whose date passes before it is tried again, is `ServiceUnavailable`, though
   it may have been made
+- **DeleteBucket** was to need no change, but a root that does not decode made a bucket with locked versions look empty.
+  It is refused now, which costs no read (`BucketDeletionTask.hidesLocked`). As Object Lock implies versions,
+  `Buckets.lacksVersions` judges the versions root of such a bucket even if its versioning was damaged to never set
 - **Damage that leaves a valid entry is not noticed**, beyond a field lost cleanly: one byte can turn the hold's tag
   into the date's, grow the length of inline content over the lock, or make the entry a tombstone. The stores' checksums
   lie beneath: FSIF's CRC and RocksDB's block checksums, both checked on reads. `Backlog.txt` has a checksum over the
