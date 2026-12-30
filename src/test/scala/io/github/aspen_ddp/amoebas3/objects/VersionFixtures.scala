@@ -1,18 +1,174 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning as Versioning}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
+import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
-import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
-import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+import io.github.aspen_ddp.aspen.client.tkvl.{TieredKeyValueList, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
 
+import com.google.protobuf.ByteString
+
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
+import scala.util.Random
 
 /** What the suites of versioned buckets share, over `DeleteFixtures` */
 trait VersionFixtures extends DeleteFixtures:
+
+  /** The sizes of an object kept inline, in one segment, and in a root object, by what holds it */
+  protected val Sizes: List[(String, Int)] = List("inline" -> 10, "segment" -> 5000, "root object" -> (Segment + 10))
+
+  protected def bytesOf(size: Int, seed: Int): Array[Byte] =
+    val bytes = new Array[Byte](size)
+    new Random(seed).nextBytes(bytes)
+    bytes
+
+  /** A version as one of the two trees holds it. `current`: the index */
+  case class Stored(id: VersionId, value: IndexValue, current: Boolean):
+    def entry: IndexValue.ObjectEntry = value.getEntry
+    def message: ObjectVersion = entry.version.get
+
+  /** An ObjectStore that a test looks into and disturbs: what each write staged, the latest first, and calls before the
+    * index is written, once a write's entry is staged, once a PUT or a copy is, before the key is read settled for a
+    * write, and before a retry reads what an attempt of unknown outcome did, of a large PUT its root object. Each is
+    * told how often it was called, from 1
+    */
+  class VersionSeams(gateway: Gateway, buckets: BucketRegistry)
+      extends SmallTreeStore(gateway, buckets, Segment, 256):
+    @volatile var beforeIndexWrite: Int => Future[Any] = _ => Future.unit
+    @volatile var beforeView: Int => Future[Any] = _ => Future.unit
+    @volatile var onStaged: (Int, Transaction) => Unit = (_, _) => ()
+    @volatile var beforeStagingRead: Int => Future[Any] = _ => Future.unit
+    @volatile var atPrepared: Int => Future[Any] = _ => Future.unit
+    @volatile var beforeRecognition: Int => Future[Any] = _ => Future.unit
+    @volatile var staged: List[VersionStore.StagedWrite] = Nil
+    @volatile private var writing = Set.empty[Key]
+    private val indexWrites, views, stagings, stagingReads, prepares, recognitions = new AtomicInteger
+
+    /** Whether the latest call of `beforeIndexWrite` is for a write of `key` */
+    def stagesNow(key: String): Boolean = writing(IndexEntries.indexKey(key))
+
+    override private[objects] def indexWriteAll(name: String, record: BucketRecord, inserts: List[TKVLInsert])
+                                               (using Transaction): Future[Map[Key, Option[ValueState]]] =
+      writing = inserts.map(_.key).toSet
+      beforeIndexWrite(indexWrites.incrementAndGet()).flatMap(_ => super.indexWriteAll(name, record, inserts))
+
+    override private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key)
+        : Future[Option[ValueState]] =
+      beforeView(views.incrementAndGet()).flatMap(_ => super.confirmHeld(name, record, key))
+
+    override private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String,
+                                              entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition])
+                                             (using tx: Transaction): Future[VersionStore.StagedWrite] =
+      super.stageWrite(name, record, key, entry, precondition).map: write =>
+        staged = write :: staged
+        onStaged(stagings.incrementAndGet(), tx)
+        write
+
+    override private[objects] def stagingCommitted(rootObject: KeyValueObjectPointer, required: ObjectRevision)
+        : Future[Boolean] =
+      beforeStagingRead(stagingReads.incrementAndGet()).flatMap(_ => super.stagingCommitted(rootObject, required))
+
+    private def prepared(): Future[Unit] = atPrepared(prepares.incrementAndGet()).map(_ => ())
+    override private[objects] def putPrepared(): Future[Unit] = prepared()
+    override private[objects] def copyPrepared(): Future[Unit] = prepared()
+
+    override private[objects] def recognisedPut(name: String, record: BucketRecord, key: String, writeId: UUID,
+                                                required: Option[ObjectRevision])
+        : Future[ObjectStore.PutRecognition] =
+      beforeRecognition(recognitions.incrementAndGet())
+        .flatMap(_ => super.recognisedPut(name, record, key, writeId, required))
+
+  extension (f: Fixture)
+    def turn(to: BucketVersioning): Future[Unit] =
+      val service = f.gateway.service
+      new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))
+        .set(Bucket, new AccessCheck(Authorize.Always), to)
+
+    def through(store: ObjectStore): Fixture = f.copy(through = Some(store))
+
+    /** Every version of every key that is not a tombstone, the current one first, then the archived ones in the order
+      * of their tree. Fails if they are not as they always must be
+      */
+    def versions: Future[Map[String, Vector[Stored]]] =
+      val found = Vector.newBuilder[(Key, Array[Byte])]
+      for
+        index <- f.index
+        _ <- f.buckets.versionsTree(Bucket, f.record).foreach: (_, k, vs) =>
+          found += k -> vs.value.bytes
+          Future.unit
+      yield
+        val archived = found.result().map: (k, bytes) =>
+          val (key, id) = VersionId.keyParts(k)
+          key -> Stored(id, IndexEntries.parse(bytes), current = false)
+        val current = index.collect { case (key, value, _) if !value.value.isTombstone =>
+          key -> Stored(Versions.idOf(value), value, current = true) }
+        val all = (current ++ archived).groupMap(_._1)(_._2)
+        for (key, versions) <- all do
+          withClue(s"$key: "):
+            checkKey(versions)
+        all
+
+    private def checkKey(versions: Vector[Stored]): Unit =
+      versions.head.current shouldBe true
+      versions.tail.foreach(_.current shouldBe false)
+      versions.count(v => Versions.isNull(v.value)) should be <= 1
+      versions.map(_.id) shouldBe versions.map(_.id).distinct.sorted
+      versions.map(_.id.ordinal) shouldBe versions.map(_.id.ordinal).distinct
+      Versions.nullVersion(versions.head.value) shouldBe versions.tail.find(v => Versions.isNull(v.value)).map(_.id)
+      for version <- versions.tail do
+        Versions.idOf(version.value) shouldBe version.id
+        Versions.nullVersion(version.value) shouldBe None
+        Versions.lastPromotion(version.value) shouldBe 0
+
+    def versionsOf(key: String): Future[Vector[Stored]] = f.versions.map(_.getOrElse(key, Vector.empty))
+
+    /** The content of `entry`, whichever tree holds it */
+    def content(entry: IndexValue.ObjectEntry): Future[Seq[Byte]] =
+      (IndexEntries.segment(entry), IndexEntries.rootObject(entry)) match
+        case (Some(segment), _) => client.read(segment).map(_.data.getByteArray.toSeq)
+        case (_, Some(_)) =>
+          f.store.rootOf(entry).map(_.get).flatMap: (rootObject, root) =>
+            ByteStream.readAll(f.store.segmentStream(rootObject, root, entry.size, 0, entry.size - 1), entry.size)
+              .map(_.toSeq)
+        case _ => Future.successful(entry.getInline.toByteArray.toSeq)
+
+    /** The content of every version of `key`, the newest first */
+    def contents(key: String): Future[Vector[Seq[Byte]]] =
+      f.versionsOf(key).flatMap(versions => Future.traverse(versions)(v => f.content(v.entry)))
+
+    /** The segments and root objects queued to be freed */
+    def frees: Future[List[ByteString]] =
+      queued(f.gateway).map(_.map(_._2.entry).collect:
+        case CleanupEntry.Entry.FreeData(data) => data.segments.toList
+        case CleanupEntry.Entry.FreeObject(freed) => List(freed.rootObject)
+      .map(_.toList).flatten)
+
+    /** Makes `change` of `key` in one transaction, as the planner says */
+    def change(key: String, change: VersionChange): Future[VersionPlan] =
+      val now = System.currentTimeMillis()
+      for
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
+        view <- f.store.versions.view(Bucket, record, key, change)
+        plan = VersionPlan(record.versioning, view, change, now, () => Random.nextLong())
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tx.replaySafe("test: a key without a version")
+          f.store.versions.stage(Bucket, record, Vector((key, view, plan)), UUID.randomUUID(), now)
+            .flatMap(f.store.prepareCleanups)
+      yield plan
+
+  /** The segment or root object that holds the data of `entry`, if any */
+  protected def dataOf(entry: IndexValue.ObjectEntry): List[ByteString] =
+    entry.data.segment.toList ++ entry.data.rootObject
 
   /** What a request read and wrote: settled reads of the bucket's record, of its state and of its trees, and the number
     * of objects that each of its transactions names, fewest first

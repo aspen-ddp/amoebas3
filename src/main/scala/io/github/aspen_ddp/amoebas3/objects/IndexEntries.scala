@@ -2,8 +2,9 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
-import io.github.aspen_ddp.amoebas3.bucket.AclRecords
-import io.github.aspen_ddp.amoebas3.codec.{Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata, Tag}
+import io.github.aspen_ddp.amoebas3.bucket.{AclRecords, BucketVersioning}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata,
+  Tag}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectAcl, ObjectInfo, ObjectMetadata,
@@ -114,6 +115,14 @@ object IndexEntries:
       checksum = entry.checksum.map(fromProto),
       acl = ObjectAcl(AclRecords.decode(entry.acl, s"object $key"), entry.bucketOwnerFullControl),
       tags = tagsFromProto(entry.tags))
+
+  /** `info` with the version id, as clients see it: None in a bucket whose versioning was never set. `record` is the
+    * bucket's
+    */
+  def info(key: String, entry: IndexValue.ObjectEntry, record: BucketRecord): ObjectInfo =
+    val shown = Option.unless(BucketVersioning.of(record).isVersioningNever):
+      Versions.shownId(IndexValue().withEntry(entry))
+    info(key, entry).copy(versionId = shown)
 
   def tombstone(deleteId: UUID, millis: Long): IndexValue =
     IndexValue(IndexValue.Value.Tombstone(

@@ -113,18 +113,26 @@ object BulkDelete:
     */
   def cleanup(bucket: String, record: BucketRecord, items: Seq[Item], deleteId: UUID, now: Long,
               grace: FiniteDuration): List[(CleanupEntry, Long)] =
+    purges(bucket, record, items.map(_.key), deleteId, now) ++ frees(items.map(_.entry), now, grace)
+
+  /** The purges of `cleanup`, of the tombstones that `deleteId` put at `emptied` */
+  def purges(bucket: String, record: BucketRecord, emptied: Seq[String], deleteId: UUID,
+             now: Long): List[(CleanupEntry, Long)] =
     val id = idBytes(deleteId)
-    val purges = cut(items.map(item => ByteString.copyFrom(IndexEntries.indexKey(item.key).bytes))): keys =>
+    cut(emptied.map(key => ByteString.copyFrom(IndexEntries.indexKey(key).bytes))): keys =>
       CleanupEntry(CleanupEntry.Entry.PurgeTombstone(CleanupEntry.PurgeTombstone(
         bucket = bucket,
         creationId = record.creationId,
         keys = keys,
         deleteId = id)))
-    val (data, others) = items.flatMap(item => IndexEntries.dataCleanup(item.entry)).partition(_.entry.isFreeData)
+    .map(_ -> (now + IndexEntries.TombstonePurgeDelay.toMillis))
+
+  /** The frees of `cleanup`, of the data of `entries` */
+  def frees(entries: Seq[IndexValue.ObjectEntry], now: Long, grace: FiniteDuration): List[(CleanupEntry, Long)] =
+    val (data, others) = entries.flatMap(IndexEntries.dataCleanup).partition(_.entry.isFreeData)
     val segments = cut(data.flatMap(_.getFreeData.segments)): segments =>
       CleanupEntry(CleanupEntry.Entry.FreeData(CleanupEntry.FreeData(segments)))
-    purges.map(_ -> (now + IndexEntries.TombstonePurgeDelay.toMillis)) ++
-      (segments ++ others).map(_ -> (now + grace.toMillis))
+    (segments ++ others).map(_ -> (now + grace.toMillis))
 
   /** The entries `entry` makes of `values`, in order, each of as many as `MaxCleanupBytes` allows, at least one */
   private def cut(values: Seq[ByteString])(entry: Seq[ByteString] => CleanupEntry): List[CleanupEntry] =

@@ -116,7 +116,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * entry with `writeId`. Fails NoSuchBucket, with `authorize`'s refusal before the upload is looked at,
     * OperationAborted while the bucket is being deleted, as `WritePrecondition.check` for a precondition false while
     * the upload is live (which leaves the upload and its parts as they were), InvalidRequest for an entry too large
-    * for the index (`ObjectStore.stageEntry`), which leaves them too, and as `Multipart.complete` and
+    * for the index (`ObjectStore.stageWrite`), which leaves them too, and as `Multipart.complete` and
     * `Multipart.retried` say.
     *
     *  1. Settled reads of the bucket record and of the upload record
@@ -125,7 +125,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *  1. A settled walk of the upload's part records, keeping each one's revision; `Multipart.complete` gives the
     *     `Completion` or the error
     *  1. The precondition, if any, judged on a settled read of the key (`ObjectStore.checkEarly`), before an assembly
-    *     is built for nothing. The commit judges it again, on the value it replaces (`ObjectStore.stageEntry`)
+    *     is built for nothing. The commit judges it again, on the value it replaces (`ObjectStore.stageWrite`)
     *  1. The layout (`layoutOf`): empty, or one part of one segment, which the entry names; else an `Assembly`
     *     builds the object's tree from the listed parts' segments
     *  1. One transaction: the bucket held live (`prepareGuardSame`; NoSuchBucket for another incarnation), the
@@ -135,8 +135,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     * Retried as `WriteRetries` says, each attempt from step 1: a part re-uploaded since its read fails the commit
     * (`KeyNotAtRevision`), and the next attempt's `Multipart.complete` answers InvalidPart. After
     * TransactionOutcomeUnknown or KeyAlreadyExists, a settled read of the upload record decides: `Ended` by `endId`,
-    * the attempt committed and answers what it computed; `Live` at the revision it required, it did not; anything
-    * else is answered by step 2.
+    * the attempt of the time it has committed and answers what it computed; `Live` at the revision it required, it did
+    * not; anything else is answered by step 2.
     *
     * An assembly's commit retries within the assembly, recognised by its Staging key gone (only the commit that also
     * writes the `Ended` record with `endId` removes it). Each of its attempts after the first first checks (settled
@@ -160,6 +160,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     @volatile var recommitted = false
     // The latest attempt's commit: what a retry recognises it by, and what it answered
     @volatile var attempted: Option[(CompleteRead, ObjectInfo)] = None
+    // What each commit answered, by its time, the latest first: each makes a version of its own
+    @volatile var answers: List[(Long, ObjectInfo)] = Nil
     // The bucket's record as the latest attempt read it
     @volatile var found: Option[BucketRecord] = None
 
@@ -171,9 +173,14 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
 
     def commit(read: CompleteRead, layout: Layout): Future[ObjectInfo] = client.transact: tx =>
       given Transaction = tx
+      // Later than the commits before it, even if the clock steps back
+      val now = answers.headOption.fold(System.currentTimeMillis())((last, _) =>
+        math.max(System.currentTimeMillis(), last + 1))
       for
-        staged <- prepare(read, layout, System.currentTimeMillis())
-        _ = attempted = Some(read -> staged.result)
+        staged <- prepare(read, layout, now)
+        _ =
+          attempted = Some(read -> staged.result)
+          answers = (now, staged.result) :: answers
         _ <- gateway.prepareQueueAll(staged.cleanups)
         _ <- completePrepared()
       yield
@@ -229,7 +236,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         buckets.uploadsTree(name, read.record).get(UploadKeys.uploadKey(r.key, read.id)).flatMap:
           _.map(vs => (UploadRecords.parse(vs.value.bytes).value, vs.revision)) match
             case Some((UploadRecord.Value.Ended(e), _)) if byte2uuid(e.endId.toByteArray) == endId =>
-              Future.successful(Some(info))
+              // Any of the commits whose outcome was unknown
+              Future.successful(Some(answers.find(_._1 == e.endedMillis).fold(info)(_._2)))
             case Some((UploadRecord.Value.Live(_), revision)) if revision == read.uploadRevision =>
               Future.successful(None)
             case _ => retriedAnswer(r, read.record).map(Some(_))
@@ -285,7 +293,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   private def retriedAnswer(r: CompleteUploadRequest, record: BucketRecord): Future[ObjectInfo] =
     buckets.indexTree(r.bucket, record).get(IndexEntries.indexKey(r.key)).map: held =>
       val existing = held.map(vs => IndexEntries.parse(vs.value.bytes).value).collect:
-        case IndexValue.Value.Entry(entry) => IndexEntries.info(r.key, entry)
+        case IndexValue.Value.Entry(entry) => IndexEntries.info(r.key, entry, record)
       existing.flatMap(Multipart.retried(_, r)) match
         case Some(answer) => answer.fold(err => throw err, identity)
         case None => throw S3Error.NoSuchUpload(r.uploadId)
@@ -314,14 +322,16 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *    other object has one part, whose checksum its entry holds
     *  - for an assembled object to be rewritten, its entry in the waiting list (`enrollRewrite`), which the caller
     *    names in the root object
-    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageEntry`), over an
+    *  - the index entry (`IndexEntries.multipartEntry`, data as `layout` says; `ObjectStore.stageWrite`), over an
     *    entry or tombstone requiring the key's revision as a settled read confirmed it, at an absent key under
-    *    DoesNotExist (the upload record's pin makes the transaction safe to replay). The request's precondition false
+    *    DoesNotExist (the upload record's pin makes the transaction safe to replay), with what becomes of the version
+    *    replaced. The request's precondition false
     *    there aborts the transaction with ConditionFailed, and an entry too large for the index with InvalidRequest
     *
     * Answers the object's info, the part table, the rewrite and the cleanups for the caller's one
     * `prepareQueueAll`: the `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the
-    * tombstone's purge, and the replaced entry's data (due after the gateway's `dataGracePeriod`)
+    * tombstone's purge, and those of `stageWrite`, of the data that nothing names any more (due after the gateway's
+    * `dataGracePeriod`)
     */
   private[uploads] def commitComplete(r: CompleteUploadRequest, live: BucketRecord, read: CompleteRead, endId: UUID,
                                       writeId: UUID, layout: Layout, now: Long)
@@ -347,13 +357,10 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
         case Layout.Assembled(rootObject, true) => enrollRewrite(live, rootObject, c.size, now).map(Some(_))
         case _ => Future.successful(None)
       entry = IndexEntries.multipartEntry(r.key, c, read.upload, writeId, now, data)
-      held <- objects.stageEntry(name, live, r.key, Value(IndexValue().withEntry(entry).toByteArray), r.precondition)
+      staged <- objects.stageWrite(name, live, r.key, entry, r.precondition)
     yield
-      val replaced = objects.dataCleanupOf(r.key, held)
-      val cleanups =
-        (UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now) ::
-          replaced.map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
-      StagedRoot.Staged(IndexEntries.info(r.key, entry), cleanups, table, rewrite)
+      val remainder = UploadRecords.remainder(name, live, read.id, taken, uploadKey, endId) -> now
+      StagedRoot.Staged(staged.info, remainder :: staged.cleanups, table, rewrite)
 
   /** Stages the entry of the object of `size` bytes in `rootObject`, made in the bucket `record` describes, into the
     * gateway's waiting list, due two of its `dataGracePeriod`s after `now`. Answers the list's object and the entry's

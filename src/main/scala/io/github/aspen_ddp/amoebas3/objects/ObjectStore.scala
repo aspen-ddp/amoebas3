@@ -100,6 +100,7 @@ object ObjectStore:
   */
 class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] val lifecycle: LifecycleRules):
   import ObjectStore.*
+  import VersionStore.StagedWrite
 
   def this(gateway: Gateway, buckets: BucketRegistry) =
     this(gateway, buckets,
@@ -109,20 +110,22 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   private given ExecutionContext = client.clientContext
 
+  private[amoebas3] val versions = new VersionStore(gateway, buckets, this)
+
   /** Stores the object `request` names, replacing any object or tombstone at its key: see `put(request, writeId)` */
   def put(request: PutObjectRequest): Future[ObjectInfo] = put(request, UUID.randomUUID())
 
   /** Stores the object, its entry marked with `writeId`. Fails NoSuchBucket, with `authorize`'s refusal, and as
     * `WritePrecondition.check` for a precondition false before the body is read (`checkEarly`); each of these cancels
     * the body. The early check only saves work: the precondition is judged again by each attempt to commit, on the
-    * value its transaction requires (`stageEntry`), whose failure commits nothing and is what the PUT answers.
+    * value its transaction requires (`stageWrite`), whose failure commits nothing and is what the PUT answers.
     *
     * An object larger than `segmentSize` is staged across transactions by `Staging`. An object of up to one segment is
     * read whole, then its digests awaited, before the transaction, so a slow client never holds one open. A failed
     * body or digest commits nothing; digests whose length differs from the request's fail IncompleteBody.
     *
     * One transaction holds the bucket live (`prepareGuardLive`), allocates the segment if the object is not inline,
-    * and stages the entry (`stageEntry`, one read of the index leaf for a new key): over an entry or a tombstone
+    * and stages the entry (`stageWrite`, one read of the index leaf for a new key): over an entry or a tombstone
     * requiring the key's revision as a settled read confirmed it (a pin), queuing free data for a replaced segment; at
     * an absent key under DoesNotExist, replay safe because a key is absent only once the replay window of whatever
     * deleted it has closed (A1). That absence comes from the unsettled leaf read: if another first PUT of the key
@@ -169,7 +172,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** A large PUT's commit (`Staging`): the index entry (naming the root object) written as `write` writes it, but for
     * the replay safety of an absent key, which the Staging key's delete makes unneeded (it pins the transaction); the
     * replaced entry's data queued after the gateway's `dataGracePeriod`. A precondition false at the commit fails it
-    * ConditionFailed (`stageEntry`), and Staging runs its failure transaction
+    * ConditionFailed (`stageWrite`), and Staging runs its failure transaction
     */
   private final class IndexTarget(record: BucketRecord, request: PutObjectRequest, writeId: UUID)
       extends StagingTarget[ObjectInfo]:
@@ -184,12 +187,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       val entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner, request.metadata,
         request.acl, request.tags, writeId, now,
         IndexValue.ObjectEntry.Data.RootObject(ByteString.copyFrom(rootObject.toArray)))
-      for
-        held <- stageEntry(name, live, request.key, Value(IndexValue().withEntry(entry).toByteArray),
-          request.precondition)
-      yield
-        val freed = dataCleanupOf(request.key, held).map(_ -> (now + gateway.config.dataGracePeriod.toMillis))
-        StagedRoot.Staged(IndexEntries.info(request.key, entry), freed)
+      stageWrite(name, live, request.key, entry, request.precondition).map: staged =>
+        StagedRoot.Staged(staged.info, staged.cleanups)
 
   /** The transaction of `put` and its retry. Each attempt holds the bucket `check` passes: one recreated since `put`
     * read it is checked again
@@ -206,50 +205,61 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
               data <- content(record, bytes)
               entry = IndexEntries.objectEntry(request.key, request.length, digests, request.owner,
                 request.metadata, request.acl, request.tags, writeId, now, data)
-              info = IndexEntries.info(request.key, entry)
-              held <- stageEntry(name, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
-                request.precondition)
+              written <- stageWrite(name, record, request.key, entry, request.precondition)
               _ =
-                if held.isEmpty then
+                if written.replaced.isEmpty then
                   tx.replaySafe("tombstones: a key is absent only after its replay window closed")
-                staged(record, held.map(_.revision), info)
-              _ <- prepareFreeReplaced(request.key, held)
+                staged(record, written)
+              _ <- prepareCleanups(written.cleanups)
               _ <- putPrepared()
             yield
-              info
+              written.info
 
-  /** Queues the data of the entry `held` at `key`, which the transaction replaces, to be freed after the gateway's
-    * `dataGracePeriod`; nothing for an absent key, a tombstone or inline data
-    */
-  private[objects] def prepareFreeReplaced(key: String, held: Option[ValueState])(using Transaction): Future[Unit] =
-    dataCleanupOf(key, held) match
-      case Nil => Future.unit
-      case cleanups =>
-        val due = System.currentTimeMillis() + gateway.config.dataGracePeriod.toMillis
-        gateway.prepareQueueAll(cleanups.map(_ -> due))
+  /** Queues the cleanups of a write, if it has any (`StagedWrite`) */
+  private[objects] def prepareCleanups(cleanups: List[(CleanupEntry, Long)])(using Transaction): Future[Unit] =
+    if cleanups.isEmpty then Future.unit else gateway.prepareQueueAll(cleanups)
 
   /** Runs `attempt`, one transaction that writes the entry marked `writeId` at `key` of the bucket `name`, until it
     * succeeds, under the client's retry strategy, its failures counted at `site`. The attempt is given the time of
     * its entry, later than that of any attempt before it, and calls the function it is given once its entry is
-    * staged, with the bucket's record, the key's revision its transaction requires (`None`: absent) and the info of its
-    * entry. After TransactionOutcomeUnknown the key is read before another attempt (`recognisedPut`): this write id is
-    * the commit, answered with the info of the entry as it is by then, but with the tags the commit wrote (the library
-    * judges those a copy answers); the state the attempt required means it did not commit; anything else fails
-    * InternalError. A bucket deleted since reads as an absent key, whatever the attempt did, so once an outcome was
-    * Unknown a refusal (AccessDenied, of the bucket recreated) is answered ServiceUnavailable. The info answered has
-    * its expiration, by the record of the latest attempt
+    * staged, with the bucket's record and what `stageWrite` answered. After TransactionOutcomeUnknown the key is read
+    * before another attempt (`recognisedPut`): this write id is the commit, answered with the info of the entry as it
+    * is by then, but with the tags the commit wrote (the library judges those a copy answers); the state the attempt
+    * required means it did not commit; anything else fails InternalError. A bucket deleted since reads as an absent
+    * key, whatever the attempt did, so once an outcome was Unknown a refusal (AccessDenied, of the bucket recreated) is
+    * answered ServiceUnavailable. The info answered has its expiration, by the record of the latest attempt.
+    *
+    * In a bucket that keeps versions, a version written by an attempt of unknown outcome is also looked for among those
+    * archived since. An attempt found not to have committed may still do so, and another one would then make a second
+    * version of the same object. So every attempt after it must replace what a look for that version found at the key;
+    * if not, there is another look first. InternalError is left for a version that was deleted since, or one that is
+    * becoming current again just then
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
-                                 (attempt: (Long, (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
-                                   => Future[ObjectInfo]): Future[ObjectInfo] =
-    // The record and the key's revision the latest attempt required, what a retry recognises an uncommitted attempt by,
-    // and the info of the entry it staged
-    @volatile var attempted: Option[(BucketRecord, Option[ObjectRevision], ObjectInfo)] = None
-    // What the attempts that ended TransactionOutcomeUnknown staged, the latest first. Never cleared: one found
+                                 (attempt: (Long, (BucketRecord, StagedWrite) => Unit) => Future[ObjectInfo])
+      : Future[ObjectInfo] =
+    // The record of the latest attempt and what it staged, by which a retry recognises one that did not commit
+    @volatile var attempted: Option[(BucketRecord, StagedWrite)] = None
+    // The same of the attempts that ended TransactionOutcomeUnknown, the latest first. Never cleared: one found
     // uncommitted may still commit, and is told from the others by its time, which no change of an entry moves
-    @volatile var uncertain: List[ObjectInfo] = Nil
+    @volatile var uncertain: List[(BucketRecord, StagedWrite)] = Nil
     // The time given to the latest attempt
     @volatile var latest = 0L
+    // The key's revision (None: absent) at the last look for what the uncertain attempts wrote. None before the first
+    @volatile var looked: Option[Option[ObjectRevision]] = None
+    // Whether an attempt found that the bucket keeps versions
+    @volatile var versioned = false
+
+    def onceStaged(record: BucketRecord, staged: StagedWrite): Unit =
+      versioned = staged.info.versionId.isDefined
+      if versioned then
+        for
+          seen <- looked
+          if seen != staged.replaced
+        do
+          // An uncertain attempt may have committed since that look
+          throw KeyNotAtRevision(IndexEntries.indexKey(key), seen.orElse(staged.replaced).get)
+      attempted = Some((record, staged))
 
     // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
     // earlier attempt read: an attempt that fails before then never reaches its commit
@@ -257,7 +267,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       attempted = None
       // No two alike, even if the clock steps back
       latest = math.max(System.currentTimeMillis(), latest + 1)
-      attempt(latest, (record, required, info) => attempted = Some((record, required, info)))
+      attempt(latest, onceStaged)
 
     // Whether an attempt since the last recognition ended TransactionOutcomeUnknown: it may have committed. Not
     // CollisionRetry's flag, which stays set: once a recognition finds the attempt did not commit, later attempts are
@@ -267,34 +277,56 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     @volatile var everUncertain = false
 
     def asWritten(info: ObjectInfo): ObjectInfo =
-      uncertain.find(_.lastModified == info.lastModified).fold(info)(written => info.copy(tags = written.tags))
+      uncertain.map(_._2.info).find(_.lastModified == info.lastModified)
+        .fold(info)(written => info.copy(tags = written.tags))
 
-    /** Aborts and Unknown outcomes try again; so does a write that found the key or the tree changed since its read,
-      * or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the request
+    /** The version that an uncertain attempt wrote, current or archived by now */
+    def look(): Future[Option[ObjectInfo]] =
+      val record = uncertain.head._1
+      buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).flatMap: held =>
+        looked = Some(held.map(_.revision))
+        val current = held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry)
+        val found =
+          if current.exists(IndexEntries.writeId(_) == writeId) then
+            Future.successful(current)
+          else
+            val ids = uncertain.map((_, staged) => Versions.idOf(IndexValue().withEntry(staged.entry))).toSet
+            versions.archivedWrite(name, record, key, writeId, ids)
+        found.map(_.map(entry => asWritten(IndexEntries.info(key, entry, record))))
+
+    /** Aborts and Unknown outcomes try again; so does a write that found the key, the tree or the bucket's versioning
+      * changed since its read, or its live bucket's tree gone (a stale read), as an abort would. Anything else ends the
+      * request
       */
     def onFailure(err: Throwable): Future[Unit] = err match
       case _: TransactionOutcomeUnknown =>
         mayHaveCommitted = true
         everUncertain = true
-        uncertain = attempted.map(_._3).toList ::: uncertain
+        uncertain = attempted.toList ::: uncertain
         Future.unit
-      case _: TransactionAborted | _: StaleWritePath => Future.unit
+      case _: TransactionAborted | _: StaleWritePath | _: VersionPlan.StaleRecord => Future.unit
       case _: KeyAlreadyExists | _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
     AccessCheck.unlessUncertain(everUncertain):
       client.retryStrategy.retryUntilSuccessful(RetryCounters.counting(site)(onFailure)):
         (mayHaveCommitted, attempted) match
-          case (true, Some((record, required, _))) =>
-            recognisedPut(name, record, key, writeId, required).flatMap:
+          case (true, Some((record, last))) =>
+            recognisedPut(name, record, key, writeId, last.replaced).flatMap:
               case PutRecognition.Committed(info) => Future.successful(asWritten(info))
               case PutRecognition.NotCommitted =>
                 mayHaveCommitted = false
+                looked = Some(last.replaced)
                 freshAttempt()
-              case PutRecognition.Unknowable => Future.failed(S3Error.InternalError())
+              case PutRecognition.Unknowable =>
+                val found = if versioned then look() else Future.successful(None)
+                found.map(_.getOrElse(throw S3Error.InternalError()))
+          case _ if versioned && uncertain.nonEmpty =>
+            look().flatMap(_.fold(freshAttempt())(Future.successful))
           case _ => freshAttempt()
     .flatMap: info =>
-      attempted.fold(Future.successful(info))((record, _, _) => lifecycle.withExpiration(name, record, info))
+      attempted.orElse(uncertain.headOption).fold(Future.successful(info)): (record, _) =>
+        lifecycle.withExpiration(name, record, info)
 
   /** Makes the object `request` names a copy of its source (`CopyObjectRequest`'s contract), as `ObjectCopy.run`
     * says. Fails NotImplemented for a version of the source
@@ -317,63 +349,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     refuseVersion(request.versionId):
       new EntryChanges(this, gateway, buckets).putTags(request).map(_ => None)
 
-  /** Stages `value` at `key` of the bucket `record` describes, replacing whatever is there, and yields the entry it
-    * replaces (`None` for an absent key). One read of the index leaf (`indexWrite`, a `Checked` insert) reports what
-    * the key holds and stages the matching requirement: its revision, or DoesNotExist. A held entry is then read
-    * settled (`confirmHeld`) and must be at the revision the leaf read reported; if not, that read was stale and the
-    * transaction is aborted with KeyNotAtRevision, an ordinary retry. So the revision a held entry is replaced at is
-    * one a settled read confirmed, which is what recognition after an unknown outcome compares against. An absent
-    * key is the exception: its DoesNotExist comes from the unsettled leaf read, so a first PUT of the same key that
-    * committed before that read, but that no store had applied yet, is found by recognition after an Unknown outcome
-    * as another write's entry, and the PUT answers InternalError (a retryable 500). The old flow answered the same
-    * when the other PUT committed between its settled read and its commit; only the commit-to-apply lag is added.
-    * Settling absence would remove it at the price of the second read for every new key.
-    *
-    * `precondition` is judged on the value the entry replaces, a tombstone being no object; false, it aborts the
-    * transaction with ConditionFailed. It is never judged false on the unsettled leaf read: over a held key it is
-    * judged on the confirmed value, and one that an absent key fails (`IfMatch`) has the absence confirmed first
-    * (settled), a key found then being an ordinary retry, KeyNotAtRevision. `IfNoneMatch` at an absent key passes with
-    * no further read: DoesNotExist rejects the commit if the leaf read was stale
-    *
-    * A value too large for the index (`EntryRoom`) aborts the transaction with InvalidRequest, unless it is no larger
-    * than the one it replaces. That too is judged on settled values only, after the precondition. Only such a value
-    * has the key read before the leaf as well: Aspen refuses one larger than a node as it is staged, and that failure
-    * (NodeSizeExceeded) says nothing of what the key holds. Like the precondition's, this refusal may follow an attempt
-    * of unknown outcome that recognition did not find committed, but that committed since and was overwritten: it says
-    * that this attempt writes nothing, not that no earlier one did
-    */
-  private[amoebas3] def stageEntry(name: String, record: BucketRecord, key: String, value: Value,
-                                   precondition: Option[WritePrecondition] = None)
-                                  (using tx: Transaction): Future[Option[ValueState]] =
-    val indexKey = IndexEntries.indexKey(key)
-
-    def room(replaced: Option[ValueState]): Either[S3Error, Unit] =
-      EntryRoom.checkIn(client, record.indexRoot, EntryRoom.IndexKeyBytes, indexKey, value.bytes,
-        replaced.map(_.value.bytes))
-
-    def refuse(held: Option[ValueState]): Unit =
-      judge(key, held, precondition).foreach(failed => tx.abortAndThrow(failed))
-      room(held).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
-
-    val fits = room(None).isRight
-    val judged = if fits then Future.unit else confirmHeld(name, record, indexKey).map(refuse)
-    judged.flatMap(_ => indexWrite(name, record, TKVLInsert(indexKey, value))).flatMap: reported =>
-      if fits && reported.isEmpty && precondition.forall(_.check(key, None).isRight) then
-        Future.successful(None)
-      else
-        confirmHeld(name, record, indexKey).map: confirmed =>
-          (reported, confirmed) match
-            case (Some(read), held) if !held.exists(_.revision == read.revision) =>
-              tx.abortAndThrow(KeyNotAtRevision(indexKey, read.revision))
-            case (None, Some(held)) =>
-              // The leaf read reported no revision to name: the one it missed
-              tx.abortAndThrow(KeyNotAtRevision(indexKey, held.revision))
-            case (Some(_), _) | (None, None) =>
-              refuse(confirmed)
-              confirmed
+  /** Stages `entry` as the current version of `key` in the bucket `record` describes: see `VersionStore.stageWrite` */
+  private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
+                                   precondition: Option[WritePrecondition])(using Transaction): Future[StagedWrite] =
+    versions.stageWrite(name, record, key, entry, precondition)
 
   /** Fails ConditionFailed if `precondition` is false now, from a settled read of `key` in the index of the bucket
-    * `record` describes; no read without one. What it finds may change before the write commits: `stageEntry` decides.
+    * `record` describes; no read without one. What it finds may change before the write commits: `stageWrite` decides.
     * The tree of a bucket deleted since `record` was read reads empty, so `IfMatch` then fails with NoSuchKey. A PUT
     * answers that, where one without a condition answers NoSuchBucket; a Complete reads the upload again, finds it gone
     * and starts over, which answers NoSuchBucket. Nothing is written either way.
@@ -388,17 +370,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       Future.unit
     else
       buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
-        judge(key, held, precondition).foreach(failed => throw failed)
-
-  /** The failure of `precondition` on `held`, what a settled read found at `key`: no object if absent or a tombstone,
-    * an empty one if damaged
-    */
-  private def judge(key: String, held: Option[ValueState],
-                    precondition: Option[WritePrecondition]): Option[ConditionFailed] =
-    precondition.flatMap: condition =>
-      val existing = held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry)
-        .map(IndexEntries.info(key, _))
-      condition.check(key, existing).left.toOption.map(ConditionFailed(_))
+        val current = held.map(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes))
+        versions.judge(key, current, precondition).foreach(failed => throw failed)
 
   /** Stages `insert` into the index of the bucket `record` describes, yielding what the leaf it read held at its key.
     * A seam: tests interleave other writes here
@@ -414,7 +387,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
                                     (using Transaction): Future[Map[Key, Option[ValueState]]] =
     buckets.indexTree(name, record, settled = false).prepareUpdatesReporting(inserts, Nil)
 
-  /** A settled read of `key` in the index of the bucket `record` describes: `stageEntry`'s confirmation of a held
+  /** A settled read of `key` in the index of the bucket `record` describes: `stageWrite`'s confirmation of a held
     * key. A seam: tests count it, or write the key before it
     */
   private[amoebas3] def confirmHeld(name: String, record: BucketRecord, key: Key): Future[Option[ValueState]] =
@@ -475,7 +448,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
       held.map(vs => (IndexEntries.parseOrDamaged(key, vs.value.bytes).value, vs.revision)) match
         case Some((IndexValue.Value.Entry(entry), _)) if IndexEntries.writeId(entry) == writeId =>
-          PutRecognition.Committed(IndexEntries.info(key, entry))
+          PutRecognition.Committed(IndexEntries.info(key, entry, record))
         case found if found.map(_._2) == required => PutRecognition.NotCommitted
         case _ => PutRecognition.Unknowable
 
@@ -599,15 +572,20 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     */
   def deleteMany(request: DeleteObjectsRequest)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
-    def record(name: String): Future[BucketRecord] = buckets.get(name, new AccessCheck(Authorize.Always))
     refuseVersion(request.objects.flatMap(_.versionId).headOption):
-      record(request.bucket).flatMap: _ =>
+      recordNow(request.bucket).flatMap: _ =>
         request.objects match
           case Vector() => Future.successful(Vector.empty)
           case Vector(id) =>
             delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, condition = id.condition))
               .transform(outcome => Success(Vector(id -> outcome.toEither.left.map(S3Errors.toS3Error))))
-          case _ => new BatchDelete(bulkDelete, this, record).delete(request)
+          case _ => new BatchDelete(bulkDelete, this, recordNow).delete(request)
+
+  /** The record of the bucket `name` as it is now, for a request that judges its access itself or was judged. Fails
+    * NoSuchBucket
+    */
+  private[objects] def recordNow(name: String): Future[BucketRecord] =
+    buckets.get(name, new AccessCheck(Authorize.Always))
 
   /** What deletes the batches of `deleteMany`: a seam for tests */
   private[objects] def bulkDelete: BulkDelete = new BulkDelete(gateway, buckets, this)
@@ -863,8 +841,3 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       segment <- finalSegment.allocateDataObject(bytes)
     yield
       IndexValue.ObjectEntry.Data.Segment(ByteString.copyFrom(segment.toArray))
-
-  /** The cleanups of the data of `held`, what a write replaces at `key`; none for a damaged entry, whose data leaks */
-  private[amoebas3] def dataCleanupOf(key: String, held: Option[ValueState]): List[CleanupEntry] =
-    held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry).toList
-      .flatMap(IndexEntries.dataCleanup)

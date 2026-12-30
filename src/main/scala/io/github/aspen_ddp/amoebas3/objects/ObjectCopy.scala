@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketVersioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -8,7 +8,7 @@ import io.github.aspen_ddp.asyncs3.storage.{CopyObjectRequest, ObjectInfo}
 import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -17,7 +17,9 @@ import scala.concurrent.{ExecutionContext, Future}
 private object ObjectCopy:
   /** Where the content of a copy comes from */
   enum Content:
-    /** The source's entry, whose data the copy's entry repeats: inline bytes, or an object copied onto itself */
+    /** The source's entry, whose data the copy's entry repeats: inline bytes, or those of an object whose place its
+      * copy takes
+      */
     case InEntry
     /** The source's one segment, read whole */
     case Segment(bytes: ByteBuffer)
@@ -30,6 +32,7 @@ private object ObjectCopy:
 private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, buckets: BucketRegistry):
   import ObjectCopy.Content
   import ObjectStore.{ConditionFailed, HeldEntry}
+  import VersionStore.StagedWrite
 
   private val client = gateway.service.client
 
@@ -44,7 +47,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     * the read to the object's ACL, which only `selectSource` shows (`contentOf` fails the attempt). Then the source's
     * segment or root object is read, and one transaction holds the target's bucket live
     * (`BucketRegistry.prepareGuardLive`, which checks a bucket recreated since), stages the target's entry with the
-    * request's precondition (`ObjectStore.stageEntry`) and queues the data it replaces to be freed. By the source's
+    * request's precondition (`ObjectStore.stageWrite`) and queues the data it replaces to be freed. By the source's
     * data:
     *  - a root object: the new entry names it, and its count is raised by one under the count key's revision as read
     *    (the pin). The source's entry is guarded at the revision read, shared, so the reference it holds is still
@@ -55,8 +58,10 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     * The last two own their bytes and do not guard the source: they copy it as it was when read. Their pin is the
     * target key's revision, or, for an absent key, they are replay safe as a PUT is (`ObjectStore.put`).
     *
-    * Onto itself, the new entry keeps the old one's data whatever it is: no count changes and nothing is queued to be
-    * freed. The entry replaced must be the one read, or the attempt starts again.
+    * Onto itself, the new entry takes over the old one's data whatever it is, if it takes the old one's place
+    * (`VersionPlan.replaces`): no count changes, and that data is not queued to be freed. The entry replaced must be
+    * the one read, and the bucket's versioning still have it replaced, or the attempt starts again. Where the old entry
+    * is archived, it keeps its data, and the copy is one as any other.
     *
     * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`): the tags answered are those that the attempt
     * which committed copied, as `selectSource` judged them, though the copy be tagged anew by then. The count changes
@@ -72,7 +77,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         case ConditionFailed(err) => Future.failed(err)
 
   private def attempt(request: CopyObjectRequest, writeId: UUID, check: AccessCheck, sourceCheck: AccessCheck,
-                      now: Long, staged: (BucketRecord, Option[ObjectRevision], ObjectInfo) => Unit)
+                      now: Long, staged: (BucketRecord, StagedWrite) => Unit)
       : Future[ObjectInfo] =
     val from = request.source
     val ontoItself = from.bucket == request.bucket && from.key == request.key
@@ -85,7 +90,8 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
       source <- held
       _ <- request.selectSource(IndexEntries.info(from.key, source.entry)).fold(Future.failed, Future.successful)
       _ <- store.copyRead()
-      content <- if ontoItself then Future.successful(Content.InEntry) else contentOf(request, source, sourceCheck)
+      takesOver = ontoItself && isReplaced(source, source.record)
+      content <- if takesOver then Future.successful(Content.InEntry) else contentOf(request, source, sourceCheck)
       info <- client.transact: tx =>
         given Transaction = tx
         for
@@ -93,26 +99,28 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           data <- dataOf(content, source, record)
           entry = IndexEntries.copyEntry(source.entry, request.owner, request.metadata, request.acl, request.tags,
             writeId, now, data)
-          info = IndexEntries.info(request.key, entry)
-          held <- buckets.answeringGone(request.bucket, record):
-            store.stageEntry(request.bucket, record, request.key, Value(IndexValue().withEntry(entry).toByteArray),
-              request.precondition)
+          written <- buckets.answeringGone(request.bucket, record):
+            store.stageWrite(request.bucket, record, request.key, entry, request.precondition)
           _ =
-            if ontoItself && !held.exists(_.revision == source.revision) then
+            if ontoItself && !written.replaced.contains(source.revision) then
               tx.abortAndThrow(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
-            staged(record, held.map(_.revision), info)
+            if takesOver && !isReplaced(source, record) then
+              tx.abortAndThrow(new VersionPlan.StaleRecord)
+            staged(record, written)
           _ <- content match
             case Content.Shared(rootObject, root) =>
               RootObjects.prepareChangeCount(rootObject, root, 1)
-              guardSource(request, source)
+              // The write itself requires the source's entry, if that is the one it replaces or archives
+              if ontoItself then Future.unit else guardSource(request, source)
             case _ =>
-              if held.isEmpty then
+              if written.replaced.isEmpty then
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
               Future.unit
-          _ <- if ontoItself then Future.unit else store.prepareFreeReplaced(request.key, held)
+          kept = if takesOver then IndexEntries.dataCleanup(source.entry) else Nil
+          _ <- store.prepareCleanups(written.cleanups.filterNot((cleanup, _) => kept.contains(cleanup)))
           _ <- store.copyPrepared()
         yield
-          info
+          written.info
       .recoverWith:
         // The target's insert split the leaf that also holds the source's key, which requires the leaf exactly as the
         // insert read it, and that read had the source's entry otherwise than the guard: one of the two was stale. Only
@@ -123,7 +131,13 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     yield
       info
 
-  /** What the copy takes from `source`, another object than the target. Data found freed means that the source was
+  /** Whether an object written over `source` takes its place, rather than archiving it, in its bucket as `record`
+    * describes it
+    */
+  private def isReplaced(source: HeldEntry, record: BucketRecord): Boolean =
+    VersionPlan.replaces(BucketVersioning.of(record), IndexValue().withEntry(source.entry))
+
+  /** What the copy takes from `source`, whose data it does not take over. Data found freed means that the source was
     * replaced or deleted since its entry was read, and that the grace period passed: KeyNotAtRevision, so the attempt
     * starts again. If the entry is still the one read, the object is damaged and the read's failure stands. Either way
     * the attempt fails once `sourceCheck` was applied, which `run` relies on

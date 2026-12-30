@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebas3
 
 import io.github.aspen_ddp.amoebas3.bucket.StaleWritePath
+import io.github.aspen_ddp.amoebas3.objects.VersionPlan.StaleRecord
 import io.github.aspen_ddp.aspen.client.{TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision}
 import io.github.aspen_ddp.aspen.common.objects.KeyAlreadyExists
@@ -38,7 +39,8 @@ object RetryCounters:
   def kindOf(err: Throwable): Kind = err match
     case _: TransactionAborted => Kind.Aborted
     case _: TransactionOutcomeUnknown => Kind.Unknown
-    case _: KeyNotAtRevision | _: KeyAlreadyExists | _: InitialNodeAlreadyExists | _: StaleWritePath => Kind.KeyChanged
+    case _: KeyNotAtRevision | _: KeyAlreadyExists | _: InitialNodeAlreadyExists => Kind.KeyChanged
+    case _: StaleWritePath | _: StaleRecord => Kind.KeyChanged
     case _ => Kind.Other
 
   def count(site: String, err: Throwable): Unit = count(site, kindOf(err))

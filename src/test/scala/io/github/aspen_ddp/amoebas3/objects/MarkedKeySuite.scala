@@ -4,13 +4,13 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, ObjectVersion}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, DeleteObjectsRequest, HeadObjectRequest, ListObjectsRequest,
-  ObjectIdentifier}
+  BucketVersioning, ObjectIdentifier}
 
 import java.util.UUID
 import scala.concurrent.Future
 
 /** What the requests that know no versions yet make of a delete marker in the index: no object is there */
-class MarkedKeySuite extends DeleteFixtures:
+class MarkedKeySuite extends VersionFixtures:
 
   private val Marked = "k1"
 
@@ -74,11 +74,18 @@ class MarkedKeySuite extends DeleteFixtures:
         now shouldBe Some(value)
         left shouldBe empty
 
-  atest("a PUT over a marker makes the key's object"):
+  atest("a PUT over a marker makes the key's object, and archives the marker"):
+    val value = marker
     audited: _ =>
       for
-        f <- marked(marker)
+        f <- marked(value)
+        // Only a bucket that keeps versions has markers
+        _ <- f.turn(BucketVersioning.Enabled)
         _ <- f.putAll(List(Marked))
         _ <- head(f)
         left <- f.objects
-      yield left shouldBe Vector("k0", "k1", "k2")
+        versions <- f.versionsOf(Marked)
+      yield
+        left shouldBe Vector("k0", "k1", "k2")
+        versions.map(_.value.value.isMarker) shouldBe Vector(false, true)
+        versions.last.id shouldBe Versions.idOf(value)

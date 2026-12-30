@@ -103,6 +103,12 @@ object VersionPlan:
               None
           Needs(replaced.toSet, next = false, all = damaged)
 
+  /** Whether a new version takes the place of `current`, an object or a delete marker that is not damaged, and frees
+    * its data. Else it is archived, unless `state` is out of date (`StaleRecord`)
+    */
+  def replaces(state: Versioning, current: IndexValue): Boolean =
+    state.isVersioningNever || (state.isVersioningSuspended && Versions.isNull(current))
+
   /** `random` makes the new version's id and a promotion's mark, `now` is the time of the change. In a bucket that
     * never had versioning a current value with a version is `StaleRecord`, and so is any archived version. A state that
     * is not known counts as enabled, which destroys nothing
@@ -144,7 +150,7 @@ object VersionPlan:
     val asNull = state.isVersioningSuspended
     val damaged = view.current.exists(_.damaged.isDefined)
     val before = view.current.filter(_.damaged.isEmpty)
-    val (replaced, archived) = before.partition(held => asNull && Versions.isNull(held.value))
+    val (replaced, archived) = before.partition(held => replaces(state, held.value))
     val nullBefore = archivedNull(view)
     val newest =
       if damaged then

@@ -15,7 +15,6 @@ import com.google.protobuf.ByteString
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
 
 object StagedRoot:
   /** The commit's outcome could not be established: it may have committed, so nothing may be cleaned up */
@@ -100,7 +99,8 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
     * in-flight entry replaced by a committed tombstone under its revision, and one `prepareQueueAll` of the
     * tombstone's purge and `stage`'s cleanups.
     *
-    * Recognised by the Staging key gone, answering what the attempt that committed staged. A recognition read that
+    * Recognised by the Staging key gone, answering what the attempt that committed staged: with several attempts, the
+    * one whose time the in-flight tombstone has, or the latest if that was purged. A recognition read that
     * fails is `CommitOutcomeUnreadable`: the commit may have committed, so nothing may be cleaned up. Each attempt
     * after the first first reads the in-flight entry (settled): at another revision, the in-flight sweep retired the
     * write (nothing else writes the key before the commit), which fails `Retired`. So does a tombstone found by the
@@ -108,8 +108,9 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
     */
   def commit[T](rootObject: KeyValueObjectPointer)
                (stage: Long => Transaction ?=> Future[Staged[T]]): Future[T] =
-    // What the latest attempt staged: what a commit recognised answers
-    @volatile var attempted: Option[T] = None
+    // What each attempt staged, by its time, the latest first: what a commit recognised answers. No two are alike, as
+    // each makes a version of its own
+    @volatile var attempted: List[(Long, T)] = Nil
 
     // Whether an attempt was made: a later one checks the in-flight entry first
     @volatile var tried = false
@@ -127,7 +128,9 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
     def transact(stagingRevision: ObjectRevision, inFlightRevision: ObjectRevision): Future[T] =
       client.transact: tx =>
         given Transaction = tx
-        val now = System.currentTimeMillis()
+        // Later than the attempts before it, even if the clock steps back
+        val now = attempted.headOption.fold(System.currentTimeMillis())((last, _) =>
+          math.max(System.currentTimeMillis(), last + 1))
         for
           Staged(result, cleanups, partTable, rewrite) <- stage(now)
           inserts = partTable.map(p => Insert(RootObjects.PartTableKey, p.toArray)).toList :::
@@ -141,9 +144,18 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
           _ <- gateway.inFlight(settled = false).prepareUpdates(List(finished), Nil)
           purge = InFlightEntries.purge(gateway.id, writeId) -> (now + IndexEntries.TombstonePurgeDelay.toMillis)
           _ <- gateway.prepareQueueAll(purge :: cleanups)
-          _ = attempted = Some(result)
+          _ = attempted = (now, result) :: attempted
         yield
           result
+
+    // The result of the attempt that committed: any of them may be, if several ended with an unknown outcome
+    def committed(): Future[T] = attempted match
+      case Nil => Future.failed(new IllegalStateException("A commit committed with no attempt"))
+      case (_, only) :: Nil => Future.successful(only)
+      case attempts @ (_, last) :: _ =>
+        gateway.inFlight().get(inFlightKey).map: held =>
+          val finished = held.flatMap(vs => InFlightEntries.parse(vs.value.bytes).value.tombstone).map(_.finishedMillis)
+          attempts.find((now, _) => finished.contains(now)).fold(last)(_._2)
 
     for
       stagingRevision <- client.settledReaderBy(store.readDeadline.fromNow).read(rootObject).map:
@@ -156,14 +168,10 @@ private[amoebas3] final class StagedRoot(store: ObjectStore, gateway: Gateway, w
         case None =>
           throw new IllegalStateException(s"The in-flight entry of write $writeId is gone before its commit")
       recognise = () =>
-        store.stagingCommitted(rootObject, stagingRevision).transform:
-          case Success(true) =>
-            attempted match
-              case Some(result) => Success(Some(result))
-              case None =>
-                Failure(CommitOutcomeUnreadable(new IllegalStateException("A commit committed with no attempt")))
-          case Success(false) => Success(None)
-          case Failure(err) => Failure(CommitOutcomeUnreadable(err))
+        store.stagingCommitted(rootObject, stagingRevision).flatMap: isCommitted =>
+          if isCommitted then committed().map(Some(_)) else Future.successful(None)
+        .recoverWith:
+          case err => Future.failed(CommitOutcomeUnreadable(err))
       result <- WriteRetries.retried(client, "staged.commit")(recognise)(
         () => attempt(stagingRevision, inFlightRevision))
     yield

@@ -13,8 +13,9 @@ import scala.concurrent.{ExecutionContext, Future}
   */
 private[amoebas3] object WriteRetries:
   /** `attempt` until it succeeds, under `client`'s retry strategy. Aborts try again; so do the failures of a write that
-    * found its key or tree changed since its read, a collision creating a tree's first node, and a live bucket's tree
-    * found gone (StaleWritePath, a stale read), as an abort would. After TransactionOutcomeUnknown or KeyAlreadyExists
+    * found its key or tree changed since its read, a collision creating a tree's first node, a live bucket's tree
+    * found gone (StaleWritePath, a stale read), and a bucket's record read before its versioning was set (StaleRecord),
+    * as an abort would. After TransactionOutcomeUnknown or KeyAlreadyExists
     * (which may be the attempt's own insert, replayed), `recognise` comes first: the result of the write that
     * committed, or `None` if none did, and `attempt` runs again. Where the keys have one writer, that write is an
     * attempt of this call. Where they have several, as a repack step's offset in the new tree or its switch, it may be
@@ -37,7 +38,7 @@ private[amoebas3] object WriteRetries:
         everUncertain = true
         Future.unit
       case _: TransactionAborted | _: StaleWritePath => Future.unit
-      case _: KeyNotAtRevision | _: InitialNodeAlreadyExists => Future.unit
+      case _: KeyNotAtRevision | _: InitialNodeAlreadyExists | _: VersionPlan.StaleRecord => Future.unit
       case _ => Future.failed(StopRetrying(err))
 
     AccessCheck.unlessUncertain(everUncertain):
