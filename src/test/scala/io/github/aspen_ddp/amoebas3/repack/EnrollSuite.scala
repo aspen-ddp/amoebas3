@@ -281,13 +281,14 @@ class EnrollSuite extends RepackFixtures:
         objects <- objectsOf(root)
         _ <- f.delete("k")
         q <- queueEntryOf(f, root)
-        // Moved to the queue 5
+        // Moved to another queue, as a transaction updates an object once, and not to the one whose turn is next
+        other = (q._1 + Gateway.CleanupQueues / 2) % Gateway.CleanupQueues
         _ <- client.transact: tx =>
           given Transaction = tx
           for
             _ <- f.gateway.cleanupQueue(q._1, settled = false)
               .prepareUpdates(Nil, Nil, deletesAtRevision = List(q._2.key -> q._2.revision))
-            _ <- f.gateway.cleanupQueue(5, settled = false)
+            _ <- f.gateway.cleanupQueue(other, settled = false)
               .prepareUpdates(f.gateway.queueInserts(List(freeObject(root) -> f.now)), Nil)
           yield ()
         moved <- queueEntryOf(f, root)
@@ -299,7 +300,7 @@ class EnrollSuite extends RepackFixtures:
         _ <- f.drain()
         gone <- freed(objects)
       yield
-        (moved._1, cancelled._1) shouldBe (5, 5)
+        (moved._1, cancelled._1) shouldBe (other, other)
         cancelled._2.key should not be moved._2.key
         waiting shouldBe empty
         kept should contain only false
