@@ -52,8 +52,9 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
       staged.add(keys)
       atPrepared(staged.size, keys).map(_ => ())
 
-  case class Fixture(gateway: Gateway, buckets: BucketRegistry, record: BucketRecord):
-    val store = new SmallTreeStore(gateway, buckets, Segment, 256)
+  case class Fixture(gateway: Gateway, buckets: BucketRegistry, record: BucketRecord,
+                     through: Option[ObjectStore] = None):
+    val store: ObjectStore = through.getOrElse(new SmallTreeStore(gateway, buckets, Segment, 256))
 
     def put(key: String, bytes: Array[Byte]): Future[ObjectInfo] =
       val digests = BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)
@@ -67,6 +68,11 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
     def copy(from: String, to: String): Future[ObjectInfo] =
       store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, to, CopySource(Bucket, from), Owner,
         None, _ => Right(()), None))
+
+    /** A copy of `key` onto itself with new metadata */
+    def copyOntoItself(key: String, metadata: ObjectMetadata = ObjectMetadata()): Future[ObjectInfo] =
+      store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, key, CopySource(Bucket, key), Owner,
+        Some(metadata), _ => Right(()), None))
 
     def tag(key: String, tags: (String, String)*): Future[Unit] =
       store.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, ObjectTags.stored(tags))).map(_ => ())
