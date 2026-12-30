@@ -1,13 +1,15 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, UploadRecord}
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import com.google.protobuf.ByteString
 
+import java.util.UUID
 import scala.concurrent.Future
 
 /** The pages of the two walks: which keys they pass over, and what they make items of */
@@ -73,11 +75,11 @@ class LifecycleWalkSuite extends LifecycleFixtures:
         List(last, beyond).map(p => (p.items, p.done, p.last)) shouldBe
           List((Vector.empty, true, indexKeyOf("c2")), (Vector.empty, true, indexKeyOf("d")))
 
-  atest("tombstones, damaged entries and entries without a time are passed over"):
+  atest("tombstones, delete markers, damaged entries and entries without a time are passed over"):
     audited: _ =>
       for
         f <- lifecycleSetup()()
-        _ <- f.putAll(Seq("k1", "k2", "k3", "k4", "k5", "k6"))
+        _ <- f.putAll(Seq("k1", "k2", "k3", "k4", "k5", "k6", "k7"))
         _ <- f.delete("k2")
         record <- f.record
         tree = f.buckets.indexTree(Bucket, record, settled = false)
@@ -86,10 +88,11 @@ class LifecycleWalkSuite extends LifecycleFixtures:
         _ <- write("k3", Array[Byte](-1, -1))
         _ <- write("k4", IndexValue().withEntry(entry.copy(writeId = ByteString.EMPTY)).toByteArray)
         _ <- write("k5", IndexValue().withEntry(entry.copy(lastModifiedMillis = 0)).toByteArray)
+        _ <- write("k6", Versions.marker(Owner, UUID.randomUUID(), 1).toByteArray)
         page <- indexPage(f, Vector(""), None, 100)
       yield
-        page.items shouldBe Vector("k1", "k6")
-        page.passed shouldBe 6
+        page.items shouldBe Vector("k1", "k7")
+        page.passed shouldBe 7
 
   atest("a prefix finds the same keys in both walks as String.startsWith does"):
     audited: _ =>

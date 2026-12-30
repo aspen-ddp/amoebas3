@@ -179,6 +179,13 @@ class IndexEntriesSuite extends AnyFunSuite:
         assert(IndexEntries.info("k", reread(copy)).acl == asked)
     assert(IndexEntries.info("k", source).acl == ObjectAcl())
 
+  test("a copy never keeps its source's version"):
+    val version = codec.ObjectVersion(ordinal = 5, random = 6, isNull = true,
+      nullVersion = ByteString.copyFrom(new Array[Byte](16)), lastPromotion = 7, noncurrentMillis = 8)
+    val copy = IndexEntries.copyEntry(entryWith(inline).withVersion(version), Stranger, None, ObjectAcl(), None,
+      UUID.randomUUID(), 2L, inline)
+    assert(reread(copy).version.isEmpty)
+
   test("an ACL that is not known is private, and its entry is not damaged"):
     for number <- List(-1, 3, 1000) do
       val entry = entryWith(inline).copy(acl = codec.CannedAcl.fromValue(number))

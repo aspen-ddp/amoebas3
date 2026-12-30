@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -169,6 +169,29 @@ class PurgeTombstoneSuite extends AmoebaS3Suite with CleanupFixtures:
       yield
         value should not be empty
         listed shouldBe List("k")
+        queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
+
+  atest("a delete marker in the tombstone's place is left and the entry dropped"):
+    val marker = Versions.marker(Owner, UUID.randomUUID(), 1).toByteArray
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- put(f, "k", Array[Byte](1))
+        _ <- delete(f, "k")
+        purges <- f.purges
+        record <- f.record
+        key = IndexEntries.indexKey("k")
+        tree = f.buckets.indexTree(Bucket, record, settled = false)
+        held <- tree.get(key)
+        _ <- client.transact: tx =>
+          given Transaction = tx
+          tree.prepareUpdates(List(TKVLInsert(key, Value(marker), requiredRevision = Some(held.get.revision))), Nil)
+        _ <- drainOthers(f)
+        value <- f.indexValue("k")
+        queue <- queued(f.gateway)
+      yield
+        purges should have size 1
+        value.map(_.toList) shouldBe Some(marker.toList)
         queue.filter(_._2.entry.isPurgeTombstone) shouldBe empty
 
   atest("a later tombstone (deleted again) is left for its own entry"):

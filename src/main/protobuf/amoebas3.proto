@@ -50,7 +50,8 @@ message BucketRecord {
   // ObjectAllocatorIds, recorded at creation so a change of the service's defaults never moves the bucket
   bytes index_allocator = 4;
   bytes data_allocator = 5;
-  // Encoded TKVL Roots of the bucket's object index and multipart uploads; versions_root is a third
+  // Encoded TKVL Roots of the bucket's object index and multipart uploads. That of its archived versions is
+  // versions_root
   bytes index_root = 6;
   bytes uploads_root = 7;
   // The pointer of the bucket's state object, whose value is a BucketState

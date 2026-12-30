@@ -384,20 +384,20 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
         freePart(knownFrees(s"Part ${UploadKeys.partNumberOf(key)} of an upload in a deleted bucket", part,
           taken = false))
       else Future.unit
-    /** Of the index or the versions tree */
-    def freeIndexEntry(key: Key, vs: ValueState): Future[Unit] =
+    /** Of `tree`, the index or the versions tree */
+    def freeEntry(tree: String)(key: Key, vs: ValueState): Future[Unit] =
       Try(IndexEntries.parse(vs.value.bytes).value.entry) match
         case Success(Some(entry)) =>
           IndexEntries.dataCleanup(entry).foldLeft(Future.unit): (done, cleanup) =>
             done.flatMap(_ => handle(cleanup, Finish.Nested))
         case Success(None) => Future.unit
         case Failure(err) =>
-          scribe.error("An index entry in a deleted bucket is damaged: any data it names is leaked", err)
+          scribe.error(s"An entry in the $tree of a deleted bucket is damaged: any data it names is leaked", err)
           Future.unit
     for
       _ <- uploadsRoot.fold(Future.unit)(freeRecordedTree(_, freeUploadsEntry))
-      _ <- indexRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
-      _ <- versionsRoot.fold(Future.unit)(freeRecordedTree(_, freeIndexEntry))
+      _ <- indexRoot.fold(Future.unit)(freeRecordedTree(_, freeEntry("index tree")))
+      _ <- versionsRoot.fold(Future.unit)(freeRecordedTree(_, freeEntry("versions tree")))
       _ <- last(finish)(Frees.prepareFree(client, stateObject.toList ++ settingsObject))
     yield ()
 

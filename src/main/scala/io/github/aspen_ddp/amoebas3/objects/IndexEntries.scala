@@ -78,7 +78,8 @@ object IndexEntries:
 
   /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
     * count are the source's, its metadata `metadata` and its tags `tags` or, with `None`, the source's, as stored. Its
-    * ACL is `acl`, never the source's: a copy of a public object would otherwise be public unasked
+    * ACL is `acl`, never the source's: a copy of a public object would otherwise be public unasked. Nor has it the
+    * source's version, which is one of the source's key: it has none yet
     */
   def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], acl: ObjectAcl,
                 tags: Option[ObjectTags], writeId: UUID, millis: Long, data: IndexValue.ObjectEntry.Data)
@@ -91,7 +92,8 @@ object IndexEntries:
       data = data,
       acl = AclRecords.encode(acl.canned),
       bucketOwnerFullControl = acl.bucketOwnerFullControl,
-      tags = tags.fold(source.tags)(tagsToProto))
+      tags = tags.fold(source.tags)(tagsToProto),
+      version = None)
 
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)

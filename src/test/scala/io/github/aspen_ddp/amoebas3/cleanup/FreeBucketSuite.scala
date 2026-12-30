@@ -331,6 +331,12 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
       now <- f.record
     yield now
 
+  /** `f`, and the errors the cleanup package logs meanwhile */
+  private def errorsDuring[A](f: => Future[A]): Future[(A, List[String])] =
+    val errors = new ConcurrentLinkedQueue[String]
+    val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => errors.add(r.logOutput.plainText))
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.cleanup", handler)(f).map((_, errors.asScala.toList))
+
   atest("the versions tree's nodes and the data its entries name are freed"):
     audited: _ =>
       for
@@ -346,10 +352,12 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         // A bucket with versions is never deleted, so its FreeBucket is made here
         free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(
           record.indexRoot, record.uploadsRoot, record.stateObject, record.settingsObject, record.versionsRoot)))
-        _ <- new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
+        (_, errors) <- errorsDuring(new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested))
         freed <- allProvenDeleted(segment ++ tree ++ versions.nodes :+ Buckets.stateObject(record))
       yield
         versions.entries should have size 5
+        // The damaged one
+        errors.map(_.contains("versions tree")) shouldBe List(true)
         versions.nodes should not be empty
         (segment.size, tree.size > 3) shouldBe (1, true)
         freed should contain only true
@@ -363,14 +371,11 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         record <- archive(f, "segment")
         free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(record.indexRoot,
           record.uploadsRoot, record.stateObject, record.settingsObject, ByteString.copyFrom(Array[Byte](1, 2, 3)))))
-        errors = new ConcurrentLinkedQueue[String]
-        handler = scribe.handler.LogHandler(scribe.Level.Error)(r => errors.add(r.logOutput.plainText))
-        _ <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.cleanup", handler):
-          new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested)
+        (_, errors) <- errorsDuring(new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested))
         kept <- allProvenDeleted(segment)
         freed <- allProvenDeleted(List(Buckets.stateObject(record), Buckets.settingsObject(record)))
       yield
-        errors.asScala.count(_.contains("versions root")) shouldBe 1
+        errors.count(_.contains("versions root")) shouldBe 1
         kept shouldBe List(false)
         freed should contain only true
 
