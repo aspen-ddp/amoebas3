@@ -11,7 +11,7 @@ FreeObject entries of one root object that fall due together collide
 
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" may still fail now and then
   `exits.get shouldBe 0` with 1, seen twice on 2026-12-26 (once in a full run, once alone just after), then not in three
-  runs alone: the gateway gave up its stamp during the sweep. The cause is not proven. It stamps every 500 ms, so a
+  runs alone; once more in a full run on 2026-12-30, then not in the next, nor in three alone: the gateway gave up its stamp during the sweep. The cause is not proven. It stamps every 500 ms, so a
   pause of the JVM may do it, as it did in the tests repaired since. Its other way of failing, on a fast machine, is
   repaired.
 
@@ -140,6 +140,8 @@ More tests that go by the wall clock fail now and then
   - LivenessSuite "a holder whose third stamp fails exits two intervals after its second", 1466 ms of at most 1400, and
     "a holder whose stamps cannot commit exits after two intervals", 838 of 800: each once in a full run on 2026-12-30,
     then passed alone
+  - LivenessSuite "a caretaker stamps at once with its id, and its exit is called when the gateway returns": once in a
+    full run on 2026-12-30 ("2 was not greater than 2"), then passed three times alone
   - BenchSuite "a pattern with a shortest window measures that, and says so": 1 of several full runs (one window
     measured as 0.0 s)
   The causes are not proven. Of the tests repaired on 2026-12-29 and 30, most failed when the JVM paused for longer than
