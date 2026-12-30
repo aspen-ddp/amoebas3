@@ -26,11 +26,13 @@ enum Place:
 
 private[amoebas3] object VersionStore:
   /** What a write staged at its key: its `entry`, as the index will hold it, and that entry's `info`, the revision of
-    * the key that its transaction requires (`replaced`, None: absent), the archived versions that it removes, each
-    * required at its revision (`removed`), and the cleanups of what nothing names any more, with their due times. They
-    * are not queued yet: a transaction queues once
+    * the key that its transaction requires (`replaced`, None: absent) and the version `over` that was current there,
+    * which it replaces or archives (None: none, or one that does not say which it is), the archived versions that it
+    * removes, each required at its revision (`removed`), and the cleanups of what nothing names any more, with their
+    * due times. They are not queued yet: a transaction queues once
     */
   final case class StagedWrite(entry: IndexValue.ObjectEntry, info: ObjectInfo, replaced: Option[ObjectRevision],
+                               over: Option[VersionId],
                                removed: Vector[(VersionId, ObjectRevision)], cleanups: List[(CleanupEntry, Long)])
 
   /** The delete marker `id` that an attempt staged, whose transaction requires the index key at `over`, or absent */
@@ -402,6 +404,10 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
   private def freedBy(plan: VersionPlan, seen: KeyView, takesOver: Boolean): Vector[IndexValue] =
     if takesOver then plan.freed.filterNot(value => seen.current.exists(_.value == value)) else plan.freed
 
+  /** The id of the current version of `seen`, if it says which it is */
+  private def currentId(seen: KeyView): Option[VersionId] =
+    seen.current.filterNot(_.isUnknown).map(held => Versions.idOf(held.value))
+
   /** `stageWrite` in a bucket that keeps versions. The key is read settled first, though it be new, as the version's
     * ordinal depends on what is there
     */
@@ -424,8 +430,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
     yield
-      StagedWrite(written.getEntry, IndexEntries.info(key, written.getEntry, record), seen.indexRevision, plan.remove,
-        cleanups)
+      StagedWrite(written.getEntry, IndexEntries.info(key, written.getEntry, record), seen.indexRevision,
+        currentId(seen), plan.remove, cleanups)
 
   /** `stageWrite` in a bucket whose versioning was never set. One read of the index leaf (`ObjectStore.indexWrite`, a
     * `Checked` insert) reports what the key holds and stages the matching requirement: its revision, or DoesNotExist. A
@@ -481,7 +487,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     yield
       val frees = BulkDelete.frees(freedBy(plan, seen, takesOver).flatMap(_.value.entry), System.currentTimeMillis(),
         gateway.config.dataGracePeriod)
-      StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, plan.remove, frees)
+      StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, currentId(seen), plan.remove,
+        frees)
 
   /** The plan of `change` by `record`, which says that versioning was never set. A key with a version says that it was,
     * before that version was written, so before `seen` was read: a record read now must say so too, and the caller

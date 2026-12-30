@@ -55,7 +55,9 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
     * its id though none was named and another be current since, and go by the rule of `RevisionRetry`: the entry found
     * as wanted, in either tree, is success. One at another revision, or gone, is ServiceUnavailable, as is a refusal.
     * That is so too for one that only moved between the trees, which gives it another revision: that it is not as
-    * wanted may mean that the change was not made, or that another request undid it. But a bucket gone since, or
+    * wanted may mean that the change was not made, or that another request undid it. The id of the null version is
+    * `null`, which may be another object by then: found as wanted it is success, and else ServiceUnavailable, as its
+    * revision is another. So that other object is never written. But a bucket gone since, or
     * recreated, is NoSuchBucket even then, as for the changes of a bucket (`BucketPublicAccess`): the object is gone
     * with it, whether or not it was changed
     */

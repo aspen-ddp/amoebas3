@@ -1,17 +1,22 @@
 package io.github.aspen_ddp.amoebas3.objects
 
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
+import io.github.aspen_ddp.amoebas3.backend.AspenBackend
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.auth.{CredentialProvider, Credentials, SigV4}
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.{ByteStream, Headers, HttpRequest, HttpResponse}
+import io.github.aspen_ddp.asyncs3.s3.{S3Config, S3Error, S3Handler}
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
-import java.time.Instant
+import java.security.MessageDigest
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.Future
@@ -299,9 +304,8 @@ class VersionedCopySuite extends VersionFixtures:
         made.tags shouldBe ObjectTags.stored(Seq("a" -> "2"))
         contents shouldBe seeds(size, 1, 3, 2)
 
-    tested(s"the null version current again under a copy that would remove it, and tagged ($when), $form"): f =>
-      // Data of its own, and what goes with it, a copy takes as it was read, if its write finds the change already made
-      val isAsRead = size != Large && (when == When.EntryRead || when == When.DataRead)
+    tested("the null version current again under a copy that would remove it, and tagged " +
+        s"($when): the copy has the tags, $form"): f =>
       for
         (second, third) <- threeVersions(f, size)
         _ <- f.turn(Suspended)
@@ -312,7 +316,7 @@ class VersionedCopySuite extends VersionFixtures:
         counts <- f.versionsOf("k").flatMap(countsOf)
       yield
         done.get shouldBe true
-        made.tags shouldBe (if isAsRead then ObjectTags.Empty else ObjectTags.stored(Seq("a" -> "2")))
+        made.tags shouldBe ObjectTags.stored(Seq("a" -> "2"))
         contents shouldBe seeds(size, 1)
         counts shouldBe (if size == Large then Set(1L) else Set.empty)
 
@@ -420,25 +424,172 @@ class VersionedCopySuite extends VersionFixtures:
             outcome shouldBe Left(id.fold(S3Error.NoSuchKey("k"))(S3Error.NoSuchVersion("k", _)))
             contents shouldBe empty
 
+  /** The caller of a copy as the library's core is: it keeps what it judged last, and answers a copy by that. It may
+    * read the source by its ACL alone, but in a bucket recreated since (`mayStill` false) by nothing
+    */
+  private class Caller(mayStill: => Boolean = true):
+    @volatile var seen: Option[ObjectInfo] = None
+    @volatile var judged = false
+    val shown = new AtomicInteger
+
+    val authorizeSource: Authorize = _ =>
+      judged = false
+      Right(())
+
+    def select(info: ObjectInfo): Either[S3Error, Unit] =
+      shown.incrementAndGet()
+      seen = Some(info)
+      judged = info.acl.canned == CannedAcl.PublicRead && mayStill
+      Either.cond(judged, (), S3Error.AccessDenied())
+
+    def copy(f: Fixture, source: CopySource, to: String): Future[Either[Throwable, ObjectInfo]] =
+      f.store.copy(CopyObjectRequest(Authorize.Always, authorizeSource, Bucket, to, source, Owner, None, select))
+        .map(made => Either.cond(judged, made, S3Error.AccessDenied())).recover(Left(_))
+
+  /** `k` in `bucket`, which its ACL lets anyone read. Answers its info */
+  private def readable(f: Fixture, bucket: String, seed: Int): Future[ObjectInfo] =
+    val bytes = bytesOf(10, seed)
+    val digests = BodyDigests(bytes.length, MessageDigest.getInstance("MD5").digest(bytes), None)
+    for
+      _ <- f.store.put(PutObjectRequest(Authorize.Always, bucket, "k", bytes.length, ByteStream(bytes),
+        Future.successful(digests), Owner, acl = ObjectAcl(CannedAcl.PublicRead)))
+      info <- f.store.head(HeadObjectRequest(Authorize.Always, bucket, "k"))
+    yield info
+
   for state <- states; committed <- List(true, false) do
-    tested(s"a copy of unknown outcome that ${if committed then "commits late" else "did not commit"}, its source " +
-        s"private since: ${if committed then "answered as made" else "ServiceUnavailable"}, versioning " +
-        s"${state.getOrElse("never set")}"): f =>
-      def select(info: ObjectInfo) = Either.cond(info.acl.canned == CannedAcl.PublicRead, (), S3Error.AccessDenied())
+    val versioning = state.getOrElse("never set")
+    val outcome = if committed then "commits late" else "did not commit"
+
+    tested(s"a copy of unknown outcome that $outcome, its source private since, is " +
+        s"${if committed then "judged on what it copied" else "ServiceUnavailable"}, versioning $versioning"): f =>
+      val caller = new Caller
       for
-        _ <- f.put("k", bytesOf(10, 1))
-        _ <- f.closed("k", None, CannedAcl.PublicRead)
+        _ <- readable(f, Bucket, 1)
         _ <- state.fold(Future.unit)(f.turn)
+        source <- f.head("k")
         (_, retried) <- late(f, "copy", committed)(f.closed("k", None, CannedAcl.Private))
-        outcome <- retried.copyVersion("k", None, "copy", select = select).map(Right(_)).recover(Left(_))
+        outcome <- caller.copy(retried, CopySource(Bucket, "k"), "copy")
         head <- f.head("copy").map(Right(_)).recover(Left(_))
       yield
         if committed then
-          outcome.isRight shouldBe true
           outcome shouldBe head
+          outcome.isRight shouldBe true
+          caller.seen shouldBe Some(source)
+          caller.shown.get shouldBe 3
         else
           outcome shouldBe Left(S3Error.ServiceUnavailable())
           head shouldBe Left(S3Error.NoSuchKey("copy"))
+
+    // Without versions the retry replaces what committed late by a copy of the new source
+    val isFirst = committed && state.isDefined
+    tested(s"a copy of unknown outcome that $outcome, its source overwritten since, names the source it is of, " +
+        s"versioning $versioning"): f =>
+      val caller = new Caller
+      for
+        _ <- readable(f, Bucket, 1)
+        _ <- state.fold(Future.unit)(f.turn)
+        first <- f.head("k")
+        (_, retried) <- late(f, "copy", committed)(readable(f, Bucket, 2))
+        outcome <- caller.copy(retried, CopySource(Bucket, "k"), "copy")
+        second <- f.head("k")
+        contents <- f.contents("copy")
+      yield
+        contents shouldBe seeds(10, if isFirst then 1 else 2)
+        outcome.map(_.etag) shouldBe Right((if isFirst then first else second).etag)
+        caller.seen shouldBe Some(if isFirst then first else second)
+
+    tested(s"a copy onto itself of unknown outcome that $outcome is judged on its source, versioning $versioning"): f =>
+      val caller = new Caller
+      for
+        _ <- readable(f, Bucket, 1)
+        _ <- state.fold(Future.unit)(f.turn)
+        source <- f.head("k")
+        // Private, as a copy is, so that a retry is refused for it
+        (_, retried) <- late(f, "k", committed)(Future.unit)
+        outcome <- caller.copy(retried, CopySource(Bucket, "k"), "k")
+        now <- f.head("k")
+      yield
+        outcome shouldBe Right(now)
+        now.acl.canned shouldBe CannedAcl.Private
+        caller.seen shouldBe Some(source)
+        caller.shown.get shouldBe (if committed then 3 else 2)
+
+  for isAllowed <- List(true, false) do
+    tested("a copy that commits late, its source's bucket recreated since without the source, is " +
+        (if isAllowed then "judged again on what it copied" else "ServiceUnavailable if that is refused now")): f =>
+      @volatile var isRecreated = false
+      val caller = new Caller(isAllowed || !isRecreated)
+      for
+        _ <- f.buckets.create(Other, Owner)
+        source <- readable(f, Other, 1)
+        // The index's first node, whose creation `late` does not know for a write of the key
+        _ <- f.put("another", bytesOf(10, 9))
+        (_, retried) <- late(f, "copy", committed = true):
+          for
+            _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Other, "k"))
+            _ <- f.buckets.delete(Other, f.gateway, Authorize.Always)
+            _ <- f.buckets.create(Other, Owner)
+          yield
+            isRecreated = true
+        outcome <- caller.copy(retried, CopySource(Other, "k"), "copy")
+        head <- f.head("copy")
+      yield
+        outcome shouldBe (if isAllowed then Right(head) else Left(S3Error.ServiceUnavailable()))
+        caller.seen shouldBe Some(source)
+        caller.shown.get shouldBe 2
+
+  /** `PUT /bucket/key` with `headers`, signed with `credentials`, through the library's handler over `f`'s store */
+  private def put(f: Fixture, credentials: Credentials, path: String, headers: (String, String)*)
+      : Future[HttpResponse] =
+    val time = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC).format(Instant.now())
+    val (date, region) = (time.take(8), "us-east-1")
+    val all = Seq("host" -> "localhost", "x-amz-content-sha256" -> SigV4.EmptySha256, "x-amz-date" -> time) ++ headers
+    val names = all.map(_._1).sorted
+    val canonical = SigV4.canonicalRequest("PUT", path, "", Headers(all*), names, SigV4.EmptySha256)
+    val scope = SigV4.scope(date, region, "s3")
+    val signature = SigV4.signature(SigV4.signingKey(credentials.secretAccessKey, date, region, "s3"),
+      SigV4.stringToSign(time, scope, canonical))
+    val authorization = s"${SigV4.Algorithm} Credential=${credentials.accessKeyId}/$scope, " +
+      s"SignedHeaders=${names.mkString(";")}, Signature=$signature"
+    new S3Handler(S3Config(region = region), CredentialProvider.static(credentials),
+        new AspenBackend(f.gateway, f.buckets, f.store))
+      .handle(HttpRequest("PUT", path, "", Headers(all :+ ("authorization" -> authorization)*), ByteStream.empty))
+
+  for change <- List("private", "overwritten") do
+    tested("over S3, a copy by an account that may read the source by its ACL alone, which commits late, the source " +
+        s"$change since, is answered as made, with its source's version id"): f =>
+      val reader = Credentials("AKIAREADER", "secret", Stranger)
+      val source = "bucket-c"
+      val settings = new BucketSettings(f.gateway.service, f.buckets)
+      val backend = new AspenBackend(f.gateway, f.buckets, f.store, settings)
+      val target = "bucket-d"
+      for
+        _ <- f.buckets.create(source, Owner, ObjectOwnership.ObjectWriter)
+        _ <- f.buckets.create(target, Stranger)
+        _ <- backend.putPublicAccessBlock(PutPublicAccessBlockRequest(Authorize.Always, source, PublicAccessBlock()))
+        _ <- each(List(source, target))(new Versioning(f.gateway.service, f.buckets, settings)
+          .set(_, new AccessCheck(Authorize.Always), Enabled))
+        copied <- readable(f, source, 1)
+        // As above
+        _ <- put(f, reader, s"/$target/another", "x-amz-copy-source" -> s"/$source/k")
+        (store, retried) <- late(f, "copy", committed = true):
+          if change == "private" then
+            f.store.putAcl(PutObjectAclRequest(Authorize.Always, source, "k", CannedAcl.Private))
+          else
+            readable(f, source, 2)
+        response <- put(retried, reader, s"/$target/copy", "x-amz-copy-source" -> s"/$source/k")
+        body <- ByteStream.readAll(response.body, 1L << 16)
+        made <- f.store.head(HeadObjectRequest(Authorize.Always, target, "copy"))
+        refused <- put(f, reader, s"/$target/other", "x-amz-copy-source" -> s"/$source/k")
+      yield
+        withClue(new String(body)):
+          response.status shouldBe 200
+        store.recognitions.get shouldBe 1
+        new String(body) should include(made.etag)
+        made.etag shouldBe copied.etag
+        response.headers.get("x-amz-copy-source-version-id") shouldBe copied.versionId
+        copied.versionId.isDefined shouldBe true
+        refused.status shouldBe (if change == "private" then 403 else 200)
 
   tested("a copy that commits late, and is overwritten before its source refuses the retry, is answered as made"): f =>
     for
