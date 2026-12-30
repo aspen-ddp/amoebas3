@@ -307,19 +307,24 @@ know versions could destroy one; tests turn it on through a seam.
   bucket empties and is deleted
 - `scripts/bench.sh overwrite`: overwrites in a `Never` bucket before and after, and when `Enabled`
 
-  Measured 2026-12-30 on three hosts on one machine: 1,000 keys of 1 KiB, 30 s a point. "Before" is 1981be9, whose runs
-  alternated with those of "after", three each, every run with two points of a `Never` bucket at each concurrency.
-  Operations a second, from the slowest to the fastest point, and the mean:
+  Measured 2026-12-30 on three hosts on one machine: 1,000 keys of 1 KiB, 30 s a point. "Before" is 1981be9 with
+  async-s3-server 85bed4a, "after" 8245fe3 with async-s3-server 8ae8ed5, both with this pattern added. Every run
+  has two points at each concurrency. Three runs "before" and three "after", all points in a `Never` bucket,
+  alternated. The table also has the one run of each side of an earlier series, which was stopped after them: one
+  "before", and the first of the three with an `Enabled` bucket beside a `Never` one. Operations a second, from the
+  slowest to the fastest point, and the mean:
 
   | Writers | `Never`, before | `Never`, after | `Enabled` | `Never` beside it |
   |---|---|---|---|---|
-  | 1 | 31 to 49, 42 | 32 to 49, 43 | 36 to 46, 42 | 49 to 49, 49 |
-  | 8 | 199 to 290, 252 | 194 to 289, 246 | 137 to 259, 218 | 198 to 280, 227 |
-  | 32 | 603 to 945, 748 | 575 to 973, 732 | 485 to 706, 561 | 628 to 939, 740 |
+  | 1 | 31 to 49, 44 | 32 to 49, 43 | 36 to 46, 42 | 49 to 49, 49 |
+  | 8 | 199 to 290, 255 | 194 to 289, 246 | 137 to 259, 218 | 198 to 280, 227 |
+  | 32 | 603 to 945, 792 | 575 to 973, 732 | 485 to 706, 561 | 628 to 939, 740 |
 
-  A `Never` bucket is not measurably slower than before: under 3% by the means, while the same code differs by half from
-  one run to the next. When `Enabled`, 32 writers keep about three quarters of the operations. One point of 8 writers
-  "after" was invalid and is left out: its gateway's stamp did not commit within 4 s of the prefill, as once "before"
+  For a `Never` bucket no difference could be told from the noise: runs of the same code differ by up to half or more.
+  A regression of the order of 10% is not excluded; at 32 writers the mean "after" is 8% lower. When `Enabled`, 32
+  writers kept about three quarters of the operations of the bucket beside it in each of the three runs; with fewer
+  writers the ratio varied too much to say. Two points of 8 writers were invalid and are left out, one "after" and one
+  of the earlier run "before": their gateway's stamp did not commit within 4 s of the prefill
 - Smoke scripts (L): `rclone` with `--s3-versions`, `mc` with `version` and `undo`
 - s3-tests: those marked `versioning` that need neither Object Lock, transitions, bucket logging nor restore join the
   pass list, those of lifecycle too. `cleanup_shim.py` drops its replacement of `list_versions`

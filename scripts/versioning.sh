@@ -10,11 +10,14 @@
 # however it ends.
 #
 # Exits 0 only if
-# - the kill came in the middle of requests, and no request was refused as wrong (4xx)
+# - the kill interrupted a write: at least one to "second" began before the kill was given, and its connection broke
+#   after. Nothing else failed: no 4xx, no 5xx, and no lost answer from "validation", or from "second" before the kill
+# - the load was one: as many PUTs of each size, markers, DELETEs by id and PUTs after the kill were answered as the
+#   script's LEAST says, or more
 # - twice, right after the load and again once both gateways' queues are empty (a wrong free comes only then), the
 #   versions listed are these: every version and marker whose id was answered and whose deletion was never sent, once;
-#   none whose deletion was answered; of a request whose answer was lost, or a 5xx, one version at most. Pages of 1000
-#   and of 101 list the same
+#   none whose deletion was answered; of a write whose answer was lost, one version at most, and none of one whose
+#   connection was refused, as it was never sent. Pages of 1000 and of 101 list the same
 # - every version listed reads back, by its id, with the MD5 of what the request sent that its id was answered to
 # - each key that has versions has one that IsLatest, its first, which a request without an id finds; the dates never
 #   rise along a key's versions
@@ -85,7 +88,7 @@ from datetime import datetime, timezone
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedError, EndpointConnectionError
 
 endpoint, cluster_dir, repo_root = sys.argv[1:4]
 KIB = 1024
@@ -100,6 +103,13 @@ KILL_AFTER = 30
 LEFT = {key: 0 if key == KEYS[0] else 40 for key in KEYS}
 # How often each size is written
 SIZES = {KIB: 60, 64 * KIB: 37, 9 * KIB * KIB: 3}
+# What a load must have had answered, by kind, to have tested anything: under a fifth of what the slowest of three runs
+# did (721, 426, 43, 113, 1116 and 835)
+LEAST = {f"PUTs of {KIB} bytes": 140, f"PUTs of {64 * KIB} bytes": 80, f"PUTs of {9 * KIB * KIB} bytes": 8,
+         "delete markers": 20, "DELETEs by id": 200, "PUTs after the kill": 160}
+# In seconds. The longest request seen on such busy keys took 58 s. One that a client gave up could still be at work,
+# and commit during the checks; so one that takes even this long fails the run, as a lost answer of a gateway that lives
+READ_TIMEOUT = 300
 # How long the queues may take to empty
 PATIENCE = 600
 
@@ -110,7 +120,8 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 def client(url):
     """One that sends each request once: an answer lost to a client that tries again would be two versions."""
     return boto3.client("s3", endpoint_url=url, region_name="us-east-1", config=Config(
-        max_pool_connections=32, retries={"total_max_attempts": 1}, signature_version="s3v4"))
+        max_pool_connections=32, read_timeout=READ_TIMEOUT, retries={"total_max_attempts": 1},
+        signature_version="s3v4"))
 
 
 def say(message):
@@ -170,10 +181,24 @@ def wait_until_drained(what):
 # ---- The load
 
 class Request:
-    """A PUT, or a DELETE without an id. `version` is the id it was answered, None if none was."""
+    """A PUT, or a DELETE without an id. `version` is the id it was answered, None if none was. `refused`: it was never
+    sent, so it made no version
+    """
 
-    def __init__(self, key, md5):
-        self.key, self.md5, self.version = key, md5, None
+    def __init__(self, key, md5, size=None):
+        self.key, self.md5, self.size = key, md5, size
+        self.version, self.refused, self.after_kill = None, False, False
+
+
+class Failure:
+    """A request that was not answered, or by a 5xx: when it began and ended, and with what."""
+
+    def __init__(self, gateway, started, name):
+        self.gateway, self.started, self.name, self.ended = gateway, started, name, time.time()
+
+
+class Refused(Exception):
+    """The gateway took no connection, so the request was not sent."""
 
 
 lock = threading.Lock()
@@ -181,7 +206,8 @@ writes = []        # every Request sent
 # By key, those of them with a version, in the order of their answers, until a deleter takes one
 answered = {key: [] for key in KEYS}
 sent_away = {}     # the ids whose deletion was sent: whether it was answered
-failures = Counter()
+failures = []
+kill_given = None  # when the kill was given
 log = open(os.path.join(cluster_dir, "versioning.log"), "w", buffering=1)
 
 
@@ -191,7 +217,9 @@ def note(started, gateway, what, outcome):
 
 
 def send(what, call):
-    """Sends `call(client)` through one of the gateways that run; its answer, None if that is lost or a 5xx."""
+    """Sends `call(client)` through one of the gateways that run; its answer, None if that is lost or a 5xx. Raises
+    Refused if it was not sent
+    """
     gateway = random.choice(list(running))
     started = time.time()
     try:
@@ -208,8 +236,10 @@ def send(what, call):
         else:
             failure = type(e).__name__
         with lock:
-            failures[(gateway, failure)] += 1
+            failures.append(Failure(gateway, started, failure))
         time.sleep(0.05)
+        if isinstance(e, EndpointConnectionError):
+            raise Refused() from e
         return None
 
 
@@ -221,12 +251,17 @@ def write_once():
     else:
         # Random, so that no two requests send the same
         body = os.urandom(random.choices(list(SIZES), list(SIZES.values()))[0])
-        request = Request(key, hashlib.md5(body).hexdigest())
+        request = Request(key, hashlib.md5(body).hexdigest(), len(body))
         what = f"PUT {key} {len(body)} {request.md5}"
         call = lambda s3: s3.put_object(Bucket=BUCKET, Key=key, Body=body)
     with lock:
+        request.after_kill = kill_given is not None
         writes.append(request)
-    answer = send(what, call)
+    try:
+        answer = send(what, call)
+    except Refused:
+        request.refused = True
+        return
     if answer is not None:
         with lock:
             request.version = answer.get("VersionId")
@@ -242,13 +277,22 @@ def delete_once():
     request = None
     with lock:
         if len(of_key) > LEFT[key]:
-            request = of_key.pop(-1 if random.random() < 0.5 else random.randrange(len(of_key)))
+            place = len(of_key) - 1 if random.random() < 0.5 else random.randrange(len(of_key))
+            request = of_key.pop(place)
             sent_away[request.version] = False
     if request is None:
         time.sleep(0.05)
         return
-    if send(f"DELETE {request.key} {request.version}", lambda s3: s3.delete_object(
-            Bucket=BUCKET, Key=request.key, VersionId=request.version)) is not None:
+    try:
+        answer = send(f"DELETE {request.key} {request.version}", lambda s3: s3.delete_object(
+            Bucket=BUCKET, Key=request.key, VersionId=request.version))
+    except Refused:
+        # So the version must still be there, unless a later DELETE takes it
+        with lock:
+            del sent_away[request.version]
+            of_key.insert(place, request)
+        return
+    if answer is not None:
         with lock:
             sent_away[request.version] = True
 
@@ -273,6 +317,7 @@ with ThreadPoolExecutor(WRITERS + DELETERS) as pool:
     clients = [pool.submit(repeat, write_once) for _ in range(WRITERS)] + \
               [pool.submit(repeat, delete_once) for _ in range(DELETERS)]
     time.sleep(KILL_AFTER)
+    kill_given = time.time()
     try:
         cluster("gateway-kill", "second")
     finally:
@@ -282,11 +327,32 @@ for ended in clients:
     ended.result()
 
 say(f"sent {sum(w.md5 is not None for w in writes)} PUTs, {sum(w.md5 is None for w in writes)} DELETEs without an id, "
-    f"{sum(w.version is None for w in writes)} of these unanswered, and {len(sent_away)} DELETEs of versions, "
+    f"{sum(w.version is None and not w.refused for w in writes)} of these unanswered and "
+    f"{sum(w.refused for w in writes)} refused, and {len(sent_away)} DELETEs of versions, "
     f"{sum(not done for done in sent_away.values())} unanswered")
-for (gateway, failure), count in sorted(failures.items()):
+for (gateway, failure), count in sorted(Counter((f.gateway, f.name) for f in failures).items()):
     say(f"not answered by {gateway}: {count} x {failure}")
-check(any(gateway == "second" for gateway, _ in failures), "the kill interrupted no request")
+
+
+def by_the_kill(failure):
+    """Whether the kill explains it: a connection to "second" that broke, or was refused, after the kill was given."""
+    return failure.gateway == "second" and failure.ended >= kill_given and \
+        failure.name in (ConnectionClosedError.__name__, EndpointConnectionError.__name__)
+
+
+# None in any run so far, so none is allowed: no gateway but the one killed has a reason to fail a request
+others = [f"{f.name} of {f.gateway} after {f.ended - f.started:.1f} s" for f in failures if not by_the_kill(f)]
+check(not others, f"{len(others)} requests failed, and not by the kill: {others[:5]}")
+# A connection that broke but began after the kill was given may be an old one that a new request found closed
+interrupted = sum(f.name == ConnectionClosedError.__name__ and f.started < kill_given for f in failures)
+check(interrupted, "the kill interrupted no write that began before it")
+say(f"the kill interrupted {interrupted} writes that began before it")
+done = [w for w in writes if w.version is not None]
+load = {f"PUTs of {size} bytes": sum(w.size == size for w in done) for size in SIZES}
+load |= {"delete markers": sum(w.md5 is None for w in done), "DELETEs by id": sum(sent_away.values()),
+         "PUTs after the kill": sum(w.md5 is not None and w.after_kill for w in done)}
+say("answered: " + ", ".join(f"{count} {kind}" for kind, count in load.items()))
+check(all(load[kind] >= least for kind, least in LEAST.items()), f"too small a load, at least {LEAST} is needed")
 
 # ---- What must be there
 
@@ -364,7 +430,7 @@ def check_versions(when):
         request = by_md5.get(md5)
         if version.id in by_version and md5 != by_version[version.id].md5:
             faults.append(f"wrong content: {name} has the MD5 {md5}, not {by_version[version.id].md5}")
-        elif request is None or request.key != version.key:
+        elif request is None or request.key != version.key or request.refused:
             faults.append(f"content that nobody sent to this key: {name}, MD5 {md5}")
         elif request.version is None:
             unanswered[request] += 1
@@ -380,7 +446,7 @@ def check_versions(when):
         of_key = [v for v in versions if v.key == key]
         unknown = sum(v.is_marker and v.id not in by_version for v in of_key)
         markers += unknown
-        allowed = sum(w.key == key and w.md5 is None and w.version is None for w in writes)
+        allowed = sum(w.key == key and w.md5 is None and w.version is None and not w.refused for w in writes)
         if unknown > allowed:
             faults.append(f"{key} has {unknown} markers whose id nobody was answered, and {allowed} such DELETEs")
         if [v.is_latest for v in of_key] != [n == 0 for n in range(len(of_key))]:

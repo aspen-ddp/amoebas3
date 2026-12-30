@@ -193,6 +193,19 @@ class RunnerSuite extends AnyFunSuite:
     val pts = Seq(mkPoint("hot", 1, 1, 100.0, invalid = Some("failures")), mkPoint("control", 1, 1, 100.0))
     assert(Report.verdict(pts).isInstanceOf[Verdict.Invalid])
 
+  test("overwrite is not judged by its ratio or its retries, which are what versions cost; an invalid point still is"):
+    def points(hot: Double, retries: Long): Seq[Point] = Seq(
+      mkPoint("hot", 8, 1, hot, Map(("object.put", Kind.Aborted) -> retries)), mkPoint("control", 8, 1, 100.0))
+      .map(_.copy(pattern = "overwrite"))
+    for pts <- List(points(50.0, 0), points(100.0, 200)) do
+      assert(Report.verdict(pts) == Verdict.NotJudged)
+      val table = Report.table(pts)
+      assert(table.contains("verdict: none") && !table.contains("called for"), table)
+    assert(Report.table(points(50.0, 0)).contains("50.0%"))
+    assert(Report.verdict(points(50.0, 0).map(_.copy(invalid = Some("failures")))).isInstanceOf[Verdict.Invalid])
+    // Any other pattern is
+    assert(Report.verdict(points(50.0, 0).map(_.copy(pattern = "queue"))).isInstanceOf[Verdict.ChangeCalledFor])
+
   test("table has a row per concurrency"):
     val t = Report.table(Seq(mkPoint("hot", 1, 1, 80.0), mkPoint("control", 1, 1, 100.0),
                              mkPoint("hot", 4, 1, 60.0), mkPoint("control", 4, 1, 100.0)))

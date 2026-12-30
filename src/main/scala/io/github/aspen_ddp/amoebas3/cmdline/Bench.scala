@@ -107,4 +107,5 @@ object Bench:
         case Verdict.Fine => "fine"
         case Verdict.ChangeCalledFor(rs) => s"change called for: ${rs.mkString("; ")}"
         case Verdict.Invalid(rs) => s"invalid: ${rs.mkString("; ")}"
+        case Verdict.NotJudged => "not judged, as its ratio is what the hot side's extra work costs"
       out.println(s"$label: $summary")

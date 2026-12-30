@@ -168,6 +168,11 @@ object Patterns:
   /** The patterns that delete prefilled keys until they run out */
   private val Consuming = Set("delete-objects", "bulk-delete", "delete-beside")
 
+  /** The patterns whose hot side does more than its control, rather than the same at fewer places: no hot spot is to be
+    * read from their ratio (`Report.verdict`)
+    */
+  private[bench] val ComparesCosts = Set("overwrite")
+
   /** The writers of a prefill */
   val PrefillWriters = 64
 

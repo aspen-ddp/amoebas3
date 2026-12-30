@@ -7,6 +7,8 @@ enum Verdict:
   /** Why: the concurrency at which the ratio fell, and the site that collided */
   case ChangeCalledFor(reasons: List[String])
   case Invalid(reasons: List[String])
+  /** The pattern's two sides differ in what they do, so their ratio shows a cost, not a hot spot */
+  case NotJudged
 
 object Report:
   /** The least share of its control's keys per second the hot run keeps, and the retries per op it stays under more
@@ -54,6 +56,7 @@ object Report:
       case Verdict.Fine => "verdict: fine"
       case Verdict.ChangeCalledFor(rs) => "verdict: a change is called for" + rs.map("\n  - " + _).mkString
       case Verdict.Invalid(rs) => "verdict: invalid" + rs.map("\n  - " + _).mkString
+      case Verdict.NotJudged => "verdict: none, the ratio is what the hot side's extra work costs"
     val failures = points.flatMap: p =>
       p.firstFailure.map(f => s"first failure of ${p.variant} at concurrency ${p.concurrency}, run ${p.run}: $f")
     ((header +: rows) ++ failures :+ v).mkString("\n")
@@ -70,6 +73,7 @@ object Report:
         case (c, hot, ctl) if hot.isEmpty || ctl.isEmpty =>
           s"concurrency $c has no ${if hot.isEmpty then "hot" else "control"} run"
       if unpaired.nonEmpty then Verdict.Invalid(unpaired.toList)
+      else if points.exists(p => Patterns.ComparesCosts(p.pattern)) then Verdict.NotJudged
       else
         val reasons = rows.flatMap: (c, hot, ctl) =>
           val h = median(hot.map(_.keysPerSecond))

@@ -71,5 +71,14 @@ class BenchSuite extends AnyFunSuite:
     assert(printed.contains("delete-objects measures windows of 400 milliseconds, not 100 milliseconds"), printed)
     assert(!printed.contains("queue measures windows"), printed)
 
+  test("overwrite's summary shows no verdict on the ratio"):
+    // Its hot side is far slower than its control
+    val slow = new Fake("hot"):
+      override def op(writer: Int): Future[Long] = Future { Thread.sleep(5); 1L }
+    val (code, printed, _) = run(List("overwrite"), List(1))((_, _) => (slow, Fake("control")))
+    assert(code == 0, printed)
+    assert(printed.contains("overwrite: not judged"), printed)
+    assert(!printed.contains("called for"), printed)
+
   test("ShortestWindows: delete-objects measures at least 120 s, delete-beside 60 s"):
     assert(BenchSettings.ShortestWindows == Map("delete-objects" -> 120.seconds, "delete-beside" -> 60.seconds))
