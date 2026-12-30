@@ -106,3 +106,25 @@ class ObjectLockBackendSuite extends AmoebaS3Suite:
           CreateUploadRequest(Authorization.takesLocks, Bucket, "k", Owner, lock = lock))
         head <- backend.headObject(HeadObjectRequest(Always, Bucket, "k"))
       yield List(made.lock, copied.lock, upload.lock, head.lock).distinct shouldBe List(lock)
+
+  test("In a bucket with Object Lock a version's retention and legal hold are changed, and in no other"):
+    audited: _ =>
+      val retention = ObjectRetention(RetentionMode.Governance, Instant.parse("2100-01-01T00:00:00Z"))
+      val authorize = Authorization.takesLocks
+      for
+        backend <- newBackend()
+        _ <- backend.createBucket(CreateBucketRequest(Bucket, Owner))
+        _ <- backend.putObject(put("k", ObjectLock.None))
+        changes = List(
+          () => backend.putObjectRetention(PutObjectRetentionRequest(authorize, Bucket, "k", retention, _ => false)),
+          () => backend.putObjectLegalHold(PutObjectLegalHoldRequest(authorize, Bucket, "k", LegalHold.On)))
+        _ <- Future.traverse(changes)(change => refused[S3Error.InvalidRequest](change()))
+        _ <- backend.putBucketVersioning(PutBucketVersioningRequest(Always, Bucket, BucketVersioning.Enabled))
+        service = gateway.get.service
+        buckets = new BucketRegistry(service)
+        _ <- new BucketObjectLock(service, buckets, new BucketSettings(service, buckets))
+          .set(Bucket, new AccessCheck(Always), ObjectLockConfiguration())
+        _ <- changes(0)()
+        _ <- changes(1)()
+        head <- backend.headObject(HeadObjectRequest(Always, Bucket, "k"))
+      yield head.lock shouldBe ObjectLock(Some(retention), Some(LegalHold.On))

@@ -82,6 +82,15 @@ private[amoebas3] object EntryLocks:
     val (mode, untilMillis, hold) = encode(lock)
     entry.copy(retentionMode = mode, retainUntilMillis = untilMillis, legalHold = hold)
 
+  /** `entry` with the retention `retention`, its hold as it is stored */
+  def setRetention(entry: ObjectEntry, retention: ObjectRetention): ObjectEntry =
+    val (mode, untilMillis, _) = encode(ObjectLock(retention = Some(retention)))
+    entry.copy(retentionMode = mode, retainUntilMillis = untilMillis)
+
+  /** `entry` with the legal hold `hold`, its retention as it is stored */
+  def setHold(entry: ObjectEntry, hold: LegalHold): ObjectEntry =
+    entry.copy(legalHold = encode(ObjectLock(hold = Some(hold)))._3)
+
   /** The three fields that hold `lock`: what `decode` reads */
   def encode(lock: ObjectLock): (codec.RetentionMode, Long, codec.LegalHold) =
     val mode = lock.retention.map(_.mode) match

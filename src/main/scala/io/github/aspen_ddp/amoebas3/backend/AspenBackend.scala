@@ -151,6 +151,12 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] = answer(objects.putTags(request))
 
+  override def putObjectRetention(request: PutObjectRetentionRequest): Future[Option[String]] =
+    answer(objects.putRetention(request))
+
+  override def putObjectLegalHold(request: PutObjectLegalHoldRequest): Future[Option[String]] =
+    answer(objects.putLegalHold(request))
+
   def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
 
   def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))

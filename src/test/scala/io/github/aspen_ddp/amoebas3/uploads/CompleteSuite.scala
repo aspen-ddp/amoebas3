@@ -554,7 +554,6 @@ class CompleteSuite extends AmoebaS3Suite:
 
         def refused(f: Fixture, key: String)(change: UploadRecord => UploadRecord): Future[Unit] =
           for
-            allocated <- Future.successful(f.dataAllocations.get)
             (request, outcome, lines) <- completed(f, key)(change)
             left <- f.uploadRecord(key, request.uploadId)
             entry <- f.entry(key)

@@ -391,6 +391,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   def putTags(request: PutObjectTagsRequest): Future[Option[String]] =
     new EntryChanges(this, gateway, buckets).putTags(request)
 
+  /** Changes the retention of the object, or of the version, `request` names, by the rules of Object Lock, and nothing
+    * else of it, as `EntryChanges` says. Answers as `putAcl`
+    */
+  def putRetention(request: PutObjectRetentionRequest): Future[Option[String]] =
+    new EntryChanges(this, gateway, buckets).putRetention(request)
+
+  /** The same of its legal hold */
+  def putLegalHold(request: PutObjectLegalHoldRequest): Future[Option[String]] =
+    new EntryChanges(this, gateway, buckets).putLegalHold(request)
+
   /** Stages `entry` as the current version of `key` in the bucket `record` describes: see `VersionStore.stageWrite` */
   private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
                                    precondition: Option[WritePrecondition], takesOver: Boolean = false)

@@ -259,9 +259,10 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     *
     * `precondition` is judged on the current version, a tombstone and a delete marker being no object; false, it aborts
     * the transaction with ConditionFailed. An entry too large for the index (`EntryRoom`) aborts it with
-    * InvalidRequest, unless it is no larger than the one it replaces. Both are judged on settled values only, the
-    * precondition first. Either refusal may follow an attempt of unknown outcome that recognition did not find
-    * committed, but that committed since: it says that this attempt writes nothing, not that no earlier one did
+    * InvalidRequest, unless the bucket has no Object Lock and it is no larger than the one it replaces. Both are judged
+    * on settled values only, the precondition first. Either refusal may follow an attempt of unknown outcome that
+    * recognition did not find committed, but that committed since: it says that this attempt writes nothing, not that
+    * no earlier one did
     * (`ObjectStore.retriedPut` looks for one).
     *
     * With `takesOver`, `entry` has the data of the version it replaces, whose data is then not freed. The caller must
