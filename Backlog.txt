@@ -62,6 +62,27 @@ A bucket whose versions root is damaged cannot be repaired or emptied, only remo
   No tool finds the versions tree again, or frees what the index still leads to.
   Possible fix: find the tree's root by a scan of the pool; free the index and uploads trees of a bucket removed so.
 
+Small gaps around a damaged or lost versions root, found by the last review of object versioning (by reading)
+  - A root damaged between a request's read of the bucket's record and the tree's own read of its root still reads as an
+    empty tree, in that one request: EntryRootManager.hostRoot does not tell a root that does not decode from an entry
+    that is gone. Possible fix: fail on the first, but for the finalization actions on hosts, which must end
+  - An empty root of a bucket that did keep versions is leaked without a log, as FreeBucket takes every empty root for a
+    bucket made before versions. Possible fix: log it in BucketDeletionTask.prepareRemoval (Buckets.lacksVersions)
+  - PutBucketVersioning on such a bucket is refused, rightly, but with the reason of a bucket made before versions
+  - No test holds isDamagedRecord to false for a `Never` bucket whose versions root is empty or damaged, nor for one that
+    keeps versions and has an empty, valid tree. A mistake there would let bucket-delete-damaged take a sound bucket
+
+VersionRaceSuite could notice more
+  It does not require that some versions were left that nobody asked to remove; a false NoSuchVersion on a copy or a
+  change of tags passes as "deleted meanwhile"; a third of the requests may fail, where 2 to 15 of 480 did; and a fault
+  planted in a narrow race of a read by id was missed in 2 runs.
+
+VersionStore does too much
+  Over 700 lines, and the recognition of a write after an unknown outcome is written twice. Split it before Object Lock
+  adds to it. For Object Lock also: a damaged version, whose lock is unknown, must not be removed; a copy must not take
+  its source's lock (IndexEntries.copyEntry); and the null version that a write destroys while Suspended needs the check
+  as a DELETE by id does.
+
 DeleteBucket retries on a bucket without a state object
   There is no mark to join, so each enrolls another deletion task with its own scan. Harmless, and over once one removes
   the bucket. Two such deletions at once are not tested. Possible fix: join one of the same creation id running here.
