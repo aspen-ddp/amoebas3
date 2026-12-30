@@ -4,7 +4,7 @@ import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.bucket.{AclRecords, BucketVersioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, Checksum as PbChecksum, CleanupEntry, IndexValue, Metadata,
-  Tag}
+  ObjectVersion, Tag}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.storage.{Checksum, ChecksumType, Completion, ObjectAcl, ObjectInfo, ObjectMetadata,
@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.{HexFormat, UUID}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** The format of the values in a bucket's object index, and its conversions to what S3 reports. What they say of
@@ -94,7 +95,8 @@ object IndexEntries:
       acl = AclRecords.encode(acl.canned),
       bucketOwnerFullControl = acl.bucketOwnerFullControl,
       tags = tags.fold(source.tags)(tagsToProto),
-      version = None)
+      version = None,
+      unreadable = None)
 
   /** The checksum of the one part of a multipart object without a root object, if the part has one */
   def partChecksum(entry: IndexValue.ObjectEntry): Option[Checksum] = entry.partChecksum.map(fromProto)
@@ -130,7 +132,7 @@ object IndexEntries:
       IndexValue.Tombstone(millis, ByteString.copyFrom(uuid2byte(deleteId)))))
 
   /** The value stored in the index. Anything that does not parse, or sets no case, is `IllegalStateException`: a
-    * damaged or newer value is never "absent"
+    * damaged or newer value is never "absent". So is an unreadable version that is current again (`unreadable`)
     */
   def parse(bytes: Array[Byte]): IndexValue =
     val value =
@@ -139,7 +141,29 @@ object IndexEntries:
         throw new IllegalStateException("An index value does not parse", e)
     if value.value.isEmpty then
       throw new IllegalStateException("An index value has no case set")
+    // Though more be damaged since: every object has a data case
+    if value.value.entry.exists(entry => entry.unreadable.isDefined && entry.data.isEmpty) then
+      throw new IllegalStateException("The version that an index value is of was damaged before it became current")
     value
+
+  /** The version `version`, of whose value nothing is known but its `bytes`, which do not parse. An archived version
+    * has its id in its tree key, and must not lose it when it becomes current
+    */
+  def unreadable(version: ObjectVersion, bytes: ByteString): IndexValue =
+    IndexValue().withEntry(IndexValue.ObjectEntry(version = Some(version), unreadable = Some(bytes)))
+
+  /** What `unreadable` made `value` of, as the trees hold it. None for one with anything more or less, which then is
+    * what else it says: an object, though `unreadable` be set in it, or damaged itself
+    */
+  def unreadableOf(value: IndexValue): Option[(ObjectVersion, ByteString)] =
+    for
+      entry <- value.value.entry
+      version <- entry.version
+      bytes <- entry.unreadable
+      if value == unreadable(version, bytes) && version.unknownFields.serializedSize == 0
+      if version.nullVersion.isEmpty || version.nullVersion.size == VersionId.Bytes
+    yield
+      (version, bytes)
 
   /** What a damaged index value counts as where a write replaces it, a delete removes it or a listing meets it: a
     * private empty object of no known time. Its ETag is one no content has, its write id one no request has
@@ -170,18 +194,25 @@ object IndexEntries:
 
   /** `parse` for what must not be stopped by a damaged value: the writes and deletes that replace the one at `key`, and
     * listings, so that a client can always find it, delete it and so empty its bucket. A value `parseSound` refuses is
-    * logged and counts as `Damaged`. What it named is then not known, so replacing it leaks its data. Reads of
-    * the object use `parse`
+    * logged and counts as `Damaged`, with its version if that is known (`unreadable`). What it named is then not known,
+    * so replacing it leaks its data. Reads of the object use `parse`
     */
   def parseOrDamaged(key: String, bytes: Array[Byte]): IndexValue =
     try parseSound(key, bytes)
     catch case NonFatal(err) =>
       scribe.error(s"The index entry of $key is damaged and counts as an empty object. Deleting or overwriting it " +
         s"leaks any data it named: $err")
-      Damaged
+      unreadableIn(bytes).fold(Damaged)((version, _) => Versions.withVersion(Damaged, version))
 
-  /** Whether `value` is what `parseOrDamaged` gives for a damaged value: nothing it says is then what was stored */
-  def isDamaged(value: IndexValue): Boolean = value == Damaged
+  /** What `unreadable` was given, if it made the value stored as `bytes` */
+  def unreadableIn(bytes: Array[Byte]): Option[(ObjectVersion, ByteString)] =
+    Try(IndexValue.parseFrom(bytes)).toOption.flatMap(unreadableOf)
+
+  /** Whether `value` is what `parseOrDamaged` gives for a damaged value: nothing it says is then what was stored, but
+    * for its version if it has one
+    */
+  def isDamaged(value: IndexValue): Boolean =
+    value.value.entry.exists(entry => IndexValue().withEntry(entry.clearVersion) == Damaged)
 
   def writeId(entry: IndexValue.ObjectEntry): UUID = byte2uuid(entry.writeId.toByteArray)
 

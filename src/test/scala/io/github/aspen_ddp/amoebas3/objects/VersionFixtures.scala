@@ -268,6 +268,14 @@ trait VersionFixtures extends DeleteFixtures:
       yield
         versions.map(v => if Versions.isNull(v.value) then "null" else "id").zip(contents)
 
+    /** The bytes that the index has at `key` */
+    def inIndex(key: String): Future[Array[Byte]] =
+      f.buckets.indexTree(Bucket, f.record).get(IndexEntries.indexKey(key)).map(_.get.value.bytes)
+
+    /** The bytes of the archived version `id` of `key` */
+    def inArchive(key: String, id: VersionId): Future[Array[Byte]] =
+      f.buckets.versionsTree(Bucket, f.record).get(VersionId.treeKey(key, id)).map(_.get.value.bytes)
+
     /** Writes `bytes` over the archived version `id` of `key` */
     def overwriteArchived(key: String, id: VersionId, bytes: Array[Byte]): Future[Unit] =
       val treeKey = VersionId.treeKey(key, id)
@@ -320,7 +328,7 @@ trait VersionFixtures extends DeleteFixtures:
       yield
         val archived = found.result().map: (k, bytes) =>
           val (key, id) = VersionId.keyParts(k)
-          key -> Stored(id, IndexEntries.parse(bytes), current = false)
+          key -> Stored(id, f.asRead(bytes), current = false)
         val current = index.collect { case (key, value, _) if !value.value.isTombstone =>
           key -> Stored(Versions.idOf(value), value, current = true) }
         val all = (current ++ archived).groupMap(_._1)(_._2)

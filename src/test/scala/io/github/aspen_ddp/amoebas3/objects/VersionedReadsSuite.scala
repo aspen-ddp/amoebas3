@@ -325,12 +325,16 @@ class VersionedReadsSuite extends VersionFixtures:
       _ = seams.betweenTrees = n => if n == 1 then f.remove("k", Some(newer)) else Future.unit
       moved <- racing.head("k", Some(old)).failed
       rounds = seams.rounds.get
-      _ <- f.remove("k", Null)
+      current <- racing.head("k", None).failed
+      missing <- racing.head("k", Some(NoVersion)).failed
+      _ <- f.remove("k", Some(old))
       gone <- f.head("k", Some(old)).failed
     yield
+      current shouldBe an[IllegalStateException]
+      missing shouldBe S3Error.NoSuchVersion("k", NoVersion)
       damaged shouldBe an[IllegalStateException]
       moved shouldBe an[IllegalStateException]
-      rounds shouldBe 2
+      rounds shouldBe 1
       gone shouldBe S3Error.NoSuchVersion("k", old)
 
   for overwritten <- List(false, true) do

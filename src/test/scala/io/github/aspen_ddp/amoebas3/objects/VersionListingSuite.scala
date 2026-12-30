@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.codec.ObjectVersion
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
@@ -76,6 +77,10 @@ class VersionListingSuite extends VersionFixtures:
 
     private def removeCurrent(key: String): Future[Any] =
       f.ids(key).flatMap(_.headOption.fold(Future.unit)(id => f.remove(key, Some(id))))
+
+    /** `removeCurrent`, by the id that a listing gives */
+    private def removeCurrentListed(key: String): Future[Any] =
+      f.list(key, maxKeys = 1).flatMap(page => f.remove(key, Some(row(page.versions.head).id)))
 
     private def noLongerDisturbed(): Unit =
       f.seams.indexWalked = _ => Future.unit
@@ -381,7 +386,6 @@ class VersionListingSuite extends VersionFixtures:
         page.versions.map(row(_).key) shouldBe Vector("b")
         page.truncated shouldBe false
 
-  // When Suspended, the first write removes the archived null version that three of them have
   tested("a key loses the versions that filled a page: the page is short, and the next have all that follows"): f =>
     for
       _ <- f.turn(Enabled)
@@ -395,6 +399,7 @@ class VersionListingSuite extends VersionFixtures:
       after.map(_.key) shouldBe Vector("k", "l", "l", "m", "m")
       pages.map(_.versions.size) shouldBe Vector(1, 3, 1)
 
+  // When Suspended, the first write removes the archived null version that three of them have
   for (state, again) <- List(Enabled -> 0, Suspended -> 3) do
     tested(s"four keys written at every step of a page, when $state: it ends, with $again keys read again, once"): f =>
       val keys = Vector("a", "b", "c", "current null")
@@ -418,6 +423,35 @@ class VersionListingSuite extends VersionFixtures:
         listed.count(_.id == Null) shouldBe keys.size
         listed.count(_.isLatest) shouldBe keys.size
         listed shouldBe listed.distinct
+
+  tested("the null version removed, and another written by a clock that is behind and archived: one is listed"): f =>
+    for
+      _ <- f.turn(Enabled)
+      _ <- f.putNull("k")
+      first <- f.versionsOf("k").map(_.head)
+      ahead = first.message.copy(ordinal = first.id.ordinal + 3_600_000)
+      _ <- f.overwrite("k", Versions.withVersion(first.value, ahead).toByteArray)
+      _ = f.seams.indexWalked = n =>
+        if n == 1 then f.removeCurrent("k").flatMap(_ => f.putNull("k")).flatMap(_ => f.putId("k")) else Future.unit
+      listed <- f.rows()
+      after <- f.stored
+    yield
+      listed shouldBe after
+      listed.size shouldBe 2
+
+  tested("two null versions of a key, by damage, are listed, and not read for ever"): f =>
+    for
+      _ <- f.turn(Enabled)
+      _ <- f.putNull("k")
+      _ <- f.putId("k")
+      current <- f.versionsOf("k").map(_.head)
+      damaged = Versions.withVersion(current.value, ObjectVersion(current.id.ordinal, current.id.random, true))
+      _ <- f.overwrite("k", damaged.toByteArray)
+      listed <- f.rows()
+      _ <- f.remove("k", Some(Null))
+    yield
+      listed shouldBe Vector(Row("k", Null, true, false), Row("k", Null, false, false))
+      f.seams.versionsListings.get shouldBe 1
 
   // -- Markers --
 
@@ -471,7 +505,7 @@ class VersionListingSuite extends VersionFixtures:
       singly.flatMap(_.versions.map(row)) shouldBe listed
       after shouldBe Vector(listed(0), listed(2))
 
-  tested("a damaged archived version that becomes current is then listed as null, and deleted by it"): f =>
+  tested("a damaged archived version that becomes current is listed by its id still, and deleted by it"): f =>
     for
       _ <- f.turn(Enabled)
       _ <- each(1 to 3)(f.putId("k", _))
@@ -479,11 +513,67 @@ class VersionListingSuite extends VersionFixtures:
       _ <- f.overwriteArchived("k", VersionId.parse(ids(1)).get, Garbage)
       _ = f.seams.indexWalked = n => if n == 1 then f.remove("k", Some(ids(0))) else Future.unit
       listed <- f.rows()
-      _ <- f.remove("k", Some(Null))
+      _ <- f.remove("k", Some(ids(1)))
       after <- f.rows()
     yield
-      listed shouldBe Vector(Row("k", Null, true, false), Row("k", ids(2), false, false))
+      listed shouldBe Vector(Row("k", ids(1), true, false), Row("k", ids(2), false, false))
       after shouldBe Vector(Row("k", ids(2), true, false))
+
+  /** Where four versions of a key are damaged, the newest 0, and which one is the null version */
+  private val Damages: List[(Set[Int], Option[Int])] =
+    for
+      damaged <- (0 to 3).toSet.subsets().toList
+      if damaged.nonEmpty
+      isNull <- None :: List(0, 1, 2, 3).map(Some(_))
+    yield (damaged, isNull)
+
+  /** Writes four versions of `k`, damages them as said, and answers the ids they are to be listed by. The null version
+    * is `null` if it, or the current one, can say so, or if it is the current one that is damaged. It has no id if it
+    * is hidden while the current one is damaged
+    */
+  private def damagedAt(f: Fixture, damaged: Set[Int], isNull: Option[Int]): Future[Vector[Option[String]]] =
+    for
+      _ <- f.turn(Enabled)
+      _ <- each(3 to 0 by -1)(i => if isNull.contains(i) then f.putNull("k") else f.putId("k", i + 1))
+      before <- f.versionsOf("k")
+      _ <- each(damaged.toSeq.sorted.reverse)(i =>
+        if i == 0 then f.overwrite("k", Garbage) else f.overwriteArchived("k", before(i).id, Garbage))
+    yield
+      before.zipWithIndex.map: (version, i) =>
+        if i == 0 && damaged(0) then Some(Null)
+        else if !isNull.contains(i) then Some(version.id.render)
+        else if !damaged(0) then Some(Null)
+        else if damaged(i) then Some(version.id.render)
+        else None
+
+  for size <- List(1, 2, 3, 1000); newestFirst <- List(true, false) do
+    tested(s"versions damaged anywhere: who deletes each page of $size, " + (if newestFirst then "the newest" else
+        "the oldest") + " first, before asking for the next leaves none"): f =>
+      each(Damages): (damaged, isNull) =>
+        for
+          _ <- damagedAt(f, damaged, isNull)
+          _ <- f.pages(size): page =>
+            val found = page.versions.map(row)
+            each(if newestFirst then found else found.reverse)(r => f.remove(r.key, Some(r.id)))
+          left <- f.stored
+        yield
+          withClue(s"damaged $damaged, null $isNull: ")(left shouldBe empty)
+
+  for size <- List(1, 2, 3, 1000) do
+    tested(s"versions damaged anywhere, the current one removed between two pages of $size: each is listed once"): f =>
+      each(Damages): (damaged, isNull) =>
+        for
+          ids <- damagedAt(f, damaged, isNull)
+          whole <- f.pages(1000)()
+          pages <- f.pages(size)(page => if page.truncated then f.removeCurrentListed("k") else Future.unit)
+          _ <- f.pages(1)(page => f.removeCurrentListed("k"))
+        yield
+          withClue(s"damaged $damaged, null $isNull: "):
+            whole.flatMap(_.versions.map(row(_).id)) shouldBe ids.flatten
+            val listed = pages.flatMap(_.versions.map(row(_).id))
+            // One that is hidden comes to light once the current one is gone, before or after its place was passed
+            if ids.contains(None) then listed.distinct should contain allElementsOf ids.flatten.distinct
+            else listed shouldBe ids.flatten
 
   /** Fills `k`, the oldest first, `true` for the null version, and then damages one more, its current version */
   private def damaged(f: Fixture, older: List[Boolean]): Future[Unit] =

@@ -386,6 +386,10 @@ message IndexValue {
     repeated Tag tags = 15;
     ObjectVersion version = 16;
     // 17 to 19 are left for Object Lock
+
+    // The bytes of an archived version that did not parse, once it is current again: `version` then says which one it is,
+    // and no other field is set. Empty if the index had no room for them. In an entry with other fields it means nothing
+    optional bytes unreadable = 20;
   }
   // The version that a delete makes in a bucket that keeps them
   message DeleteMarker {

@@ -2,10 +2,15 @@ package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.bucket.AccessCheck
+import io.github.aspen_ddp.amoebas3.codec.ObjectVersion
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
+import io.github.aspen_ddp.aspen.common.transaction.TransactionId
+
+import com.google.protobuf.ByteString
 
 import java.util.UUID
 import scala.concurrent.Future
@@ -26,6 +31,8 @@ class VersionedDeleteSuite extends VersionFixtures:
 
   private val seeds: Map[Seq[Byte], Int] =
     (for (_, size) <- Sizes; seed <- 1 to 9 yield bytesOf(size, seed).toSeq -> seed).toMap
+      // What is damaged
+      + (Seq.empty -> -1)
 
   private def put(f: Fixture, seed: Int): Future[Option[String]] =
     f.put("k", bytesOf(OneSegment, seed)).map(_.versionId)
@@ -792,7 +799,7 @@ class VersionedDeleteSuite extends VersionFixtures:
         gone shouldBe DeleteResult()
         left shouldBe Vector("id" -> 1)
 
-  tested("a damaged archived version is removed by the id it is stored under, and one that came back by null"): f =>
+  tested("a damaged archived version is removed by the id it is stored under, and one that came back too"): f =>
     for
       _ <- f.turn(Enabled)
       _ <- each(1 to 4)(seed => f.put("k", bytesOf(10, seed)))
@@ -800,13 +807,18 @@ class VersionedDeleteSuite extends VersionFixtures:
       _ <- each(before.slice(1, 3))(v => f.overwriteArchived("k", v.id, Garbage))
       archived <- f.remove("k", Some(shown(before(2))))
       _ <- f.remove("k", Some(shown(before(0))))
-      byOldId <- f.remove("k", Some(shown(before(1)))).failed
+      back <- shape(f)
       byNull <- f.remove("k", Null)
+      unknown <- f.remove("k", Some(NoVersion))
+      byId <- f.remove("k", Some(shown(before(1))))
       left <- shape(f)
     yield
       archived shouldBe DeleteResult(Some(shown(before(2))))
-      byOldId shouldBe an[IllegalStateException]
-      byNull shouldBe DeleteResult(Null)
+      back shouldBe Vector("id" -> -1, "id" -> 1)
+      // It is known which version it is, so that others are known not to be there
+      byNull shouldBe DeleteResult()
+      unknown shouldBe DeleteResult()
+      byId shouldBe DeleteResult(Some(shown(before(1))))
       left shouldBe Vector("id" -> 1)
 
   tested("the removal of a damaged value, of unknown outcome, does not go on to a damaged one that came back"): f =>
@@ -818,14 +830,94 @@ class VersionedDeleteSuite extends VersionFixtures:
       _ <- f.overwrite("k", Garbage)
       (seams, racing) = seamed(f)
       _ = net.reportCommitAsUnknown(writes("k"))
-      err <- racing.remove("k", Null).failed
-      index <- f.buckets.indexTree(Bucket, f.record).get(IndexEntries.indexKey("k"))
-      _ <- f.remove("k", Null)
+      removed <- racing.remove("k", Null)
+      left <- f.versionsOf("k")
+    yield
+      removed shouldBe DeleteResult(Null)
+      left.map(_.id) shouldBe before.tail.map(_.id)
+
+  /** `make` with inline content, as the data of what is damaged is leaked */
+  private def makeSmall(f: Fixture, history: Made*): Future[Unit] =
+    each(history): (named, seed) =>
+      f.turn(if named == "null" then Suspended else Enabled).flatMap(_ => f.put("k", bytesOf(10, seed)))
+    .map(_ => ())
+
+  tested("the removal of a damaged value, of unknown outcome, does not go on to a damaged null version"): f =>
+    for
+      _ <- makeSmall(f, "id" -> 1, "null" -> 2, "id" -> 3)
+      before <- f.versionsOf("k")
+      _ <- f.overwriteArchived("k", before(1).id, Garbage)
+      _ <- f.remove("k", Some(shown(before(0))))
+      _ <- makeSmall(f, "id" -> 4)
+      _ <- f.overwrite("k", Garbage)
+      (seams, racing) = seamed(f)
+      _ = net.reportCommitAsUnknown(writes("k"))
+      removed <- racing.remove("k", Null)
       left <- shape(f)
     yield
-      err shouldBe a[S3Error.InternalError]
-      index.get.value.bytes shouldBe Garbage
-      left shouldBe Vector("id" -> 1)
+      removed shouldBe DeleteResult(Null)
+      left shouldBe Vector("null" -> -1, "id" -> 1)
+
+  tested("a DELETE of unknown outcome, over a damaged version that came back since, archives it"): f =>
+    for
+      _ <- makeSmall(f, "id" -> 1, "id" -> 2, "id" -> 3)
+      before <- f.versionsOf("k")
+      _ <- f.overwriteArchived("k", before(1).id, Garbage)
+      (seams, racing) = seamed(f)
+      _ = seams.atPrepared = once(Future.failed(unknown()))
+      _ = seams.beforeView = n => if n == 2 then f.remove("k", Some(shown(before(0)))) else Future.unit
+      answer <- racing.remove("k")
+      left <- shape(f)
+    yield
+      answer.deleteMarker shouldBe true
+      left shouldBe Vector("id" -> 0, "id" -> -1, "id" -> 1)
+
+  tested("a DELETE of unknown outcome when Suspended, the key changed since, does not destroy a damaged null version"):
+    f =>
+      for
+        _ <- makeSmall(f, "null" -> 1, "id" -> 2)
+        before <- f.versionsOf("k")
+        _ <- f.overwriteArchived("k", before(1).id, Garbage)
+        _ <- f.turn(Suspended)
+        (seams, racing) = seamed(f)
+        _ = seams.atPrepared = once(Future.failed(unknown()))
+        _ = seams.beforeView = n =>
+          if n == 2 then makeSmall(f, "id" -> 4).flatMap(_ => f.turn(Suspended)) else Future.unit
+        err <- racing.remove("k").failed
+        now <- f.inIndex("k")
+        archived <- f.inArchive("k", before(1).id)
+        _ <- f.remove("k", Null)
+      yield
+        err shouldBe a[S3Error.InternalError]
+        Versions.nullVersion(IndexEntries.parse(now)) shouldBe Some(before(1).id)
+        archived shouldBe Garbage
+
+  test("what a version found damaged may be, for a removal whose outcome is unknown"):
+    val id = VersionId(5, 6)
+    def held(bytes: Array[Byte], n: Long): Held =
+      Held.read("k", bytes, ObjectRevision(TransactionId(new UUID(0, n))))
+    def removal(id: VersionId, held: Held) = VersionStore.Removal(id, held, KeyView(None, None, Map.empty, None))
+    def inIndex(n: Long) = removal(Versions.idOf(held(Garbage, n).value), held(Garbage, n))
+    val sound = removal(id, held(Versions.withVersion(Versions.marker(Owner, new UUID(1, 1), 5),
+      ObjectVersion(5, 6)).toByteArray, 1))
+    val archived = removal(id, held(Garbage, 2))
+    val back = removal(id, held(IndexEntries.unreadable(ObjectVersion(5, 6), ByteString.copyFrom(Garbage)).toByteArray,
+      3))
+    val other = removal(VersionId(4, 6), held(Garbage, 4))
+    // The same version, wherever it is by now
+    back.isOf(archived) shouldBe true
+    archived.isOf(back) shouldBe true
+    inIndex(5).isOf(inIndex(5)) shouldBe true
+    // It may be
+    for (now, was) <- List(back -> sound, archived -> sound, inIndex(5) -> sound, inIndex(5) -> inIndex(6),
+        inIndex(5) -> back) do
+      now.isOf(was) shouldBe false
+      now.mayBe(was) shouldBe true
+    // It is another
+    for (now, was) <- List(other -> sound, other -> archived, back -> inIndex(5), sound -> inIndex(5)) do
+      now.isOf(was) shouldBe false
+      now.mayBe(was) shouldBe false
+    Future.successful(succeed)
 
   // -- Costs --
 

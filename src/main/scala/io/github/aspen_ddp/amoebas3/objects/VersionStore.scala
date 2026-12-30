@@ -11,6 +11,8 @@ import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, KeyValueListNode, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
+import com.google.protobuf.ByteString
+
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.UUID
@@ -36,17 +38,26 @@ private[amoebas3] object VersionStore:
   /** The version `id`, found as `held`, that an attempt at a permanent delete removes. `view` is what its plan goes by
     */
   final case class Removal(id: VersionId, held: Held, view: KeyView):
-    /** Whether `earlier`, found by an earlier attempt, is this very version: ids of null versions written without
-      * versioning may be the same, and a damaged value, which says nothing of itself, must be unchanged
+    /** Whether `earlier`, found by an earlier attempt, is this very version. Ids of null versions written without
+      * versioning may be the same, and of a version that turned out damaged since it is not said. A current value of an
+      * unknown version must be unchanged
       */
     def isOf(earlier: Removal): Boolean =
       id == earlier.id && held.damaged.isDefined == earlier.held.damaged.isDefined && (
-        if held.damaged.isDefined then held.revision == earlier.held.revision
-        else Versions.writeId(held.value) == Versions.writeId(earlier.held.value))
+        if held.damaged.isEmpty then Versions.writeId(held.value) == Versions.writeId(earlier.held.value)
+        else id != Unknown || held.revision == earlier.held.revision)
+
+    /** Whether this version, damaged, may be `earlier` for all that is known, though not `isOf` it */
+    def mayBe(earlier: Removal): Boolean =
+      held.damaged.isDefined && (id == Unknown || id == earlier.id)
+
+  /** The id that stands for a current value of an unknown version. No version has it: their ordinals are times */
+  private val Unknown = VersionId(0, 0)
 
   /** What the `versionId` of a request names */
   private[objects] enum Named:
-    /** The key's null version, wherever it is. A damaged current value counts as that while it is there */
+    /** The key's null version, wherever it is. A current value of an unknown version counts as that while it is there
+      */
     case Null
     /** The version of that id, which is not a null version: those have none that a client is shown */
     case Id(id: VersionId)
@@ -150,7 +161,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
             if isNewest then
               newest = Some(id -> held)
               stop = !needs.all
-            if needs.all && (isNewest || needs.ids(id) || (held.damaged.isEmpty && Versions.isNull(held.value))) then
+            if needs.all && (isNewest || needs.ids(id) || (!held.isUnknown && Versions.isNull(held.value))) then
               kept += id -> held
       Future.unit
 
@@ -188,7 +199,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
               lookUp(name, record, key, Set(id)).map(_.get(id).filter(answers(named, _)).map(_ -> Place.Archive(id)))
         yield
           val (held, place) = found.getOrElse(throw S3Error.NoSuchVersion(key, asked))
-          val value = held.damaged.fold(held.value)(bytes => IndexEntries.parse(bytes.toByteArray))
+          val value = held.readable
           value.value.marker.foreach: marker =>
             throw S3Error.DeleteMarkerRead(asked, Instant.ofEpochMilli(marker.createdMillis))
           HeldEntry(record, value.getEntry, held.revision, place)
@@ -200,10 +211,11 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     *  - for an id, if the key's last promotion is another one since. A write takes that over, so writes alone never
     *    cause it
     *  - for the null version, if the entry changed at all. It is then current, or named by the new entry, or gone
-    *  - for either, if one of the two values is damaged and they are not the same. Nothing more is known of it
+    *  - for either, if one of the two values is of an unknown version and they are not the same. Nothing more is known
+    *    of it
     *
-    * It fails IllegalStateException, and so ends, if the current value is damaged and has not changed: it may be the
-    * version asked for, which nobody can tell, and the client must not be told that there is none
+    * It fails IllegalStateException, and so ends, if the current value is of an unknown version and has not changed: it
+    * may be the version asked for, which nobody can tell, and the client must not be told that there is none
     */
   private def find[T](name: String, record: BucketRecord, key: String, named: Named)
                      (look: (Option[ValueState], Target) => Future[Option[T]]): Future[Option[T]] =
@@ -217,7 +229,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         else
           readIndex(name, record, key).map: now =>
             (before, currentOf(key, now)) match
-              case (Some(was), Some(is)) if was.damaged.isDefined || is.damaged.isDefined =>
+              case (Some(was), Some(is)) if was.isUnknown || is.isUnknown =>
                 if was.revision == is.revision then
                   throw new IllegalStateException(s"The current value of $key in bucket $name is damaged, and may be " +
                     "the version asked for")
@@ -243,24 +255,24 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
   private def targetOf(current: Option[Held], named: Named): Option[Target] = named match
     case Named.Null =>
       current.flatMap: held =>
-        if held.damaged.isDefined || Versions.isNull(held.value) then Some(Target.Current(held))
+        if held.isUnknown || Versions.isNull(held.value) then Some(Target.Current(held))
         else Versions.nullVersion(held.value).map(Target.Archived(_))
     case Named.Id(id) =>
       current.filter(shownIdOf(_).contains(id)).map(Target.Current(_)).orElse(Some(Target.Archived(id)))
 
-  /** The id by which clients know the version `held`; None for the null version. For a damaged value it is the one that
-    * can still be read in it, if any
+  /** The id by which clients know the version `held`; None for the null version. For an unknown version it is the one
+    * that can still be read in it, if any
     */
   private def shownIdOf(held: Held): Option[VersionId] =
-    Try(held.damaged.fold(held.value)(bytes => IndexEntries.parse(bytes.toByteArray)))
+    Try(if held.isUnknown then held.readable else held.value)
       .filter(!Versions.isNull(_)).map(Versions.idOf).toOption
 
-  /** Whether `held`, found archived where `named` says, is what it names: no null version is named by an id, but a
-    * damaged one, which is not known to be one, is
+  /** Whether `held`, found archived where `named` says, is what it names: no null version is named by an id, but one
+    * that does not say whether it is the null version is
     */
   private def answers(named: Named, held: Held): Boolean = named match
     case Named.Null => true
-    case Named.Id(_) => held.damaged.isDefined || !Versions.isNull(held.value)
+    case Named.Id(_) => held.isUnknown || !Versions.isNull(held.value)
 
   /** A settled read of `key` in the index, for all but the changes that `view` serves. A seam: tests change the key
     * before it
@@ -289,7 +301,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         index <- plan.index
       yield
         val bytes = index match
-          case VersionPlan.NewIndex.Put(value) => value.toByteArray
+          case VersionPlan.NewIndex.Put(value) => fitting(record, key, value).toByteArray
           case VersionPlan.NewIndex.AsStored(stored) => stored.toByteArray
           case VersionPlan.NewIndex.Tombstone => IndexEntries.tombstone(deleteId, now).toByteArray
         TKVLInsert(IndexEntries.indexKey(key), Value(bytes), requiredRevision = view.indexRevision)
@@ -385,7 +397,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       _ =
         judge(key, seen.current.map(_.value), precondition).foreach(failed => tx.abortAndThrow(failed))
         // It may get both fields later, by becoming current again, which must not fail then
-        val replaced = seen.current.map(held => held.damaged.getOrElse(held.value.toByteString).toByteArray)
+        val replaced = seen.current.map(_.stored.toByteArray)
         room(record, key, Versions.atFullLength(written), replaced).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
       cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
@@ -480,6 +492,17 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     EntryRoom.checkIn(client, record.indexRoot, EntryRoom.IndexKeyBytes, IndexEntries.indexKey(key),
       value.toByteArray, replaced)
 
+  /** `value` for the index at `key`. That of an unreadable version leaves its bytes out if the index has no room for
+    * them: it can never be read, and must not keep the version before it from being deleted
+    */
+  private def fitting(record: BucketRecord, key: String, value: IndexValue): IndexValue =
+    IndexEntries.unreadableOf(value) match
+      case Some((version, bytes)) if room(record, key, value, None).isLeft =>
+        scribe.error(s"A damaged version of $key becomes current again, without its ${bytes.size} bytes: they are " +
+          "too large for the index")
+        IndexEntries.unreadable(version, ByteString.EMPTY)
+      case _ => value
+
   /** The object that the write `writeId` made at `key`, if it is archived by now under one of `ids`: settled reads.
     * Read after the index, it finds what was archived before that read
     */
@@ -540,7 +563,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       else
         val now = System.currentTimeMillis()
         planned(name, record, seen, change, now).flatMap: plan =>
-          val destroys = plan.freed.nonEmpty || seen.current.exists(_.damaged.isDefined)
+          // What is damaged counts too, though the plan frees nothing for it
+          val destroys = plan.remove.nonEmpty || (seen.current.isDefined && plan.archive.isEmpty)
           if overtaken && destroys then
             Future.failed(S3Error.InternalError())
           else
@@ -587,10 +611,10 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     * at the revision that the transaction requires; a marker, which has no object to judge it on, is deleted.
     *
     * `earlier` is the first attempt of the request whose outcome is unknown. Only its version is then deleted: another
-    * null version was written since, and a damaged value that changed may be another. That its version is gone is
-    * success, by whomever. With a condition, another null version in its place is InternalError, as it is not known
-    * whether the request deleted the one that the condition held on; so is, with or without one, a value found damaged
-    * that was sound or another before, as it may be the same version.
+    * null version was written since, and a value of an unknown version that changed may be another. That its version is
+    * gone is success, by whomever. With a condition, another null version in its place is InternalError, as it is not
+    * known whether the request deleted the one that the condition held on; so is, with or without one, a value found
+    * damaged since that may be the same version: under the same id, or in the index and of an unknown version.
     *
     * `staged` is told what the attempt removes, before its transaction is sent. Fails InvalidArgument for what is no
     * id, and as `find`
@@ -640,7 +664,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       result <- (found, earlier) match
         case (None, _) => Future.successful(earlier.fold(DeleteResult())(answer))
         case (Some(other), Some(gone)) if !other.isOf(gone) =>
-          if condition.isDefined || other.held.damaged.isDefined then
+          if condition.isDefined || other.mayBe(gone) then
             Future.failed(S3Error.InternalError())
           else
             Future.successful(answer(gone))

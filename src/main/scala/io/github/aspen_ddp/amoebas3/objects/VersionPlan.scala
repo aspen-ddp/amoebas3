@@ -8,17 +8,41 @@ import com.google.protobuf.ByteString
 
 import java.util.UUID
 
-/** A value as a settled read found it, at `revision`. `damaged` has its bytes if it does not parse: `value` is then
-  * what `IndexEntries.parseOrDamaged` puts in its place, which says nothing of the version it was. Made by `Held.read`
+/** A value as a settled read found it, at `revision`. `damaged` is set if it cannot be read: `value` is then what
+  * `IndexEntries.parseOrDamaged` puts in its place. There are two kinds:
+  *  - with a version in `value`: an archived version that was found damaged as it became current, and any time later
+  *    (`IndexEntries.unreadable`). It is that version as any other is, and `damaged` has the bytes it once had
+  *  - without one (`isUnknown`): the value stored does not parse, and `damaged` has its bytes. In the index nothing
+  *    tells which version it was. In the versions tree its key does
+  *
+  * Made by `Held.read`
   */
 final case class Held(value: IndexValue, revision: ObjectRevision, damaged: Option[ByteString] = None):
   require(damaged.isDefined == IndexEntries.isDamaged(value), "a damaged value comes with its bytes, no other does")
+
+  /** Whether it is damaged and does not say which version it is */
+  def isUnknown: Boolean = damaged.isDefined && !Versions.hasVersion(value)
+
+  /** `changed`, this value with another version message, as the trees hold it */
+  def encode(changed: IndexValue): IndexValue =
+    damaged.fold(changed)(IndexEntries.unreadable(Versions.messageOf(changed).get, _))
+
+  /** The bytes that the tree has */
+  def stored: ByteString = damaged match
+    case Some(bytes) if isUnknown => bytes
+    case _ => encode(value).toByteString
+
+  /** What can be read of it. Fails IllegalStateException if it does not parse at all, and for a damaged version that
+    * was current again
+    */
+  def readable: IndexValue = damaged.fold(value)(_ => IndexEntries.parse(stored.toByteArray))
 
 object Held:
   /** The value of a version of `key` whose stored bytes are `bytes` */
   def read(key: String, bytes: Array[Byte], revision: ObjectRevision): Held =
     val value = IndexEntries.parseOrDamaged(key, bytes)
-    Held(value, revision, Option.when(IndexEntries.isDamaged(value))(ByteString.copyFrom(bytes)))
+    Held(value, revision, Option.when(IndexEntries.isDamaged(value)):
+      IndexEntries.unreadableIn(bytes).fold(ByteString.copyFrom(bytes))((_, unreadable) => unreadable))
 
 /** What is known of a key: `current` None if absent or a tombstone (`indexRevision` is then the tombstone's), the
   * archived versions read, by the id in their tree key, and `next`, the newest archived one that the change leaves.
@@ -34,7 +58,9 @@ enum VersionChange:
   case Write(entry: IndexValue.ObjectEntry)
   /** A DELETE that names no version, or an expiry. `owner` is the bucket's, the delete marker's if one is made */
   case Delete(owner: AccountId, writeId: UUID)
-  /** The permanent deletion of versions. A damaged current value has the id that `Versions.idOf` gives for it */
+  /** The permanent deletion of versions. A current value of an unknown version has the id that `Versions.idOf` gives
+    * for it
+    */
   case Remove(ids: Set[VersionId])
 
 /** What one transaction does to a key's versions.
@@ -64,16 +90,14 @@ object VersionPlan:
 
   enum NewIndex:
     case Put(value: IndexValue)
-    /** The bytes of a damaged value, unchanged: an archived version that becomes current, or the current one, written
-      * again so that its revision changes
-      */
+    /** The bytes of a current value of an unknown version, unchanged: written again so that its revision changes */
     case AsStored(bytes: ByteString)
     case Tombstone
 
   /** What `apply` must be given: ids to look up in the versions tree, whether `next`, and whether the key's archived
-    * versions must be walked, as the current value is damaged and does not name the null version. Such a walk, `all`,
-    * need keep in `archived` only the newest version that stays, the null version and those of the ids asked for that
-    * it meets: a key may have any number of versions, and a gateway's memory is bounded
+    * versions must be walked, as the current value is of an unknown version and does not name the null version. Such
+    * a walk, `all`, need keep in `archived` only the newest version that stays, the null version and those of the ids
+    * asked for that it meets: a key may have any number of versions, and a gateway's memory is bounded
     */
   final case class Needs(ids: Set[VersionId], next: Boolean, all: Boolean = false)
 
@@ -86,25 +110,25 @@ object VersionPlan:
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 
   def needs(state: Versioning, current: Option[Held], change: VersionChange): Needs =
-    val damaged = current.exists(_.damaged.isDefined)
+    val unknown = current.exists(_.isUnknown)
     if state.isVersioningNever then
-      Needs(Set.empty, next = false, all = damaged)
+      Needs(Set.empty, next = false, all = unknown)
     else
       change match
         case VersionChange.Remove(ids) =>
           val currentId = current.map(held => Versions.idOf(held.value))
           val goes = currentId.exists(ids)
-          Needs(ids -- currentId, next = goes, all = damaged && goes)
+          Needs(ids -- currentId, next = goes, all = unknown && goes)
         case _: (VersionChange.Write | VersionChange.Delete) =>
           val replaced =
             if state.isVersioningSuspended then
               current.flatMap(held => Versions.nullVersion(held.value))
             else
               None
-          Needs(replaced.toSet, next = false, all = damaged)
+          Needs(replaced.toSet, next = false, all = unknown)
 
-  /** Whether a new version takes the place of `current`, an object or a delete marker that is not damaged, and frees
-    * its data. Else it is archived, unless `state` is out of date (`StaleRecord`)
+  /** Whether a new version takes the place of `current`, an object or a delete marker of a known version, and frees its
+    * data. Else it is archived, unless `state` is out of date (`StaleRecord`)
     */
   def replaces(state: Versioning, current: IndexValue): Boolean =
     state.isVersioningNever || (state.isVersioningSuspended && Versions.isNull(current))
@@ -148,16 +172,16 @@ object VersionPlan:
           Unchanged
 
   /** `value` becomes the current version. The one before is archived, but for a null version that another replaces, and
-    * a damaged one, which has no id to be archived under
+    * one of an unknown version, which has no id to be archived under
     */
   private def add(state: Versioning, view: KeyView, value: IndexValue, now: Long, random: () => Long): VersionPlan =
     val asNull = state.isVersioningSuspended
-    val damaged = view.current.exists(_.damaged.isDefined)
-    val before = view.current.filter(_.damaged.isEmpty)
+    val unknown = view.current.exists(_.isUnknown)
+    val before = view.current.filterNot(_.isUnknown)
     val (replaced, archived) = before.partition(held => replaces(state, held.value))
     val nullBefore = archivedNull(view)
     val newest =
-      if damaged then
+      if unknown then
         view.archived.keys.map(_.ordinal).maxOption
       else
         before.map(held => Versions.idOf(held.value).ordinal)
@@ -167,9 +191,9 @@ object VersionPlan:
         None
       else
         before.filter(held => Versions.isNull(held.value)).map(held => Versions.idOf(held.value)).orElse(nullBefore)
-    // The mark of a damaged value is not known. With a new one, who read the key before looks again
+    // The mark of an unknown version is not known. With a new one, who read the key before looks again
     val promotion =
-      if damaged then
+      if unknown then
         random()
       else
         before.fold(0L)(held => Versions.lastPromotion(held.value))
@@ -182,7 +206,8 @@ object VersionPlan:
         nullId -> held
     VersionPlan(
       index = Some(NewIndex.Put(Versions.current(value, id, asNull, nullVersion, promotion))),
-      archive = archived.headOption.map(held => Versions.idOf(held.value) -> Versions.archived(held.value, now)),
+      archive = archived.headOption.map: held =>
+        Versions.idOf(held.value) -> held.encode(Versions.archived(held.value, now)),
       remove = removed.map((nullId, held) => nullId -> held.revision),
       freed = known(replaced ++ removed.map(_._2)),
       written = Some(id))
@@ -216,27 +241,36 @@ object VersionPlan:
     require(newestLeft.forall(left => view.next.exists((id, _) => Ordering[VersionId].lteq(id, left))),
       "the next version is not the newest that is left")
 
+  /** `held`, archived as `id`, becomes current. A damaged one that does not say which version it is gets that from its
+    * id, and is the null version if it was known as that
+    */
   private def promote(id: VersionId, held: Held, nullVersion: Option[VersionId], random: () => Long): NewIndex =
-    held.damaged match
-      case Some(bytes) => NewIndex.AsStored(bytes)
-      case None => NewIndex.Put(Versions.promoted(held.value, nullVersion.filterNot(_ == id), random()))
+    val archived =
+      if held.isUnknown then
+        Versions.current(held.value, id, isNull = nullVersion.contains(id), nullVersion = None, lastPromotion = 0)
+      else
+        held.value
+    NewIndex.Put(held.encode(Versions.promoted(archived, nullVersion.filterNot(_ == id), random())))
 
-  /** The current value once the archived null version is removed. A damaged one is written again too: a write over it
-    * may just have found that null version by its walk and be about to name it, and one of the two must fail
+  /** The current value once the archived null version is removed. One of an unknown version is written again too: a
+    * write over it may just have found that null version by its walk and be about to name it, and one of the two must
+    * fail
     */
   private def withoutNullVersion(current: Held): NewIndex =
-    current.damaged match
-      case Some(bytes) => NewIndex.AsStored(bytes)
-      case None => NewIndex.Put(Versions.withoutNullVersion(current.value))
+    if current.isUnknown then
+      NewIndex.AsStored(current.stored)
+    else
+      NewIndex.Put(current.encode(Versions.withoutNullVersion(current.value)))
 
-  /** Where the key's archived null version is: named by the current value or, if that is damaged, found among those
-    * read. If the change removes archived versions alone, those are the ones it names: then it is known only if it goes
+  /** Where the key's archived null version is: named by the current value or, if that is of an unknown version, found
+    * among those read. If the change removes archived versions alone, those are the ones it names: then it is known
+    * only if it goes
     */
   private def archivedNull(view: KeyView): Option[VersionId] =
     view.current.flatMap: current =>
-      if current.damaged.isDefined then
+      if current.isUnknown then
         view.archived.collectFirst:
-          case (id, held) if held.damaged.isEmpty && Versions.isNull(held.value) => id
+          case (id, held) if !held.isUnknown && Versions.isNull(held.value) => id
       else
         Versions.nullVersion(current.value)
 

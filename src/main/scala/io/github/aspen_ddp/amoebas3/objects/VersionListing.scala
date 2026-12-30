@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebas3.bucket.BucketRegistry
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.tree.TreeListing
 import io.github.aspen_ddp.asyncs3.storage.{Listed, ListedVersion, Listing, ListingPage, ListObjectVersionsRequest,
-  ListObjectVersionsResult}
+  ListObjectVersionsResult, VersionIds}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key}
 
@@ -21,8 +21,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * current at the first read is listed as that, and of the archived versions those older than it. So a version archived
   * in between is listed once, and one written in between not at all. Only one that became current again in between can
   * be missed, which gives the key a new last promotion, or a null version that another replaced, which the current
-  * version then names no more. Such a key is read again by itself, in the same three steps, until neither happens under
-  * the read (`mayHaveMissed`).
+  * version then names no more. And two null versions can be found one under the other, if the first was deleted for
+  * good in between. Such a key is read again by itself, in the same three steps, until none of this happens under the
+  * read (`mayHaveMissed`).
   *
   * A page ends while others keep writing its keys. A write takes over the last promotion, and at most once drops the
   * name of the null version, until the bucket's versioning is set again, so it is no reason to read a key again more
@@ -30,11 +31,12 @@ import scala.concurrent.{ExecutionContext, Future}
   * again and again only while somebody deletes its current version for good each time, and a page only while all it
   * found is deleted.
   *
-  * What does not parse is listed as an empty object, by an id that deletes it: in the versions tree the one in its key,
-  * in the index `null`, whatever version it was. An archived null version under such a current one is then not
-  * reachable, and not listed: with two entries of the id `null` in one key a listing could not tell where to go on. A
-  * page that lists the damaged one ends before the null version under it. So who deletes what each page lists, before
-  * asking for the next, is given that version then; who does not is never given it
+  * What does not parse is listed as an empty object, by an id that deletes it. An archived version has it in its key,
+  * and keeps it when it becomes current; if the current version names it as the null version, that is `null`. A value
+  * that was damaged in the index is `null`, whatever version it was. An archived null version under such a current one
+  * is then not reachable, and not listed: with two entries of the id `null` in one key a listing could not tell where
+  * to go on. A page that lists the damaged one ends before the null version under it. So who deletes what each page
+  * lists, before asking for the next, is given that version then; who does not is never given it
   */
 private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: VersionStore)(using ExecutionContext):
   import VersionListing.*
@@ -112,7 +114,7 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
         // A key of a group comes after the group's name and before that of any other item
         Option(byName.floorEntry(key)).map(_.getValue).flatMap:
           case Listed.Entry(`key`, current) if placeOf(current).forall(isOlder(id, _)) =>
-            Some(key -> Some(Archived(id, Held.read(key, vs.value.bytes, vs.revision))))
+            Some(key -> Some(Archived.under(current, id, Held.read(key, vs.value.bytes, vs.revision))))
           case Listed.CommonPrefix(group) if key.startsWith(group) => Some(key -> None)
           case _ => None
 
@@ -129,10 +131,11 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
       if !mayHaveArchived(was) then
         Future.successful(KeyVersions(Some(was), Vector.empty))
       else
+        val archived = found.getOrElse(key, Vector.empty)
         versions.currentOf(key, now.get(IndexEntries.indexKey(key))) match
           case None => Future.successful(KeyVersions.Gone)
-          case Some(is) if mayHaveMissed(was, is) => versionsOf(name, record, key, None, page.left + 1)
-          case _ => Future.successful(KeyVersions(Some(was), found.getOrElse(key, Vector.empty)))
+          case Some(is) if mayHaveMissed(was, is, archived) => versionsOf(name, record, key, None, page.left + 1)
+          case _ => Future.successful(KeyVersions(Some(was), archived))
 
     items.grouped(ReadsAtOnce).foldLeft(Future.unit): (done, some) =>
       done.flatMap: _ =>
@@ -145,8 +148,8 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
           .map(_.foreach(add => add()))
 
   /** The versions of `key`, up to `limit` archived ones, which is not told, so that a caller asks for one more than it
-    * takes: all, or those after the one that `after` names. That one need
-    * not be there, as its id says where it was; but if it is the null version, and there is none, all are
+    * takes: all, or those after the one that `after` names. That one need not be there, as its id says where it was;
+    * but if it is the null version, and there is none, all are
     */
   private def versionsOf(name: String, record: BucketRecord, key: String, after: Option[Named],
                          limit: Int): Future[KeyVersions] =
@@ -155,11 +158,11 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
       val place = placeOf(current)
       after match
         case None => (true, place)
-        // Where a damaged one was is not known. It is the newest, so it was listed before `id`
+        // One of an unknown version was never archived, or it would have its id: no marker says that it is to come
         case Some(Named.Id(id)) =>
           if place.exists(isOlder(_, id)) then (true, place) else (false, Some(id))
         case Some(Named.Null) =>
-          if current.damaged.isDefined || Versions.isNull(current.value) then (false, place)
+          if current.isUnknown || Versions.isNull(current.value) then (false, place)
           else Versions.nullVersion(current.value).fold((true, place))(id => (false, Some(id)))
 
     versions.readIndex(name, record, key).map(versions.currentOf(key, _)).flatMap:
@@ -171,9 +174,10 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
           Future.successful(KeyVersions(current, Vector.empty))
         else
           def read(treeKey: Key, vs: ValueState): Option[(String, Archived)] =
-            val version = Archived(VersionId.keyParts(treeKey)._2, Held.read(key, vs.value.bytes, vs.revision))
-            // Under a damaged current version that is listed, `Page.add` sees to it
-            Option.unless(!isListed && was.damaged.isDefined && version.isNull)(key -> version)
+            val version = Archived.under(was, VersionId.keyParts(treeKey)._2,
+              Held.read(key, vs.value.bytes, vs.revision))
+            // Under a current one of an unknown version that is listed, `Page.add` sees to it
+            Option.unless(!isListed && was.isUnknown && version.isNull)(key -> version)
 
           for
             _ <- indexWalked()
@@ -185,7 +189,8 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
             now <- versions.readIndex(name, record, key).map(versions.currentOf(key, _))
             result <- now match
               case None => Future.successful(KeyVersions.Gone)
-              case Some(is) if mayHaveMissed(was, is) => versionsOf(name, record, key, after, limit)
+              case Some(is) if mayHaveMissed(was, is, archived.entries) =>
+                versionsOf(name, record, key, after, limit)
               case _ => Future.successful(KeyVersions(current, archived.entries))
           yield
             result
@@ -206,9 +211,15 @@ private[amoebas3] object VersionListing:
   /** How many keys of a page are read again at once */
   private val ReadsAtOnce = 16
 
-  /** An archived version, under `id` in the versions tree */
-  private final case class Archived(id: VersionId, held: Held):
-    def isNull: Boolean = held.damaged.isEmpty && Versions.isNull(held.value)
+  /** An archived version, under `id` in the versions tree. `isNull`: it is the null version, and listed as that */
+  private final case class Archived(id: VersionId, held: Held, isNull: Boolean):
+    def shownId: String = if isNull then VersionIds.Null else id.render
+
+  private object Archived:
+    /** The version `held`, found under `current`, which tells whether one that does not say so is the null version */
+    def under(current: Held, id: VersionId, held: Held): Archived =
+      Archived(id, held,
+        if held.isUnknown then Versions.nullVersion(current.value).contains(id) else Versions.isNull(held.value))
 
   /** What is to be listed of a key, in order: its current version, unless a marker is past it, and archived ones */
   private final case class KeyVersions(current: Option[Held], archived: Vector[Archived])
@@ -264,18 +275,18 @@ private[amoebas3] object VersionListing:
     def addGroup(name: String): Unit = offer(name, None)
 
     /** Adds what is found of `key`, as far as the page goes. It ends before the archived null version if it lists a
-      * damaged current one
+      * current one of an unknown version, which is `null` too
       */
     def add(key: String, found: KeyVersions): Unit =
-      val isListed = found.current.exists(held => offer(key, Some(listed(key, None, held))))
-      val afterDamaged = isListed && found.current.exists(_.damaged.isDefined)
+      val isListed = found.current.exists(held => offer(key, Some(listed(key, held, None))))
+      val afterUnknown = isListed && found.current.exists(_.isUnknown)
       found.archived.iterator.takeWhile(_ => !done).zipWithIndex.foreach: (version, i) =>
-        if afterDamaged && version.isNull then
+        if afterUnknown && version.isNull then
           leaveOff()
         else
-          offer(key, Some(listed(key, Some(version.id), version.held)))
+          offer(key, Some(listed(key, version.held, Some(version))))
         // `null` may name another version by the time the next page is asked for: one that was not listed
-        if done && afterDamaged && i == 0 then
+        if done && afterUnknown && i == 0 then
           next = Some(version.id.justNewer)
 
     /** Read once nothing more is offered */
@@ -291,9 +302,11 @@ private[amoebas3] object VersionListing:
         case Listed.Entry(_, Some(version)) => next.fold(shownId(version))(_.render)
       ListObjectVersionsResult(page.entries.flatten, page.commonPrefixes, page.truncated, page.nextAfter, lastId)
 
-  /** The version `held` of `key` as it is listed. `archived`: its id in the versions tree, None for the current one */
-  private def listed(key: String, archived: Option[VersionId], held: Held): ListedVersion =
-    val shown = archived.filter(_ => held.damaged.isDefined).fold(Versions.shownId(held.value))(_.render)
+  /** The version `held` of `key` as it is listed. `archived`: it as found in the versions tree, None for the current
+    * one
+    */
+  private def listed(key: String, held: Held, archived: Option[Archived]): ListedVersion =
+    val shown = archived.fold(Versions.shownId(held.value))(_.shownId)
     held.value.value.marker match
       case Some(marker) =>
         ListedVersion.Marker(key, shown, Instant.ofEpochMilli(marker.createdMillis),
@@ -310,24 +323,27 @@ private[amoebas3] object VersionListing:
     * versioning was never set, and has not been archived since: no other was before it
     */
   private def mayHaveArchived(current: Held): Boolean =
-    current.damaged.isDefined || Versions.hasVersion(current.value)
+    current.isUnknown || Versions.hasVersion(current.value)
 
-  /** Where the current version is among those of its key; None if it is damaged, and that is not known */
+  /** Where the current version is among those of its key; None if nobody knows */
   private def placeOf(current: Held): Option[VersionId] =
-    Option.when(current.damaged.isEmpty)(Versions.idOf(current.value))
+    Option.unless(current.isUnknown)(Versions.idOf(current.value))
 
   private def isOlder(a: VersionId, b: VersionId): Boolean = Ordering[VersionId].gt(a, b)
 
-  /** Whether a read of the versions tree may have missed a version that was there all the time, or the key's null
-    * version, as the current version was `was` before it and is `is` after it. Nothing is known of a damaged one but
-    * that it is the same
+  /** Whether a read of the versions tree, which found `archived`, may have missed a version that was there all the
+    * time, or the key's null version, or found another null version besides the current one, as that was `was` before
+    * the read and is `is` after it. Of one of an unknown version nothing is known but that it is the same
     */
-  private def mayHaveMissed(was: Held, is: Held): Boolean =
-    if was.damaged.isDefined || is.damaged.isDefined then
+  private def mayHaveMissed(was: Held, is: Held, archived: Vector[Archived]): Boolean =
+    if was.isUnknown || is.isUnknown then
       was.revision != is.revision
     else
       Versions.lastPromotion(was.value) != Versions.lastPromotion(is.value) ||
-        Versions.nullVersion(was.value).exists(id => !Versions.nullVersion(is.value).contains(id))
+        Versions.nullVersion(was.value).exists(id => !Versions.nullVersion(is.value).contains(id)) ||
+        // `was` was deleted for good, and the other written since by a gateway whose clock is behind. If the key has
+        // not changed it is damage, which would be there again
+        (was.revision != is.revision && Versions.isNull(was.value) && archived.exists(_.isNull))
 
   private def nameOf(item: Listed[?]): String = item match
     case Listed.Entry(key, _) => key

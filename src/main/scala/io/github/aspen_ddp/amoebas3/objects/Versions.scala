@@ -29,9 +29,12 @@ object Versions:
     throw new IllegalArgumentException("Neither an object nor a delete marker")
 
   /** Whether `value` says which version it is, as every one written since the bucket's versioning was set does */
-  def hasVersion(value: IndexValue): Boolean = value.value match
-    case IndexValue.Value.Entry(entry) => entry.version.isDefined
-    case IndexValue.Value.Marker(marker) => marker.version.isDefined
+  def hasVersion(value: IndexValue): Boolean = messageOf(value).isDefined
+
+  /** What `value` says of its version. None if it was written while versioning was never set */
+  def messageOf(value: IndexValue): Option[ObjectVersion] = value.value match
+    case IndexValue.Value.Entry(entry) => entry.version
+    case IndexValue.Value.Marker(marker) => marker.version
     case _ => noVersion()
 
   def idOf(value: IndexValue): VersionId =

@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.codec
-import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue}
+import io.github.aspen_ddp.amoebas3.codec.{CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
@@ -84,6 +84,46 @@ class IndexEntriesSuite extends AnyFunSuite:
   test("parse refuses bytes that are not an IndexValue, and an IndexValue with no case"):
     assertThrows[IllegalStateException](IndexEntries.parse(Array[Byte](0xFF.toByte, 0xFF.toByte, 0xFF.toByte)))
     assertThrows[IllegalStateException](IndexEntries.parse(Array.emptyByteArray))
+
+  test("an unreadable version is damaged, and says which version it is and what its bytes were"):
+    val version = ObjectVersion(5, 6, nullVersion = ByteString.copyFrom(new Array[Byte](16)), lastPromotion = 7)
+    val bytes = ByteString.copyFrom(Array[Byte](-1, -1))
+    for kept <- List(bytes, ByteString.EMPTY) do
+      val stored = IndexEntries.unreadable(version, kept).toByteArray
+      assertThrows[IllegalStateException](IndexEntries.parse(stored))
+      assertThrows[IllegalStateException](IndexEntries.parseSound("k", stored))
+      val value = IndexEntries.parseOrDamaged("k", stored)
+      assert(IndexEntries.isDamaged(value))
+      assert(Versions.messageOf(value).contains(version))
+      assert(IndexEntries.unreadableIn(stored).contains((version, kept)))
+
+  test("an unreadable version that is damaged itself does not say which version it is"):
+    val version = ObjectVersion(5, 6)
+    val stored = IndexEntries.unreadable(version, ByteString.copyFrom(Array[Byte](-1, -1)))
+    val more = Array[Byte](0xF0.toByte, 1, 1) // the number 1 in the field 30, unknown to every message here
+    val entry = stored.getEntry
+    val short = ByteString.copyFrom(Array[Byte](1))
+    def withUnknown(message: ByteString): Array[Byte] =
+      message.concat(ByteString.copyFrom(more)).toByteArray
+    val damaged = List(
+      IndexValue().withEntry(entry.clearVersion).toByteArray,
+      IndexValue().withEntry(entry.withSize(1)).toByteArray,
+      IndexValue().withEntry(entry.withWriteId(short)).toByteArray,
+      IndexValue().withEntry(entry.withVersion(version.withNullVersion(short))).toByteArray,
+      withUnknown(stored.toByteString),
+      IndexValue().withEntry(IndexValue.ObjectEntry.parseFrom(withUnknown(entry.toByteString))).toByteArray,
+      IndexValue().withEntry(entry.withVersion(ObjectVersion.parseFrom(withUnknown(version.toByteString)))).toByteArray)
+    for bytes <- damaged do
+      assertThrows[IllegalStateException](IndexEntries.parse(bytes))
+      val value = IndexEntries.parseOrDamaged("k", bytes)
+      assert(IndexEntries.isDamaged(value) && Versions.messageOf(value).isEmpty)
+
+  test("an object is no unreadable version, though it has that field set"):
+    for version <- List(None, Some(ObjectVersion(5, 6))) do
+      val entry = entryWith(inline).copy(version = version, unreadable = Some(ByteString.copyFrom(Array[Byte](1))))
+      val value = IndexValue().withEntry(entry)
+      assert(IndexEntries.parseSound("k", value.toByteArray) == value)
+      assert(IndexEntries.unreadableIn(value.toByteArray).isEmpty)
 
   private val digests = BodyDigests(5, md5, None)
   private def entryWith(data: IndexValue.ObjectEntry.Data) =

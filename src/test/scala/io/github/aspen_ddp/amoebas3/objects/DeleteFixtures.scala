@@ -80,6 +80,11 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
     def delete(key: String): Future[Unit] =
       store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key)).map(_ => ())
 
+    /** The value that `bytes` hold; of a damaged version that was current again, its version and an empty object */
+    def asRead(bytes: Array[Byte]): IndexValue =
+      if IndexEntries.unreadableIn(bytes).isDefined then IndexEntries.parseOrDamaged("damaged", bytes)
+      else IndexEntries.parse(bytes)
+
     /** Every value of the index, in key order */
     def index: Future[Vector[(String, IndexValue, ObjectRevision)]] =
       // By `foreach`, as `queued` walks, parsing after it
@@ -88,7 +93,7 @@ trait DeleteFixtures extends AmoebaS3Suite with CleanupFixtures:
         values += ((k, vs.value.bytes, vs.revision))
         Future.unit
       .map: _ =>
-        values.result().map((k, bytes, revision) => (new String(k.bytes, "UTF-8"), IndexEntries.parse(bytes), revision))
+        values.result().map((k, bytes, revision) => (new String(k.bytes, "UTF-8"), asRead(bytes), revision))
           .sortBy(_._1)
 
     def items: Future[Vector[Item]] =

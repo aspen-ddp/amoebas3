@@ -30,7 +30,7 @@ final case class VersionId(ordinal: Long, random: Long):
   * index, and the versions of one key follow newest first
   */
 object VersionId:
-  private val Bytes = 16
+  val Bytes = 16
 
   /** What a tree key has after the escaped key */
   private val TailBytes = 2 + Bytes

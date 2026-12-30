@@ -291,9 +291,15 @@ class VersionPlanSuite extends AnyFunSuite:
       assert(plan(state, view(Some(damaged(7)), Map(NullId -> archivedNull, OldId -> old)), remove(OldId)) ==
         VersionPlan(None, None, Vector(OldId -> revision(5)), Vector(old.value), None))
 
-    test(s"Remove, $state: a damaged archived version comes back as it is, or is removed by its id"):
+    test(s"Remove, $state: a damaged archived version comes back under its id, or is removed by it"):
       assert(plan(state, view(Some(versioned), next = Some(OldId -> damaged(5))), remove(VersionedId)) ==
-        VersionPlan(Some(NewIndex.AsStored(DamagedBytes)), None, Vector(OldId -> revision(5)),
+        VersionPlan(Some(NewIndex.Put(IndexEntries.unreadable(ObjectVersion(OldId.ordinal, OldId.random,
+          nullVersion = bytes(NullId), lastPromotion = 71), DamagedBytes))), None, Vector(OldId -> revision(5)),
+          Vector(versioned.value), None))
+      // It is the null version that the current one names
+      assert(plan(state, view(Some(versioned), next = Some(NullId -> damaged(5))), remove(VersionedId)) ==
+        VersionPlan(Some(NewIndex.Put(IndexEntries.unreadable(ObjectVersion(NullId.ordinal, NullId.random,
+          isNull = true, lastPromotion = 71), DamagedBytes))), None, Vector(NullId -> revision(5)),
           Vector(versioned.value), None))
       assert(plan(state, view(Some(versioned), Map(OldId -> damaged(5))), remove(OldId)) ==
         VersionPlan(None, None, Vector(OldId -> revision(5)), Vector.empty, None))
@@ -355,6 +361,30 @@ class VersionPlanSuite extends AnyFunSuite:
     for state <- List(Enabled, Suspended) do
       assert(plan(state, view(Some(versioned)), remove(NullId)) == Unchanged)
 
+  test("a damaged version that came back is archived, and comes back again, with its bytes as they were"):
+    def back(version: ObjectVersion): Held =
+      Held.read("key", IndexEntries.unreadable(version, DamagedBytes).toByteArray, revision(6))
+    val current = back(ObjectVersion(OldId.ordinal, OldId.random, nullVersion = bytes(NullId), lastPromotion = 44))
+    val archived = IndexEntries.unreadable(ObjectVersion(OldId.ordinal, OldId.random, noncurrentMillis = Now),
+      DamagedBytes)
+    assert(plan(Enabled, view(Some(current)), VersionChange.Write(entry(9))) == VersionPlan(
+      Some(NewIndex.Put(Versions.withVersion(obj(9), ObjectVersion(Now, 71, nullVersion = bytes(NullId),
+        lastPromotion = 44)))),
+      Some(OldId -> archived), Vector.empty, Vector.empty, Some(NewId)))
+    val again = Held.read("key", archived.toByteArray, revision(8))
+    assert(plan(Enabled, view(Some(versioned), next = Some(OldId -> again)), remove(VersionedId)).index.contains(
+      NewIndex.Put(IndexEntries.unreadable(ObjectVersion(OldId.ordinal, OldId.random, nullVersion = bytes(NullId),
+        lastPromotion = 71), DamagedBytes))))
+    // As any other version, but that its data is not known: it needs no walk, and tells that a record is stale
+    assert(VersionPlan.needs(Enabled, Some(current), VersionChange.Write(entry(9))) == Needs(Set.empty, next = false))
+    assert(VersionPlan.needs(Enabled, Some(current), remove(OldId)) == Needs(Set.empty, next = true))
+    assert(plan(Enabled, view(Some(current)), remove(OldId)) ==
+      VersionPlan(Some(NewIndex.Tombstone), None, Vector.empty, Vector.empty, None))
+    assert(plan(Enabled, view(Some(current), Map(NullId -> archivedNull)), remove(NullId)).index.contains(
+      NewIndex.Put(IndexEntries.unreadable(ObjectVersion(OldId.ordinal, OldId.random, lastPromotion = 44),
+        DamagedBytes))))
+    assertThrows[StaleRecord](plan(Never, view(Some(current)), VersionChange.Write(entry(9))))
+
   test("a value read is held as it is, and a damaged one keeps its bytes"):
     assert(Held.read("key", versioned.value.toByteArray, revision(2)) == versioned)
     assert(damaged(7).damaged.contains(DamagedBytes))
@@ -363,12 +393,23 @@ class VersionPlanSuite extends AnyFunSuite:
   // -- The model --
 
   /** A version as the model has it. `value` is what was written, without its version; `noncurrent` since when it is
-    * archived; `plain` that it was written while versioning was never set, so that it has no message while current
+    * archived; `plain` that it was written while versioning was never set, so that it has no message while current;
+    * `wrapped`, of a damaged one, that it has become current since, so that it says which version it is
     */
   private case class Version(value: IndexValue, id: VersionId, isNull: Boolean, plain: Boolean = false,
-                             noncurrent: Long = 0, damaged: Boolean = false):
+                             noncurrent: Long = 0, damaged: Boolean = false, wrapped: Boolean = false):
     /** What tells it from any other: two objects written in one millisecond without versioning have the same id */
     def writeId: UUID = Versions.writeId(value)
+
+    def isUnknown: Boolean = damaged && !wrapped
+
+    /** What the trees hold of it, with `message` */
+    def isStoredAs(stored: ByteString, message: Option[ObjectVersion]): Boolean =
+      if isUnknown then stored == DamagedBytes
+      else if damaged then stored == IndexEntries.unreadable(message.get, DamagedBytes).toByteString
+      else
+        val found = IndexValue.parseFrom(stored.toByteArray)
+        bare(found) == value && messageOf(found) == message
 
   private def bare(value: IndexValue): IndexValue =
     if value.value.isMarker then
@@ -408,9 +449,9 @@ class VersionPlanSuite extends AnyFunSuite:
     private def currentHeld: Option[Held] =
       index.filterNot((bytes, _) => bytes == TombstoneBytes).map(held)
 
-    /** What a client names the version by: a damaged current one has the id that stands for it */
+    /** What a client names the version by: one damaged in the index has the id that stands for it */
     private def nameOf(version: Version): VersionId =
-      if version.damaged && model.headOption.contains(version) then
+      if version.isUnknown && model.headOption.contains(version) then
         Versions.idOf(damagedValue)
       else
         version.id
@@ -434,15 +475,15 @@ class VersionPlanSuite extends AnyFunSuite:
         index = Some((DamagedBytes, nextRevision()))
       else
         versions = versions.updated(hit.id, (DamagedBytes, nextRevision()))
-      model = model.updated(at, hit.copy(damaged = true))
+      model = model.updated(at, hit.copy(damaged = true, wrapped = false))
       forgetDamagedNull()
 
-    /** Which archived version is the null one is known from itself or from the current one: with both damaged it is a
+    /** Which archived version is the null one is known from itself or from the current one: if neither says so it is a
       * version like others
       */
     private def forgetDamagedNull(): Unit =
-      if model.headOption.exists(_.damaged) then
-        model = model.map(version => if version.damaged then version.copy(isNull = false) else version)
+      if model.headOption.exists(_.isUnknown) then
+        model = model.map(version => if version.isUnknown then version.copy(isNull = false) else version)
 
     private def change(): Unit =
       writes += 1
@@ -459,7 +500,7 @@ class VersionPlanSuite extends AnyFunSuite:
       val stale = state != Never && random.nextInt(15) == 0
       val by = if stale then Never else state
       history += s"$by at $clock: ${describe(change)}"
-      if by == Never && model.headOption.exists(head => if head.damaged then model.size > 1 else !head.plain) then
+      if by == Never && model.headOption.exists(head => if head.isUnknown then model.size > 1 else !head.plain) then
         assertThrows[StaleRecord](VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong()))
       else
         val made = VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong())
@@ -516,7 +557,8 @@ class VersionPlanSuite extends AnyFunSuite:
           if model.isEmpty then
             promotion = 0
           else if model.head.writeId != before.head.writeId then
-            model = model.head.copy(noncurrent = 0, plain = false) :: model.tail
+            val back = model.head
+            model = back.copy(noncurrent = 0, plain = false, wrapped = back.damaged) :: model.tail
             newPromotion()
       if model.isEmpty then
         promotion = 0
@@ -530,8 +572,8 @@ class VersionPlanSuite extends AnyFunSuite:
         model = List(Version(value, VersionId(clock, 0), isNull = true, plain = true))
         promotion = 0
       else
-        // A damaged current version is lost
-        val lost = model.headOption.exists(_.damaged)
+        // A current version damaged in the index is lost
+        val lost = model.headOption.exists(_.isUnknown)
         val kept = if lost then model.tail else model
         val ordinal = kept.headOption.fold(clock)(newest => math.max(clock, newest.id.ordinal + 1))
         val id = made.written.get
@@ -558,29 +600,23 @@ class VersionPlanSuite extends AnyFunSuite:
         case current :: archived =>
           val (stored, _) = index.get
           assert(model.count(_.isNull) <= 1)
-          if current.damaged then
+          if current.isUnknown then
             assert(stored == DamagedBytes)
             promotionBefore = None
           else
             val value = IndexValue.parseFrom(stored.toByteArray)
-            assert(bare(value) == current.value)
             for before <- promotionBefore do
               promotion = messageOf(value).get.lastPromotion
               assert(promotion != before && promotion != 0)
             promotionBefore = None
             val named = archived.find(_.isNull).fold(ByteString.EMPTY)(version => bytes(version.id))
             val message = ObjectVersion(current.id.ordinal, current.id.random, current.isNull, named, promotion)
-            assert(messageOf(value) == Option.when(!current.plain)(message))
+            assert(current.isStoredAs(stored, Option.when(!current.plain)(message)))
           assert(versions.keys.toList == archived.map(_.id))
           for version <- archived do
             val (stored, _) = versions(version.id)
-            if version.damaged then
-              assert(stored == DamagedBytes)
-            else
-              val value = IndexValue.parseFrom(stored.toByteArray)
-              assert(bare(value) == version.value)
-              assert(messageOf(value).contains(ObjectVersion(version.id.ordinal, version.id.random, version.isNull,
-                noncurrentMillis = version.noncurrent)))
+            assert(version.isStoredAs(stored, Some(ObjectVersion(version.id.ordinal, version.id.random, version.isNull,
+              noncurrentMillis = version.noncurrent))))
 
   private val TombstoneBytes: ByteString = IndexEntries.tombstone(writeId(0), 0).toByteString
 
