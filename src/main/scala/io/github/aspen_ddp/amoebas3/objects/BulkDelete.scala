@@ -111,7 +111,7 @@ object BulkDelete:
     def wanted(key: String, current: Option[Held]): VersionChange
 
     /** What to do with `key`, just read as `view`. That a version `wanted` named is not in the view means that it is
-      * not there (`VersionStore.views`). A change that changes nothing spares the key. `previous`: None if no attempt
+      * not there (`VersionViews.views`). A change that changes nothing spares the key. `previous`: None if no attempt
       * was made at the key. Not called for a key whose read failed under `setsAside`
       */
     def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision
@@ -265,79 +265,6 @@ object BulkDelete:
     Try(IndexValue.parseFrom(bytes)).toOption.flatMap: value =>
       value.value.tombstone.map(_.deleteId).orElse(value.value.marker.map(_.writeId))
 
-  /** What the policies of background work share: they count what became of the keys */
-  private abstract class Counting(guarding: Transaction ?=> Unit, goOn: () => Future[Boolean]) extends Policy:
-    @volatile private var counts = Result(0, 0, Vector.empty, stopped = false)
-
-    def result: Result = counts
-
-    def site: String = "object.bulkDelete"
-
-    def settled(key: String, fate: Fate): Unit =
-      counts = fate match
-        case Fate.Deleted => counts.copy(deleted = counts.deleted + 1)
-        case Fate.Spared => counts.copy(spared = counts.spared + 1)
-        case Fate.GivenUp => counts.copy(failed = counts.failed :+ key)
-        // The call fails, and its result with it. Nothing is set aside
-        case _: Fate.Failed | _: Fate.SetAside => counts
-
-    override def guard(using Transaction): Unit = guarding
-
-    override def proceed(): Future[Boolean] = goOn()
-
-  /** The policy of `BulkDelete.delete`, which has its contract */
-  private final class Judged(described: BucketRecord, isWanted: (String, IndexValue.ObjectEntry) => Boolean,
-                             guarding: Transaction ?=> Unit, goOn: () => Future[Boolean])
-      extends Counting(guarding, goOn):
-    def record(): Future[BucketRecord] = Future.successful(described)
-
-    def wanted(key: String, current: Option[Held]): VersionChange = DeleteCurrent
-
-    override def leavesVersions: Boolean = true
-
-    /** A key with versions, or damaged, is left */
-    def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision =
-      if VersionPlan.isStale(BucketVersioning.of(record), view) then
-        Decision.Leave
-      else if view.current.exists(_.damaged.isDefined) then
-        scribe.error(s"The index entry of $key is damaged: it is not deleted")
-        Decision.Leave
-      else if previous.exists(_.unchanged) || view.current.flatMap(_.value.value.entry).exists(isWanted(key, _)) then
-        Decision.Do(DeleteCurrent)
-      else
-        Decision.Leave
-
-  /** The policy of `BulkDelete.change`, which has its contract, for the batch `changes`. `latest` reads the bucket's
-    * record, and `isSame` tells whether it is of the bucket that the call began with
-    */
-  private final class Changing(changes: Map[String, KeyChange], latest: () => Future[BucketRecord],
-                               isSame: BucketRecord => Boolean, isWanted: (KeyChange, KeyView) => Boolean,
-                               guarding: Transaction ?=> Unit, goOn: () => Future[Boolean])
-      extends Counting(guarding, goOn):
-    /** The keys whose versions are gone since an attempt of unknown outcome was to remove them */
-    @volatile private var gone = Set.empty[String]
-
-    def record(): Future[BucketRecord] = latest()
-
-    def wanted(key: String, current: Option[Held]): VersionChange = changes(key).change
-
-    def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision =
-      val asked = changes(key)
-      // One known to be made is not made again: there may be another version by now that `isWanted` would take
-      if !isSame(record) || previous.exists(_.proven) then
-        Decision.Leave
-      else if !Target(record, view, asked.change).isNeeded then
-        if asked.change.isInstanceOf[VersionChange.Remove] && previous.exists(_.uncertain) then
-          gone += key
-        Decision.Leave
-      else if isWanted(asked, view) then
-        Decision.Do(asked.change)
-      else
-        Decision.Leave
-
-    override def settled(key: String, fate: Fate): Unit =
-      super.settled(key, if fate == Fate.Spared && gone(key) then Fate.Deleted else fate)
-
 /** Deletes at many keys of a bucket: the bulk form of `ObjectStore.delete`, of objects and of versions. One engine does
   * it, which reports what became of each key, and a `Policy` decides what differs between its callers: `deleteKeys`
   * starts from keys, `change`, for background work, from changes, and `delete`, also for that, from entries already
@@ -346,6 +273,7 @@ object BulkDelete:
   */
 class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore):
   import BulkDelete.*
+  import BulkDeletePolicies.{Changing, Judged}
 
   private val client = gateway.service.client
 
@@ -479,6 +407,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     @volatile private var idsSeen = Set.empty[ByteString]
 
     private val versions = objects.versions
+    private val views = new VersionViews(buckets, versions)
 
     /** Settles every key of `batches`, in order. Answers false if the policy stopped it. If it fails, every key left
       * was settled as `Failed`
@@ -597,10 +526,10 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       for
         (held, unread) <- readAll(buckets.indexTree(bucket, record, deadlinePerRead = true), keys.map(_.key))
         index = keys.map(_.key).filterNot(unread.contains).map(key => key -> held.get(IndexEntries.indexKey(key)))
-        views <- versions.views(bucket, record, index, policy.readLanes)(policy.wanted)
-        failed = unread ++ views.collect { case (key, Failure(err)) => key -> err }
+        viewed <- views.views(bucket, record, index, policy.readLanes)(policy.wanted)
+        failed = unread ++ viewed.collect { case (key, Failure(err)) => key -> err }
         _ = if !policy.setsAside then failed.values.headOption.foreach(err => throw err)
-        seen = views.collect { case (key, Success(view)) => key -> view }
+        seen = viewed.collect { case (key, Success(view)) => key -> view }
         stale =
           if policy.leavesVersions then Set.empty[String]
           else seen.collect { case (key, view) if VersionPlan.isStale(BucketVersioning.of(record), view) => key }.toSet
