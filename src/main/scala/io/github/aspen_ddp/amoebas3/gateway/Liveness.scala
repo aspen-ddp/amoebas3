@@ -324,7 +324,10 @@ final class Liveness(gateway: Gateway,
               Future.unit
             else if !halted.get && clock() + Liveness.RetryMillis < until then
               RetryCounters.count("stamp.retry", RetryCounters.Kind.KeyChanged)
-              delay(Liveness.RetryMillis).flatMap(_ => nextStamp(until))
+              // Checked again: `halt`'s shutdown drops a delayed task only if it is not due yet. After a pause one that
+              // is overdue runs behind the deadline's check that called `exit`
+              delay(Liveness.RetryMillis).flatMap: _ =>
+                if halted.get then Future.unit else nextStamp(until)
             else
               scribe.warn(s"A stamp of gateway ${gateway.id} failed; the next tick tries again: $err")
               Future.unit
