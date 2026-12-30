@@ -51,7 +51,7 @@ class ObjectLockLifecycleSuite extends LifecycleFixtures:
   private def change(f: LifecycleFixture, key: String, place: Int)(to: IndexValue => IndexValue): Future[Unit] =
     f.alterArchived(key, place)(to(_).toByteArray)
 
-  /** `body` and the errors logged meanwhile about versions of the key `key` */
+  /** `body` and the errors logged meanwhile about versions of the key `key`, by other suites too */
   private def errorsOf[A](key: String)(body: => Future[A]): Future[(A, List[String])] =
     val lines = new ConcurrentLinkedQueue[String]
     val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
@@ -68,26 +68,28 @@ class ObjectLockLifecycleSuite extends LifecycleFixtures:
     yield nodes.asScala.toSet
 
   atest("of old versions, one retained, held or damaged stays; the retained one goes in the run after its date"):
+    // A key of its own: other suites log the same of theirs meanwhile
+    val key = "expired-damaged-lock"
     ending: _ =>
       for
         f <- lockedSetup(Old)
-        _ <- f.putSizes("k", 1 to 6*)
+        _ <- f.putSizes(key, 1 to 6*)
         until = inADay
-        _ <- change(f, "k", 1)(locked(retained(RetentionMode.Compliance, until)))
-        _ <- change(f, "k", 2)(locked(OnHold))
-        _ <- change(f, "k", 3)(damagedLock)
-        _ <- f.alterArchived("k", 4)(_ => Array[Byte](-1, -1))
-        (_, errors) <- errorsOf("k")(f.runOnce())
+        _ <- change(f, key, 1)(locked(retained(RetentionMode.Compliance, until)))
+        _ <- change(f, key, 2)(locked(OnHold))
+        _ <- change(f, key, 3)(damagedLock)
+        _ <- f.alterArchived(key, 4)(_ => Array[Byte](-1, -1))
+        (_, errors) <- errorsOf(key)(f.runOnce())
         left <- f.shapes
         _ = f.gateway.lockClock = () => until.toEpochMilli + 1
         _ <- f.nextDay()
         _ <- f.runOnce()
         later <- f.shapes
       yield
-        left shouldBe Map("k" -> List(6, 5, 4, 3, 0))
+        left shouldBe Map(key -> List(6, 5, 4, 3, 0))
         // The damaged lock, once. The version that does not parse is logged by the walk
         errors.count(_.contains("retention")) shouldBe 1
-        later shouldBe Map("k" -> List(6, 4, 3, 0))
+        later shouldBe Map(key -> List(6, 4, 3, 0))
 
   // In pages of 1 the newer ones of the pages before are counted apart from the page at hand
   for page <- List(1, 1000) do
