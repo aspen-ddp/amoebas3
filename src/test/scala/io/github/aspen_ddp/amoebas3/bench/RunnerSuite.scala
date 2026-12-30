@@ -72,6 +72,18 @@ class RunnerSuite extends AnyFunSuite:
     assert(p.invalid.isDefined)
     assert(elapsed < 1.0, s"took $elapsed s")
 
+  test("a point keeps what its first failed operation failed with, and the report shows it"):
+    val n = new java.util.concurrent.atomic.AtomicInteger()
+    val v = Fake("hot", _ => Future.failed(new IllegalStateException(s"boom ${n.incrementAndGet()}")))
+    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(0.millis, 10.seconds)), 20.seconds)
+    assert(p.firstFailure == Some("java.lang.IllegalStateException: boom 1"))
+    assert(Report.table(Seq(p)).contains("first failure of hot at concurrency 1, run 1: " + p.firstFailure.get))
+    assert(Report.jsonLine(p).contains(""""firstFailure":"java.lang.IllegalStateException: boom 1""""))
+    val fine = Await.result(Runner.point("p1", Fake("hot", _ => Future.successful(1L)), 1, 1, 1,
+      settings(0.millis, 50.millis)), 10.seconds)
+    assert(fine.firstFailure.isEmpty)
+    assert(Report.jsonLine(fine).contains(""""firstFailure":null"""))
+
   test("one failure among 1000 successes is valid, and 1 in 20 is not"):
     def run(failEvery: Int): Point =
       val n = new java.util.concurrent.atomic.AtomicInteger()

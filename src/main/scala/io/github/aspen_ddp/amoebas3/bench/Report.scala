@@ -26,10 +26,12 @@ object Report:
       s""""failures":${p.failures}""", s""""seconds":${num(p.seconds)}""", s""""p50Millis":${num(p.p50Millis)}""",
       s""""p99Millis":${num(p.p99Millis)}""", s""""retries":[${retries.mkString(",")}]""",
       s""""splits":{"end":${p.splits.end},"balanced":${p.splits.balanced},"many":${p.splits.many}}""",
-      s""""invalid":${p.invalid.fold("null")(str)}"""
+      s""""invalid":${p.invalid.fold("null")(str)}""", s""""firstFailure":${p.firstFailure.fold("null")(str)}"""
     ).mkString("{", ",", "}")
 
-  /** Per concurrency: medians over the repeats of hot and control, the ratio, retries per op and the verdict */
+  /** Per concurrency: medians over the repeats of hot and control, the ratio, retries per op and the verdict. Before
+    * the verdict, the first failure of each point that had one
+    */
   def table(points: Seq[Point]): String =
     val header = f"${"conc"}%5s ${"hot keys/s"}%12s ${"ctl keys/s"}%12s ${"ratio"}%8s ${"hot p50"}%9s " +
       f"${"hot p99"}%9s ${"ctl p50"}%9s ${"ctl p99"}%9s ${"hot retry/op"}%13s ${"ctl retry/op"}%13s " +
@@ -52,7 +54,9 @@ object Report:
       case Verdict.Fine => "verdict: fine"
       case Verdict.ChangeCalledFor(rs) => "verdict: a change is called for" + rs.map("\n  - " + _).mkString
       case Verdict.Invalid(rs) => "verdict: invalid" + rs.map("\n  - " + _).mkString
-    (header +: rows :+ v).mkString("\n")
+    val failures = points.flatMap: p =>
+      p.firstFailure.map(f => s"first failure of ${p.variant} at concurrency ${p.concurrency}, run ${p.run}: $f")
+    ((header +: rows) ++ failures :+ v).mkString("\n")
 
   /** The points of one pattern and gateway count: hot and control paired by concurrency, medians over the repeats */
   def verdict(points: Seq[Point]): Verdict =

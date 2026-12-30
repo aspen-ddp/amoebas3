@@ -41,13 +41,14 @@ trait Variant:
 
 /** The result of one run of one variant at one concurrency. `failures` and `retries` are of the measured window;
   * `retries` is the counters' delta over it, and `splits` the TKVL split counters' (process-wide, so every tree
-  * the process splits in the window, not only the point's)
+  * the process splits in the window, not only the point's). `firstFailure` is what the first operation to fail failed
+  * with, warm-up included
   */
 final case class Point(pattern: String, variant: String, gateways: Int, concurrency: Int, run: Int,
                        ops: Long, keys: Long, failures: Long, seconds: Double,
                        p50Millis: Double, p99Millis: Double,
                        retries: Map[(String, Kind), Long], invalid: Option[String],
-                       splits: SplitCounts = SplitCounts(0, 0, 0)):
+                       splits: SplitCounts = SplitCounts(0, 0, 0), firstFailure: Option[String] = None):
   def opsPerSecond: Double = if seconds > 0 then ops / seconds else 0.0
   def keysPerSecond: Double = if seconds > 0 then keys / seconds else 0.0
 
@@ -113,6 +114,7 @@ object Runner:
     val failures = new AtomicLong()
     val stopped = new AtomicBoolean(false)
     val invalid = new AtomicReference[Option[String]](None)
+    val firstFailure = new AtomicReference[Option[String]](None)
     val startSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
     val endSnapshot = new AtomicReference[Option[Map[(String, Kind), Long]]](None)
     val startSplits = new AtomicReference[Option[SplitCounts]](None)
@@ -181,7 +183,8 @@ object Runner:
                 keys.addAndGet(n)
                 latencies(writer) += ended - started
               issue(writer)
-            case Failure(_) =>
+            case Failure(err) =>
+              firstFailure.compareAndSet(None, Some(err.toString))
               totalFailures.incrementAndGet()
               if counted then failures.incrementAndGet()
               val fails = totalFailures.get()
@@ -205,7 +208,8 @@ object Runner:
       val rate = if fails * 100 > all then Some(s"$fails of $all operations failed (more than 1%)") else None
       val reason = invalid.get().orElse(rate).orElse(if ops.get() == 0 then Some("no operation completed") else None)
       Point(pattern, variant.name, gateways, concurrency, run, ops.get(), keys.get(), failures.get(), seconds,
-        percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason, splits)
+        percentile(sorted, 0.50), percentile(sorted, 0.99), RetryCounters.delta(start, end), reason, splits,
+        firstFailure.get())
 
   /** Of a sorted array of nanoseconds, in milliseconds (nearest rank) */
   private def percentile(sorted: Array[Long], p: Double): Double =
