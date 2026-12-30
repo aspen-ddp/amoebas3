@@ -79,6 +79,14 @@ class RunnerSuite extends AnyFunSuite:
     assert(p.firstFailure == Some("java.lang.IllegalStateException: boom 1"))
     assert(Report.table(Seq(p)).contains("first failure of hot at concurrency 1, run 1: " + p.firstFailure.get))
     assert(Report.jsonLine(p).contains(""""firstFailure":"java.lang.IllegalStateException: boom 1""""))
+    // The first may fail in the warm-up, and is then kept though it does not count
+    val m = new java.util.concurrent.atomic.AtomicInteger()
+    val cold = Fake("hot", _ =>
+      if m.incrementAndGet() == 1 then Future.failed(new IllegalStateException("cold start"))
+      else after(1.millis)(Future.successful(1L)))
+    val warmed = Await.result(Runner.point("p1", cold, 1, 4, 1, settings(1.second, 100.millis)), 20.seconds)
+    assert(warmed.failures == 0)
+    assert(warmed.firstFailure == Some("java.lang.IllegalStateException: cold start"))
     val fine = Await.result(Runner.point("p1", Fake("hot", _ => Future.successful(1L)), 1, 1, 1,
       settings(0.millis, 50.millis)), 10.seconds)
     assert(fine.firstFailure.isEmpty)

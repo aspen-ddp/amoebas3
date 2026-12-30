@@ -6,7 +6,9 @@ import io.github.aspen_ddp.amoebas3.accounts.{AccountBeingRemoved, AccountFixtur
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
 import io.github.aspen_ddp.amoebas3.codec.CleanupEntry
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, ListObjectsRequest, ListUploadsRequest}
+import io.github.aspen_ddp.asyncs3.storage.{
+  Authorize, ListedVersion, ListObjectsRequest, ListObjectVersionsRequest, ListUploadsRequest
+}
 import io.github.aspen_ddp.aspen.client.Transaction
 
 import com.google.protobuf.ByteString
@@ -21,32 +23,37 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
 
   /** Above the inline limit where the table's size is (queue, parts, large objects), so the pattern's data path runs */
   private val small = Sizes(small = 1024, part = 8 * 1024, queue = 5 * 1024, large = 64 * 1024, keys = 2000,
-    deleteBatch = 50, queueKeys = 4)
+    deleteBatch = 50, overwritten = 4)
 
-  /** Gateways that settle, free data and drain quickly. The stamp interval leaves a loaded suite room: a stamp not
-    * committed within two intervals exits the gateway (the slowest seen in full runs took about 220 ms)
+  /** Gateways that settle, free data and drain quickly: a gateway settles for three stamp intervals. One whose stamps
+    * do not commit for two exits, and its point with it, which `prefilling` is for
     */
   private val quick: GatewayConfig => GatewayConfig =
     _.copy(stampInterval = 500.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
 
-  /** `quick`, for a pattern that prefills all its keys. The 64 writers of the prefill and the in-memory hosts share the
+  /** `quick`, for a pattern that prefills its keys. The 64 writers of the prefill and the in-memory hosts share the
     * test's one thread, so a stamp waits there for its turn, for a second or more on a loaded machine. The stamp
     * interval is the bench's own
     */
   private val prefilling: GatewayConfig => GatewayConfig = quick.andThen(_.copy(stampInterval = 2.seconds))
 
-  /** "every pattern runs" waits for the settle periods of 14 points, 48 s in all */
-  override def testTimeout: FiniteDuration = 240.seconds
+  private val EveryPattern = "every pattern runs: hot and control points are valid"
+
+  /** `EveryPattern` waits for the settle periods of 16 points, 60 s in all */
+  override def testTimeoutFor(testName: String): FiniteDuration =
+    if testName == EveryPattern then 240.seconds else testTimeout
 
   private def patterns(name: String, partLimit: Int = 10000, sizes: Sizes = small,
-                       tuning: GatewayConfig => GatewayConfig = quick): (Variant, Variant) =
-    Patterns(name, client, ServiceName, Owner, 1, sizes, partLimit, tuning, drainBound = 20.seconds)
+                       tuning: Option[GatewayConfig => GatewayConfig] = None): (Variant, Variant) =
+    Patterns(name, client, ServiceName, Owner, 1, sizes, partLimit,
+      tuning.getOrElse(if Prefilled(name) then prefilling else quick), drainBound = 20.seconds)
 
   /** The keys of `bucket`, read through `v`'s gateways */
   private def keysOf(v: BenchVariant): Future[Vector[String]] =
     v.gateways.backend(0).listObjects(ListObjectsRequest(Authorize.Always, v.bucket)).map(_.objects.map(_.key))
 
-  private val settings = BenchSettings(concurrency = List(2), warmup = 100.millis, duration = 500.millis, repeat = 1)
+  /** The window is one in which a pause of the JVM leaves time for an operation: a point without one is invalid */
+  private val settings = BenchSettings(concurrency = List(2), warmup = 100.millis, duration = 2.seconds, repeat = 1)
 
   private def sleep(millis: Long): Future[Unit] = client.after(millis.millis)
 
@@ -54,6 +61,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
     (0 until n).foldLeft(Future.unit)((acc, i) => acc.flatMap(_ => f(i).map(_ => ())))
 
   private val KeysRunOut = Set("delete-objects", "bulk-delete", "delete-beside")
+
+  /** The patterns that write their keys before the point */
+  private val Prefilled = KeysRunOut + "overwrite"
 
   test("the patterns whose keys run out take no warm-up"):
     Patterns.names.map(n => n -> Patterns.warmup(n, 5.seconds)) shouldBe
@@ -72,9 +82,9 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
       (later :: together).distinct shouldBe List(account.id)
       removing shouldBe AccountBeingRemoved("amoebas3-bench")
 
-  atest("every pattern runs: hot and control points are valid"):
+  atest(EveryPattern):
     def run(name: String): Future[List[Point]] =
-      val (hot, control) = patterns(name, tuning = if KeysRunOut(name) then prefilling else quick)
+      val (hot, control) = patterns(name)
       // A consumable pattern takes no warm-up. delete-objects measures a longer window, as the bench does
       // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms, and so can a
       // bulk-delete's of 100. delete-beside's DELETEs run beside such a request
@@ -200,7 +210,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
 
   atest("a point's teardown waits until its gateways have freed the data it replaced"):
     // Frees due well after the overwrites, so none is freed before they are counted; the teardown waits for them
-    val (hot, _) = patterns("queue", tuning = quick.andThen(_.copy(dataGracePeriod = 5.seconds)))
+    val (hot, _) = patterns("queue", tuning = Some(quick.andThen(_.copy(dataGracePeriod = 5.seconds))))
     val v = hot.asInstanceOf[BenchVariant]
     val run =
       for
@@ -318,6 +328,33 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
         stopped.size should be < 449
         later shouldBe stopped
     run.transformWith(r => v.teardown().transform(_ => r))
+
+  atest("an overwrite operation replaces one of the prefilled keys, and only the hot side keeps what it replaces"):
+    val (hot, control) = patterns("overwrite")
+    /** After 6 operations, each version's key, whether it is the latest and whether it is the null version */
+    def versions(side: Variant): Future[Vector[(String, Boolean, Boolean)]] =
+      val v = side.asInstanceOf[BenchVariant]
+      val run =
+        for
+          _ <- v.setup(2)
+          prefilled <- keysOf(v)
+          _ = prefilled shouldBe (0 until 4).map(i => s"k000$i")
+          _ <- sequentially(6)(i => v.op(i % 2).map { n => n shouldBe 1L; n })
+          listed <- v.gateways.backend(0).listObjectVersions(ListObjectVersionsRequest(Authorize.Always, v.bucket))
+        yield
+          listed.versions.map:
+            case ListedVersion.Object(info, isLatest) => (info.key, isLatest, info.versionId.contains("null"))
+            case marker => fail(s"a delete marker: $marker")
+      run.transformWith(r => v.teardown().transform(_ => r))
+    for
+      _ <- newService(ServiceName)
+      kept <- versions(hot)
+      replaced <- versions(control)
+    yield
+      kept.size shouldBe 10
+      kept.count(_._2) shouldBe 4
+      kept.filter(_._3) shouldBe empty
+      replaced shouldBe (0 until 4).map(i => (s"k000$i", true, true))
 
   atest("a queue point and a large-puts point leave no live objects in their bucket after teardown"):
     def leftOver(name: String): Future[(Vector[String], Long)] =

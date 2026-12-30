@@ -22,11 +22,14 @@ abstract class AmoebaS3Suite extends IntegrationTestSuite:
   /** How long a test may run (real time) before it fails, so that a hang fails its test rather than the run */
   def testTimeout: FiniteDuration = 120.seconds
 
-  /** Runs each test with `testTimeout`: past it the test fails, and the fixture's teardown runs, while the test's
-    * future is left behind
+  /** `testTimeout`, for a suite one of whose tests takes longer than the others */
+  def testTimeoutFor(testName: String): FiniteDuration = testTimeout
+
+  /** Runs each test for `testTimeoutFor` it at most: past it the test fails, and the fixture's teardown runs, while the
+    * test's future is left behind
     */
   override def withFixture(test: NoArgAsyncTest): FutureOutcome =
-    val limit = testTimeout
+    val limit = testTimeoutFor(test.name)
     super.withFixture(new NoArgAsyncTest:
       val configMap = test.configMap
       val name = test.name
@@ -87,7 +90,7 @@ object AmoebaS3Suite:
   val Owner: AccountId = AccountId.hashOf("owner")
   val Stranger: AccountId = AccountId.hashOf("stranger")
 
-  /** The timers of `testTimeout`, on a daemon thread of their own: a hang of the test's threads does not stop them */
+  /** The timers of `testTimeoutFor`, on a daemon thread of their own: a hang of a test's threads does not stop them */
   private val timers = Executors.newSingleThreadScheduledExecutor: r =>
     val t = new Thread(r, "amoebas3-test-timeout")
     t.setDaemon(true)

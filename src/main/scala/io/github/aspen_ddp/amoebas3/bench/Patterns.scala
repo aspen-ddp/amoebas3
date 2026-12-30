@@ -24,13 +24,13 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Random, Success}
 
-/** The bench's sizes: `small` (rising-keys), `part` (one-upload), `queue` (queue: above the inline limit, so each
-  * overwrite queues a data free), `large` (large-puts: 4 segments), `keys` (the prefilled keys of delete-objects,
-  * bulk-delete and delete-beside), `deleteBatch` (the keys of one DeleteObjects request) and `queueKeys` (the keys the
-  * queue pattern overwrites)
+/** The bench's sizes: `small` (rising-keys, overwrite and the patterns that delete prefilled keys), `part`
+  * (one-upload), `queue` (queue: above the inline limit, so each overwrite queues a data free), `large` (large-puts: 4
+  * segments), `keys` (the prefilled keys of delete-objects, bulk-delete and delete-beside), `deleteBatch` (the keys of
+  * one DeleteObjects request) and `overwritten` (the keys that queue and overwrite overwrite)
   */
 final case class Sizes(small: Int = 1024, part: Int = 1 << 20, queue: Int = 64 << 10, large: Int = 32 << 20,
-                       keys: Int = 20000, deleteBatch: Int = 1000, queueKeys: Int = 1000)
+                       keys: Int = 20000, deleteBatch: Int = 1000, overwritten: Int = 1000)
 
 /** A random body of `size` bytes, sent as chunks of 64 KiB; its digests computed once */
 private[bench] final class Payload(size: Int):
@@ -137,12 +137,14 @@ private[bench] final class BenchVariant(val name: String,
           .map(_ => r.context.gateways.stop())
       case _ => Future.unit
 
-/** The bench's seven patterns, each a pair of variants (hot, control) differing only in spreading their writes; but
-  * delete-beside's differ in whether DeleteObjects run beside their DELETEs
+/** The bench's eight patterns, each a pair of variants (hot, control) differing only in spreading their writes; but
+  * delete-beside's differ in whether DeleteObjects run beside their DELETEs, and overwrite's in whether their bucket
+  * keeps versions
   */
 object Patterns:
   val names: List[String] =
-    List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "delete-beside", "large-puts")
+    List("rising-keys", "one-upload", "queue", "delete-objects", "bulk-delete", "delete-beside", "large-puts",
+      "overwrite")
 
   /** The name of the account that owns the bench's buckets and objects */
   val AccountName = "amoebas3-bench"
@@ -241,8 +243,8 @@ object Patterns:
         def key(i: Int) = f"k$i%04d"
         def overwrite(ctx: PointContext): Future[Workload] =
           ready(new Workload:
-            def op(writer: Int): Future[Long] = put(ctx, writer, key(Random.nextInt(sizes.queueKeys)), payload)
-            override def finish(): Future[Unit] = deleteAll(ctx, (0 until sizes.queueKeys).map(key)))
+            def op(writer: Int): Future[Long] = put(ctx, writer, key(Random.nextInt(sizes.overwritten)), payload)
+            override def finish(): Future[Unit] = deleteAll(ctx, (0 until sizes.overwritten).map(key)))
         both((1, 1), (true, false))(overwrite, overwrite)
       case "delete-objects" =>
         val payload = Payload.of(sizes.small)
@@ -303,6 +305,17 @@ object Patterns:
             override def finish(): Future[Unit] =
               deleteAll(ctx, for w <- 0 until ctx.concurrency; i <- 0 until 4 yield key(w, i)))
         both((1, 4), (true, true))(puts, puts)
+      case "overwrite" =>
+        val payload = Payload.of(sizes.small)
+        val keys = Vector.tabulate(sizes.overwritten)(i => f"k$i%04d")
+        // Every key is there before the point, so that each operation overwrites. The point leaves its bucket as it is,
+        // tens of thousands of versions on the hot side: they are inline, as those of delete-objects
+        def overwrite(ctx: PointContext): Future[Workload] =
+          putAll(ctx, keys, payload).map: _ =>
+            w => put(ctx, w, keys(Random.nextInt(keys.size)), payload)
+        both((1, 1), (true, true))(
+          ctx => keepVersions(ctx).flatMap(_ => overwrite(ctx)),
+          overwrite)
       case other =>
         throw new IllegalArgumentException(s"No bench pattern $other (patterns: ${names.mkString(", ")})")
 
@@ -316,19 +329,32 @@ object Patterns:
   /** `PrefillWriters` writers PUT `n` objects of `payload` at random keys; the keys, in the order written */
   private def prefill(ctx: PointContext, n: Int, payload: Payload)
                      (using ExecutionContext): Future[ConcurrentLinkedQueue[String]] =
-    val keys = new ConcurrentLinkedQueue[String]()
+    putAll(ctx, Vector.fill(n)(UUID.randomUUID().toString), payload)
+
+  /** `PrefillWriters` writers PUT an object of `payload` at each of `keys`; the keys, in the order written */
+  private def putAll(ctx: PointContext, keys: Vector[String], payload: Payload)
+                    (using ExecutionContext): Future[ConcurrentLinkedQueue[String]] =
+    val written = new ConcurrentLinkedQueue[String]()
     val next = new AtomicInteger(0)
     def writer(w: Int): Future[Unit] =
-      if next.getAndIncrement() < n then
-        val key = UUID.randomUUID().toString
-        put(ctx, w, key, payload).flatMap: _ =>
-          keys.add(key)
+      val i = next.getAndIncrement()
+      if i < keys.size then
+        put(ctx, w, keys(i), payload).flatMap: _ =>
+          written.add(keys(i))
           writer(w)
       else
         Future.unit
-    Future.traverse((0 until PrefillWriters).toList)(writer).map(_ => keys)
+    Future.traverse((0 until PrefillWriters).toList)(writer).map(_ => written)
 
-  /** Deletes `keys` of the point's bucket (those not there too), by DeleteObjects of up to 1000 keys at a time */
+  /** Has the point's bucket keep versions */
+  private def keepVersions(ctx: PointContext): Future[Unit] =
+    ctx.backend(0).putBucketVersioning(PutBucketVersioningRequest(
+      Authorization.authorize(ctx.owner, S3Action.PutBucketVersioning, ctx.bucket, None), ctx.bucket,
+      BucketVersioning.Enabled))
+
+  /** Deletes `keys` of the point's bucket (those not there too), by DeleteObjects of up to 1000 keys at a time. For a
+    * bucket that keeps no versions: in another it would only add delete markers, and free nothing
+    */
   private def deleteAll(ctx: PointContext, keys: Seq[String])(using ExecutionContext): Future[Unit] =
     keys.grouped(1000).foldLeft(Future.unit): (prior, batch) =>
       prior.flatMap: _ =>
