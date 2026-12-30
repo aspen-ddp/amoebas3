@@ -28,7 +28,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.Future
-import scala.util.{Success, Try}
+import scala.util.{Failure, Success, Try}
 
 /** The checks of AspenBackend's operations: how many reads of a bucket's record they take, and what becomes of a
   * request whose grant is revoked, or whose bucket is recreated by another account, while it runs. Which operation asks
@@ -247,6 +247,7 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
       ("a hold lifted", Set(), on(held)(hold(LegalHold.Off))),
       ("a hold lifted, none being on", Set(), on(ObjectLock.None)(hold(LegalHold.Off))),
       ("governance shortened by a bypass", Set(), on(retained)(retain(sooner, bypassing))),
+      // It also needs the right to delete a version, the owner's alone as well: only the row above tests the bypass
       ("a version deleted by a bypass", Set(), on(retained)(delete)),
       ("the retention seen", Set(Grantee, Both), on(retained)(see(S3Action.GetObjectRetention))),
       ("the hold seen", Set(Grantee, Both), on(held)(see(S3Action.GetObjectLegalHold))),
@@ -271,14 +272,16 @@ class PermissionsSuite extends AmoebaS3Suite with AccountFixtures:
         _ <- grants.set(Locked, Writer, Set(Write))
         _ <- grants.set(Locked, Both, Set(Read, Write))
         asked = for (what, allowed, ask) <- lockRights(f); (who, account) <- accounts yield
-          (s"$what by $who: ", account == Owner || allowed(account), () => ask(account))
+          (s"$what by $who", account == Owner || allowed(account), () => ask(account))
         // One after another: they change one key
         answers <- asked.foldLeft(Future.successful(Vector.empty[Try[Any]])):
           case (done, (_, _, ask)) => done.flatMap(all => ask().transform(answer => Success(all :+ answer)))
       yield
-        for ((clue, may, _), answer) <- asked.zip(answers) do
-          withClue(clue):
-            if may then answer.get else answer.failed.get shouldBe an[S3Error.AccessDenied]
+        val wrong = asked.zip(answers).collect:
+          case ((what, true, _), Failure(err)) => s"$what: $err"
+          case ((what, false, _), answer) if !answer.failed.toOption.exists(_.isInstanceOf[S3Error.AccessDenied]) =>
+            s"$what: $answer"
+        wrong shouldBe empty
         answers.size shouldBe 13 * 5
 
   // Reads
