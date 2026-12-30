@@ -13,7 +13,7 @@ import com.google.protobuf.ByteString
 
 import java.util.UUID
 import scala.concurrent.Future
-import scala.concurrent.duration.{Duration, DurationInt, DurationLong}
+import scala.concurrent.duration.{Duration, DurationInt, DurationLong, FiniteDuration}
 
 /** Each pattern for a moment at concurrency 2 on the in-memory system, sizes small */
 class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtures:
@@ -28,6 +28,15 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
     */
   private val quick: GatewayConfig => GatewayConfig =
     _.copy(stampInterval = 500.millis, dataGracePeriod = 500.millis, cleanupPollInterval = 200.millis)
+
+  /** `quick`, for a pattern that prefills all its keys. The 64 writers of the prefill and the in-memory hosts share the
+    * test's one thread, so a stamp waits there for its turn, for a second or more on a loaded machine. The stamp
+    * interval is the bench's own
+    */
+  private val prefilling: GatewayConfig => GatewayConfig = quick.andThen(_.copy(stampInterval = 2.seconds))
+
+  /** "every pattern runs" waits for the settle periods of 14 points, 48 s in all */
+  override def testTimeout: FiniteDuration = 240.seconds
 
   private def patterns(name: String, partLimit: Int = 10000, sizes: Sizes = small,
                        tuning: GatewayConfig => GatewayConfig = quick): (Variant, Variant) =
@@ -65,7 +74,7 @@ class PatternsSuite extends AmoebaS3Suite with CleanupFixtures with AccountFixtu
 
   atest("every pattern runs: hot and control points are valid"):
     def run(name: String): Future[List[Point]] =
-      val (hot, control) = patterns(name)
+      val (hot, control) = patterns(name, tuning = if KeysRunOut(name) then prefilling else quick)
       // A consumable pattern takes no warm-up. delete-objects measures a longer window, as the bench does
       // (BenchSettings.ShortestWindows): under a loaded suite a request of 50 keys can outlast 500 ms, and so can a
       // bulk-delete's of 100. delete-beside's DELETEs run beside such a request
