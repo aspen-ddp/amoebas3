@@ -403,18 +403,20 @@ class ServeSuite extends AmoebaS3Suite with CleanupFixtures:
       aExits.calls.get shouldBe 1
       bExits.calls.get shouldBe 0
 
+  // A's interval is one that a pause of the JVM does not outlast: A exits once no stamp committed for two, and B would
+  // then find the stamp still, and take it
   atest("a non-forced start of a running gateway is refused and exits"):
     val aExits = Exits()
     val bExits = Exits()
     for
       service <- newService()
-      a <- serve(options(300.millis), aExits)
+      a <- serve(options(1.second), aExits)
       _ <- a.liveness
       b <- serve(options(300.millis), bExits, startGateway = secondProcess(a.gateway))
       err <- b.liveness.failed
       (_, message) <- bExits.first.future
       before <- Liveness.read(service, a.gateway.stateObject)
-      _ <- sleep(700)
+      _ <- sleep(2300)
       after <- Liveness.read(service, a.gateway.stateObject)
     yield
       err shouldBe GatewayRunning(a.gateway.id)

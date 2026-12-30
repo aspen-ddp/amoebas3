@@ -136,14 +136,19 @@ class RunnerSuite extends AnyFunSuite:
     assert((System.nanoTime() - started) / 1e9 < 5.0)
     assert(p.ops == 30, s"ops = ${p.ops}")
 
+  // Counted well within the warm-up and well within the window, so that a pause of the JVM moves none across an edge
   test("retries are the counters' delta over the window"):
+    val first = new java.util.concurrent.atomic.AtomicLong(0L)
+    val inWindow = new java.util.concurrent.atomic.AtomicBoolean()
     val v = Fake("hot", _ =>
-      RetryCounters.count("fake.site", Kind.Aborted)
+      if first.compareAndSet(0L, System.nanoTime()) then
+        (1 to 5).foreach(_ => RetryCounters.count("fake.site", Kind.Aborted))
+      else if System.nanoTime() - first.get() > 1500.millis.toNanos && !inWindow.getAndSet(true) then
+        (1 to 7).foreach(_ => RetryCounters.count("fake.site", Kind.Aborted))
       after(5.millis)(Future.successful(1L)))
-    val p = Await.result(Runner.point("p1", v, 1, 2, 1, settings(100.millis, 400.millis)), 10.seconds)
+    val p = Await.result(Runner.point("p1", v, 1, 2, 1, settings(1.second, 1500.millis)), 10.seconds)
     assert(p.invalid.isEmpty)
-    val counted = p.retries(("fake.site", Kind.Aborted))
-    assert(math.abs(counted - p.ops) <= 2, s"counted $counted, ops ${p.ops}")
+    assert(p.retries(("fake.site", Kind.Aborted)) == 7)
 
   test("verdict: 70% of control is fine, 69% calls for a change; retries per op 1 above the control's call for one"):
     def runs(hot: Double, retries: Long = 0, controlRetries: Long = 0): Seq[Point] =

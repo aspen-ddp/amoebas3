@@ -391,18 +391,17 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
       entries.map(_.exists(_.value.isObject)) shouldBe List(true, true)
 
   atest("a long sweep does not make the stamp's holder exit"):
-    val Entries = 2000
+    val Sample = 500
     val Interval = 500L
     val exits = new AtomicInteger(0)
-    // Sweeps until every entry is retired: a retirement whose guard a stamp moved first is left for the next sweep
-    def sweepAll(sweep: InFlightSweep, retired: Int, passes: Int): Future[Int] =
-      if retired >= Entries || passes == 0 then Future.successful(retired)
-      else sweep.sweepOnce().flatMap(n => sweepAll(sweep, retired + n, passes - 1))
-    for
-      f <- setup(stampInterval = Interval.millis)
-      // Abandoned entries as a crash leaves them; their root objects are only queued, never freed here
-      // One batch after another: batches inserting into one node at once would collide
-      _ <- (0 until Entries).grouped(25).foldLeft(Future.unit): (prior, batch) =>
+    // Sweeps until all entries are retired: a retirement whose guard a stamp moved first is left for the next sweep
+    def sweepAll(sweep: InFlightSweep, entries: Int, retired: Int, passes: Int): Future[Int] =
+      if retired >= entries || passes == 0 then Future.successful(retired)
+      else sweep.sweepOnce().flatMap(n => sweepAll(sweep, entries, retired + n, passes - 1))
+    // Abandoned entries as a crash leaves them; their root objects are only queued, never freed here
+    // One batch after another: batches inserting into one node at once would collide
+    def abandon(f: Fixture, entries: Int): Future[Unit] =
+      (0 until entries).grouped(25).foldLeft(Future.unit): (prior, batch) =>
         prior.flatMap: _ =>
           client.transact: tx =>
             given Transaction = tx
@@ -411,19 +410,28 @@ class InFlightSweepSuite extends AmoebaS3Suite with CleanupFixtures:
               TKVLInsert(InFlightEntries.key(UUID.randomUUID()),
                 Value(InFlightEntries.objectUpload(f.gateway.stateObject).toByteArray), requireDoesNotExist = true)
             f.gateway.inFlight(settled = false).prepareUpdates(inserts, Nil)
-      _ <- Liveness(f.gateway, StampRole.Own(force = false), _ => exits.incrementAndGet()).start(() => ())
+    def timed(sweep: InFlightSweep): Future[(Int, Long)] =
+      val t0 = System.nanoTime()
+      sweep.sweepOnce().map(n => (n, (System.nanoTime() - t0) / 1000000))
+    for
+      f <- setup(stampInterval = Interval.millis)
       sweep = InFlightSweep(f.gateway)
-      t0 = System.nanoTime()
-      first <- sweep.sweepOnce()
-      sweptMillis = (System.nanoTime() - t0) / 1000000
-      retired <- sweepAll(sweep, first, 10)
+      // So many entries that their sweep would take 16 intervals at the speed of this one, however fast the machine is.
+      // It takes about half of that, as the code is warm by then
+      _ <- abandon(f, Sample)
+      (_, sampleMillis) <- timed(sweep)
+      entries = (Sample * 16 * Interval / math.max(sampleMillis, 1L)).toInt.min(40000)
+      _ <- abandon(f, entries)
+      _ <- Liveness(f.gateway, StampRole.Own(force = false), _ => exits.incrementAndGet()).start(() => ())
+      (first, sweptMillis) <- timed(sweep)
+      retired <- sweepAll(sweep, entries, first, 10)
       // Its Liveness stops with the gateway: nothing stamps after the test
       _ = f.gateway.stop()
     yield
       exits.get shouldBe 0
       // The first sweep spans many intervals, so its retirements' guards meet many stamps
       sweptMillis should be > 4 * Interval
-      retired shouldBe Entries
+      retired shouldBe entries
 
   atest("a commit racing the sweep: whichever commits first changes the entry, the other changes nothing"):
     audited: _ =>
