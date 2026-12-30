@@ -220,7 +220,7 @@ class VersionPlanSuite extends AnyFunSuite:
     test(s"Remove, $state, of ids that are nowhere: nothing"):
       for current <- List(None, Some(versioned), Some(damaged(7))) do
         val needs = VersionPlan.needs(state, current, remove(OtherId))
-        assert(needs == Needs(Set(OtherId), next = false, all = current.exists(_.damaged.isDefined)))
+        assert(needs == Needs(Set(OtherId), next = false, all = false))
         assert(plan(state, view(current), remove(OtherId)) == Unchanged)
         assert(plan(state, view(current), remove()) == Unchanged)
 
@@ -332,7 +332,7 @@ class VersionPlanSuite extends AnyFunSuite:
       assert(plan(Never, view(None), change) == Unchanged)
     assert(plan(Never, view(Some(unversioned)), remove(OtherId)) == Unchanged)
     for change <- List(delete, remove(Versions.idOf(damaged(7).value))) do
-      assert(VersionPlan.needs(Never, Some(damaged(7)), change) == Needs(Set.empty, next = false))
+      assert(VersionPlan.needs(Never, Some(damaged(7)), change) == Needs(Set.empty, next = false, all = true))
       assert(plan(Never, view(Some(damaged(7))), change) == gone.copy(freed = Vector.empty))
 
   test("Never: a current value with a version means that the record is stale, for every change"):
@@ -340,6 +340,20 @@ class VersionPlanSuite extends AnyFunSuite:
     for held <- List(versioned, currentNull, currentMarker) do
       for change <- changes.map(_._2) ::: List(remove(Versions.idOf(held.value)), remove(OtherId)) do
         assertThrows[StaleRecord](plan(Never, view(Some(held)), change))
+
+  test("Never: an archived version under a damaged value means the same, for every change"):
+    for change <- changes.map(_._2) ::: List(remove(Versions.idOf(damaged(7).value)), remove(OldId)) do
+      assert(VersionPlan.needs(Never, Some(damaged(7)), change) == Needs(Set.empty, next = false, all = true))
+      assertThrows[StaleRecord](plan(Never, view(Some(damaged(7)), Map(OldId -> old)), change))
+
+  test("a null version named that is not there is no longer named by a Suspended write, and its removal is nothing"):
+    val write = VersionChange.Write(entry(9))
+    assert(VersionPlan.needs(Suspended, Some(versioned), write) == Needs(Set(NullId), next = false))
+    assert(plan(Suspended, view(Some(versioned)), write) == VersionPlan(
+      Some(NewIndex.Put(Versions.withVersion(obj(9), ObjectVersion(Now, 71, isNull = true, lastPromotion = 44)))),
+      Some(VersionedId -> versionedArchived), Vector.empty, Vector.empty, Some(NewId)))
+    for state <- List(Enabled, Suspended) do
+      assert(plan(state, view(Some(versioned)), remove(NullId)) == Unchanged)
 
   test("a value read is held as it is, and a damaged one keeps its bytes"):
     assert(Held.read("key", versioned.value.toByteArray, revision(2)) == versioned)
@@ -440,11 +454,12 @@ class VersionPlanSuite extends AnyFunSuite:
           val named = model.filter(_ => random.nextInt(each) == 0).map(nameOf)
           val nowhere = Option.when(random.nextInt(4) == 0)(VersionId(clock, random.nextLong()))
           VersionChange.Remove((named ++ nowhere).toSet)
-      // Now and then by a record read before versioning was set. Over a damaged value nothing tells that it is stale
-      val stale = state != Never && !model.exists(_.damaged) && random.nextInt(15) == 0
+      // Now and then by a record read before versioning was set. Over a damaged value only an archived version tells
+      // that it is stale
+      val stale = state != Never && random.nextInt(15) == 0
       val by = if stale then Never else state
       history += s"$by at $clock: ${describe(change)}"
-      if by == Never && model.headOption.exists(!_.plain) && !model.head.damaged then
+      if by == Never && model.headOption.exists(head => if head.damaged then model.size > 1 else !head.plain) then
         assertThrows[StaleRecord](VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong()))
       else
         val made = VersionPlan(by, viewFor(by, change), change, clock, () => random.nextLong())
@@ -513,6 +528,7 @@ class VersionPlanSuite extends AnyFunSuite:
       if by == Never then
         assert(made.written.isEmpty)
         model = List(Version(value, VersionId(clock, 0), isNull = true, plain = true))
+        promotion = 0
       else
         // A damaged current version is lost
         val lost = model.headOption.exists(_.damaged)

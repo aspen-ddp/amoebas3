@@ -22,7 +22,8 @@ object Held:
 
 /** What is known of a key: `current` None if absent or a tombstone (`indexRevision` is then the tombstone's), the
   * archived versions read, by the id in their tree key, and `next`, the newest archived one that the change leaves.
-  * `VersionPlan.needs` says what must be there. A version it asks for that is not here counts as not there
+  * `VersionPlan.needs` says what must be there. A version it asks for that is not here counts as not there, and a
+  * `next` of None that none is left: it never means that nobody looked
   */
 final case class KeyView(current: Option[Held], indexRevision: Option[ObjectRevision],
                          archived: Map[VersionId, Held], next: Option[(VersionId, Held)])
@@ -69,27 +70,31 @@ object VersionPlan:
     case AsStored(bytes: ByteString)
     case Tombstone
 
-  /** What `apply` must be given: ids to look up in the versions tree, whether `next`, and whether `archived` must have
-    * every archived version of the key, by a walk, as the current value is damaged and does not name the null version
+  /** What `apply` must be given: ids to look up in the versions tree, whether `next`, and whether the key's archived
+    * versions must be walked, as the current value is damaged and does not name the null version. Such a walk, `all`,
+    * need keep in `archived` only the newest version that stays, the null version and those of the ids asked for that
+    * it meets: a key may have any number of versions, and a gateway's memory is bounded
     */
   final case class Needs(ids: Set[VersionId], next: Boolean, all: Boolean = false)
 
-  /** The bucket's record says that it never had versioning, and the key's current value that it had: the record was
-    * read before versioning was set. The change is to be made again with a fresh one
+  /** The bucket's record says that it never had versioning, and the key that it had, by its current value or, if that
+    * is damaged, by an archived version: the record was read before versioning was set. The change is to be made again
+    * with a fresh one
     */
   final class StaleRecord extends Exception("The bucket's record was read before its versioning was set")
 
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 
   def needs(state: Versioning, current: Option[Held], change: VersionChange): Needs =
+    val damaged = current.exists(_.damaged.isDefined)
     if state.isVersioningNever then
-      Needs(Set.empty, next = false)
+      Needs(Set.empty, next = false, all = damaged)
     else
-      val damaged = current.exists(_.damaged.isDefined)
       change match
         case VersionChange.Remove(ids) =>
           val currentId = current.map(held => Versions.idOf(held.value))
-          Needs(ids -- currentId, next = currentId.exists(ids), all = damaged)
+          val goes = currentId.exists(ids)
+          Needs(ids -- currentId, next = goes, all = damaged && goes)
         case _: (VersionChange.Write | VersionChange.Delete) =>
           val replaced =
             if state.isVersioningSuspended then
@@ -99,12 +104,12 @@ object VersionPlan:
           Needs(replaced.toSet, next = false, all = damaged)
 
   /** `random` makes the new version's id and a promotion's mark, `now` is the time of the change. In a bucket that
-    * never had versioning a current value with a version is `StaleRecord`. A state that is not known counts as enabled,
-    * which destroys nothing
+    * never had versioning a current value with a version is `StaleRecord`, and so is any archived version. A state that
+    * is not known counts as enabled, which destroys nothing
     */
   def apply(state: Versioning, view: KeyView, change: VersionChange, now: Long, random: () => Long): VersionPlan =
     if state.isVersioningNever then
-      unversioned(view.current, change)
+      unversioned(view, change)
     else
       change match
         case VersionChange.Write(entry) => add(state, view, IndexValue().withEntry(entry), now, random)
@@ -113,8 +118,9 @@ object VersionPlan:
         case VersionChange.Remove(ids) => remove(view, ids, random)
 
   /** A change in a bucket that never had versioning: a key has one value or none */
-  private def unversioned(current: Option[Held], change: VersionChange): VersionPlan =
-    if current.exists(held => Versions.hasVersion(held.value)) then
+  private def unversioned(view: KeyView, change: VersionChange): VersionPlan =
+    val current = view.current
+    if current.exists(held => Versions.hasVersion(held.value)) || view.archived.nonEmpty then
       throw new StaleRecord
     val deleted =
       if current.isDefined then
@@ -213,7 +219,9 @@ object VersionPlan:
       case Some(bytes) => NewIndex.AsStored(bytes)
       case None => NewIndex.Put(Versions.withoutNullVersion(current.value))
 
-  /** Where the key's archived null version is: named by the current value or, if that is damaged, found among all */
+  /** Where the key's archived null version is: named by the current value or, if that is damaged, found among those
+    * read. If the change removes archived versions alone, those are the ones it names: then it is known only if it goes
+    */
   private def archivedNull(view: KeyView): Option[VersionId] =
     view.current.flatMap: current =>
       if current.damaged.isDefined then
