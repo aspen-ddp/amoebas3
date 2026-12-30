@@ -379,6 +379,12 @@ final class Gateway private[gateway] (val service: Service,
     */
   @volatile private[amoebas3] var beforeLifecyclePage: Option[Key] => Future[Unit] = _ => Future.unit
 
+  /** A test seam: called each time a lifecycle run of this gateway reads its bucket anew, with 1 once it has the
+    * bucket's record, and with 2 once it has the settings object too, before it reads the record again. The run waits
+    * for the future it returns, whose failure counts as that of a read
+    */
+  @volatile private[amoebas3] var betweenLifecycleReads: Int => Future[Unit] = _ => Future.unit
+
   /** A test seam: called with the keys of each batch of objects that a lifecycle run of this gateway has staged for
     * deletion, whose commit waits for the future it returns, and fails if that does
     */

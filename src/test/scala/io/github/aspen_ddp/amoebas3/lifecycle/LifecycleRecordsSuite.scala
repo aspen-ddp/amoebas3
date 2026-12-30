@@ -60,6 +60,19 @@ class LifecycleRecordsSuite extends AnyFunSuite with Matchers:
         an[IllegalStateException] should be thrownBy
           decode(encode(Stored(Id, LifecycleConfiguration(Full.rules :+ damaged))))
 
+  // A 0 may be a number that was lost, by which every old version would go
+  test("a number of newer versions to keep that no request can ask for is refused"):
+    for kept <- List(0, -1, 101) do
+      withClue(kept):
+        val damaged = LifecycleRule("rule", enabled = true, LifecycleFilter(), None, None,
+          Some(NoncurrentExpiration(1, Some(kept))))
+        an[IllegalStateException] should be thrownBy
+          decode(encode(Stored(Id, LifecycleConfiguration(Full.rules :+ damaged))))
+    for kept <- List(1, 100) do
+      val rules = LifecycleConfiguration(Vector(LifecycleRule("rule", enabled = true, LifecycleFilter(), None, None,
+        Some(NoncurrentExpiration(1, Some(kept))))))
+      decode(encode(Stored(Id, rules))) shouldBe Some(Stored(Id, rules))
+
   // It would match every object
   test("a rule that lost its filter is refused"):
     val settings = LifecycleSettings.parseFrom(encode(Stored(Id, Full)))

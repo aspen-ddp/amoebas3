@@ -58,6 +58,9 @@ object Versions:
   /** The random number of the last promotion that the current version `value` knows of, 0 if there was none */
   def lastPromotion(value: IndexValue): Long = versionOf(value).lastPromotion
 
+  /** When the archived version `value` stopped being current, in milliseconds since the epoch: 0 if it does not say */
+  def noncurrentMillis(value: IndexValue): Long = versionOf(value).noncurrentMillis
+
   /** The id of the request that wrote `value` */
   def writeId(value: IndexValue): UUID = value.value match
     case IndexValue.Value.Entry(entry) => IndexEntries.writeId(entry)

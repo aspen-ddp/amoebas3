@@ -22,13 +22,17 @@ private[amoebas3] object LifecycleRecords:
   /** The length of the id of rules */
   val IdBytes = 16
 
+  /** The most newer noncurrent versions that a rule may keep, as in S3 */
+  private val MostNewerVersions = 100
+
   def encode(stored: Stored): Array[Byte] =
     LifecycleSettings(stored.rulesId, stored.configuration.rules.map(encode)).toByteArray
 
   /** `None` for no bytes. Fails InvalidProtocolBufferException or IllegalStateException on damage, as rules that lost a
     * part could delete what the bucket's owner never named: bytes that do not parse, an id of another length, no rule,
-    * a rule without its filter, a number of days below 1, and a field that is not known, in any message, as that may be
-    * a condition whose tag was corrupted. A field that is gone without a trace is not found
+    * a rule without its filter, a number of days below 1, a number of newer versions to keep that is not from 1 to
+    * `MostNewerVersions`, and a field that is not known, in any message, as that may be a condition whose tag was
+    * corrupted. A field that is gone without a trace is not found
     */
   def decode(bytes: Array[Byte]): Option[Stored] =
     Option.when(bytes.nonEmpty):
@@ -85,6 +89,10 @@ private[amoebas3] object LifecycleRecords:
       if days < 1 then
         throw new IllegalStateException(s"Lifecycle rule ${rule.id} holds $days days")
       days
+    def newerVersions(kept: Int): Int =
+      if kept < 1 || kept > MostNewerVersions then
+        throw new IllegalStateException(s"Lifecycle rule ${rule.id} keeps $kept newer versions")
+      kept
     // Always written: without it the rule would name every object
     val filter = rule.filter.getOrElse:
       throw new IllegalStateException(s"Lifecycle rule ${rule.id} holds no filter")
@@ -108,4 +116,5 @@ private[amoebas3] object LifecycleRecords:
         case Rule.Expiration.ExpiredDeleteMarker(value) => Some(LifecycleExpiration.ExpiredDeleteMarker(value)),
       abortUploadsAfterDays = rule.abortUploadsAfterDays.map(atLeastOne),
       noncurrentExpiration =
-        rule.noncurrentExpiration.map(n => NoncurrentExpiration(atLeastOne(n.days), n.newerVersions)))
+        rule.noncurrentExpiration.map: n =>
+          NoncurrentExpiration(atLeastOne(n.days), n.newerVersions.map(newerVersions)))

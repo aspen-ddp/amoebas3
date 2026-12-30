@@ -315,9 +315,11 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     val held = Held(IndexValue().withEntry(item.entry), item.revision)
     Target(record, KeyView(Some(held), Some(item.revision), Map.empty, None), DeleteCurrent)
 
-  /** Makes `changes`, deletions, in the bucket `bucket`, whose versioning may have been set: for background work. They
-    * go in batches of up to `MaxBatch` versions, one after another and in order, as `Engine` says; the changes of one
-    * key, of which there may be several, go in different ones. No change may be of more versions than that.
+  /** Makes `changes`, deletions, in the bucket `bucket`, which `record` describes, and whose versioning may have been
+    * set: for background work. They go in batches of up to `MaxBatch` versions, one after another and in order, as
+    * `Engine` says; the changes of one key, of which there may be several, go in different ones. No change may be of
+    * more versions than that. Each attempt goes by the record as it is then, and `record` only tells which bucket is
+    * meant: the keys of another that has the name by now are spared.
     *
     * Every key is read and judged before the first attempt at it, and again after a failed one: `wanted` is given the
     * change and the key as it is then, and false leaves it. It must look where the versions are by now: one that was
@@ -327,22 +329,15 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * stages what every transaction must hold besides.
     *
     * After a failed transaction `proceed` is asked first: false ends the call. A change is given up on, and logged,
-    * after `ItemAttempts` alone. A bucket created again under the name since the first read is left alone: its keys
-    * are spared. That it is the bucket the caller judged is for `guard` to see to.
+    * after `ItemAttempts` alone.
     *
     * Fails with the failure of `proceed` or of a read, and with NoSuchBucket or OperationAborted if the bucket is gone
     * or being deleted; what was changed before stays so
     */
-  def change(bucket: String, changes: Vector[KeyChange])
+  def change(bucket: String, record: BucketRecord, changes: Vector[KeyChange])
             (wanted: (KeyChange, KeyView) => Boolean, guard: Transaction ?=> Unit,
              proceed: () => Future[Boolean]): Future[Result] =
     changes.foreach(change => require(change.size <= MaxBatch, s"a change of ${change.size} versions"))
-    @volatile var first: Option[ByteString] = None
-
-    def isSame(record: BucketRecord): Boolean =
-      if first.isEmpty then
-        first = Some(record.creationId)
-      first.contains(record.creationId)
 
     def next(left: Vector[KeyChange], before: Result): Future[Result] =
       if left.isEmpty then
@@ -350,7 +345,7 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       else
         val batch = firstBatch(left)
         val policy = new Changing(batch.map(change => change.key -> change).toMap, () => objects.recordNow(bucket),
-          isSame, wanted, guard, proceed)
+          _.creationId == record.creationId, wanted, guard, proceed)
         new Engine(bucket, policy).run(List(Batch(batch.map(change => Pending(change.key)), read = true))).flatMap:
           finished =>
             val made = policy.result

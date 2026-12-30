@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.jdk.CollectionConverters.*
 
-/** `BulkDelete` in a bucket that keeps versions: `change`, which background work is to use, and `delete`, which leaves
+/** `BulkDelete` in a bucket that keeps versions: `change`, which background work uses, and `delete`, which leaves
   * everything there
   */
 class VersionedBulkDeleteSuite extends VersionFixtures:
@@ -54,7 +54,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       c <- removal(f, "c", 1)
       engine = bulk(f)
       asked = new ConcurrentLinkedQueue[(KeyChange, Vector[Option[Int]])]
-      result <- engine.change(Bucket, Vector(KeyChange("a", DeleteCurrent), b, c))((change, view) =>
+      result <- engine.change(Bucket, f.record, Vector(KeyChange("a", DeleteCurrent), b, c))((change, view) =>
         asked.add((change, Vector(Some(view.archived.size))))
         true, (), always)
       left <- shapes(f, List("a", "b", "c"))
@@ -73,7 +73,8 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- f.turn(Enabled)
       _ <- putAll(f, "b", List(2))
       _ <- f.turn(Suspended)
-      result <- bulk(f).change(Bucket, Vector("a", "b").map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
+      result <- bulk(f).change(Bucket, f.record, Vector("a", "b").map(KeyChange(_, DeleteCurrent)))((_, _) => true, (),
+        always)
       left <- shapes(f, List("a", "b"))
     yield
       result shouldBe all(2)
@@ -88,7 +89,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       c1 <- removal(f, "c", 0)
       c2 <- removal(f, "c", 1)
       engine = bulk(f)
-      result <- engine.change(Bucket, Vector(a, b, c1, c2))((_, _) => true, (), always)
+      result <- engine.change(Bucket, f.record, Vector(a, b, c1, c2))((_, _) => true, (), always)
       left <- f.versions
     yield
       result shouldBe all(4)
@@ -110,7 +111,9 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       a <- removal(f, "a", 1)
       engine = bulk(f)
       asked = new ConcurrentLinkedQueue[String]
-      result <- engine.change(Bucket, Vector(a, gone))((change, _) => { asked.add(change.key); false }, (), always)
+      result <- engine.change(Bucket, f.record, Vector(a, gone))((change, _) =>
+        asked.add(change.key)
+        false, (), always)
       left <- shapes(f, List("a", "b"))
     yield
       result shouldBe Result(0, 2, Vector.empty, stopped = false)
@@ -137,7 +140,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
           else if what == "became current" then removal(f, "a", 0).flatMap(top => f.change("a", top.change))
           // It touches no version named, so another collision is what has it judged again
           else f.put("a", bytesOf(5000, 3)).flatMap(_ => Future.failed(failure())))
-        result <- engine.change(Bucket, changes)(judge, (), always)
+        result <- engine.change(Bucket, f.record, changes)(judge, (), always)
         left <- f.versionsOf("a")
         other <- f.shape("b", seeds)
       yield
@@ -158,7 +161,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- setKey(client, settings, key, Some(Array[Byte](1)))
       engine = bulk(f)
       guard = (tx: Transaction) => tx.guardKeys(settings, None, List(SharedKeyGuard.Item.Present(key, judged)))
-      result <- engine.change(Bucket, changes)((_, _) => true, guard(summon[Transaction]),
+      result <- engine.change(Bucket, f.record, changes)((_, _) => true, guard(summon[Transaction]),
         () => revision().map(_ == judged))
       left <- f.versions
     yield
@@ -170,7 +173,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- f.turn(Enabled)
       _ <- each(keys(150))(putAll(f, _, List(1)))
       engine = bulk(f, (n, _) => if n == 2 then Future.failed(failure()) else Future.unit)
-      result <- engine.change(Bucket, keys(150).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (),
+      result <- engine.change(Bucket, f.record, keys(150).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (),
         () => Future.successful(false))
       left <- shapes(f, keys(150))
     yield
@@ -186,7 +189,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
         _ <- waitForTransactionsToComplete()
         _ = if committed then net.reportCommitAsUnknown(_ => true)
         engine = bulk(f, (n, _) => if n == 1 && !committed then Future.failed(unknown()) else Future.unit)
-        result <- engine.change(Bucket, Vector(KeyChange("a", DeleteCurrent), b))((_, _) => true, (), always)
+        result <- engine.change(Bucket, f.record, Vector(KeyChange("a", DeleteCurrent), b))((_, _) => true, (), always)
         left <- shapes(f, List("a", "b"))
       yield
         net.pendingUnknownCommits shouldBe 0
@@ -202,7 +205,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- waitForTransactionsToComplete()
       _ = net.reportCommitAsUnknown(_ => true)
       engine = bulk(f)
-      result <- engine.change(Bucket, changes)((_, _) => true, (), always)
+      result <- engine.change(Bucket, f.record, changes)((_, _) => true, (), always)
       left <- shapes(f, List("a", "b"))
     yield
       net.pendingUnknownCommits shouldBe 0
@@ -215,7 +218,7 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- f.turn(Enabled)
       _ <- each(keys(4))(putAll(f, _, List(1)))
       engine = bulk(f, (_, some) => if some.contains("k002") then Future.failed(failure()) else Future.unit)
-      result <- engine.change(Bucket, keys(4).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
+      result <- engine.change(Bucket, f.record, keys(4).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
       left <- shapes(f, keys(4))
     yield
       result shouldBe Result(3, 0, Vector("k002"), stopped = false)
@@ -230,8 +233,8 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       registry = new BucketRegistry(f.gateway.service):
         override def getRevised(name: String, check: io.github.aspen_ddp.amoebas3.bucket.AccessCheck) =
           super.getRevised(name, check).map((_, revision) => (f.record, revision))
-      result <- bulk(f, registry = Some(registry)).change(Bucket, Vector("a", "z").map(KeyChange(_, DeleteCurrent)))(
-        (_, _) => true, (), always)
+      result <- bulk(f, registry = Some(registry)).change(Bucket, f.record,
+        Vector("a", "z").map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
       left <- shapes(f, List("a", "z"))
     yield
       result shouldBe Result(1, 0, Vector("a"), stopped = false)
@@ -242,7 +245,8 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
       _ <- f.turn(Enabled)
       _ <- putAll(f, "a", List(1))
       _ <- f.markDeleting()
-      failed <- bulk(f).change(Bucket, Vector(KeyChange("a", DeleteCurrent)))((_, _) => true, (), always).failed
+      failed <- bulk(f).change(Bucket, f.record, Vector(KeyChange("a", DeleteCurrent)))((_, _) => true, (), always)
+        .failed
       _ <- f.markLive()
       left <- f.shape("a", seeds)
     yield
@@ -265,14 +269,31 @@ class VersionedBulkDeleteSuite extends VersionFixtures:
             _ <- Future.failed(failure())
           yield ()
         engine = bulk(f, (n, _) => if n == 1 then again() else Future.unit)
-        result <- engine.change(Bucket, keys(2).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
+        result <- engine.change(Bucket, f.record, keys(2).map(KeyChange(_, DeleteCurrent)))((_, _) => true, (), always)
         record <- f.buckets.getUnchecked(Bucket).map(_.get)
         left <- shapes(Fixture(f.gateway, f.buckets, record), keys(2))
       yield
         result shouldBe Result(0, 2, Vector.empty, stopped = false)
         left shouldBe Vector.fill(2)(Vector("id" -> 2))
 
-  // -- delete, of entries already judged: lifecycle runs, until they know versions --
+  atest("a bucket created again before the first read, which the caller did not judge, is left alone"):
+    audited: _ =>
+      for
+        f <- setup()
+        _ <- f.buckets.delete(Bucket, f.gateway, Authorize.Always)
+        _ <- f.buckets.create(Bucket, Owner)
+        record <- f.buckets.getUnchecked(Bucket).map(_.get)
+        now = Fixture(f.gateway, f.buckets, record)
+        _ <- putAll(now, "a", List(1))
+        engine = bulk(now)
+        result <- engine.change(Bucket, f.record, Vector(KeyChange("a", DeleteCurrent)))((_, _) => true, (), always)
+        left <- now.objects
+      yield
+        result shouldBe Result(0, 1, Vector.empty, stopped = false)
+        engine.attempts shouldBe empty
+        left shouldBe Vector("a")
+
+  // -- delete, of entries already judged: lifecycle runs of a bucket that never had versioning --
 
   tested("`delete` leaves everything of a bucket whose versioning was set"): f =>
     for

@@ -53,7 +53,7 @@ private[objects] object BulkDeletePolicies:
         Decision.Leave
 
   /** The policy of `BulkDelete.change`, which has its contract, for the batch `changes`. `latest` reads the bucket's
-    * record, and `isSame` tells whether it is of the bucket that the call began with
+    * record, and `isSame` tells whether it is of the bucket that the caller judged
     */
   final class Changing(changes: Map[String, KeyChange], latest: () => Future[BucketRecord],
                        isSame: BucketRecord => Boolean, isWanted: (KeyChange, KeyView) => Boolean,

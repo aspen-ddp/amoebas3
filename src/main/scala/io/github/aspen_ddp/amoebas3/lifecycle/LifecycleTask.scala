@@ -1,11 +1,13 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, BucketSetting, BucketSettings, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, BucketSetting, BucketSettings,
+  Buckets, BucketVersioning}
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupDrainer
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, IndexEntries, ObjectStore}
+import io.github.aspen_ddp.amoebas3.objects.{BulkDelete, Held, IndexEntries, KeyView, ObjectStore, VersionChange,
+  VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.{UploadKeys, Uploads}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectExpiration}
@@ -23,15 +25,16 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+import scala.annotation.tailrec
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.{Deadline, DurationInt, FiniteDuration}
 import scala.util.{Failure, Success, Try}
 
 /** A run of a bucket's lifecycle rules, enrolled in its gateway's task executor by the claim (`LifecycleRuns.claim`):
-  * it deletes the objects that have expired and aborts the uploads that are to be given up. No `SteppedDurableTask`, as
-  * the number of its steps is not fixed. Its state, each part under a key of its own: the gateway's id, the bucket's
-  * name and creation id, the run's id, the id of the rules it goes by, the day it began, and its position, which alone
-  * changes.
+  * it deletes the objects, old versions and delete markers that have expired and aborts the uploads that are to be
+  * given up. No `SteppedDurableTask`, as the number of its steps is not fixed. Its state, each part under a key of its
+  * own: the gateway's id, the bucket's name and creation id, the run's id, the id of the rules it goes by, the day it
+  * began, and its position, which alone changes.
   *
   * Hosts load the type with the rest of `StaticTypeRegistry` but never run it
   */
@@ -55,9 +58,12 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   /** How many failures give an upload up, as many as for an object (`BulkDelete`) */
   private val UploadAttempts = 5
 
-  /** The walks, in their order, by the number a position holds */
-  private val IndexWalk = 0
-  private val UploadsWalk = 1
+  /** The walks, in their order, by the number a position holds: a delete marker is judged once the versions under it
+    * were
+    */
+  private val VersionsWalk = 0
+  private val IndexWalk = 1
+  private val UploadsWalk = 2
 
   /** Where a run is: everything up to `after` in the walk `walk` is done, and the walks before it. Its encoding: the
     * walk in one byte, then the bytes of the key, if any
@@ -66,7 +72,7 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
     def encode: Array[Byte] = walk.toByte +: after.fold(Array.emptyByteArray)(_.bytes)
 
   private object Position:
-    val Start: Position = Position(IndexWalk, None)
+    val Start: Position = Position(VersionsWalk, None)
 
     def decode(bytes: Array[Byte]): Position =
       Position(bytes(0).toInt, Option.when(bytes.length > 1)(Key(bytes.drop(1))))
@@ -75,6 +81,8 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   private final case class Round(record: BucketRecord, settings: KeyValueObjectState, rules: LifecycleConfiguration):
     /** The revision of the rules' key, which every deletion guards */
     def rulesRevision: ObjectRevision = settings.contents(BucketSetting.Lifecycle.key).revision
+
+    def keepsVersions: Boolean = !BucketVersioning.of(record).isVersioningNever
 
   /** Something to delete in one call, after which everything up to `last` is done. Answers whether it was not stopped
     */
@@ -115,13 +123,21 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   *  - else it reads a page of the walk at hand, deletes what has expired in it, and saves its position; after the last
   *    page of the last walk the run is over
   *
+  * The walks: the versions tree, for versions that are no longer current; the index, for objects and delete markers;
+  * and the uploads. In a bucket that keeps versions the expiry of an object is a DELETE without a version id: it puts a
+  * delete marker there. A marker goes only once no version is left under it. In a bucket that never had versioning the
+  * versions tree is not read, and objects are deleted for good.
+  *
   * A run that is over writes `Done` under the run key, which ends the task.
   *
   * Every deletion requires the entry as it was judged, and guards the rules' key at the revision they were read at:
   * once a change of the rules has committed, no deletion by the old ones can. So two processes may run the task at
   * once, and lost progress does no harm. Between the calls that delete, the record and the settings are read again; the
-  * round ends if anything changed, if the gateway stops or if the cleanup is behind. In a bucket whose versioning was
-  * set nothing expires yet: `BulkDelete.delete` spares it.
+  * round ends if anything changed, if the gateway stops or if the cleanup is behind.
+  *
+  * Setting the bucket's versioning writes the rules' key anew, too. A round reads the record once more after the
+  * settings object, so it knows of any versioning set before the revision it guards: none that takes the bucket for one
+  * without versions deletes anything once versioning was set.
   *
   * A round that fails, as when a read does, is made again after a backoff as the drainer's (`CleanupDrainer`). Once
   * rounds have failed for `giveUpAfter` with no progress between, the run is given up, logged, and is over: the next
@@ -179,6 +195,7 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
   @volatile private var spared = 0L
   @volatile private var failed = 0L
   @volatile private var aborted = 0L
+  @volatile private var removals = 0L
 
   private def limits = gateway.lifecycleLimits
 
@@ -218,8 +235,8 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
           summarize(s"ended, as $why")
           Future.successful(false)
         case Right((record, held)) =>
-          rulesIn(record, held) match
-            case Some(rules) if !givenUp && position.walk <= UploadsWalk => page(Round(record, held, rules))
+          rulesIn(record, held).map(Round(record, held, _)) match
+            case Some(round) if !givenUp && findWalk(round) => page(round)
             case found =>
               finish().map: _ =>
                 summarize(
@@ -245,20 +262,37 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   /** The bucket's record and its settings object, from settled reads, while the bucket is the one the run was claimed
     * for and its run key names this run; else why there is nothing left to run. Without its settings object, whose
-    * pointer may be damaged, the bucket has no run key either
+    * pointer may be damaged, the bucket has no run key either.
+    *
+    * The record is read before the settings object, to find that, and again after it, and the second is the answer: it
+    * has whatever versioning was set before the rules' key got the revision read
     */
   private def current(): Future[Either[String, (BucketRecord, KeyValueObjectState)]] =
-    buckets.getUnchecked(bucket).flatMap:
-      case None => Future.successful(Left("the bucket is gone"))
-      case Some(record) if record.creationId != creationId =>
-        Future.successful(Left("the bucket is gone, and another has its name"))
-      case Some(record) if Try(Buckets.settingsObject(record)).isFailure =>
+    recordOfThis().flatMap:
+      case Left(why) => Future.successful(Left(why))
+      case Right(record) if Try(Buckets.settingsObject(record)).isFailure =>
         Future.successful(Left("the pointer of the bucket's settings is damaged"))
-      case Some(record) =>
-        settings.readObject(bucket, record, BucketSetting.Lifecycle).map: held =>
-          Either.cond(isThisRun(held), (record, held), "the bucket's run key no longer names it")
-        .recover:
-          case err: InvalidObject if err.provesDeletion => Left("the bucket's settings object is deleted")
+      case Right(record) =>
+        for
+          _ <- gateway.betweenLifecycleReads(1)
+          read <- settings.readObject(bucket, record, BucketSetting.Lifecycle).map: held =>
+            Either.cond(isThisRun(held), held, "the bucket's run key no longer names it")
+          .recover:
+            case err: InvalidObject if err.provesDeletion => Left("the bucket's settings object is deleted")
+          _ <- gateway.betweenLifecycleReads(2)
+          latest <- if read.isRight then recordOfThis() else Future.successful(Right(record))
+        yield
+          for
+            held <- read
+            now <- latest
+          yield (now, held)
+
+  /** The bucket's record, from a settled read, if it is the bucket the run was claimed for; else why it is not */
+  private def recordOfThis(): Future[Either[String, BucketRecord]] =
+    buckets.getUnchecked(bucket).map:
+      case None => Left("the bucket is gone")
+      case Some(record) if record.creationId != creationId => Left("the bucket is gone, and another has its name")
+      case Some(record) => Right(record)
 
   private def isThisRun(held: KeyValueObjectState): Boolean =
     LifecycleRuns.read(held).flatMap(_.state.running).exists(_.runId == runId)
@@ -269,31 +303,74 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     Try(LifecycleRecords.read(bucket, held)).toOption.flatten
       .filter(stored => stored.rulesId == rulesId && record.lifecycleId == rulesId).map(_.configuration)
 
+  /** The prefixes under which the walk at hand has something to do by the rules of `round` */
+  private def prefixesOf(round: Round): Vector[String] =
+    val rules = round.rules
+    position.walk match
+      case VersionsWalk => if round.keepsVersions then rules.noncurrentPrefixes else Vector.empty
+      case IndexWalk if round.keepsVersions => LifecycleWalk.merged(rules.expiringPrefixes ++ rules.markerPrefixes)
+      case IndexWalk => rules.expiringPrefixes
+      case _ => rules.abortingPrefixes
+
+  /** Moves the position past the walks that have nothing to do. That is not saved, as it costs nothing to do again.
+    * Answers whether a walk is left
+    */
+  @tailrec private def findWalk(round: Round): Boolean =
+    if position.walk > UploadsWalk then
+      false
+    else if prefixesOf(round).nonEmpty then
+      true
+    else
+      position = Position(position.walk + 1, None)
+      findWalk(round)
+
   /** A page of the walk at hand: what of it has expired is deleted, and the position saved */
   private def page(round: Round): Future[Boolean] =
-    val prefixes = if position.walk == IndexWalk then round.rules.expiringPrefixes else round.rules.abortingPrefixes
-    if prefixes.isEmpty then
-      // Nothing to save: a walk without rules costs nothing to skip again
-      position = Position(position.walk + 1, None)
-      Future.successful(true)
-    else
-      for
-        _ <- gateway.beforeLifecyclePage(position.after)
-        (work, next, seen) <- if position.walk == IndexWalk then indexPage(round, prefixes)
-          else uploadsPage(round, prefixes)
-        _ = passed += seen
-        finished <- doAll(round, work)
-        _ <-
-          if finished then
-            advance(next)
-            save()
-          else
-            Future.unit
-      yield true
+    val prefixes = prefixesOf(round)
+    for
+      _ <- gateway.beforeLifecyclePage(position.after)
+      (work, next, seen) <- position.walk match
+        case VersionsWalk => versionsPage(round, prefixes)
+        case IndexWalk if round.keepsVersions => currentPage(round, prefixes)
+        case IndexWalk => indexPage(round, prefixes)
+        case _ => uploadsPage(round, prefixes)
+      _ = passed += seen
+      finished <- doAll(round, work)
+      _ <-
+        if finished then
+          advance(next)
+          save()
+        else
+          Future.unit
+    yield true
 
   /** A page's work, the position once it is done, and how many entries it passed over */
   private type Planned = (List[Work], Position, Int)
 
+  /** Of the versions tree: what has expired is removed for good */
+  private def versionsPage(round: Round, prefixes: Vector[String]): Future[Planned] =
+    val tree = buckets.versionsTree(bucket, round.record, deadlinePerRead = true)
+    LifecycleWalk.versions(tree, prefixes, position.after, limits.page, round.rules.mostNewerVersions).map: page =>
+      val expired = page.items.filter(isExpired(round.rules, _))
+      val work = expired.grouped(BulkDelete.MaxBatch).toList.map: batch =>
+        Work(VersionId.treeKey(batch.last.key, batch.last.id), () => removeAll(round, batch))
+      (work, after(page), page.passed)
+
+  /** Of the index of a bucket that keeps versions: an object that has expired gets a delete marker over it, and a
+    * marker that has goes, if nothing is under it
+    */
+  private def currentPage(round: Round, prefixes: Vector[String]): Future[Planned] =
+    val tree = buckets.indexTree(bucket, round.record, deadlinePerRead = true)
+    LifecycleWalk.current(tree, prefixes, position.after, limits.page).map: page =>
+      val changes = page.items.filter(item => isExpired(round.rules, item.key, item.value)).map: item =>
+        BulkDelete.KeyChange(item.key,
+          if item.value.value.isMarker then VersionChange.Remove(Set(Versions.idOf(item.value)))
+          else BulkDelete.DeleteCurrent)
+      val work = changes.grouped(BulkDelete.MaxBatch).toList.map: batch =>
+        Work(IndexEntries.indexKey(batch.last.key), () => expireAll(round, batch))
+      (work, after(page), page.passed)
+
+  /** Of the index of a bucket that never had versioning: an object that has expired is deleted */
   private def indexPage(round: Round, prefixes: Vector[String]): Future[Planned] =
     val tree = buckets.indexTree(bucket, round.record, deadlinePerRead = true)
     LifecycleWalk.index(tree, prefixes, position.after, limits.page).map: page =>
@@ -318,6 +395,21 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     entry.lastModifiedMillis > 0 &&
       hasCome(rules.expirationOf(key, entry.size, IndexEntries.tagsFromProto(entry.tags),
         Instant.ofEpochMilli(entry.lastModifiedMillis), gateway.config.lifecycleDay))
+
+  /** The same of the current version `value`, of a bucket that keeps versions: an object, or a delete marker, of which
+    * this does not say whether it is alone
+    */
+  private def isExpired(rules: LifecycleConfiguration, key: String, value: IndexValue): Boolean =
+    value.value.entry.exists(isExpired(rules, key, _)) || value.value.marker.exists: marker =>
+      marker.createdMillis > 0 && hasCome(
+        rules.markerExpirationOf(key, Instant.ofEpochMilli(marker.createdMillis), gateway.config.lifecycleDay))
+
+  /** The same of an archived version. Its age counts from when it stopped being current, not from its own time */
+  private def isExpired(rules: LifecycleConfiguration, version: LifecycleWalk.Noncurrent): Boolean =
+    val since = Versions.noncurrentMillis(version.value)
+    val content = version.value.value.entry.map(entry => (entry.size, IndexEntries.tagsFromProto(entry.tags)))
+    since > 0 && hasCome(rules.noncurrentExpirationOf(version.key, content, Instant.ofEpochMilli(since), version.newer,
+      gateway.config.lifecycleDay))
 
   private def hasCome(expiration: Option[ObjectExpiration]): Boolean =
     expiration.exists(_.at.toEpochMilli <= gateway.lifecycleClock())
@@ -348,10 +440,10 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
       Future.successful(false)
     else
       current().map: now =>
+        // The versioning need not be compared: it is not set without writing the rules' key anew, which every
+        // transaction guards
         !isStopped && now.exists: (record, held) =>
-          // Read after the settings of the round: with its rules unchanged, a guard of them holds the versioning too,
-          // which is not changed without writing them anew
-          record.lifecycleId == rulesId && record.versioning == round.record.versioning &&
+          record.lifecycleId == rulesId &&
             held.contents.get(BucketSetting.Lifecycle.key).exists(_.revision == round.rulesRevision)
 
   /** Holds the rules as `round` read them until the transaction commits */
@@ -359,7 +451,9 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     tx.guardKeys(round.settings.pointer, None,
       List(SharedKeyGuard.Item.Present(BucketSetting.Lifecycle.key, round.rulesRevision)))
 
-  /** Deletes `items`. What it gives up on is logged there, and passed over. Answers whether it was not stopped */
+  /** Deletes `items`, of a bucket that never had versioning. What it gives up on is logged there, and passed over.
+    * Answers whether it was not stopped
+    */
   private def deleteAll(round: Round, items: Vector[BulkDelete.Item]): Future[Boolean] =
     bulk.delete(bucket, round.record, items)(isExpired(round.rules, _, _), guardRules(round), () => mayGoOn(round)).map:
       result =>
@@ -367,6 +461,56 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
         spared += result.spared
         failed += result.failed.size
         !result.stopped
+
+  /** Removes `items`, archived versions, for good, all of one key in one change: as `deleteAll`. Each key is read again
+    * first. If one of its versions is current again by then, or no longer what was judged, all of them stay until the
+    * next run. How many are newer is not looked at again: a newer one deleted since might as well have gone after these
+    */
+  private def removeAll(round: Round, items: Vector[LifecycleWalk.Noncurrent]): Future[Boolean] =
+    val judged = items.map(item => (item.key, item.id) -> item).toMap
+    val changes = items.map(_.key).distinct.map: key =>
+      BulkDelete.KeyChange(key, VersionChange.Remove(items.filter(_.key == key).map(_.id).toSet))
+
+    // One that was current in between counts from when it was archived again, and what was newer then is gone
+    def isAsJudged(item: LifecycleWalk.Noncurrent, held: Held): Boolean =
+      held.damaged.isEmpty && Versions.noncurrentMillis(held.value) == Versions.noncurrentMillis(item.value) &&
+        isExpired(round.rules, item.copy(value = held.value))
+
+    def wanted(change: BulkDelete.KeyChange, view: KeyView): Boolean =
+      def itemOf(id: VersionId) = judged.get((change.key, id))
+      view.current.forall(held => itemOf(Versions.idOf(held.value)).isEmpty) &&
+        view.archived.forall((id, held) => itemOf(id).forall(isAsJudged(_, held)))
+
+    changeAll(round, changes)(wanted).map: result =>
+      removals += result.deleted
+      !result.stopped
+
+  /** Makes `changes`, each the expiry of the current version of a key: as `deleteAll`. Each key is read again first,
+    * and its current version judged as it is then.
+    *
+    * A delete marker goes only if that read finds no archived version. None can come between that and the commit: a
+    * version is archived only by a write that also puts another current version into the index, and the transaction
+    * requires the index key at the revision that was read before the versions tree was
+    */
+  private def expireAll(round: Round, changes: Vector[BulkDelete.KeyChange]): Future[Boolean] =
+    def wanted(change: BulkDelete.KeyChange, view: KeyView): Boolean =
+      view.current.exists: held =>
+        held.damaged.isEmpty && isExpired(round.rules, change.key, held.value) && (change.change match
+          case VersionChange.Remove(ids) =>
+            held.value.value.isMarker && ids(Versions.idOf(held.value)) && view.archived.isEmpty && view.next.isEmpty
+          // A marker gets no other over it
+          case _ => held.value.value.isEntry)
+
+    changeAll(round, changes)(wanted).map: result =>
+      deleted += result.deleted
+      !result.stopped
+
+  private def changeAll(round: Round, changes: Vector[BulkDelete.KeyChange])
+                       (wanted: (BulkDelete.KeyChange, KeyView) => Boolean): Future[BulkDelete.Result] =
+    bulk.change(bucket, round.record, changes)(wanted, guardRules(round), () => mayGoOn(round)).map: result =>
+      spared += result.spared
+      failed += result.failed.size
+      result
 
   /** Aborts the upload whose record is at `key`, unless that is no longer at `revision`. One that fails too often is
     * logged and passed over, but not one whose record cannot be read: that fails the round. Answers whether it was not
@@ -501,4 +645,5 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
 
   private def summarize(how: String): Unit =
     scribe.info(s"$what $how. Since it was last started: $passed entries passed over, " +
-      s"$deleted objects deleted, $spared entries spared, $failed failed, $aborted uploads aborted")
+      s"$deleted objects deleted, $spared entries spared, $failed failed, $aborted uploads aborted, " +
+      s"$removals removals of old versions of a key")

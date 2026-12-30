@@ -1,15 +1,13 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSetting, BucketSettings, Buckets,
-  BucketVersioning as Versioning}
+import io.github.aspen_ddp.amoebas3.bucket.{BucketRegistry, BucketSetting, BucketSettings, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.{BackgroundWork, Gateway, GatewayRemoved, LifecycleLimits, OtherProcess,
   StampFixtures}
 import io.github.aspen_ddp.amoebas3.objects.IndexEntries
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{ReadTimeout, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectId, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard, TransactionDescription}
@@ -36,19 +34,6 @@ class LifecycleTaskSuite extends LifecycleFixtures:
 
   private def runningIn(gatewayId: UUID): LifecycleRun =
     LifecycleRun().withRunning(LifecycleRun.Running(idBytes(UUID.randomUUID()), idBytes(gatewayId)))
-
-  /** `body`, given what the runs of `gateway` have logged so far at `level` or above */
-  private def logging[A](level: scribe.Level)(body: (Gateway => List[String]) => Future[A]): Future[A] =
-    val lines = new ConcurrentLinkedQueue[String]()
-    val handler = scribe.handler.LogHandler(level)(r => lines.add(r.logOutput.plainText))
-    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.lifecycle.LifecycleTask", handler):
-      body(gateway => lines.asScala.toList.filter(_.contains(gateway.id.toString)))
-
-  /** The numbers of the summaries in `lines`: entries passed over, deleted, spared, failed on and aborted */
-  private def summaries(lines: List[String]): List[List[Int]] =
-    val pattern = (raw"(\d+) entries passed over, (\d+) objects deleted, (\d+) entries spared, " +
-      raw"(\d+) failed, (\d+) uploads").r
-    lines.flatMap(pattern.findFirstMatchIn).map(_.subgroups.map(_.toInt))
 
   // Claims
 
@@ -333,28 +318,6 @@ class LifecycleTaskSuite extends LifecycleFixtures:
   atest("nor once a removal of the rules is"):
     changedInCommit(_.removeRules())
 
-  private def turnOn(f: LifecycleFixture): Future[Unit] =
-    new Versioning(f.gateway.service, f.buckets, f.settings)
-      .set(Bucket, new AccessCheck(Authorize.Always), BucketVersioning.Enabled)
-
-  atest("nor once versioning is set: until runs know versions, everything in the bucket stays"):
-    changedInCommit(turnOn)
-
-  atest("a run whose bucket's versioning is set before it reads a page deletes nothing, and ends"):
-    ending: _ =>
-      for
-        f <- lifecycleSetup(All)()
-        _ <- f.putAll(keys(5))
-        turned = new AtomicBoolean
-        _ = f.gateway.beforeLifecyclePage = _ =>
-          if turned.compareAndSet(false, true) then turnOn(f).flatMap(_ => f.put("k000")) else Future.unit
-        _ <- f.claim()
-        _ <- f.done()
-        _ <- f.idle()
-        objects <- f.objects
-      yield
-        objects shouldBe keys(5)
-
   atest("rules damaged during a run end it"):
     changedInCommit: f =>
       f.record.flatMap: r =>
@@ -501,7 +464,7 @@ class LifecycleTaskSuite extends LifecycleFixtures:
           objects <- g.objects
         yield
           left shouldBe keys(6).drop(2)
-          positions shouldBe List((0, "k001"))
+          positions shouldBe List((1, "k001"))
           objects shouldBe empty
           summaries(logged(f.gateway)).last shouldBe List(4, 4, 0, 0, 0)
 
@@ -659,7 +622,7 @@ class LifecycleTaskSuite extends LifecycleFixtures:
           f.gateway.cleanupLag = () => 2.minutes
           Future.unit
         _ <- f.claim()
-        _ <- eventually("the position is saved")(f.positions.map(_ == List((0, "k099"))))
+        _ <- eventually("the position is saved")(f.positions.map(_ == List((1, "k099"))))
         _ <- client.after(1500.millis)
         paused <- f.objects
         attempts = batches.get
@@ -683,7 +646,7 @@ class LifecycleTaskSuite extends LifecycleFixtures:
         _ <- f.claim()
         _ <- f.done()
       yield
-        seen.asScala.toList shouldBe List(List((0, "")), List((0, "k099")))
+        seen.asScala.toList shouldBe List(List((0, "")), List((1, "k099")))
 
   // Failing reads
 

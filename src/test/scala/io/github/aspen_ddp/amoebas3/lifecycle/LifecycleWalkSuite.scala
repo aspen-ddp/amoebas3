@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.codec.{IndexValue, UploadRecord}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Versions}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.common.objects.Key
@@ -12,9 +12,9 @@ import com.google.protobuf.ByteString
 import java.util.UUID
 import scala.concurrent.Future
 
-/** The pages of the two walks: which keys they pass over, and what they make items of */
+/** The pages of the walks: which keys they pass over, and what they make items of */
 class LifecycleWalkSuite extends LifecycleFixtures:
-  import LifecycleWalk.Page
+  import LifecycleWalk.{Noncurrent, Page}
 
   private def indexPage(f: LifecycleFixture, prefixes: Vector[String], after: Option[Key], limit: Int)
       : Future[Page[String]] =
@@ -38,6 +38,21 @@ class LifecycleWalkSuite extends LifecycleFixtures:
     page(after).flatMap: found =>
       if found.done then Future.successful(Vector(found))
       else pages(page, found.last).map(found +: _)
+
+  private def versionsPage(f: LifecycleFixture, prefixes: Vector[String], after: Option[Key], limit: Int,
+                           most: Int): Future[Page[Noncurrent]] =
+    f.record.flatMap: record =>
+      LifecycleWalk.versions(f.buckets.versionsTree(Bucket, record), prefixes, after, limit, most)
+
+  private def versionPages(f: LifecycleFixture, limit: Int, most: Int,
+                           after: Option[Key] = None): Future[Vector[Page[Noncurrent]]] =
+    versionsPage(f, Vector(""), after, limit, most).flatMap: found =>
+      if found.done then Future.successful(Vector(found))
+      else versionPages(f, limit, most, found.last).map(found +: _)
+
+  /** The size of each version, its key and how many are newer */
+  private def numbered(items: Vector[Noncurrent]): Vector[(String, Long, Int)] =
+    items.map(item => (item.key, item.value.getEntry.size, item.newer))
 
   private def indexKeyOf(key: String): Option[Key] = Some(IndexEntries.indexKey(key))
 
@@ -140,3 +155,92 @@ class LifecycleWalkSuite extends LifecycleFixtures:
         page.items.head._3 shouldBe held.get.revision
         page.passed shouldBe 6
         page.done shouldBe true
+
+  atest("pages of any size count the newer versions of a key as one page does, damaged and timeless ones among them"):
+    audited: _ =>
+      val keys = Vector("a", "a\u0000", "a\u0000b", "b")
+      for
+        f <- lifecycleSetup()()
+        _ <- f.turn(BucketVersioning.Enabled)
+        // The sizes 1 to 5 are archived, 5 the newest
+        _ <- keys.foldLeft(Future.unit)((done, key) => done.flatMap(_ => f.putSizes(key, 1 to 6*)))
+        _ <- f.alterArchived("a", 1)(_ => Array[Byte](-1, -1))
+        _ <- f.alterArchived("a", 3)(value => Versions.archived(value, 0).toByteArray)
+        found <- Future.traverse(List(0, 1, 2, 3, 100)): most =>
+          for
+            whole <- versionsPage(f, Vector(""), None, 100, most)
+            paged <- Future.traverse((1 to 7).toList)(limit => versionPages(f, limit, most))
+          yield
+            (most, whole, paged)
+      yield
+        for (most, whole, paged) <- found do
+          val sound = Vector((4L, 1), (2L, 3), (1L, 4)).map("a" -> _) ++
+            keys.tail.flatMap(key => (0 to 4).map(newer => key -> (5L - newer, newer)))
+          withClue(s"most $most: "):
+            numbered(whole.items) shouldBe sound.map { case (key, (size, newer)) => (key, size, newer.min(most)) }
+            whole.passed shouldBe 20
+            for (pages, limit) <- paged.zip(1 to 7) do
+              withClue(s"pages of $limit: "):
+                pages.flatMap(_.items) shouldBe whole.items
+                pages.init.map(_.passed).toSet shouldBe Set(limit)
+        succeed
+
+  atest("a walk of versions reads only the keys under its prefixes, and begins after its position"):
+    audited: _ =>
+      val keys = Vector("a", "a/1", "a/2", "a0", "b", "c\u0000d", "d")
+      for
+        f <- lifecycleSetup()()
+        _ <- f.turn(BucketVersioning.Enabled)
+        _ <- keys.foldLeft(Future.unit)((done, key) => done.flatMap(_ => f.putSizes(key, 1, 2)))
+        all <- versionsPage(f, Vector("a/", "b", "c\u0000"), None, 100, 1)
+        from = (after: Key) => versionsPage(f, Vector("a/", "c"), Some(after), 100, 1).map(_.items.map(_.key))
+        within <- f.versions.flatMap(some => from(VersionId.treeKey("a/1", some("a/1")(1)._1)))
+        past <- from(VersionId.treeKey("b", VersionId(1, 1)))
+        // Not a key of the tree: as good a position as any
+        odd <- from(Key("a/1".getBytes("UTF-8")))
+      yield
+        all.items.map(_.key) shouldBe Vector("a/1", "a/2", "b", "c\u0000d")
+        all.passed shouldBe 4
+        within shouldBe Vector("a/2", "c\u0000d")
+        past shouldBe Vector("c\u0000d")
+        odd shouldBe Vector("a/1", "a/2", "c\u0000d")
+
+  atest("a version whose value names another is no item"):
+    audited: _ =>
+      for
+        f <- lifecycleSetup()()
+        _ <- f.turn(BucketVersioning.Enabled)
+        _ <- f.putSizes("k", 1, 2, 3)
+        _ <- f.alterArchived("k", 1): value =>
+          Versions.archived(Versions.current(value, VersionId(1, 1), isNull = false, None, 0), 1).toByteArray
+        page <- versionsPage(f, Vector(""), None, 100, 5)
+      yield
+        numbered(page.items) shouldBe Vector(("k", 1L, 1))
+
+  atest("a walk of current versions has the objects and the delete markers, and no damaged or timeless ones"):
+    audited: _ =>
+      for
+        f <- lifecycleSetup()()
+        _ <- f.put("tombstone")
+        _ <- f.delete("tombstone")
+        _ <- f.turn(BucketVersioning.Enabled)
+        _ <- f.putAll(Seq("damaged", "marked", "object", "timeless"))
+        _ <- f.delete("marked")
+        _ <- f.delete("lone")
+        _ <- f.delete("timeless marker")
+        _ <- f.alterCurrent("damaged")(_ => Array[Byte](-1, -1))
+        _ <- f.alterCurrent("timeless"): v =>
+          IndexValue().withEntry(v.getEntry.copy(lastModifiedMillis = 0)).toByteArray
+        _ <- f.alterCurrent("timeless marker"): v =>
+          IndexValue().withMarker(v.getMarker.copy(createdMillis = 0)).toByteArray
+        record <- f.record
+        page <- LifecycleWalk.current(f.buckets.indexTree(Bucket, record), Vector(""), None, 100)
+      yield
+        page.items.map(item => item.key -> item.value.value.isMarker) shouldBe
+          Vector("lone" -> true, "marked" -> true, "object" -> false)
+        page.passed shouldBe 7
+
+  test("prefixes are merged as the library merges those of one kind"):
+    LifecycleWalk.merged(Vector("b", "a/x", "é", "a/", "b", "z\u0000")) shouldBe Vector("a/", "b", "z\u0000", "é")
+    LifecycleWalk.merged(Vector("b", "")) shouldBe Vector("")
+    LifecycleWalk.merged(Vector.empty) shouldBe empty

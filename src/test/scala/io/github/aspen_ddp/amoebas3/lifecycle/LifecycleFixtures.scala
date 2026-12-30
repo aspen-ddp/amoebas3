@@ -1,14 +1,16 @@
 package io.github.aspen_ddp.amoebas3.lifecycle
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, Buckets,
+  BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue, LifecycleRun}
 import io.github.aspen_ddp.amoebas3.gateway.{CaretakingFixtures, Gateway, GatewayConfig}
-import io.github.aspen_ddp.amoebas3.objects.IndexEntries
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, VersionId, Versions}
 import io.github.aspen_ddp.amoebas3.uploads.UploadKeys
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.*
+import io.github.aspen_ddp.aspen.LogCapture
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
@@ -18,8 +20,10 @@ import com.google.protobuf.ByteString
 
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 
 /** What the suites of lifecycle runs share: a bucket with rules, whose gateways judge by a clock 3 days ahead */
 trait LifecycleFixtures extends CaretakingFixtures:
@@ -31,6 +35,16 @@ trait LifecycleFixtures extends CaretakingFixtures:
   protected def abortUploads(id: String, prefix: String): LifecycleRule =
     LifecycleRule(id, enabled = true, LifecycleFilter(Some(prefix)), None, Some(1))
 
+  /** Old versions go a day after they stopped being current, but for the newest `newer` of them */
+  protected def noncurrent(id: String, prefix: String, newer: Option[Int] = None): LifecycleRule =
+    LifecycleRule(id, enabled = true, LifecycleFilter(Some(prefix)),
+      noncurrentExpiration = Some(NoncurrentExpiration(1, newer)))
+
+  /** Delete markers with nothing under them go at once */
+  protected def loneMarkers(id: String, prefix: String): LifecycleRule =
+    LifecycleRule(id, enabled = true, LifecycleFilter(Some(prefix)),
+      Some(LifecycleExpiration.ExpiredDeleteMarker(true)))
+
   protected def rulesOf(rules: LifecycleRule*): LifecycleConfiguration = LifecycleConfiguration(rules.toVector)
 
   /** The clock by which everything written now is 3 days old */
@@ -39,6 +53,19 @@ trait LifecycleFixtures extends CaretakingFixtures:
   protected def ahead(gateway: Gateway): Gateway =
     gateway.lifecycleClock = ThreeDaysOn
     gateway
+
+  /** `body`, given what the runs of `gateway` have logged so far at `level` or above */
+  protected def logging[A](level: scribe.Level)(body: (Gateway => List[String]) => Future[A]): Future[A] =
+    val lines = new ConcurrentLinkedQueue[String]()
+    val handler = scribe.handler.LogHandler(level)(r => lines.add(r.logOutput.plainText))
+    LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.lifecycle.LifecycleTask", handler):
+      body(gateway => lines.asScala.toList.filter(_.contains(gateway.id.toString)))
+
+  /** The numbers of the summaries in `lines`: entries passed over, deleted, spared, failed on and aborted */
+  protected def summaries(lines: List[String]): List[List[Int]] =
+    val pattern = (raw"(\d+) entries passed over, (\d+) objects deleted, (\d+) entries spared, " +
+      raw"(\d+) failed, (\d+) uploads").r
+    lines.flatMap(pattern.findFirstMatchIn).map(_.subgroups.map(_.toInt))
 
   protected class LifecycleFixture(gateway: Gateway, buckets: BucketRegistry)
       extends RepackFixture(gateway, buckets, Segment):
@@ -54,6 +81,81 @@ trait LifecycleFixtures extends CaretakingFixtures:
       rules.set(Bucket, new AccessCheck(Authorize.Always), Some(rulesOf(some*)))
 
     def removeRules(): Future[Unit] = rules.set(Bucket, new AccessCheck(Authorize.Always), None)
+
+    def turn(to: BucketVersioning): Future[Unit] =
+      new Versioning(gateway.service, buckets, settings).set(Bucket, new AccessCheck(Authorize.Always), to)
+
+    /** The trees of the bucket, to write what no request does */
+    def index: Future[TieredKeyValueList] = record.map(buckets.indexTree(Bucket, _, settled = false))
+    def archive: Future[TieredKeyValueList] = record.map(buckets.versionsTree(Bucket, _, settled = false))
+
+    /** Every version of every key that has one, as its value and its id, the current one first. Fails if a key has
+      * archived ones and no current one, or if that does not name the archived null version
+      */
+    def versions: Future[Map[String, Vector[(VersionId, IndexValue)]]] =
+      for
+        r <- record
+        current <- buckets.indexTree(Bucket, r).foldLeft(Vector.empty[(String, (VersionId, IndexValue))]):
+          (acc, contents) =>
+            acc ++ contents.toVector.map((k, vs) => new String(k.bytes, "UTF-8") -> vs.value.bytes).collect:
+              case (key, bytes) if !isTombstone(bytes) =>
+                val value = IndexEntries.parseOrDamaged(key, bytes)
+                key -> (Versions.idOf(value) -> value)
+        archived <- buckets.versionsTree(Bucket, r).foldLeft(Vector.empty[(String, (VersionId, IndexValue))]):
+          (acc, contents) =>
+            acc ++ contents.toVector.map: (k, vs) =>
+              val (key, id) = VersionId.keyParts(k)
+              key -> (id -> IndexEntries.parseOrDamaged(key, vs.value.bytes))
+      yield
+        val under = archived.groupMap(_._1)(_._2).view.mapValues(_.sortBy(_._1)).toMap
+        val all = current.toMap.map((key, top) => key -> (top +: under.getOrElse(key, Vector.empty)))
+        withClue("archived versions without a current one: "):
+          under.keySet.diff(all.keySet) shouldBe empty
+        for (key, versions) <- all if !IndexEntries.isDamaged(versions.head._2) do
+          withClue(s"the null version of $key: "):
+            Versions.nullVersion(versions.head._2) shouldBe
+              versions.tail.find((_, v) => !IndexEntries.isDamaged(v) && Versions.isNull(v)).map(_._1)
+        all
+
+    /** `versions`, each as the size of its object, 0 for a delete marker and for what is damaged */
+    def shapes: Future[Map[String, List[Int]]] =
+      versions.map(_.view.mapValues(_.toList.map((_, value) => value.value.entry.fold(0)(_.size.toInt))).toMap)
+
+    /** Objects of the sizes given at `key`, one over the other */
+    def putSizes(key: String, sizes: Int*): Future[Unit] =
+      sizes.foldLeft(Future.unit)((done, size) => done.flatMap(_ => put(key, size)))
+
+    /** Deletes for good the version of `key` that is at `place`, the current one being at 0 */
+    def removeVersion(key: String, place: Int): Future[Unit] =
+      versions.flatMap: all =>
+        store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, Some(Versions.shownId(all(key)(place)._2))))
+      .map(_ => ())
+
+    /** Writes `change` of the archived version of `key` at `place` in its stead */
+    def alterArchived(key: String, place: Int)(change: IndexValue => Array[Byte]): Future[Unit] =
+      for
+        all <- versions
+        (id, value) = all(key)(place)
+        tree <- archive
+        _ <- overwrite(tree, VersionId.treeKey(key, id), change(value))
+      yield ()
+
+    /** The same of its current version */
+    def alterCurrent(key: String)(change: IndexValue => Array[Byte]): Future[Unit] =
+      for
+        all <- versions
+        tree <- index
+        _ <- overwrite(tree, IndexEntries.indexKey(key), change(all(key).head._2))
+      yield ()
+
+    /** A run, from its claim to its end */
+    def runOnce(): Future[Unit] =
+      for
+        claimed <- claim()
+        _ = claimed shouldBe true
+        _ <- done()
+        _ <- idle()
+      yield ()
 
     def claim(): Future[Boolean] = LifecycleRuns.claim(gateway, buckets, settings, Bucket)
 
