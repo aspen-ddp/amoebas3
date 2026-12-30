@@ -170,6 +170,9 @@ object IndexEntries:
         s"leaks any data it named: $err")
       Damaged
 
+  /** Whether `value` is what `parseOrDamaged` gives for a damaged value: nothing it says is then what was stored */
+  def isDamaged(value: IndexValue): Boolean = value == Damaged
+
   def writeId(entry: IndexValue.ObjectEntry): UUID = byte2uuid(entry.writeId.toByteArray)
 
   /** The segment holding the content, if it is not inline */

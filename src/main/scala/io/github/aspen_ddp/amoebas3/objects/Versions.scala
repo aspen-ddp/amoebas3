@@ -28,6 +28,12 @@ object Versions:
   private def noVersion(): Nothing =
     throw new IllegalArgumentException("Neither an object nor a delete marker")
 
+  /** Whether `value` says which version it is, as every one written since the bucket's versioning was set does */
+  def hasVersion(value: IndexValue): Boolean = value.value match
+    case IndexValue.Value.Entry(entry) => entry.version.isDefined
+    case IndexValue.Value.Marker(marker) => marker.version.isDefined
+    case _ => noVersion()
+
   def idOf(value: IndexValue): VersionId =
     val version = versionOf(value)
     VersionId(version.ordinal, version.random)
@@ -46,6 +52,9 @@ object Versions:
     val named = versionOf(value).nullVersion
     Option.when(!named.isEmpty)(VersionId.of(named.toByteArray))
 
+  /** The random number of the last promotion that the current version `value` knows of, 0 if there was none */
+  def lastPromotion(value: IndexValue): Long = versionOf(value).lastPromotion
+
   /** The id of the request that wrote `value` */
   def writeId(value: IndexValue): UUID = value.value match
     case IndexValue.Value.Entry(entry) => IndexEntries.writeId(entry)
@@ -62,6 +71,16 @@ object Versions:
     case IndexValue.Value.Marker(marker) => IndexValue().withMarker(marker.withVersion(version))
     case _ => noVersion()
 
+  /** `value`, which has no version yet or another's, as the index holds it as its key's new version `id` */
+  def current(value: IndexValue, id: VersionId, isNull: Boolean, nullVersion: Option[VersionId], lastPromotion: Long)
+      : IndexValue =
+    withVersion(value, ObjectVersion(ordinal = id.ordinal, random = id.random, isNull = isNull,
+      nullVersion = encode(nullVersion), lastPromotion = lastPromotion))
+
+  /** `value`, the current version, once its key has no archived null version any more */
+  def withoutNullVersion(value: IndexValue): IndexValue =
+    withVersion(value, versionOf(value).copy(nullVersion = ByteString.EMPTY))
+
   /** `value`, the current version, as the versions tree holds it: not current since `at` */
   def archived(value: IndexValue, at: Long): IndexValue =
     withVersion(value, versionOf(value).copy(nullVersion = ByteString.EMPTY, lastPromotion = 0, noncurrentMillis = at))
@@ -70,6 +89,8 @@ object Versions:
     * version, if there is one besides it, and `promotion` a new random number
     */
   def promoted(value: IndexValue, nullVersion: Option[VersionId], promotion: Long): IndexValue =
-    withVersion(value, versionOf(value).copy(
-      nullVersion = nullVersion.fold(ByteString.EMPTY)(id => ByteString.copyFrom(id.bytes)), lastPromotion = promotion,
+    withVersion(value, versionOf(value).copy(nullVersion = encode(nullVersion), lastPromotion = promotion,
       noncurrentMillis = 0))
+
+  private def encode(nullVersion: Option[VersionId]): ByteString =
+    nullVersion.fold(ByteString.EMPTY)(id => ByteString.copyFrom(id.bytes))
