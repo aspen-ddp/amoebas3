@@ -18,6 +18,10 @@ final case class VersionId(ordinal: Long, random: Long):
     */
   def render: String = HexFormat.of().formatHex(bytes)
 
+  /** The place just before this one, newest first: no id is between them */
+  def justNewer: VersionId =
+    if random != 0 then VersionId(ordinal, random - 1) else VersionId(ordinal + 1, -1)
+
   /** The ordinal, then the random number, big-endian: 16 bytes */
   def bytes: Array[Byte] = ByteBuffer.allocate(VersionId.Bytes).putLong(ordinal).putLong(random).array()
 
@@ -64,6 +68,9 @@ object VersionId:
 
   /** The start of every tree key of a version of `key`, and of no other: before them all */
   def keyStart(key: String): Array[Byte] = prefixStart(key.getBytes(UTF_8)) ++ Array[Byte](0, 0)
+
+  /** Past every tree key of a version of `key`, and before those of any key after it */
+  def keyEnd(key: String): Key = Key(prefixStart(key.getBytes(UTF_8)) ++ Array[Byte](0, 1))
 
   /** The start of every tree key of a version of an object key that starts with `prefixUtf8` */
   def prefixStart(prefixUtf8: Array[Byte]): Array[Byte] =

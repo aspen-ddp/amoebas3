@@ -62,3 +62,16 @@ class VersionIdSuite extends AnyFunSuite:
       val treeKey = VersionId.treeKey(other, id)
       assert(startsWith(treeKey, VersionId.keyStart(key)) == (key == other))
       assert(startsWith(treeKey, VersionId.prefixStart(key.getBytes(UTF_8))) == other.startsWith(key))
+
+  test("keyEnd is past the versions of its key and those before it, and before those of the keys after it"):
+    for key <- keys; other <- keys; id <- ids do
+      val isBefore = ByteArrayKeyOrdering.compare(VersionId.treeKey(other, id), VersionId.keyEnd(key)) < 0
+      val isAfter = ByteArrayKeyOrdering.compare(IndexEntries.indexKey(other), IndexEntries.indexKey(key)) > 0
+      assert(isBefore == !isAfter, s"$other, $key")
+
+  test("justNewer is the place next to an id"):
+    val newer = Map(VersionId(5, 7) -> VersionId(5, 6), VersionId(5, 0) -> VersionId(6, -1),
+      VersionId(5, -1) -> VersionId(5, -2))
+    for (id, expected) <- newer do
+      assert(id.justNewer == expected)
+      assert(Ordering[VersionId].lt(expected, id))

@@ -45,13 +45,13 @@ private[amoebas3] object VersionStore:
         else Versions.writeId(held.value) == Versions.writeId(earlier.held.value))
 
   /** What the `versionId` of a request names */
-  private enum Named:
+  private[objects] enum Named:
     /** The key's null version, wherever it is. A damaged current value counts as that while it is there */
     case Null
     /** The version of that id, which is not a null version: those have none that a client is shown */
     case Id(id: VersionId)
 
-  private object Named:
+  private[objects] object Named:
     /** Fails InvalidArgument for what is no id */
     def parse(versionId: String): Future[Named] =
       if versionId == VersionIds.Null then
@@ -111,7 +111,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       KeyView(current, held.map(_.revision), archived, next)
 
   /** The current version, where a settled read of the index found `held` */
-  private def currentOf(key: String, held: Option[ValueState]): Option[Held] =
+  private[objects] def currentOf(key: String, held: Option[ValueState]): Option[Held] =
     held.map(vs => Held.read(key, vs.value.bytes, vs.revision)).filterNot(_.value.value.isTombstone)
 
   /** Those of the archived versions `ids` of `key` that are there */

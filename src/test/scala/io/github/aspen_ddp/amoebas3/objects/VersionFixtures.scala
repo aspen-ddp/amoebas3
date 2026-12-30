@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, Buc
   BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.service.Service
+import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, DeleteCondition,
   DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest, ObjectData, ObjectInfo, WritePrecondition}
@@ -12,7 +12,7 @@ import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.internal.transaction.TransactionBuilder.Built
-import io.github.aspen_ddp.aspen.client.tkvl.{TieredKeyValueList, TKVLInsert}
+import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, Root, TieredKeyValueList, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
@@ -20,8 +20,44 @@ import com.google.protobuf.ByteString
 
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Random
+
+object VersionFixtures:
+  /** About as small as a node can be: an entry of an object takes some 140 bytes, and `EntryRoom` allows half a node */
+  val SmallNode = 512
+
+  /** `set`, which sets the versioning of the bucket `name`; from then on its index and its versions tree split their
+    * nodes at `SmallNode` bytes. Meanwhile they do not, as that would refuse to set it
+    */
+  def onSmallNodes(service: Service, buckets: BucketRegistry, name: String)(set: => Future[Unit]): Future[Unit] =
+    given ExecutionContext = service.client.clientContext
+    for
+      _ <- splitNodesAt(service, buckets, name, Service.TreeNodeSize, Service.VersionsNodeSize)
+      _ <- set
+      _ <- splitNodesAt(service, buckets, name, SmallNode, SmallNode)
+    yield ()
+
+  private def splitNodesAt(service: Service, buckets: BucketRegistry, name: String, index: Int, versions: Int)
+      : Future[Unit] =
+    val client = service.client
+    given ExecutionContext = client.clientContext
+
+    def resized(root: ByteString, nodeSize: Int): ByteString =
+      val decoded = Root(client, root.toByteArray)
+      val nodes = new NodeAllocator(client, List(decoded.nodeAllocator.tiers.head._1 -> nodeSize))
+      ByteString.copyFrom(decoded.copy(nodeAllocator = nodes).encode())
+
+    for
+      (record, revision) <- buckets.getRevised(name, new AccessCheck(Authorize.Always))
+      changed = record.copy(indexRoot = resized(record.indexRoot, index),
+        versionsRoot = resized(record.versionsRoot, versions))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        service.tree(ServiceTree.Buckets, settled = false).prepareUpdates(
+          List(TKVLInsert(Buckets.registryKey(name), Value(changed.toByteArray), requiredRevision = Some(revision))),
+          Nil)
+    yield ()
 
 /** What the suites of versioned buckets share, over `DeleteFixtures` */
 trait VersionFixtures extends DeleteFixtures:
@@ -50,7 +86,9 @@ trait VersionFixtures extends DeleteFixtures:
     * calls `atPrepared` too, and one without a version `beforeView`. `betweenTrees` is called when a request that names
     * a version has read the index, before it reads the versions tree, and `beforeIndexRead` before each of its reads of
     * the index. `beforeWalk` is called once the index was read, before a walk of the archived versions,
-    * and `beforeArchiveWrite` before the versions tree's update is staged. Each is told how often it was called, from 1
+    * and `beforeArchiveWrite` before the versions tree's update is staged. `indexWalked` is called when a listing of
+    * versions has read the index first, and `versionsWalked` when it has then read the versions tree, both for a page
+    * and for a key by itself. Each is told how often it was called, from 1
     */
   class VersionSeams(gateway: Gateway, buckets: BucketRegistry)
       extends SmallTreeStore(gateway, buckets, Segment, 256):
@@ -64,6 +102,12 @@ trait VersionFixtures extends DeleteFixtures:
     @volatile var beforeIndexRead: Int => Future[Any] = _ => Future.unit
     @volatile var beforeWalk: Int => Future[Any] = _ => Future.unit
     @volatile var beforeArchiveWrite: Int => Future[Any] = _ => Future.unit
+    @volatile var indexWalked: Int => Future[Any] = _ => Future.unit
+    @volatile var versionsWalked: Int => Future[Any] = _ => Future.unit
+    /** Where a listing of versions began its walks of the index and of the versions tree, the latest first */
+    @volatile var indexWalkStarts, versionsWalkStarts: List[Seq[Byte]] = Nil
+    /** How often a listing of versions has read the index first, and how often then the versions tree */
+    val indexListings, versionsListings = new AtomicInteger
     @volatile var staged: List[VersionStore.StagedWrite] = Nil
     @volatile private var writing = Set.empty[Key]
     /** What each write of the index put there, the latest first */
@@ -86,6 +130,17 @@ trait VersionFixtures extends DeleteFixtures:
         override private[objects] def readIndex(name: String, record: BucketRecord, key: String)
             : Future[Option[ValueState]] =
           beforeIndexRead(indexReads.incrementAndGet()).flatMap(_ => super.readIndex(name, record, key))
+
+    override private[amoebas3] lazy val versionListing: VersionListing =
+      new VersionListing(buckets, versions):
+        override private[objects] def indexWalked(): Future[Unit] =
+          VersionSeams.this.indexWalked(indexListings.incrementAndGet()).map(_ => ())
+        override private[objects] def versionsWalked(): Future[Unit] =
+          VersionSeams.this.versionsWalked(versionsListings.incrementAndGet()).map(_ => ())
+        override private[objects] def indexWalkStarted(from: Array[Byte]): Unit =
+          indexWalkStarts = from.toSeq :: indexWalkStarts
+        override private[objects] def versionsWalkStarted(from: Array[Byte]): Unit =
+          versionsWalkStarts = from.toSeq :: versionsWalkStarts
 
     /** Whether the latest call of `beforeIndexWrite` is for a write of `key` */
     def stagesNow(key: String): Boolean = writing(IndexEntries.indexKey(key))
@@ -228,6 +283,10 @@ trait VersionFixtures extends DeleteFixtures:
       val service = f.gateway.service
       new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))
         .set(Bucket, new AccessCheck(Authorize.Always), to)
+
+    /** `turn`, after which the trees are of small nodes (`VersionFixtures.onSmallNodes`) */
+    def turnSmall(to: BucketVersioning): Future[Unit] =
+      VersionFixtures.onSmallNodes(f.gateway.service, f.buckets, Bucket)(f.turn(to))
 
     def through(store: ObjectStore): Fixture = f.copy(through = Some(store))
 

@@ -3,16 +3,16 @@ package io.github.aspen_ddp.amoebas3.backend
 import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.ObjectStore
+import io.github.aspen_ddp.amoebas3.objects.{ObjectStore, VersionFixtures}
 import io.github.aspen_ddp.asyncs3.storage.*
 import org.scalatest.Assertion
 
 import scala.concurrent.{ExecutionContext, Future}
 
 object VersionsConformanceSuite:
-  /** The library's tests of versions that need nothing but PUT, copy, Complete, listing, GET, HEAD and DELETE. The
-    * others need calls that do not take a version yet: listing versions, tags, ACLs, parts, copies of a version,
-    * DeleteObjects and lifecycle runs
+  /** The library's tests of versions that need nothing but PUT, copy, Complete, listings, GET, HEAD and DELETE. The
+    * others need calls that do not take a version yet: tags, ACLs, parts, copies of a version, DeleteObjects and
+    * lifecycle runs
     */
   private val Run = Set(
     "three PUTs when Enabled are three versions; DELETE puts a marker over them, and removing brings back",
@@ -28,24 +28,22 @@ object VersionsConformanceSuite:
     "a DeleteCondition on a named version is judged on that version, and a missing version is success",
     "a listing passes over keys whose current version is a marker, and shows no version ids",
     "a bucket with only a marker, or only old versions under one, is not empty",
-    "5 PUTs and 5 removals of one key at once: every id acknowledged and not removed is readable")
+    "5 PUTs and 5 removals of one key at once: every id acknowledged and not removed is readable",
+    "versions are listed by key and then newest first, and pages of any size give each once",
+    "a key whose current version is a delete marker is listed, the marker the latest",
+    "a listed delete marker is the bucket owner's and has its own time, a version its writer's",
+    "keys that begin alike list in the order of their UTF-8 bytes, each with its own versions",
+    "a page ending on a null version or marker goes on after it, and after all of them if it is gone",
+    "a version-id-marker whose version is gone goes on at the next older one",
+    "a listing of versions groups and skips by prefix and delimiter, a group of many versions once",
+    "a version-id marker lists the group of its key again, which a key marker alone skips",
+    "a bucket whose versioning was never set lists its objects as null versions, each the latest",
+    "a listing of versions takes no version-id-marker that is no id")
 
   /** Those left out, by the task of the plan (2026-12-29-object-versioning) that brings the last call they need, and is
-    * to move them to `Run`: listing versions, then copies, tags, ACLs and parts of a version, then DeleteObjects, then
-    * lifecycle runs
+    * to move them to `Run`: copies, tags, ACLs and parts of a version, then DeleteObjects, then lifecycle runs
     */
   private val Later = Map(
-    10 -> Set(
-      "versions are listed by key and then newest first, and pages of any size give each once",
-      "a key whose current version is a delete marker is listed, the marker the latest",
-      "a listed delete marker is the bucket owner's and has its own time, a version its writer's",
-      "keys that begin alike list in the order of their UTF-8 bytes, each with its own versions",
-      "a page ending on a null version or marker goes on after it, and after all of them if it is gone",
-      "a version-id-marker whose version is gone goes on at the next older one",
-      "a listing of versions groups and skips by prefix and delimiter, a group of many versions once",
-      "a version-id marker lists the group of its key again, which a key marker alone skips",
-      "a bucket whose versioning was never set lists its objects as null versions, each the latest",
-      "a listing of versions takes no version-id-marker that is no id"),
     11 -> Set(
       "a bucket whose versioning was never set shows no version ids, and its objects are the null version",
       "tags and ACL of an old version change it alone, and those of a marker are not there",
@@ -75,7 +73,7 @@ object VersionsConformanceSuite:
       "when Suspended a run replaces the null version with a null marker, and keeps those with an id"))
 
   /** An AspenBackend whose buckets can keep versions, and whose GET, HEAD and DELETE take one */
-  private class VersionedBackend(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
+  class VersionedBackend(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
       extends AspenBackend(gateway, buckets, objects):
     private given ExecutionContext = gateway.service.client.clientContext
     private val versioning =
@@ -89,6 +87,16 @@ object VersionsConformanceSuite:
     override def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
     override def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
     override def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
+
+/** The same on trees whose nodes split at `VersionFixtures.SmallNode` bytes once a bucket's versioning is set: a few
+  * versions span several
+  */
+class SmallNodesVersionsConformanceSuite extends VersionsConformanceSuite:
+  override protected def newBackend(gateway: Gateway): StorageBackend =
+    val buckets = new BucketRegistry(gateway.service)
+    new VersionsConformanceSuite.VersionedBackend(gateway, buckets, new ObjectStore(gateway, buckets)):
+      override def putBucketVersioning(request: PutBucketVersioningRequest): Future[Unit] =
+        VersionFixtures.onSmallNodes(gateway.service, buckets, request.bucket)(super.putBucketVersioning(request))
 
 /** The library's tests of versions, as far as they can run (`Run`), against an AspenBackend that lets clients use
   * them, which AspenBackend itself does not do yet

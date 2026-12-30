@@ -804,6 +804,16 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
           case Listed.Entry(key, entry) => IndexEntries.info(key, entry)
         ListObjectsResult(objects, page.commonPrefixes, page.truncated, page.nextAfter)
 
+  /** A page of the versions of the bucket's objects (the library's `ListObjectVersionsRequest` contract): see
+    * `VersionListing`. In a bucket whose versioning was never set each object is a null version. Fails NoSuchBucket, and
+    * with `authorize`'s refusal before a marker that is no id, InvalidArgument
+    */
+  def listVersions(request: ListObjectVersionsRequest): Future[ListObjectVersionsResult] =
+    buckets.get(request.bucket, new AccessCheck(request.authorize)).flatMap(versionListing.page(_, request))
+
+  /** Lazy, so that tests may override it */
+  private[amoebas3] lazy val versionListing: VersionListing = new VersionListing(buckets, versions)
+
   /** Told the key each listing walk of an index tree starts at. A seam: tests count the walks */
   private[objects] def listWalkStarted(from: Array[Byte]): Unit = ()
 

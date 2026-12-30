@@ -164,6 +164,9 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   def listObjects(request: ListObjectsRequest): Future[ListObjectsResult] = answer(objects.list(request))
 
+  override def listObjectVersions(request: ListObjectVersionsRequest): Future[ListObjectVersionsResult] =
+    answer(objects.listVersions(request))
+
   def createMultipartUpload(request: CreateUploadRequest): Future[UploadInfo] = answer(uploads.create(request))
 
   def uploadPart(request: UploadPartRequest): Future[PartInfo] = answer(uploads.uploadPart(request))
