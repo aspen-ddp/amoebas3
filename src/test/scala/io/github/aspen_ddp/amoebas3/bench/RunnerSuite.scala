@@ -4,9 +4,10 @@ import io.github.aspen_ddp.amoebas3.RetryCounters
 import io.github.aspen_ddp.amoebas3.RetryCounters.Kind
 import org.scalatest.funsuite.AnyFunSuite
 
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, Executors, ScheduledExecutorService, TimeUnit}
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.jdk.CollectionConverters.*
 
 class RunnerSuite extends AnyFunSuite:
 
@@ -34,11 +35,32 @@ class RunnerSuite extends AnyFunSuite:
                       invalid: Option[String] = None): Point =
     Point("p1", variant, 1, concurrency, run, ops, ops, 0, ops / keysPerSecond, 1.0, 2.0, retries, invalid)
 
+  // By the operations' own times, not their number, as a pause of the JVM leaves fewer of them. The runner sees the end
+  // of one between its completion and the start of the next, and starts its clock between `before` and the first
   test("warm-up operations are not counted"):
-    val v = Fake("hot", _ => after(10.millis)(Future.successful(1L)))
-    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(200.millis, 500.millis)), 10.seconds)
+    val warmup = 1.second
+    val duration = 500.millis
+    // When each operation started, and when it completed
+    val started = new ConcurrentLinkedQueue[Long]()
+    val completed = new ConcurrentLinkedQueue[Long]()
+    val v = Fake("hot", _ =>
+      started.add(System.nanoTime())
+      after(10.millis):
+        completed.add(System.nanoTime())
+        Future.successful(1L))
+    val before = System.nanoTime()
+    val p = Await.result(Runner.point("p1", v, 1, 1, 1, settings(warmup, duration)), 10.seconds)
+    val starts = started.asScala.toVector
+    // The latest and the earliest that the window may begin
+    val latest = starts.head + warmup.toNanos
+    val earliest = before + warmup.toNanos
+    val ends = completed.asScala.toVector.zip(starts.tail :+ Long.MaxValue)
+    val warmups = ends.count((_, next) => next < earliest)
+    val surely = ends.count((end, next) => end >= latest && next < earliest + duration.toNanos)
+    val possibly = ends.count((end, next) => next >= earliest && end < latest + duration.toNanos)
     assert(p.invalid.isEmpty)
-    assert(p.ops >= 40 && p.ops <= 55, s"ops = ${p.ops}")
+    assert(warmups > 0)
+    assert(p.ops >= surely && p.ops <= possibly, s"ops = ${p.ops}, not in $surely to $possibly")
     assert(p.keys == p.ops)
     assert(p.p50Millis >= 9.0)
 
