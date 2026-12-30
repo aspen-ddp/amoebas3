@@ -382,8 +382,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       LockTerms(BucketLocks.isOn(record), bypass), gateway.lockClock())
 
   /** Those of the versions `ids` of `seen` that `planOf` keeps from a removal now, as they are locked */
-  private[objects] def keptOf(record: BucketRecord, seen: KeyView, ids: Set[VersionId],
-                              bypass: Boolean): Set[VersionId] =
+  private[amoebas3] def keptOf(record: BucketRecord, seen: KeyView, ids: Set[VersionId],
+                               bypass: Boolean): Set[VersionId] =
     VersionPlan.kept(seen, ids, LockTerms(BucketLocks.isOn(record), bypass), gateway.lockClock())
 
   /** Whether `planOf` would fail StaleRecord */
@@ -412,7 +412,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
 
   /** Logs, as an error, which of the versions `kept` of `seen` count as locked as they, or their locks, cannot be read
     */
-  private[objects] def logUnreadable(name: String, key: String, seen: KeyView, kept: Set[VersionId]): Unit =
+  private[amoebas3] def logUnreadable(name: String, key: String, seen: KeyView, kept: Set[VersionId]): Unit =
     val versions = seen.current.map(held => Versions.idOf(held.value) -> held) ++ seen.archived
     for (id, held) <- versions if kept(id) do
       val what = s"version ${id.render} of $key in bucket $name"

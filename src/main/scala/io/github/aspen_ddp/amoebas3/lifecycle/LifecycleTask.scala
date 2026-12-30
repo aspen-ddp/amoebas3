@@ -127,7 +127,8 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   * and the uploads. In a bucket that keeps versions the expiry of an object is a DELETE without a version id: it puts a
   * delete marker there. A marker goes only once no version is left under it. In a bucket that never had versioning the
   * versions tree is not read, and objects are deleted for good. If the record of one that keeps versions does not lead
-  * to that tree any more, the run leaves all that needs it, logged, and does the rest.
+  * to that tree any more, the run leaves all that needs it, logged, and does the rest. An old version that is locked,
+  * as the gateway's `lockClock` tells and not the run's, stays until a run after its lock ends.
   *
   * A run that is over writes `Done` under the run key, which ends the task.
   *
@@ -364,11 +365,11 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
   /** A page's work, the position once it is done, and how many entries it passed over */
   private type Planned = (List[Work], Position, Int)
 
-  /** Of the versions tree: what has expired is removed for good */
+  /** Of the versions tree: what has expired, and is not locked, is removed for good */
   private def versionsPage(round: Round, prefixes: Vector[String]): Future[Planned] =
     val tree = buckets.versionsTree(bucket, round.record, deadlinePerRead = true)
     LifecycleWalk.versions(tree, prefixes, position.after, limits.page, round.rules.mostNewerVersions).map: page =>
-      val expired = page.items.filter(isExpired(round.rules, _))
+      val expired = page.items.filter(item => isExpired(round.rules, item) && !isLocked(round, item))
       val work = expired.grouped(BulkDelete.MaxBatch).toList.map: batch =>
         Work(VersionId.treeKey(batch.last.key, batch.last.id), () => removeAll(round, batch))
       (work, after(page), page.passed)
@@ -449,6 +450,17 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
     val content = version.value.value.entry.map(entry => (entry.size, IndexEntries.tagsFromProto(entry.tags)))
     since > 0 && hasCome(rules.noncurrentExpirationOf(version.key, content, Instant.ofEpochMilli(since), version.newer,
       gateway.config.lifecycleDay))
+
+  /** Whether the archived version `item` is locked. The page then leaves it, as the engine would keep it once it had
+    * read its key again, and it counts nowhere in the summary. It still counts among the newer ones of its key. What of
+    * it cannot be read is logged
+    */
+  private def isLocked(round: Round, item: LifecycleWalk.Noncurrent): Boolean =
+    // Nothing is pinned by this view, so its revision does not count
+    val view = KeyView(None, None, Map(item.id -> Held(item.value, ObjectRevision.Null)), None)
+    val locked = objects.versions.keptOf(round.record, view, Set(item.id), bypass = false)
+    objects.versions.logUnreadable(bucket, item.key, view, locked)
+    locked.nonEmpty
 
   private def hasCome(expiration: Option[ObjectExpiration]): Boolean =
     expiration.exists(_.at.toEpochMilli <= gateway.lifecycleClock())
