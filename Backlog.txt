@@ -11,9 +11,9 @@ FreeObject entries of one root object that fall due together collide
 
 InFlightSweepSuite "a long sweep does not make the stamp's holder exit" may still fail now and then
   `exits.get shouldBe 0` with 1, seen twice on 2026-12-26 (once in a full run, once alone just after), then not in three
-  runs alone; once more in a full run on 2026-12-30, then not in the next, nor in three alone: the gateway gave up its stamp during the sweep. The cause is not proven. It stamps every 500 ms, so a
-  pause of the JVM may do it, as it did in the tests repaired since. Its other way of failing, on a fast machine, is
-  repaired.
+  runs alone; once more in a full run on 2026-12-30, then not in the next, nor in three alone: the gateway gave up its
+  stamp during the sweep. The cause is not proven. It stamps every 500 ms, so a pause of the JVM may do it, as it did in
+  the tests repaired since. Its other way of failing, on a fast machine, is repaired.
 
 ServeSuite "a write of the first process survives a forced start of the second" timed out once (120 s)
   Seen once in five full runs, never alone; the cause is not proven. Likely the test's timing: its first gateway stamps
@@ -38,17 +38,13 @@ A bucket with a lost tree node, or a state object that cannot be read, cannot be
   bucket registry itself does the same to every bucket in it. A state object that cannot be read, but is not proven
   deleted, may come back, and a write may then still commit.
 
-scripts/cluster.sh fails now and then at service-create (Aspen)
-  "No storage pool or allocation group has the name or UUID 'validation-data'", one to three seconds after another
-  process created the pool: on 2026-12-25, and twice on 2026-12-30.
-  Cause: `create-pool` learns from the votes that its transaction committed and exits, while the stores still wait for
-  the transaction's leader and have not applied it. `service-create` finds the pool by `CommandSupport.allocatorId`,
-  which lists all pools: Aspen's `Registry.scan`, an ordinary read, which then does not show the new name.
-  `Registry.get` had the same fault and confirms a miss by a settled read since 2026-12-12; `scan` was left out. A test
-  after the one of `get` in Aspen's FastCommitIntegrationSuite shows it: the scan answers an empty list. No data is
-  lost, and the command works when run again.
-  Fix, tried in a copy of Aspen: `scan` reads through `settledTkvl`. Every list of pools, hosts, groups and device sets
-  then waits for transactions under way on the nodes it reads, a client's list of known hosts at its start included.
+scripts/cluster.sh failed once at create-pool (Aspen)
+  "operation timed out waiting for the storage system to respond", after 30 s, as it created validation-data on
+  2026-12-30, once in 24 starts that day with Aspen's Registry.scan reading settled or, in ten of them, not. The command
+  had seen host-a come online but neither host-b nor host-c, which others see within half a second, and it reported no
+  slow read or transaction. The cause is not known: the hosts' logs were overwritten by later starts. It does not list
+  pools or hosts itself, so that change is not a likely cause. Should it come again, save target/cluster before the next
+  start but one. Until then a script that fails so is run again.
 
 A gateway started right after scripts/cluster.sh up may fail to start (Aspen)
   On 2026-12-27 a second gateway, started a second after "up" ended, waited 60 s for a read of Aspen's bootstrap object
@@ -135,8 +131,10 @@ More tests that go by the wall clock fail now and then
   - LivenessSuite "a start over a caretaker's stamp takes it at once, and settles three intervals later": once on
     2026-12-27, on a loaded machine, then passed alone
   - ServeSuite "serve answers requests before its background work starts": likewise
-  - ServeSuite "background work that fails to start exits": once under load on 2026-12-30, with a stamp interval of
-    200 ms, then passed alone and in the next full run
+  - ServeSuite "background work that fails to start exits": twice in full runs on 2026-12-30, with a stamp interval of
+    200 ms, then passed in the next full run
+  - LivenessSuite "a caretaker whose stamps cannot commit exits after two intervals": 922 ms of at most 800, once in a
+    full run on 2026-12-30, then passed three times alone
   - LivenessSuite "a holder whose third stamp fails exits two intervals after its second", 1466 ms of at most 1400, and
     "a holder whose stamps cannot commit exits after two intervals", 838 of 800: each once in a full run on 2026-12-30,
     then passed alone
