@@ -85,22 +85,23 @@ class LivenessSuite extends AmoebaS3Suite:
       val exits = Exits()
       val settled = Promise[Long]()
       for
-        gateway <- started(400.millis)
+        // Each time below is then further than a pause of the JVM from the one it is told from
+        gateway <- started(1.second)
         liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         t0 = System.nanoTime()
         _ <- liveness.start(() => settled.trySuccess(System.nanoTime()))
         startedIn = millisSince(t0)
-        _ <- sleep(1000 - startedIn)
+        _ <- sleep(2500 - startedIn)
         early = settled.isCompleted
         at <- settled.future
         stamp <- Liveness.read(gateway.service, gateway.stateObject)
       yield
-        // A watch would take 800 ms
-        startedIn should be < 800L
+        // A watch would take 2000 ms
+        startedIn should be < 2000L
         early shouldBe false
-        millisBetween(t0, at) should (be >= 1200L and be <= 1800L)
+        millisBetween(t0, at) should (be >= 3000L and be <= 4500L)
         stamp.map(s => byte2uuid(s._1.processId.toByteArray)) shouldBe Some(liveness.processId)
-        stamp.map(_._1.intervalMillis) shouldBe Some(400L)
+        stamp.map(_._1.intervalMillis) shouldBe Some(1000L)
         gateway.stampGuard should not be None
         exits.calls.get shouldBe 0
 
@@ -145,12 +146,13 @@ class LivenessSuite extends AmoebaS3Suite:
       val starterExits = Exits()
       val starterSettled = Promise[Unit]()
       for
-        gateway <- started(200.millis)
+        // The holder must not exit when the JVM pauses for most of an interval
+        gateway <- started(1.second)
         holding = Liveness(gateway, StampRole.Own(force = false), holderExits)
         _ <- holding.start(() => ())
-        starter = Liveness(sibling(gateway, 200.millis), StampRole.Own(force = false), starterExits)
+        starter = Liveness(sibling(gateway, 1.second), StampRole.Own(force = false), starterExits)
         err <- starter.start(() => starterSettled.success(())).failed
-        _ <- sleep(400)
+        _ <- sleep(2000)
         stamped <- storedProcess(gateway)
         (_, message) <- starterExits.first.future
       yield
@@ -268,7 +270,8 @@ class LivenessSuite extends AmoebaS3Suite:
       val exits = Exits()
       val attempts = new AtomicInteger(0)
       for
-        gateway <- started(400.millis)
+        // An interval that a pause of the JVM does not use up
+        gateway <- started(1.second)
         liveness = Liveness(gateway, StampRole.Own(force = false), exits)
         // After the first stamp, two attempts of every three fail: a holder waiting for its next tick to try again
         // would miss two stamps in a row, and exit
@@ -277,7 +280,7 @@ class LivenessSuite extends AmoebaS3Suite:
           if n == 1 || n % 3 == 1 then Future.unit
           else Future.failed(new IllegalStateException("the stamp collided"))
         _ <- liveness.start(() => ())
-        _ <- sleep(3000)
+        _ <- sleep(7500)
         stamped <- storedProcess(gateway)
       yield
         exits.calls.get shouldBe 0
