@@ -55,12 +55,12 @@ object BulkDelete:
       case VersionChange.Remove(ids) => math.max(1, ids.size)
       case _ => 1
 
-  /** `spared`: changed since they were judged, and either gone or no longer wanted. That includes an item which an
-    * attempt of unknown outcome deleted, if nothing proves it: an object no longer wanted was written over it, and over
-    * every other item of that attempt, before they were read again. `failed`: given up on. `stopped`: `proceed`
-    * answered false, and the items not yet deleted were left. If the attempt before it had an unknown outcome, its
-    * items may be deleted though they are not counted. Of `BulkDelete.change` it counts the changes, and `removed`
-    * how many versions those of them that are a `Remove` removed for good
+  /** `spared`: locked, or changed since they were judged, and either gone or no longer wanted. That includes an item
+    * which an attempt of unknown outcome deleted, if nothing proves it: an object no longer wanted was written over
+    * it, and over every other item of that attempt, before they were read again. `failed`: given up on. `stopped`:
+    * `proceed` answered false, and the items not yet deleted were left. If the attempt before it had an unknown
+    * outcome, its items may be deleted though they are not counted. Of `BulkDelete.change` it counts the changes, and
+    * `removed` how many versions those of them that are a `Remove` removed for good
     */
   final case class Result(deleted: Int, spared: Int, failed: Vector[String], stopped: Boolean, removed: Int = 0)
 
@@ -84,7 +84,7 @@ object BulkDelete:
   enum Fate:
     /** Deleted by this call, whatever is at the key now */
     case Deleted
-    /** Nothing there, or left there */
+    /** Nothing there, or left there, as what is locked is */
     case Spared
     /** Left to the caller. `uncertain`: the attempts at it whose outcome is unknown, if there were any */
     case SetAside(uncertain: Option[UncertainDelete])
@@ -113,9 +113,21 @@ object BulkDelete:
 
     /** What to do with `key`, just read as `view`. That a version `wanted` named is not in the view means that it is
       * not there (`VersionViews.views`). A change that changes nothing spares the key. `previous`: None if no attempt
-      * was made at the key. Not called for a key whose read failed under `setsAside`
+      * was made at the key. Not called for a key whose read failed under `setsAside`. What a `Remove` it answers
+      * names need not be free of locks: see `kept`
       */
     def judge(record: BucketRecord, key: String, view: KeyView, previous: Option[Previous]): Decision
+
+    /** Whether the versions that `judge` removes may be under governance, in the bucket that `record` describes. Asked
+      * each time that the keys are read, of the record as it is then
+      */
+    def bypass(record: BucketRecord): Boolean = false
+
+    /** Told that the versions `ids` of `key`, of those that `judge` just answered to remove, are locked: they stay,
+      * and the others go. If there are none, the key is spared. `view` and `previous` are what `judge` was given. Must
+      * not throw
+      */
+    def kept(key: String, view: KeyView, ids: Set[VersionId], previous: Option[Previous]): Unit = ()
 
     /** Told, just before the key is settled as `Fate.Deleted`, what the attempt that is known to have committed did.
       * Must not throw
@@ -195,8 +207,10 @@ object BulkDelete:
             next(elsewhere, found ++ (key :: here).flatMap(k => node.get(k).map(k -> _)))
     next(keys.toList, Map.empty)
 
-  /** What attempts at a key are to do, in the bucket that `record` describes: `change`, by `view` */
-  final case class Target(record: BucketRecord, view: KeyView, change: VersionChange):
+  /** What attempts at a key are to do, in the bucket that `record` describes: `change`, by `view`, which `bypass`es
+    * governance or not
+    */
+  final case class Target(record: BucketRecord, view: KeyView, change: VersionChange, bypass: Boolean = false):
     /** The write id of the version it goes by, all zeros if there is none */
     def writeId: UUID = view.current.fold(new UUID(0, 0))(held => Versions.writeId(held.value))
 
@@ -331,8 +345,9 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * change and the key as it is then, and false leaves it. It must look where the versions are by now: one that was
     * archived may have become current. A version that is gone, or a change of which nothing is left, is not asked
     * about, and spared, or counted as deleted once an attempt of unknown outcome was to remove it. A change that such
-    * an attempt is known to have made is not made again. The view of a key damaged is judged like others. `guard`
-    * stages what every transaction must hold besides.
+    * an attempt is known to have made is not made again. The view of a key damaged is judged like others. Versions
+    * that are locked stay, and the others of their change go; a change of which all stay is spared. `guard` stages what
+    * every transaction must hold besides.
     *
     * After a failed transaction `proceed` is asked first: false ends the call. A change is given up on, and logged,
     * after `ItemAttempts` alone.
@@ -397,6 +412,10 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
     * which is no failure. If it still says the same it is damaged, and the key is set aside or given up on at once, the
     * others going on. So is a key whose current version would have to be archived in a versions tree that cannot be
     * reached (`BucketRegistry.lacksVersions`): it would fail the others with it.
+    *
+    * A locked version that is to be removed stays, which is settled as its key is judged: the policy is told (`kept`),
+    * and only the other versions of the key, if any, are in the transaction. One that is locked only by the time the
+    * attempt is planned, as the clock was set back, has the keys read and judged again, which is no failure either.
     *
     * Every attempt has a delete id of its own, which is the write id of its markers too. So a tombstone or a marker
     * tells which attempt wrote it, and as an attempt makes all of its changes or none, it proves each of them made,
@@ -482,8 +501,12 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           else
             val deleteId = UUID.randomUUID()
             val now = System.currentTimeMillis()
-            val attempts = left.map(p => p.key -> planned(p.key, p.target.get, deleteId, now))
-            if left.size > 1 && attempts.map((key, attempt) => attempt.movedBytes(key)).sum > MaxMovedBytes then
+            val attempts = left.map(p => p.key -> planned(p.target.get, deleteId, now))
+            if attempts.exists((_, attempt) => attempt.plan.kept.nonEmpty) then
+              // Locked, though they were not as they were judged
+              read = true
+              attempt()
+            else if left.size > 1 && attempts.map((key, attempt) => attempt.movedBytes(key)).sum > MaxMovedBytes then
               // As they were just judged
               Future.successful(End.Halved(Batch(left, read = false).halves(read = false)))
             else
@@ -510,18 +533,14 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       policy.committed(key, attempt)
       policy.settled(key, Fate.Deleted)
 
-    /** An attempt at `target`, made at `now`. Fails IllegalStateException if a version that it is to remove is locked:
-      * it must not count as deleted
+    /** An attempt at `target`, made at `now`. If its plan keeps a version it must not be made: that would count as
+      * deleted
       */
-    private def planned(key: String, target: Target, deleteId: UUID, now: Long): Attempt =
+    private def planned(target: Target, deleteId: UUID, now: Long): Attempt =
       val change = target.change match
         case VersionChange.Delete(_, _) => VersionChange.Delete(Buckets.owner(bucket, target.record), deleteId)
         case other => other
-      val plan = versions.planOf(target.record, target.view, change, now)
-      if plan.kept.nonEmpty then
-        versions.logUnreadable(bucket, key, target.view, plan.kept)
-        throw new IllegalStateException(s"${plan.kept.size} versions that are locked were to be removed")
-      Attempt(target, plan, deleteId)
+      Attempt(target, versions.planOf(target.record, target.view, change, now, target.bypass), deleteId)
 
     /** What a read made of a key: settled, by the attempt that is known to have committed if that is it, or to be tried
       */
@@ -550,11 +569,12 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
           else
             // All of them before any key is judged: what one holds tells of the others
             idsSeen ++= held.values.flatMap(vs => writtenBy(vs.value.bytes))
+            lazy val bypass = policy.bypass(record)
             Future.successful(keys.map: pending =>
               seen.get(pending.key) match
                 case None => ofUnread(pending, failed(pending.key))
                 case Some(_) if stale(pending.key) => ofDamagedRecord(record, pending)
-                case Some(view) => judgedAs(record, pending, view))
+                case Some(view) => judgedAs(record, pending, view, bypass))
       yield
         outcomes
 
@@ -592,14 +612,20 @@ class BulkDelete(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore
       .map: reads =>
         (reads.flatMap(_._1).toMap, reads.flatMap(_._2).toMap)
 
-    private def judgedAs(record: BucketRecord, pending: Pending, view: KeyView): Outcome =
-      val previous = pending.target.map: target =>
+    private def judgedAs(record: BucketRecord, pending: Pending, view: KeyView, bypass: => Boolean): Outcome =
+      val previous = pending.attempts.headOption.map(_.target).map: target =>
         Previous(target.record, target.writeId, unchanged = view.indexRevision == target.view.indexRevision,
           uncertain = pending.uncertain.isDefined, proven = proven(pending).isDefined, unknown = pending.uncertain)
       policy.judge(record, pending.key, view, previous) match
         case Decision.Do(change) =>
           val target = change match
-            case VersionChange.Remove(ids) => Target(record, view.leaving(ids), change)
+            case VersionChange.Remove(ids) =>
+              val locked = versions.keptOf(record, view, ids, bypass)
+              if locked.nonEmpty then
+                versions.logUnreadable(bucket, pending.key, view, locked)
+                policy.kept(pending.key, view, locked, previous)
+              val going = ids -- locked
+              Target(record, view.leaving(going), VersionChange.Remove(going), bypass)
             case _ => Target(record, view, change)
           if !target.isNeeded then
             left(pending, Fate.Spared)

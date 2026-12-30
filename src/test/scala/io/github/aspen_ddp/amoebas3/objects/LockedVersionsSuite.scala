@@ -159,17 +159,59 @@ class LockedVersionsSuite extends VersionFixtures:
 
   // -- Many at once --
 
-  tested("a bulk removal that names a locked version does not count it as deleted, nor delete it"): f =>
+  tested("a bulk removal spares a locked version, at the first attempt at the others"): f =>
     for
       _ <- each(List("a", "b", "c"))(twoVersions(f, _))
       all <- f.versions
       _ <- f.lock("b", all("b")(1), OnHold)
       changes = Vector("a", "b", "c").map(key => KeyChange(key, VersionChange.Remove(Set(all(key)(1).id))))
-      result <- bulk(f).change(Bucket, f.record, changes)((_, _) => true, (), always)
+      engine = bulk(f)
+      result <- engine.change(Bucket, f.record, changes)((_, _) => true, (), always)
       left <- each(List("a", "b", "c"))(f.shape(_, seeds))
     yield
-      result shouldBe Result(2, 0, Vector("b"), stopped = false, removed = 2)
+      result shouldBe Result(2, 1, Vector.empty, stopped = false, removed = 2)
+      engine.attempts shouldBe List(Seq("a", "c"))
       left shouldBe Vector(Vector("id" -> 2), Vector("id" -> 2, "id" -> 1), Vector("id" -> 2))
+
+  tested("a bulk removal of a locked version and free ones of its key removes these"): f =>
+    for
+      _ <- twoVersions(f)
+      _ <- put(f, "k", 3)
+      versions <- f.versionsOf("k")
+      _ <- f.lock("k", versions(1), OnHold)
+      change = KeyChange("k", VersionChange.Remove(versions.map(_.id).toSet))
+      result <- bulk(f).change(Bucket, f.record, Vector(change))((_, _) => true, (), always)
+      left <- f.shape("k", seeds)
+    yield
+      result shouldBe Result(1, 0, Vector.empty, stopped = false, removed = 2)
+      left shouldBe Vector("id" -> 2)
+
+  for (what, commits) <- List("committed" -> true, "did not commit" -> false) do
+    tested(s"a bulk removal of unknown outcome that $what, beside or before a lock, is counted as what it did"): f =>
+      for
+        _ <- twoVersions(f)
+        _ <- put(f, "k", 3)
+        versions <- f.versionsOf("k")
+        ids = versions.tail.map(_.id).toSet
+        _ <- if commits then f.lock("k", versions(1), OnHold) else Future.unit
+        attempts = new AtomicInteger
+        engine = new SeamDelete(f, (_, _) =>
+          if commits || attempts.incrementAndGet() > 1 then Future.unit
+          else
+            each(versions.tail)(f.lock("k", _, OnHold)).flatMap(_ => Future.failed(unknown())))
+        _ <- waitForTransactionsToComplete()
+        _ = if commits then net.reportCommitAsUnknown(_ => true)
+        result <- engine.change(Bucket, f.record, Vector(KeyChange("k", VersionChange.Remove(ids))))(
+          (_, _) => true, (), always)
+        left <- f.shape("k", seeds)
+      yield
+        net.pendingUnknownCommits shouldBe 0
+        if commits then
+          result shouldBe Result(1, 0, Vector.empty, stopped = false, removed = 1)
+          left shouldBe Vector("id" -> 3, "id" -> 2)
+        else
+          result shouldBe Result(0, 1, Vector.empty, stopped = false)
+          left shouldBe Vector("id" -> 3, "id" -> 2, "null" -> 1)
 
   tested("a DeleteObjects that names a locked version answers AccessDenied for it"): f =>
     for

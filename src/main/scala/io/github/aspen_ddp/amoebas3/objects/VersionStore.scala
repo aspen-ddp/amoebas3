@@ -381,6 +381,11 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     VersionPlan(BucketVersioning.of(record), seen, change, now, () => random.nextLong(),
       LockTerms(BucketLocks.isOn(record), bypass), gateway.lockClock())
 
+  /** Those of the versions `ids` of `seen` that `planOf` keeps from a removal now, as they are locked */
+  private[objects] def keptOf(record: BucketRecord, seen: KeyView, ids: Set[VersionId],
+                              bypass: Boolean): Set[VersionId] =
+    VersionPlan.kept(seen, ids, LockTerms(BucketLocks.isOn(record), bypass), gateway.lockClock())
+
   /** Whether `planOf` would fail StaleRecord */
   private[objects] def isStale(record: BucketRecord, seen: KeyView, change: VersionChange): Boolean =
     VersionPlan.isStale(BucketVersioning.of(record), seen, change, LockTerms(BucketLocks.isOn(record), bypass = false),

@@ -77,13 +77,26 @@ private[objects] object BulkDeletePolicies:
       if !isSame(record) || previous.exists(_.proven) then
         Decision.Leave
       else if !Target(record, view, asked.change).isNeeded then
-        if asked.change.isInstanceOf[VersionChange.Remove] && previous.exists(_.uncertain) then
-          gone += key -> previous.flatMap(_.unknown).toList.flatMap(_.all).flatMap(_.removed).map(_.id).distinct.size
+        noteGone(key, view, previous)
         Decision.Leave
       else if isWanted(asked, view) then
         Decision.Do(asked.change)
       else
         Decision.Leave
+
+    /** With nothing left but what is locked the key is spared, though an attempt may have removed the rest */
+    override def kept(key: String, view: KeyView, ids: Set[VersionId], previous: Option[Previous]): Unit =
+      changes(key).change match
+        case VersionChange.Remove(asked) if (asked & idsOf(view)) == ids => noteGone(key, view, previous)
+        case _ => ()
+
+    private def idsOf(view: KeyView): Set[VersionId] =
+      view.archived.keySet ++ view.current.map(held => Versions.idOf(held.value))
+
+    /** Notes how many of the versions that attempts of unknown outcome were to remove are not in `view`, if any */
+    private def noteGone(key: String, view: KeyView, previous: Option[Previous]): Unit =
+      val missing = previous.flatMap(_.unknown).toList.flatMap(_.all).flatMap(_.removed).map(_.id).toSet -- idsOf(view)
+      if missing.nonEmpty then gone += key -> missing.size
 
     override def settled(key: String, fate: Fate): Unit =
       gone.get(key).filter(_ => fate == Fate.Spared) match

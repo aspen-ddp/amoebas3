@@ -1,13 +1,13 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.S3Errors
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketVersioning}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, Buckets, BucketVersioning}
 import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.objects.ObjectStore.UncertainDelete
 import io.github.aspen_ddp.amoebas3.objects.VersionStore.{Named, Removal}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{DeleteObjectRequest, DeleteObjectsRequest, DeleteResult, ObjectIdentifier,
-  ObjectInfo}
+  ObjectInfo, ObjectLockRules}
 import io.github.aspen_ddp.aspen.common.objects.ByteArrayKeyOrdering
 
 import java.util.UUID
@@ -61,8 +61,9 @@ private[objects] object BatchDelete:
     def deleteAlone(objects: ObjectStore, uncertain: Option[UncertainDelete])
                    (using ExecutionContext): Future[Answer] =
       Future.delegate:
-        objects.delete(DeleteObjectRequest(authorize, request.bucket, id.key, id.versionId, id.condition),
-          UUID.randomUUID(), check, uncertain)
+        val single = DeleteObjectRequest(authorize, request.bucket, id.key, id.versionId, id.condition,
+          request.bypassGovernance)
+        objects.delete(single, UUID.randomUUID(), check, uncertain)
       .transform: outcome =>
         val result = outcome.toEither.left.map(S3Errors.toS3Error)
         answer(result)
@@ -107,9 +108,10 @@ private[objects] object BatchDelete:
   * it, it is current until then, and stays so if that batch fails, which its mention is answered. If it is current
   * itself, one version is brought back as it goes.
   *
-  * The mentions of one version are judged in order on it, and those after the first that passes find nothing. Two names
-  * of one version, `null` and an id, which only damage can give it, set the key aside: once the first removed it the
-  * other may name the version under it. A key named both with and without a version is set aside at once.
+  * The mentions of one version are judged in order on it, and those after the first that passes find nothing. A version
+  * that is locked stays, and does not hold up the others: each of its mentions whose condition holds is refused. Two
+  * names of one version, `null` and an id, which only damage can give it, set the key aside: once the first removed it
+  * the other may name the version under it. A key named both with and without a version is set aside at once.
   *
   * A key that a batch sets aside, as it was changed under it, could not be read, or fails alone, does not hold up the
   * others: once all batches are done, `objects`' single delete finishes it, for its undecided mentions in order, going
@@ -139,7 +141,7 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
     mixed.foreach((_, some) => aside.add(some, None))
     batches(uniform).foldLeft(Future.unit): (done, batch) =>
       // A failure was the answer of the keys it left unsettled. The next batch reads the bucket's record anew
-      done.flatMap(_ => bulk.deleteKeys(request.bucket, batch.map(_.key), new Judging(request.bucket, batch, aside)))
+      done.flatMap(_ => bulk.deleteKeys(request.bucket, batch.map(_.key), new Judging(request, batch, aside)))
         .recover:
           case _: S3Error => ()
           case err =>
@@ -166,8 +168,10 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
       batch.map(_.key).distinct.map: key =>
         KeyMentions(key, batch.filter(_.key == key).flatMap(_.mentions).sortBy(_.place))
 
-  /** Judges the keys of one batch on `bucket`, each by its mentions, and answers these */
-  private final class Judging(bucket: String, batch: Vector[KeyMentions], aside: Aside) extends BulkDelete.Policy:
+  /** Judges the keys of one batch of `request`, each by its mentions, and answers these */
+  private final class Judging(request: DeleteObjectsRequest, batch: Vector[KeyMentions], aside: Aside)
+      extends BulkDelete.Policy:
+    private val bucket = request.bucket
     private val units = batch.map(unit => unit.key -> unit).toMap
 
     private def undecided(key: String): Vector[Mention] = units(key).mentions.filter(_.undecided)
@@ -185,6 +189,8 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
     override def readLanes: Int = ObjectStore.DeleteConcurrency
 
     override def setsAside: Boolean = true
+
+    override def bypass(record: BucketRecord): Boolean = request.bypassGovernance(Buckets.access(bucket, record))
 
     def wanted(key: String, current: Option[Held]): VersionChange =
       if units(key).isPlain then BulkDelete.DeleteCurrent
@@ -300,6 +306,18 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
         mention.answer(removal match
           case Some((record, removed)) if i == 0 => Right(removed.answer(mention.id.versionId.get, record))
           case _ => Deleted)
+
+    /** Answers the mentions of the versions `ids`. After an attempt of unknown outcome a version may have been locked
+      * only once that attempt found it free, and be removed by it yet
+      */
+    override def kept(key: String, view: KeyView, ids: Set[VersionId], previous: Option[Previous]): Unit =
+      val refusal = if previous.exists(_.uncertain) then S3Error.ServiceUnavailable() else ObjectLockRules.refusal
+      for
+        (version, some) <- named(key)
+        removal <- VersionStore.removalOf(view, version)
+        if ids(removal.id)
+        mention <- some
+      do mention.answer(Left(mention.unmetOn(removal.held).getOrElse(refusal)))
 
     override def committed(key: String, attempt: Attempt): Unit =
       if units(key).isPlain then

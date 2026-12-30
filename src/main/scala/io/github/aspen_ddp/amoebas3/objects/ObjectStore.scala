@@ -532,10 +532,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     new ObjectDelete(this, gateway, buckets).recognised(name, record, key, writeId)
 
   /** Deletes each object, or version, `request` names under the identifier's condition, answering one result per
-    * identifier in order, a key's failure (a refusal, a false condition or a version id that is none included) as its
-    * `Left`. One identifier goes the way of `delete`, more go in batches (`BatchDelete`). Each has a check of its own,
-    * as S3 judges each: the reads of the bucket's record made here refuse nobody. Fails the whole call, before deleting
-    * anything, NoSuchBucket
+    * identifier in order, a key's failure (a refusal, a false condition, a lock or a version id that is none included)
+    * as its `Left`. One identifier goes the way of `delete`, more go in batches (`BatchDelete`). Each has a check of
+    * its own, as S3 judges each: the reads of the bucket's record made here refuse nobody. Fails the whole call,
+    * before deleting anything, NoSuchBucket
     */
   def deleteMany(request: DeleteObjectsRequest)
       : Future[Vector[(ObjectIdentifier, Either[S3Error, DeleteResult])]] =
@@ -543,7 +543,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       request.objects match
         case Vector() => Future.successful(Vector.empty)
         case Vector(id) =>
-          delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, id.versionId, id.condition))
+          delete(DeleteObjectRequest(request.authorize(id), request.bucket, id.key, id.versionId, id.condition,
+              request.bypassGovernance))
             .transform(outcome => Success(Vector(id -> outcome.toEither.left.map(S3Errors.toS3Error))))
         case _ => new BatchDelete(bulkDelete, this, recordNow).delete(request, record)
 
