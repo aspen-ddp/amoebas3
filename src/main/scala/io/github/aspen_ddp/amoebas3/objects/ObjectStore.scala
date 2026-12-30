@@ -53,9 +53,13 @@ object ObjectStore:
       * `putTags`, which keep its write id). The attempt may still commit
       */
     case NotCommitted(entry: IndexValue.ObjectEntry, revision: ObjectRevision)
-    /** A tombstone or an absent key: the object is gone, by this delete or another */
+    /** A tombstone or an absent key, so no version of the key is left, archived or not: the object is gone, by this
+      * delete or another
+      */
     case Gone
-    /** Another object: the attempt may or may not have committed before it was written */
+    /** Another object, or a delete marker, which another DELETE put there since the bucket keeps versions: the attempt
+      * may or may not have committed before it was written
+      */
     case Replaced
     /** Another object, written since the bucket keeps versions: the one the attempt was to delete may be archived */
     case Overwritten
@@ -513,7 +517,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     * or puts a marker over it if versioning was set since: a key read again could hold an object written since. A
     * tombstone or an absent key is success, as the object is gone. Another object is success without a condition, the
     * client's view being that of this delete followed by another request's PUT; with one it fails InternalError, never
-    * the condition's error, as whether the object the condition held on was deleted is unknown. It is InternalError
+    * the condition's error, as whether the object the condition held on was deleted is unknown. A delete marker, put
+    * there by another DELETE since versioning was set, is answered as another object. It is InternalError
     * without one too if that object was written since versioning was set, as the first may then be archived. A bucket
     * deleted since, or deleted and created again, is success too, where a fresh DELETE would answer NoSuchBucket or go
     * by the new bucket: the object went with its bucket
@@ -636,12 +641,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private[objects] def recognisedDelete(name: String, record: BucketRecord, key: String,
                                         writeId: UUID): Future[DeleteRecognition] =
     buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).map: held =>
-      held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry.map((_, vs.revision))) match
-        case Some((entry, revision)) if IndexEntries.writeId(entry) == writeId =>
-          DeleteRecognition.NotCommitted(entry, revision)
-        case Some((entry, _)) if entry.version.isDefined => DeleteRecognition.Overwritten
-        case Some(_) => DeleteRecognition.Replaced
-        case None => DeleteRecognition.Gone
+      held.map(vs => (IndexEntries.parseOrDamaged(key, vs.value.bytes).value, vs.revision)) match
+        case Some((IndexValue.Value.Entry(entry), revision)) =>
+          if IndexEntries.writeId(entry) == writeId then DeleteRecognition.NotCommitted(entry, revision)
+          else if entry.version.isDefined then DeleteRecognition.Overwritten
+          else DeleteRecognition.Replaced
+        case Some((IndexValue.Value.Marker(_), _)) => DeleteRecognition.Replaced
+        case _ => DeleteRecognition.Gone
 
   /** Deletes each object `request` names under the identifier's condition, answering one result per identifier in
     * order, a key's failure (a refusal or a false condition included) as its `Left`. One identifier goes the way of

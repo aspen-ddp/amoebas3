@@ -154,9 +154,15 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
               kept += id -> held
       Future.unit
 
-    buckets.versionsTree(name, record, deadlinePerRead = true).foreachFrom(Key(start), visit, () => stop).map: _ =>
+    walkStarts().flatMap: _ =>
+      buckets.versionsTree(name, record, deadlinePerRead = true).foreachFrom(Key(start), visit, () => stop)
+    .map: _ =>
       failure.foreach(err => throw err)
       (kept, newest.filter(_ => needs.next))
+
+  /** Called between the read of the index and the walk of a key's archived versions. A seam: tests change the key here
+    */
+  private[objects] def walkStarts(): Future[Unit] = Future.unit
 
   /** The version `versionId` names (None: the current one) of `key`, in the bucket `record` describes, from settled
     * reads (`find`). A marker is no object: NoSuchKey with its id if none was named, DeleteMarkerRead if it was. Fails
@@ -325,9 +331,13 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     */
   private def stageArchive(name: String, record: BucketRecord, archived: List[TKVLInsert],
                            removed: List[(Key, ObjectRevision)])(using Transaction): Future[Unit] =
-    buckets.versionsTree(name, record, settled = false).prepareUpdates(archived, Nil, deletesAtRevision = removed)
-      .recoverWith:
-        case err: KeyAlreadyExists => Future.failed(KeyNotAtRevision(err.key, ObjectRevision.Null))
+    archiveWrite().flatMap: _ =>
+      buckets.versionsTree(name, record, settled = false).prepareUpdates(archived, Nil, deletesAtRevision = removed)
+    .recoverWith:
+      case err: KeyAlreadyExists => Future.failed(KeyNotAtRevision(err.key, ObjectRevision.Null))
+
+  /** Called before the update of the versions tree is staged. A seam: tests change the key here */
+  private[objects] def archiveWrite(): Future[Unit] = Future.unit
 
   /** Stages `entry`, which has no version yet, as the new current version of `key` in the bucket `record` describes, as
     * `VersionPlan` decides: what becomes of the version replaced depends on the bucket's versioning.
@@ -579,8 +589,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     * `earlier` is the first attempt of the request whose outcome is unknown. Only its version is then deleted: another
     * null version was written since, and a damaged value that changed may be another. That its version is gone is
     * success, by whomever. With a condition, another null version in its place is InternalError, as it is not known
-    * whether the request deleted the one that the condition held on; so is a damaged value that changed and still is
-    * one, as it may be the same.
+    * whether the request deleted the one that the condition held on; so is, with or without one, a value found damaged
+    * that was sound or another before, as it may be the same version.
     *
     * `staged` is told what the attempt removes, before its transaction is sent. Fails InvalidArgument for what is no
     * id, and as `find`
@@ -612,15 +622,25 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         val id = target match
           case Target.Current(current) => Versions.idOf(current.value)
           case Target.Archived(id) => id
-        viewOver(name, record, key, VersionChange.Remove(Set(id)), held).map: view =>
-          val version = target match
+        val change = VersionChange.Remove(Set(id))
+        for
+          view <- viewOver(name, record, key, change, held)
+          version = target match
             case Target.Current(_) => view.current
             case Target.Archived(_) => view.archived.get(id).filter(answers(named, _))
+          // By a record that says Never no archived version is looked up: that none was found tells nothing if the key
+          // has versions, and the record is then stale
+          _ <-
+            if version.isEmpty && BucketVersioning.of(record).isVersioningNever then
+              planned(name, record, view, change, System.currentTimeMillis())
+            else
+              Future.unit
+        yield
           version.map(Removal(id, _, view))
       result <- (found, earlier) match
         case (None, _) => Future.successful(earlier.fold(DeleteResult())(answer))
         case (Some(other), Some(gone)) if !other.isOf(gone) =>
-          if condition.isDefined || (other.held.damaged.isDefined && gone.held.damaged.isDefined) then
+          if condition.isDefined || other.held.damaged.isDefined then
             Future.failed(S3Error.InternalError())
           else
             Future.successful(answer(gone))

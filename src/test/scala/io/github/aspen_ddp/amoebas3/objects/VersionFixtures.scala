@@ -19,7 +19,7 @@ import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, Transaction
 import com.google.protobuf.ByteString
 
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.Future
 import scala.util.Random
 
@@ -49,7 +49,8 @@ trait VersionFixtures extends DeleteFixtures:
     * write, and before a retry reads what an attempt of unknown outcome did, of a large PUT its root object. A DELETE
     * calls `atPrepared` too, and one without a version `beforeView`. `betweenTrees` is called when a request that names
     * a version has read the index, before it reads the versions tree, and `beforeIndexRead` before each of its reads of
-    * the index. Each is told how often it was called, from 1
+    * the index. `beforeWalk` is called once the index was read, before a walk of the archived versions,
+    * and `beforeArchiveWrite` before the versions tree's update is staged. Each is told how often it was called, from 1
     */
   class VersionSeams(gateway: Gateway, buckets: BucketRegistry)
       extends SmallTreeStore(gateway, buckets, Segment, 256):
@@ -61,13 +62,15 @@ trait VersionFixtures extends DeleteFixtures:
     @volatile var beforeRecognition: Int => Future[Any] = _ => Future.unit
     @volatile var betweenTrees: Int => Future[Any] = _ => Future.unit
     @volatile var beforeIndexRead: Int => Future[Any] = _ => Future.unit
+    @volatile var beforeWalk: Int => Future[Any] = _ => Future.unit
+    @volatile var beforeArchiveWrite: Int => Future[Any] = _ => Future.unit
     @volatile var staged: List[VersionStore.StagedWrite] = Nil
     @volatile private var writing = Set.empty[Key]
     /** What each write of the index put there, the latest first */
     @volatile var inserted: List[List[TKVLInsert]] = Nil
     private val indexWrites, views, stagings, stagingReads, prepares, recognitions = new AtomicInteger
 
-    private val indexReads = new AtomicInteger
+    private val indexReads, walks, archiveWrites = new AtomicInteger
 
     /** How often a request has gone from the index to the versions tree, and how many deletes were staged */
     val rounds, deletes = new AtomicInteger
@@ -76,6 +79,10 @@ trait VersionFixtures extends DeleteFixtures:
       new VersionStore(gateway, buckets, this):
         override private[objects] def indexRead(): Future[Unit] =
           betweenTrees(rounds.incrementAndGet()).map(_ => ())
+        override private[objects] def walkStarts(): Future[Unit] =
+          beforeWalk(walks.incrementAndGet()).map(_ => ())
+        override private[objects] def archiveWrite(): Future[Unit] =
+          beforeArchiveWrite(archiveWrites.incrementAndGet()).map(_ => ())
         override private[objects] def readIndex(name: String, record: BucketRecord, key: String)
             : Future[Option[ValueState]] =
           beforeIndexRead(indexReads.incrementAndGet()).flatMap(_ => super.readIndex(name, record, key))
@@ -328,6 +335,13 @@ trait VersionFixtures extends DeleteFixtures:
     */
   private def ofRequests(audit: PinAudit): List[Built] =
     audit.builtExceptMarks.filterNot(_.description.notes.exists(_.contains("cannot add the entry once the object is")))
+
+  /** A registry whose first request goes by `stale`, a record of the bucket read some time ago */
+  class StaleRegistry(service: Service, stale: BucketRecord) extends BucketRegistry(service):
+    private val asked = new AtomicBoolean
+    override def getRevised(name: String, check: AccessCheck): Future[(BucketRecord, ObjectRevision)] =
+      super.getRevised(name, check).map: (record, revision) =>
+        (if asked.compareAndSet(false, true) then stale else record, revision)
 
   /** A registry counting the settled reads of the bucket's record, and the settled trees opened, one for each read of a
     * key or walk

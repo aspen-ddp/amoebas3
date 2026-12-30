@@ -177,6 +177,25 @@ class VersionedReadsSuite extends VersionFixtures:
     yield
       held.info("k").versionId shouldBe Some(id)
 
+  tested("every version is found, and none that is not there, by a record from before versioning was set"): f =>
+    def staled(): Fixture =
+      val buckets = new StaleRegistry(f.gateway.service, f.record)
+      f.copy(buckets = buckets).through(new VersionSeams(f.gateway, buckets))
+    for
+      _ <- f.put("k", small(1))
+      _ <- f.turn(Enabled)
+      ids <- each(2 to 3)(putId(f, "k", _))
+      asked = List("null" -> 1, ids(0) -> 2, ids(1) -> 3)
+      found <- each(asked)((id, _) => staled().bytes("k", Some(id)))
+      infos <- each(asked)((id, _) => staled().head("k", Some(id)))
+      missing <- staled().head("k", Some(NoVersion)).failed
+      missingGet <- staled().get("k", Some(NoVersion)).failed
+    yield
+      found shouldBe asked.map((_, seed) => small(seed).toSeq)
+      infos.map(_.versionId) shouldBe asked.map((id, _) => Some(id))
+      missing shouldBe S3Error.NoSuchVersion("k", NoVersion)
+      missingGet shouldBe missing
+
   // -- The key changed between the reads of the two trees --
 
   /** `k` with 1 under `null` or an id, archived under 2 */

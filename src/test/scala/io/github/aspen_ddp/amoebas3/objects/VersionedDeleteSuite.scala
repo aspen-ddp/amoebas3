@@ -283,6 +283,64 @@ class VersionedDeleteSuite extends VersionFixtures:
         left shouldBe empty
         answer shouldBe DeleteResult()
 
+    tested(s"versioning turned on and the key written $when by a DELETE of null that read of none: null goes"): f =>
+      for
+        _ <- put(f, 1)
+        (seams, racing) = seamed(f)
+        _ = set(seams)(once(f.turn(Enabled).flatMap(_ => put(f, 2))))
+        answer <- racing.remove("k", Null)
+        left <- shape(f)
+      yield
+        left shouldBe Vector("id" -> 2)
+        answer shouldBe DeleteResult(Null)
+
+  /** `f`, whose first request goes by its record, read before versioning was set */
+  private def stale(f: Fixture): (VersionSeams, Fixture) =
+    val buckets = new StaleRegistry(f.gateway.service, f.record)
+    val seams = new VersionSeams(f.gateway, buckets)
+    (seams, f.copy(buckets = buckets).through(seams))
+
+  for
+    (what, place) <- List("the current version" -> 0, "an archived version" -> 1, "the archived null version" -> 2)
+    (when, set) <- ("never", (_: VersionSeams) => (_: Int => Future[Any]) => ()) :: moments
+  do
+    tested(s"the removal of $what by a record from before versioning was set, a PUT landing $when"): f =>
+      for
+        _ <- make(f, "k", History)
+        ids <- f.versionsOf("k").map(_.map(shown))
+        (seams, racing) = stale(f)
+        landed = new java.util.concurrent.atomic.AtomicBoolean
+        _ = set(seams)(once { landed.set(true); put(f, 4) })
+        answer <- racing.remove("k", Some(ids(place)))
+        left <- shape(f)
+      yield
+        answer shouldBe DeleteResult(Some(ids(place)))
+        left shouldBe
+          (if landed.get then Vector("id" -> 4) else Vector.empty) ++ model(History).patch(place, Nil, 1)
+
+  tested("what a DELETE does not find by a record from before versioning was set is not there"): f =>
+    for
+      _ <- make(f, "k", List("id" -> 1, "id" -> 2))
+      answers <- each(List("k" -> NoVersion, "k" -> "null", "none" -> NoVersion, "none" -> "null")): (key, id) =>
+        stale(f)._2.remove(key, Some(id))
+      left <- shape(f)
+    yield
+      answers.distinct shouldBe Vector(DeleteResult())
+      left shouldBe Vector("id" -> 2, "id" -> 1)
+
+  tested("a damaged current value: a DELETE of an archived version by a record from before versioning was set"): f =>
+    for
+      before <- damagedCurrent(f, nullArchived = false)
+      // The older one, which the walk for a damaged value does not keep
+      answer <- stale(f)._2.remove("k", Some(shown(before(2))))
+      missing <- stale(f)._2.remove("k", Some(NoVersion)).failed
+      _ <- stale(f)._2.remove("k", Null)
+      left <- shape(f)
+    yield
+      answer shouldBe DeleteResult(Some(shown(before(2))))
+      missing shouldBe an[IllegalStateException]
+      left shouldBe Vector("id" -> 2)
+
   tested("a record that says for good that versions were never kept fails a DELETE over a version, and keeps it"): f =>
     def rewrite(to: Boolean): Future[Unit] =
       import io.github.aspen_ddp.amoebas3.codec.Versioning.{VERSIONING_ENABLED, VERSIONING_NEVER}
@@ -297,16 +355,21 @@ class VersionedDeleteSuite extends VersionFixtures:
       _ <- put(f, 2)
       _ <- rewrite(false)
       plain <- f.remove("k").failed
+      byId <- f.remove("k", id).failed
       left <- shape(f)
     yield
       plain shouldBe an[IllegalStateException]
+      byId shouldBe an[IllegalStateException]
       left shouldBe Vector("id" -> 2, "id" -> 1)
 
   // -- Races --
 
-  /** What the DELETE or the removal of a race names: nothing, or one of the versions there, by its place */
+  /** What the DELETE or the removal of a race names: nothing, or one of the versions there, by its place. `first`: the
+    * `other` change removes that version, so that the request finds nothing to do
+    */
   private final case class Race(what: String, history: List[Made], removed: Option[Int], state: BucketVersioning,
-                                other: (Fixture, Vector[String]) => Future[Any], after: Vector[Made])
+                                other: (Fixture, Vector[String]) => Future[Any], after: Vector[Made],
+                                first: Boolean = false)
 
   private val History = List("null" -> 1, "id" -> 2, "id" -> 3)
 
@@ -320,7 +383,9 @@ class VersionedDeleteSuite extends VersionFixtures:
     Race("the current version against the removal of the archived null version", History, Some(0), Enabled,
       (f, ids) => f.remove("k", Some(ids(2))), Vector("id" -> 2)),
     Race("the current version against a second removal of it", History, Some(0), Enabled,
-      (f, ids) => f.remove("k", Some(ids(0))), Vector("id" -> 2, "null" -> 1)),
+      (f, ids) => f.remove("k", Some(ids(0))), Vector("id" -> 2, "null" -> 1), first = true),
+    Race("the current version against the removal of the null version, which would come back",
+      List("null" -> 1, "id" -> 2), Some(0), Enabled, (f, _) => f.remove("k", Null), Vector.empty),
     Race("the current version against a DELETE", History, Some(0), Enabled, (f, _) => f.remove("k"),
       Vector("id" -> 0, "id" -> 2, "null" -> 1)),
     Race("the only version against a PUT", List("id" -> 1), Some(0), Enabled, (f, _) => put(f, 4), Vector("id" -> 4)),
@@ -329,11 +394,14 @@ class VersionedDeleteSuite extends VersionFixtures:
     Race("an archived version against a PUT", History, Some(1), Enabled, (f, _) => put(f, 4),
       Vector("id" -> 4, "id" -> 3, "null" -> 1)),
     Race("an archived version against a second removal of it", History, Some(1), Enabled,
-      (f, ids) => f.remove("k", Some(ids(1))), Vector("id" -> 3, "null" -> 1)),
+      (f, ids) => f.remove("k", Some(ids(1))), Vector("id" -> 3, "null" -> 1), first = true),
+    // `null` names the new one by the time that the request is made again
+    Race("the archived null version against a PUT when Suspended", History, Some(2), Suspended, (f, _) => put(f, 4),
+      Vector("id" -> 3, "id" -> 2)),
     Race("the archived null version against a PUT", History, Some(2), Enabled, (f, _) => put(f, 4),
       Vector("id" -> 4, "id" -> 3, "id" -> 2)),
     Race("the archived null version against a second removal of it", History, Some(2), Enabled,
-      (f, ids) => f.remove("k", Some(ids(2))), Vector("id" -> 3, "id" -> 2)),
+      (f, ids) => f.remove("k", Some(ids(2))), Vector("id" -> 3, "id" -> 2), first = true),
     Race("a marker over nothing against a PUT", Nil, None, Enabled, (f, _) => put(f, 4),
       Vector("id" -> 0, "id" -> 4)),
     Race("a marker over nothing against another", Nil, None, Enabled, (f, _) => f.remove("k"),
@@ -354,12 +422,18 @@ class VersionedDeleteSuite extends VersionFixtures:
       Vector("null" -> 0, "id" -> 3, "id" -> 2)))
 
   for race <- races do
-    // A removal reads the index at `beforeIndexRead`, and what it does without the index it does after `betweenTrees`
-    val all = moments ::: (if race.removed.exists(_ > 0) then
-      List[(String, VersionSeams => (Int => Future[Any]) => Unit)](
-        "between the trees" -> (s => race => s.betweenTrees = race))
-    else Nil)
-    for (when, set) <- all if !(race.removed.contains(1) && when == "before it is staged") do
+    // Between the reads of the two trees: the removal of the current version walks the archived ones for the next
+    val between: List[(String, VersionSeams => (Int => Future[Any]) => Unit)] = race.removed match
+      case Some(0) => List("between the trees" -> (s => race => s.beforeWalk = race))
+      case Some(_) => List("between the trees" -> (s => race => s.betweenTrees = race))
+      case None => Nil
+    // The removal of an archived version with an id does not write the index, but only the versions tree
+    val staging = moments.map:
+      case (when @ "before it is staged", _) if race.removed.contains(1) =>
+        (when, (s: VersionSeams) => (landing: Int => Future[Any]) => s.beforeArchiveWrite = landing)
+      case moment => moment
+    val all = staging ::: between
+    for (when, set) <- all do
       tested(s"${race.what}, which lands $when"): f =>
         for
           _ <- make(f, "k", race.history)
@@ -375,7 +449,7 @@ class VersionedDeleteSuite extends VersionFixtures:
           landed.get shouldBe true
           left shouldBe race.after
           if race.removed.isEmpty then answer shouldBe DeleteResult(Some(shown(versions.head)), true)
-          else answer should (be(DeleteResult(Some(ids(race.removed.get)))) or be(DeleteResult()))
+          else answer shouldBe (if race.first then DeleteResult() else DeleteResult(Some(ids(race.removed.get))))
 
   for (when, set) <- moments do
     tested(s"a conditional DELETE is judged on what it puts the marker over, written $when"): f =>
@@ -556,7 +630,43 @@ class VersionedDeleteSuite extends VersionFixtures:
       err shouldBe a[S3Error.InternalError]
       left shouldBe Vector("id" -> 2, "null" -> 1)
 
+  for condition <- List(None, Any) do
+    tested("a DELETE of unknown outcome in a bucket without versions, that finds another's marker since, with " +
+        s"${if condition.isDefined then "a" else "no"} condition"): f =>
+      for
+        _ <- put(f, 1)
+        (seams, racing) = seamed(f)
+        _ = seams.atPrepared = once:
+          f.turn(Enabled).flatMap(_ => f.remove("k")).flatMap(_ => Future.failed(unknown()))
+        outcome <- racing.remove("k", condition = condition).transform(scala.util.Success(_))
+        left <- shape(f)
+      yield
+        if condition.isEmpty then outcome.get shouldBe DeleteResult()
+        else outcome.failed.get shouldBe a[S3Error.InternalError]
+        left shouldBe Vector("id" -> 0, "null" -> 1)
+
   // -- Unknown outcomes of a removal --
+
+  for (what, place) <- List("an archived version" -> 1, "null" -> 0) do
+    tested(s"the removal of $what, of unknown outcome, found damaged since, is not said to have succeeded"): f =>
+      for
+        _ <- make(f, "k", if place == 0 then List("id" -> 1, "null" -> 2) else List("id" -> 1, "id" -> 2, "id" -> 3))
+        before <- f.versionsOf("k")
+        (seams, racing) = seamed(f)
+        _ = seams.atPrepared = once(Future.failed(unknown()))
+        _ = seams.beforeIndexRead = n =>
+          if n != 2 then Future.unit
+          else if place == 0 then f.overwrite("k", Garbage)
+          else f.overwriteArchived("k", before(place).id, Garbage)
+        err <- racing.remove("k", Some(shown(before(place)))).failed
+        // As it was, to have its data accounted for
+        _ <- if place == 0 then f.overwrite("k", before(0).value.toByteArray)
+          else f.overwriteArchived("k", before(place).id, before(place).value.toByteArray)
+        left <- shape(f)
+      yield
+        err shouldBe a[S3Error.InternalError]
+        seams.deletes.get shouldBe 1
+        left should have size before.size
 
   for (what, place) <- List("the current version" -> 0, "an archived version" -> 1, "the archived null version" -> 2) do
     for committed <- List(false, true); condition <- List(None, Any) do

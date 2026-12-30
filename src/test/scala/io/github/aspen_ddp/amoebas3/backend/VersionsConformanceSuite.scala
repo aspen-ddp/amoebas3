@@ -30,6 +30,50 @@ object VersionsConformanceSuite:
     "a bucket with only a marker, or only old versions under one, is not empty",
     "5 PUTs and 5 removals of one key at once: every id acknowledged and not removed is readable")
 
+  /** Those left out, by the task of the plan (2026-12-29-object-versioning) that brings the last call they need, and is
+    * to move them to `Run`: listing versions, then copies, tags, ACLs and parts of a version, then DeleteObjects, then
+    * lifecycle runs
+    */
+  private val Later = Map(
+    10 -> Set(
+      "versions are listed by key and then newest first, and pages of any size give each once",
+      "a key whose current version is a delete marker is listed, the marker the latest",
+      "a listed delete marker is the bucket owner's and has its own time, a version its writer's",
+      "keys that begin alike list in the order of their UTF-8 bytes, each with its own versions",
+      "a page ending on a null version or marker goes on after it, and after all of them if it is gone",
+      "a version-id-marker whose version is gone goes on at the next older one",
+      "a listing of versions groups and skips by prefix and delimiter, a group of many versions once",
+      "a version-id marker lists the group of its key again, which a key marker alone skips",
+      "a bucket whose versioning was never set lists its objects as null versions, each the latest",
+      "a listing of versions takes no version-id-marker that is no id"),
+    11 -> Set(
+      "a bucket whose versioning was never set shows no version ids, and its objects are the null version",
+      "tags and ACL of an old version change it alone, and those of a marker are not there",
+      "an old multipart version has its parts, and so has a copy of it",
+      "a copy takes the version named, is a version itself, and restores an object onto itself",
+      "a part is copied of the version named"),
+    12 -> Set(
+      "a DELETE of a missing key makes a marker, two make two; with a condition it makes none",
+      "a conditional DELETE over a current delete marker fails and adds no marker when Enabled",
+      "a conditional DELETE over a current delete marker fails and adds no marker when Suspended",
+      "a missing version is NoSuchVersion, and what is no id is InvalidArgument",
+      "deleteObjects removes all versions of a key in one call",
+      "deleteObjects of a version and a missing one, and of one version twice",
+      "deleteObjects of a plain key and one of its versions, in both orders",
+      "deleteObjects judges a condition on the version it names",
+      "deleteObjects of plain keys and ids when Suspended"),
+    13 -> Set(
+      "a lifecycle run destroys no version that has an id",
+      "a run puts a marker over an expired versioned object, and keeps the version",
+      "what a run expires is noncurrent, and then a marker alone, only for later runs",
+      "noncurrent expiry keeps the current version and the newest NewerNoncurrentVersions of the others",
+      "noncurrent expiry without NewerNoncurrentVersions removes every noncurrent version, markers too",
+      "noncurrent expiry goes by each version's tags and size, and counts as newer those it does not match",
+      "noncurrent expiry counts the newer versions as they were before the run removed any",
+      "a current marker goes in the same run as the last version under it",
+      "Days, Date and ExpiredObjectDeleteMarker remove a marker alone, and leave one over a version",
+      "when Suspended a run replaces the null version with a null marker, and keeps those with an id"))
+
   /** An AspenBackend whose buckets can keep versions, and whose GET, HEAD and DELETE take one */
   private class VersionedBackend(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
       extends AspenBackend(gateway, buckets, objects):
@@ -52,6 +96,9 @@ object VersionsConformanceSuite:
 class VersionsConformanceSuite extends AspenConformanceSuite:
   import VersionsConformanceSuite.*
 
+  /** The names of all of the library's tests. Lazy, as they are registered before this class is initialized */
+  private lazy val offered = scala.collection.mutable.Set.empty[String]
+
   override protected def keepsVersions: Boolean = true
 
   override protected def newBackend(gateway: Gateway): StorageBackend =
@@ -59,7 +106,10 @@ class VersionsConformanceSuite extends AspenConformanceSuite:
     new VersionedBackend(gateway, buckets, new ObjectStore(gateway, buckets))
 
   override protected def conformance(name: String)(body: => Future[Assertion]): Unit =
+    offered += name
     if Run(name) then super.conformance(name)(body)
 
-  test("every test named is one of the library's"):
-    testNames.intersect(Run) shouldBe Run
+  test("every test named is one of the library's, and runs or is left to one task"):
+    val named = Run.toList ::: Later.values.flatten.toList
+    named.toSet.diff(offered.toSet) shouldBe empty
+    named.distinct shouldBe named
