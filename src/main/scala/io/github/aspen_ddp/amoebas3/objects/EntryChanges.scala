@@ -40,8 +40,8 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
 
   /** Gives the version `request` names its retention, as `run` says, if `ObjectLockRules.takesRetention` lets the one
     * it has be replaced: judged by each attempt on the entry whose revision it requires, at the gateway's `lockClock`,
-    * with the bypass of governance that the bucket's record of that attempt gives. So a retention that cannot be read,
-    * which counts as compliance without an end, is not changed. The hold stays as it is stored
+    * with the bypass of governance that the bucket's record of that attempt gives. A retention that cannot be read is
+    * not changed, whatever is asked: AccessDenied. The hold stays as it is stored
     */
   def putRetention(request: PutObjectRetentionRequest): Future[Option[String]] =
     val name = request.bucket
@@ -50,9 +50,11 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
       val held = EntryLocks.of(entry).retention
       val bypass = request.bypassGovernance(Buckets.access(name, record))
       val now = Instant.ofEpochMilli(gateway.lockClock())
-      ObjectLockRules.takesRetention(held, request.retention, now, bypass).map: _ =>
-        // By what is read of it, so that one that cannot be read is not written over by what it counts as
-        if held.contains(request.retention) then entry else EntryLocks.setRetention(entry, request.retention)
+      ObjectLockRules.takesRetention(held, request.retention, now, bypass).flatMap: _ =>
+        // One that cannot be read counts as ending at `EntryLocks.NoEnd`, which a date asked for can reach or pass
+        if !EntryLocks.isRetentionReadable(entry) then Left(S3Error.AccessDenied())
+        else if held.contains(request.retention) then Right(entry)
+        else Right(EntryLocks.setRetention(entry, request.retention))
 
   /** Gives the version `request` names its legal hold, as `run` says. The retention stays as it is stored */
   def putLegalHold(request: PutObjectLegalHoldRequest): Future[Option[String]] =

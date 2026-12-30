@@ -12,6 +12,7 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.Future
+import scala.util.Success
 
 /** Changes of the retention and the legal hold of a version, wherever it is */
 class ObjectLockChangesSuite extends VersionFixtures:
@@ -226,7 +227,9 @@ class ObjectLockChangesSuite extends VersionFixtures:
       retainUntilMillis = 5)),
     "a mode without a date" -> (_.copy(retentionMode = codec.RetentionMode.RETENTION_GOVERNANCE,
       retainUntilMillis = 0)),
-    "a date without a mode" -> (_.copy(retentionMode = codec.RetentionMode.RETENTION_NONE, retainUntilMillis = 5)))
+    "a date without a mode" -> (_.copy(retentionMode = codec.RetentionMode.RETENTION_NONE, retainUntilMillis = 5)),
+    "a date before 1970" -> (_.copy(retentionMode = codec.RetentionMode.RETENTION_COMPLIANCE,
+      retainUntilMillis = -5)))
 
   private def rawRetention(entry: IndexValue.ObjectEntry) = (entry.retentionMode, entry.retainUntilMillis)
 
@@ -238,15 +241,20 @@ class ObjectLockChangesSuite extends VersionFixtures:
           version = versions(place)
           _ <- f.changeEntry("k", version)(damage)
           was <- reread(f, version)
+          // A damaged one counts as lasting until NoEnd, which a request can ask for, and go beyond
+          dates = List(later, EntryLocks.NoEnd, EntryLocks.NoEnd.plusMillis(999))
+          asked = for mode <- List(Governance, Compliance); until <- dates; bypass <- List(Bypass, NoBypass)
+          yield (mode, until, bypass)
           (refused, logged) <- errorsWith("retention of version"):
-            each(for mode <- List(Governance, Compliance); bypass <- List(Bypass, NoBypass) yield (mode, bypass)):
-              (mode, bypass) => retain(f, mode, later, shown(version), bypass).failed
+            each(asked)((mode, until, bypass) => retain(f, mode, until, shown(version), bypass).transform(Success(_)))
           unchanged <- reread(f, version)
           _ <- hold(f, LegalHold.On, shown(version))
           _ <- hold(f, LegalHold.Off, shown(version))
           held <- reread(f, version)
         yield
-          all(refused) shouldBe an[S3Error.AccessDenied]
+          for (outcome, request) <- refused.zip(asked) do
+            withClue(s"${request._1} until ${request._2}: "):
+              outcome.failed.toOption.map(_.getClass) shouldBe Some(classOf[S3Error.AccessDenied])
           logged should not be empty
           unchanged shouldBe was
           rawRetention(held.entry) shouldBe rawRetention(was.entry)

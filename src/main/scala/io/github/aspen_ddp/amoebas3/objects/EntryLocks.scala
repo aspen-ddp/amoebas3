@@ -36,6 +36,9 @@ private[amoebas3] object EntryLocks:
       case codec.LegalHold.HOLD_OFF => Some(LegalHold.Off)
     ObjectLock(retention, held)
 
+  /** Whether the retention of `entry`, or that it has none, can be read */
+  def isRetentionReadable(entry: ObjectEntry): Boolean = isReadable(entry.retentionMode, entry.retainUntilMillis)
+
   /** Whether the two make a retention, or none */
   private def isReadable(mode: codec.RetentionMode, untilMillis: Long): Boolean = mode match
     case codec.RetentionMode.RETENTION_NONE => untilMillis == 0
