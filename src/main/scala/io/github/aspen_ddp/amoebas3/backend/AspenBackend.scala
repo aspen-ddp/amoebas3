@@ -55,8 +55,22 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   private def answer[T](f: => Future[T]): Future[T] =
     Future.delegate(f).transform(identity, toS3Error)
 
+  private def noLocks: S3Error = S3Error.NotImplemented("Object Lock is not implemented")
+
+  /** `authorize`, which then refuses a request that asks for `lock`, before anything is read or stored: no locks are
+    * kept, so it would be lost silently
+    */
+  private def refusing(lock: ObjectLock, authorize: Authorize): Authorize =
+    if lock == ObjectLock.None then
+      authorize
+    else
+      access => authorize(access).flatMap(_ => Left(noLocks))
+
   def createBucket(request: CreateBucketRequest): Future[BucketInfo] =
-    answer(buckets.create(request.name, request.owner, request.ownership))
+    if request.objectLock then
+      Future.failed(noLocks)
+    else
+      answer(buckets.create(request.name, request.owner, request.ownership))
 
   def deleteBucket(request: DeleteBucketRequest): Future[Unit] =
     answer(buckets.delete(request.name, gateway, request.authorize))
@@ -139,9 +153,11 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def putBucketAcl(request: PutBucketAclRequest): Future[Unit] =
     answer(publicAccess.setAcl(request.bucket, new AccessCheck(request.authorize), request.acl))
 
-  def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
+  def putObject(request: PutObjectRequest): Future[ObjectInfo] =
+    answer(objects.put(request.copy(authorize = refusing(request.lock, request.authorize))))
 
-  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
+  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] =
+    answer(objects.copy(request.copy(authorize = refusing(request.lock, request.authorize))))
 
   override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] = answer(objects.putAcl(request))
 
@@ -164,7 +180,8 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
   override def listObjectVersions(request: ListObjectVersionsRequest): Future[ListObjectVersionsResult] =
     answer(objects.listVersions(request))
 
-  def createMultipartUpload(request: CreateUploadRequest): Future[UploadInfo] = answer(uploads.create(request))
+  def createMultipartUpload(request: CreateUploadRequest): Future[UploadInfo] =
+    answer(uploads.create(request.copy(authorize = refusing(request.lock, request.authorize))))
 
   def uploadPart(request: UploadPartRequest): Future[PartInfo] = answer(uploads.uploadPart(request))
 
