@@ -739,7 +739,7 @@ class VersionedWritesSuite extends VersionFixtures:
       versions <- f.versionsOf("k")
       record <- f.buckets.getUnchecked(Bucket).map(_.get)
       change = VersionChange.Write(versions.head.entry)
-      view <- f.store.versions.view(Bucket, record, "k", change)
+      view <- f.store.versions.reads.view(Bucket, record, "k", change)
       plan = VersionPlan(record.versioning, view, change, 1, () => 1L)
         .copy(archive = Some(versions.last.id -> versions.last.value))
       err <- client.transact: tx =>

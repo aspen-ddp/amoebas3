@@ -71,7 +71,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
 
   /** Makes `request`'s key a copy of its source, its entry marked with `writeId`, by attempts (`attempt`), each of
     * which checks both buckets and has `selectSource` judge the source as it is by then: the version named or the
-    * current one, wherever it is (`VersionStore.read`).
+    * current one, wherever it is (`VersionReads.read`).
     *
     * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`): what refuses an attempt after one of unknown
     * outcome, the source missing or refused included, is answered only if that one is not found to have committed. The

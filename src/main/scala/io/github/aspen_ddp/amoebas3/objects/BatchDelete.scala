@@ -260,7 +260,7 @@ private[objects] class BatchDelete(bulk: BulkDelete, objects: ObjectStore, recor
             anyPasses(later)(unmet)
 
     /** The mentions of versions of `key`. `uncertain`: the attempts at them whose outcome is unknown. From the first of
-      * these on, a version is told by what that attempt found, as `VersionStore.remove` has it
+      * these on, a version is told by what that attempt found, as `VersionRemovals.remove` has it
       */
     private def judgeVersions(key: String, view: KeyView, uncertain: Option[UncertainDelete]): Decision =
       val isUnknown = view.current.exists(_.isUnknown)

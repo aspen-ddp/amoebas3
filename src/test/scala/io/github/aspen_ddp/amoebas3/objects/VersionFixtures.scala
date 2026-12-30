@@ -133,15 +133,17 @@ trait VersionFixtures extends DeleteFixtures:
 
     override private[amoebas3] lazy val versions: VersionStore =
       new VersionStore(gateway, buckets, this):
-        override private[objects] def indexRead(): Future[Unit] =
-          betweenTrees(rounds.incrementAndGet()).map(_ => ())
-        override private[objects] def walkStarts(): Future[Unit] =
-          beforeWalk(walks.incrementAndGet()).map(_ => ())
+        override private[amoebas3] val reads: VersionReads =
+          new VersionReads(gateway, buckets, VersionSeams.this):
+            override private[objects] def indexRead(): Future[Unit] =
+              betweenTrees(rounds.incrementAndGet()).map(_ => ())
+            override private[objects] def walkStarts(): Future[Unit] =
+              beforeWalk(walks.incrementAndGet()).map(_ => ())
+            override private[objects] def readIndex(name: String, record: BucketRecord, key: String)
+                : Future[Option[ValueState]] =
+              beforeIndexRead(indexReads.incrementAndGet()).flatMap(_ => super.readIndex(name, record, key))
         override private[objects] def archiveWrite(): Future[Unit] =
           beforeArchiveWrite(archiveWrites.incrementAndGet()).map(_ => ())
-        override private[objects] def readIndex(name: String, record: BucketRecord, key: String)
-            : Future[Option[ValueState]] =
-          beforeIndexRead(indexReads.incrementAndGet()).flatMap(_ => super.readIndex(name, record, key))
 
     override private[amoebas3] lazy val versionListing: VersionListing =
       new VersionListing(buckets, versions):
@@ -415,7 +417,7 @@ trait VersionFixtures extends DeleteFixtures:
       val now = System.currentTimeMillis()
       for
         record <- f.buckets.getUnchecked(Bucket).map(_.get)
-        view <- f.store.versions.view(Bucket, record, key, change)
+        view <- f.store.versions.reads.view(Bucket, record, key, change)
         plan = VersionPlan(record.versioning, view, change, now, () => Random.nextLong())
         _ <- client.transact: tx =>
           given Transaction = tx

@@ -319,14 +319,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       val record = uncertain.head._1
       buckets.indexTree(name, record).get(IndexEntries.indexKey(key)).flatMap: held =>
         looked = Some(held.map(_.revision))
-        val current = held.flatMap(vs => IndexEntries.parseOrDamaged(key, vs.value.bytes).value.entry)
-        val found =
-          if current.exists(IndexEntries.writeId(_) == writeId) then
-            Future.successful(current)
-          else
-            val ids = uncertain.map((_, staged) => Versions.idOf(IndexValue().withEntry(staged.entry))).toSet
-            versions.archivedWrite(name, record, key, writeId, ids)
-        found.map(_.map(entry => asWritten(IndexEntries.info(key, entry, record))))
+        val current = held.map(vs => Held.read(key, vs.value.bytes, vs.revision))
+        val ids = uncertain.map((_, staged) => Versions.idOf(IndexValue().withEntry(staged.entry))).toSet
+        def isOurs(value: IndexValue): Boolean = value.value.entry.exists(IndexEntries.writeId(_) == writeId)
+        new WriteRecognition(versions.reads, name, record, key).find(ids, isOurs, current).map: found =>
+          found.flatMap(_.value.value.entry).map(entry => asWritten(IndexEntries.info(key, entry, record)))
 
     // Cleared as each attempt starts and set only once its entry is staged, so a recognition never uses what an
     // earlier attempt read: an attempt that fails before then never reaches its commit
@@ -547,7 +544,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   /** The object, or the version named, or the part or range of it that `request` selects. A segmented object's root
     * object is read once (settled), before its first segment, for the layout and the part table. Fails NoSuchBucket,
-    * with `authorize`'s refusal, as `VersionStore.read` if there is no such object, and as `select` and the library's
+    * with `authorize`'s refusal, as `VersionReads.read` if there is no such object, and as `select` and the library's
     * rules for parts and ranges say
     */
   def get(request: GetObjectRequest): Future[ObjectData] =
@@ -577,7 +574,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
     * those of the entry the info is read from, its own or in the part table of the root object it names, which no
     * overwrite, copy or rewrite of the data changes. One settled read of the root object, as `get`'s, and none for an
-    * empty page or a refusal by `select`. Fails NoSuchBucket, with `authorize`'s refusal, as `VersionStore.read` if
+    * empty page or a refusal by `select`. Fails NoSuchBucket, with `authorize`'s refusal, as `VersionReads.read` if
     * there is no such object, with `select`'s error, and as `get` if the root object was freed since the entry was read
     */
   def listParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
@@ -650,7 +647,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
           (Some(ByteRange(first, first + size - 1)), checksum)
 
   /** The info of the object, or of the version named. Fails NoSuchBucket, with `authorize`'s refusal, and as
-    * `VersionStore.read` if there is no such object
+    * `VersionReads.read` if there is no such object
     */
   def head(request: HeadObjectRequest): Future[ObjectInfo] =
     readHeld(request.bucket, request.key, new AccessCheck(request.authorize), request.versionId).flatMap: held =>
@@ -696,11 +693,11 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
 
   /** The entry of the version `versionId` names (None: the current one) of `key`, with its place, its revision and the
     * bucket's record, from settled reads of the record and the key. Fails NoSuchBucket, with `check`'s refusal before
-    * the key is read, and as `VersionStore.read` if there is no such object
+    * the key is read, and as `VersionReads.read` if there is no such object
     */
   private[objects] def readHeld(bucket: String, key: String, check: AccessCheck,
                                 versionId: Option[String] = None): Future[HeldEntry] =
-    buckets.get(bucket, check).flatMap(versions.read(bucket, _, key, versionId))
+    buckets.get(bucket, check).flatMap(versions.reads.read(bucket, _, key, versionId))
 
   private def within(range: ByteRange, size: Long): ByteRange =
     if range.first < 0 || range.first > range.last || range.last >= size then

@@ -40,7 +40,7 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
     * stays: with the write id, a PUT or copy whose outcome was unknown still recognises its entry; with what it says of
     * its version, its place among those of its key. No root object, count or cleanup entry is touched, nor the index
     * for an archived version. Fails NoSuchBucket, with `authorize`'s refusal before the key is read, as
-    * `VersionStore.read` if there is no such object, IllegalStateException for an entry that HEAD cannot read,
+    * `VersionReads.read` if there is no such object, IllegalStateException for an entry that HEAD cannot read,
     * InvalidRequest for a change that grows the entry to more than the index takes (`VersionStore.roomForChange`), and
     * OperationAborted while the bucket is being deleted.
     *
@@ -80,7 +80,8 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
           Future.failed(S3Error.NoSuchBucket(name))
         else
           incarnation = Some(record.creationId)
-          store.versions.read(name, record, key, if retry.mayHaveCommitted then attempted else versionId).recoverWith:
+          val asked = if retry.mayHaveCommitted then attempted else versionId
+          store.versions.reads.read(name, record, key, asked).recoverWith:
             // The change may have been made, and the object deleted or, being the null version, replaced after it
             case _: (S3Error.NoSuchKey | S3Error.NoSuchVersion | S3Error.DeleteMarkerRead) if retry.mayHaveCommitted =>
               Future.failed(S3Error.ServiceUnavailable())

@@ -27,8 +27,9 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
     * is written. Fails NoSuchBucket, with `authorize`'s refusal (ServiceUnavailable once an attempt ended
     * TransactionOutcomeUnknown), and as `DeleteCondition.check` for a condition false on the object, which writes
     * nothing. By what the request names and the bucket's versioning, as each attempt reads it:
-    *  - a version: it is removed for good (`VersionStore.remove`), in any bucket
-    *  - none, in a bucket that keeps versions: a delete marker becomes the current version (`VersionStore.addMarker`)
+    *  - a version: it is removed for good (`VersionRemovals.remove`), in any bucket
+    *  - none, in a bucket that keeps versions: a delete marker becomes the current version
+    *    (`VersionRemovals.addMarker`)
     *  - none, in a bucket whose versioning was never set: the rest of this
     *
     * An absent key or a tombstone is success whatever the condition, with no write. A damaged entry is deleted as an
@@ -98,9 +99,9 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
           attempted = Some(UncertainDelete(record, IndexEntries.writeId(entry)))
           tombstone(name, record, key, entry, revision, deleteId).map(_ => DeleteResult())
 
-    /** `expected` as `VersionStore.addMarker` has it */
+    /** `expected` as `VersionRemovals.addMarker` has it */
     def mark(record: BucketRecord, expected: Option[Option[ObjectRevision]]): Future[DeleteResult] =
-      versions.addMarker(name, record, key, request.condition, deleteId, uncertain, expected): staged =>
+      versions.removals.addMarker(name, record, key, request.condition, deleteId, uncertain, expected): staged =>
         attempted = Some(staged)
 
     def keepsVersions(record: BucketRecord): Boolean = !BucketVersioning.of(record).isVersioningNever
@@ -111,8 +112,8 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
           mark(record, None)
         else
           for
-            held <- versions.readIndex(name, record, key)
-            current <- versions.unversioned(name, record, key, held, deleteId)
+            held <- versions.reads.readIndex(name, record, key)
+            current <- versions.removals.unversioned(name, record, key, held, deleteId)
             result <- current.flatMap(found => found.value.value.entry.map(_ -> found.revision)) match
               case Some((entry, revision)) => deleteHeld(record, entry, revision)
               case None => Future.successful(DeleteResult())
@@ -133,7 +134,7 @@ private[objects] final class ObjectDelete(store: ObjectStore, gateway: Gateway, 
 
     def removeVersion(versionId: String): Future[DeleteResult] =
       inBucket(uncertainRemoval.map(_._1)): record =>
-        versions.remove(name, record, key, versionId, request.condition, deleteId, uncertainRemoval.map(_._2)):
+        versions.removals.remove(name, record, key, versionId, request.condition, deleteId, uncertainRemoval.map(_._2)):
           staged => removing = Some(record -> staged)
 
     def onFailure(err: Throwable): Future[Unit] = err match

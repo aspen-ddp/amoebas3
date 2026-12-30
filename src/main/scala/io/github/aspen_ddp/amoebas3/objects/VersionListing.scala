@@ -82,7 +82,7 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
 
     def current(key: Key, vs: ValueState): Option[(String, Held)] =
       val objectKey = new String(key.bytes, UTF_8)
-      versions.currentOf(objectKey, Some(vs)).map(objectKey -> _)
+      versions.reads.currentOf(objectKey, Some(vs)).map(objectKey -> _)
 
     for
       index <- TreeListing.page(buckets.indexTree(r.bucket, record, deadlinePerRead = true), pager, start, identity,
@@ -137,7 +137,7 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
         Future.successful(KeyVersions(Some(was), Vector.empty))
       else
         val archived = found.getOrElse(key, Vector.empty)
-        versions.currentOf(key, now.get(IndexEntries.indexKey(key))) match
+        versions.reads.currentOf(key, now.get(IndexEntries.indexKey(key))) match
           case None => Future.successful(KeyVersions.Gone)
           case Some(is) if mayHaveMissed(was, is) || foundTwoNulls(was, is, archived) =>
             versionsOf(name, record, key, None, page.left + 1, foundTwoNulls(was, is, archived))
@@ -172,7 +172,7 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
           if current.isUnknown || Versions.isNull(current.value) then (false, place)
           else Versions.nullVersion(current.value).fold((true, place))(id => (false, Some(id)))
 
-    versions.readIndex(name, record, key).map(versions.currentOf(key, _)).flatMap:
+    versions.reads.readIndex(name, record, key).map(versions.reads.currentOf(key, _)).flatMap:
       case None => Future.successful(KeyVersions.Gone)
       case Some(was) =>
         val (isListed, from) = following(was)
@@ -193,7 +193,7 @@ private[amoebas3] class VersionListing(buckets: BucketRegistry, versions: Versio
               from.fold(VersionId.keyStart(key))(id => VersionId.treeKey(key, id).bytes :+ 0.toByte),
               VersionId.prefixStart, Some(VersionId.keyEnd(key)), read, versionsWalkStarted)
             _ <- versionsWalked()
-            now <- versions.readIndex(name, record, key).map(versions.currentOf(key, _))
+            now <- versions.reads.readIndex(name, record, key).map(versions.reads.currentOf(key, _))
             result <- now match
               case None => Future.successful(KeyVersions.Gone)
               case Some(is) =>

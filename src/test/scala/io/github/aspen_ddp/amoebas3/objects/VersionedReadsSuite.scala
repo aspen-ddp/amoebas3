@@ -173,7 +173,7 @@ class VersionedReadsSuite extends VersionFixtures:
       _ <- f.turn(Enabled)
       id <- putId(f, "k", 1)
       // The record as `setup` read it
-      held <- f.store.versions.read(Bucket, f.record, "k", None)
+      held <- f.store.versions.reads.read(Bucket, f.record, "k", None)
     yield
       held.info("k").versionId shouldBe Some(id)
 

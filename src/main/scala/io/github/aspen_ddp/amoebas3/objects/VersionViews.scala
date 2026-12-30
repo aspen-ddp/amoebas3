@@ -10,14 +10,14 @@ import scala.util.{Failure, Success, Try}
 
 /** Reads the versions of many keys at once, as `store` does those of one */
 private[objects] final class VersionViews(buckets: BucketRegistry, store: VersionStore)(using ExecutionContext):
-  import store.{currentOf, indexRead, newestLeft, removed, walk}
+  import store.reads.{currentOf, indexRead, newestLeft, removed, walk}
 
-  /** The `VersionStore.view` of each of several keys, or why its reads failed. `index` is what a settled read of the
+  /** The `VersionReads.view` of each of several keys, or why its reads failed. `index` is what a settled read of the
     * index found at each, and `change` says, by the current version, what the view of a key is for: it is called
     * again if the key is read again. Archived versions looked up by their ids are read together, `lanes` runs of
     * neighbours at once, and as many keys are walked at once.
     *
-    * A version that a `Remove` names and that is not in its view is not there, as `VersionStore.find` has it: the
+    * A version that a `Remove` names and that is not in its view is not there, as `VersionReads.find` has it: the
     * index is read again for the keys that lack one, together, and a key where the version may have become current
     * since is viewed anew. Only under a current value of an unknown version, which is then unchanged, nobody can tell
     */
@@ -83,7 +83,7 @@ private[objects] final class VersionViews(buckets: BucketRegistry, store: Versio
           if moved.isEmpty then Future.successful(Map.empty) else views(name, record, moved, lanes)(change)
 
   /** Whether one of the versions `missing`, not found archived after the index held `was`, may be current now that it
-    * holds `now`, or be named by it: as `VersionStore.find` says. A key without a current version has none
+    * holds `now`, or be named by it: as `VersionReads.find` says. A key without a current version has none
     */
   private def mayHaveReturned(was: Held, now: Option[Held], missing: Set[VersionId]): Boolean =
     now.exists: is =>
