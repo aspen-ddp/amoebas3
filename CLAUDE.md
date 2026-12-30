@@ -83,6 +83,8 @@ jars of what Aspen does not bring (async-s3-server's), or one fat jar; the host 
 - `sbt test`, or `sbt 'testOnly *TestName -- -z "test substring"'` for one test
 - Tests run a whole Aspen system in memory with Aspen's fixtures (`IntegrationTestSuite`, `TestNetwork`, `LaggingStores`,
   `PinAudit`), which come from its test jar
+- `VersionRaceSuite` races requests over the versions of a few keys at random and prints its seed; `AMOEBAS3_RACE_SEED`
+  in sbt's environment gives it one
 - `DependenciesSuite` fails when either library is missing or was published without a class this build needs
 
 ## Validation on real hosts
