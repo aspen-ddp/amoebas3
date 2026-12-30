@@ -139,8 +139,9 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         keys.flatMap((k, id) => found.get(k).map(vs => id -> Held.read(key, vs.value.bytes, vs.revision))).toMap
 
   /** Walks the archived versions of `key`, the newest first, and answers the newest that is not `leaving`, if
-    * `needs.next`, and, if `needs.all`, those that a plan goes by: that one, the null version and `needs.ids`. A key
-    * may have any number of versions, so no others are kept. Without `needs.all` it ends at the newest that stays
+    * `needs.next`, and, if `needs.all`, those that a plan goes by: that one, the null version, and those of `needs.ids`
+    * and `leaving` that it meets. A key may have any number of versions, so no others are kept. Without `needs.all` it
+    * ends at the newest that stays
     */
   private def walk(name: String, record: BucketRecord, key: String, needs: VersionPlan.Needs,
                    leaving: Set[VersionId]): Future[(Map[VersionId, Held], Option[(VersionId, Held)])] =
@@ -164,7 +165,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
             if isNewest then
               newest = Some(id -> held)
               stop = !needs.all
-            if needs.all && (isNewest || needs.ids(id) || (!held.isUnknown && Versions.isNull(held.value))) then
+            val isNamed = needs.ids(id) || leaving(id)
+            if needs.all && (isNewest || isNamed || (!held.isUnknown && Versions.isNull(held.value))) then
               kept += id -> held
       Future.unit
 
@@ -682,8 +684,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
           version = target match
             case Target.Current(_) => view.current
             case Target.Archived(_) => view.archived.get(id).filter(answers(named, _))
-          // By a record that says Never no archived version is looked up: that none was found tells nothing if the key
-          // has versions, and the record is then stale
+          // By a record that says Never no archived version is looked up, unless the current value is damaged and all
+          // are walked. That the one asked for was not found tells nothing if the key has versions: the record is stale
           _ <-
             if version.isEmpty && BucketVersioning.of(record).isVersioningNever then
               planned(name, record, view, change, System.currentTimeMillis())

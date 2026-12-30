@@ -348,6 +348,21 @@ class VersionedDeleteSuite extends VersionFixtures:
       missing shouldBe an[IllegalStateException]
       left shouldBe Vector("id" -> 2)
 
+  tested("a damaged current value: a DELETE of the only archived version by a record from before versioning was set"): f =>
+    for
+      _ <- f.turn(Enabled)
+      _ <- each(1 to 2)(seed => f.put("k", bytesOf(10, seed)))
+      before <- f.versionsOf("k")
+      _ <- f.overwrite("k", Garbage)
+      answer <- stale(f)._2.remove("k", Some(shown(before(1))))
+      current <- f.inIndex("k")
+      _ <- f.remove("k", Null)
+      left <- shape(f)
+    yield
+      answer shouldBe DeleteResult(Some(shown(before(1))))
+      current shouldBe Garbage
+      left shouldBe empty
+
   tested("a record that says for good that versions were never kept fails a DELETE over a version, and keeps it"): f =>
     def rewrite(to: Boolean): Future[Unit] =
       import io.github.aspen_ddp.amoebas3.codec.Versioning.{VERSIONING_ENABLED, VERSIONING_NEVER}
