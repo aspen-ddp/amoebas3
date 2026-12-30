@@ -379,6 +379,19 @@ class FreeBucketSuite extends AmoebaS3Suite with CleanupFixtures:
         kept shouldBe List(false)
         freed should contain only true
 
+  atest("a deleted bucket of before there were versions trees is freed, and nothing is logged"):
+    audited: _ =>
+      for
+        f <- setup()
+        record <- f.record
+        free = CleanupEntry(CleanupEntry.Entry.FreeBucket(CleanupEntry.FreeBucket(record.indexRoot,
+          record.uploadsRoot, record.stateObject, record.settingsObject)))
+        (_, errors) <- errorsDuring(new CleanupHandlers(f.gateway, f.buckets).handle(free, Finish.Nested))
+        freed <- allProvenDeleted(List(Buckets.stateObject(record), Buckets.settingsObject(record)))
+      yield
+        errors shouldBe empty
+        freed should contain only true
+
   atest("damaged part records and index entries are passed over: the rest of the deleted bucket is freed"):
     audited: _ =>
       val damaged = Value(Array[Byte](-1, -1))

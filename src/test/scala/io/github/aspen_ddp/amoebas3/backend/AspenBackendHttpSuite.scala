@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.backend
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
-import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.{Owner, Stranger}
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSettings, Buckets}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
@@ -31,6 +31,7 @@ import java.util.{Base64, UUID}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 import scala.jdk.FutureConverters.*
 import scala.jdk.OptionConverters.*
 
@@ -853,19 +854,102 @@ class AspenBackendHttpSuite extends AmoebaS3Suite with LaggingStores:
         missing.statusCode() shouldBe 404
         missing.body() should include("NoSuchVersion")
 
+  atest("an old version is read without a key by its own ACL alone, until that is made private or it is deleted"):
+    audited: _ =>
+      for
+        (port, credentials, gateway) <- serve(new AspenBackend(_))
+        stranger <- new AccessKeys(gateway.service).create(Stranger)
+        _ <- createPublic(port, credentials)
+        policy <- putPolicy(port, credentials)
+        _ <- setOwnership(port, credentials, "ObjectWriter")
+        _ <- expect(200, port, credentials, "PUT", "/public", "versioning", EnableVersioning)
+        put = (key: String, body: String, extra: Seq[(String, String)]) =>
+          sendBytes(port, "PUT", s"/public/$key", credentials, Some(body.getBytes(UTF_8)), extra = extra)
+            .map(_.headers().firstValue("x-amz-version-id").toScala.get)
+        shared <- put("closed/key", "shared", PublicRead)
+        hidden <- put("closed/key", "hidden", Nil)
+        // One that the policy lets everyone read while it is current
+        opened <- put("open/key", "opened", Nil)
+        _ <- put("open/key", "newer", Nil)
+        marker <- send(port, "DELETE", "/public/closed/key", credentials)
+          .map(_.headers().firstValue("x-amz-version-id").toScala.get)
+        // By a caller without a signature, and by an account without a grant
+        asked = (key: String, id: String) =>
+          for
+            anonymous <- unsigned(port, "GET", s"/public/$key?versionId=$id")
+            head <- unsigned(port, "HEAD", s"/public/$key?versionId=$id")
+            account <- send(port, "GET", s"/public/$key", stranger, query = s"versionId=$id")
+          yield
+            withClue(s"$key $id: "):
+              head.statusCode() shouldBe anonymous.statusCode()
+              account.statusCode() shouldBe anonymous.statusCode()
+              if anonymous.statusCode() == 200 then account.body() shouldBe anonymous.body()
+              for answer <- List(anonymous, head, account) if answer.statusCode() != 200 do
+                answer.headers().map().keySet().asScala.filter(_.startsWith("x-amz-delete-marker")) shouldBe empty
+            anonymous.statusCode() -> anonymous.body()
+        byAcl <- asked("closed/key", shared)
+        without <- asked("closed/key", hidden)
+        aMarker <- asked("closed/key", marker)
+        never <- asked("closed/key", "0" * 32)
+        current <- unsigned(port, "GET", "/public/open/key")
+        byPolicy <- asked("open/key", opened)
+        _ <- expect(200, port, credentials, "PUT", "/public/closed/key", s"acl&versionId=$shared",
+          extra = Seq("x-amz-acl" -> "private"))
+        closed <- asked("closed/key", shared)
+        owner <- expect(200, port, credentials, "GET", "/public/closed/key", s"versionId=$shared")
+        _ <- expect(200, port, credentials, "PUT", "/public/closed/key", s"acl&versionId=$shared", extra = PublicRead)
+        again <- asked("closed/key", shared)
+        _ <- expect(204, port, credentials, "DELETE", "/public/closed/key", s"versionId=$shared")
+        deleted <- asked("closed/key", shared)
+      yield
+        for (status, body) <- List(without, aMarker, never, byPolicy, closed, deleted) do
+          status shouldBe 403
+          body should include("<Code>AccessDenied</Code>")
+        policy.statusCode() shouldBe 204
+        byAcl shouldBe (200, "shared")
+        again shouldBe byAcl
+        current.body() shouldBe "newer"
+        owner shouldBe "shared"
+
+  atest("an old version that a damaged record does not lead to is a 500, not said to be gone"):
+    audited: _ =>
+      for
+        (port, credentials, gateway) <- serve(new AspenBackend(_))
+        _ <- expect(200, port, credentials, "PUT", "/versions")
+        _ <- expect(200, port, credentials, "PUT", "/versions", "versioning", EnableVersioning)
+        first <- send(port, "PUT", "/versions/key", credentials, "first".getBytes(UTF_8))
+          .map(_.headers().firstValue("x-amz-version-id").toScala.get)
+        _ <- expect(200, port, credentials, "PUT", "/versions/key", body = "second")
+        _ <- changeRecord(gateway, "versions")(_.withVersionsRoot(ByteString.copyFrom(Array[Byte](1, 2, 3))))
+        old <- expect(500, port, credentials, "GET", "/versions/key", s"versionId=$first")
+        listed <- expect(500, port, credentials, "GET", "/versions", "versions")
+        put <- expect(500, port, credentials, "PUT", "/versions/key", body = "third")
+        current <- expect(200, port, credentials, "GET", "/versions/key")
+      yield
+        for body <- List(old, listed, put) do
+          body should include("<Code>InternalError</Code>")
+        current shouldBe "second"
+
+  /** Writes `change` of the record of `bucket` in its place */
+  private def changeRecord(gateway: Gateway, bucket: String)(change: BucketRecord => BucketRecord): Future[Unit] =
+    val registry = gateway.service.tree(ServiceTree.Buckets, settled = false)
+    val key = Buckets.registryKey(bucket)
+    for
+      held <- registry.get(key).map(_.get)
+      record = change(BucketRecord.parseFrom(held.value.bytes))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        val insert = TKVLInsert(key, Value(record.toByteArray), requiredRevision = Some(held.revision))
+        registry.prepareUpdates(List(insert), Nil)
+    yield ()
+
   atest("a bucket of before there were versions: 400 to turn them on, and never set to who asks"):
     audited: _ =>
       for
         (port, credentials, gateway) <- serve(new AspenBackend(_))
         _ <- expect(200, port, credentials, "PUT", "/old-bucket")
         _ <- expect(200, port, credentials, "PUT", "/old-bucket/key", body = "content")
-        registry = gateway.service.tree(ServiceTree.Buckets, settled = false)
-        held <- registry.get(Buckets.registryKey("old-bucket")).map(_.get)
-        record = BucketRecord.parseFrom(held.value.bytes).withVersionsRoot(ByteString.EMPTY)
-        _ <- client.transact: tx =>
-          given Transaction = tx
-          registry.prepareUpdates(List(TKVLInsert(Buckets.registryKey("old-bucket"), Value(record.toByteArray),
-            requiredRevision = Some(held.revision))), Nil)
+        _ <- changeRecord(gateway, "old-bucket")(_.withVersionsRoot(ByteString.EMPTY))
         refused <- expect(400, port, credentials, "PUT", "/old-bucket", "versioning", EnableVersioning)
         never <- expect(200, port, credentials, "GET", "/old-bucket", "versioning")
         listed <- expect(200, port, credentials, "GET", "/old-bucket", "versions")

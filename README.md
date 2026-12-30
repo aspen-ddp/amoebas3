@@ -277,8 +277,9 @@ aws s3api get-object --endpoint-url http://localhost:9000 --bucket photos --key 
   destroy no version that has an id. Old versions can be read by whoever the owner granted `read`, but not through a
   policy or bucket ACL that makes the bucket public
 - **An old version keeps its own ACL.** While ACLs are on and not ignored, an object uploaded `public-read` stays
-  readable without a key, by its version id, after a private overwrite or a DELETE. To close it, give that version a
-  private ACL (`put-object-acl --version-id <id> --acl private`) or delete it by its id
+  readable without a key, by its version id, after a private overwrite or a DELETE that keeps it (while `Suspended`
+  these destroy the `null` version). To close it, give that version a private ACL
+  (`put-object-acl --version-id <id> --acl private`) or delete it by its id
 - A DELETE without a `versionId` but with a condition, `If-Match: *` too, over a delete marker is `412`: there is no
   object
 - Versions take space until they are deleted, by hand or by a lifecycle rule (below). DeleteBucket needs every version

@@ -375,7 +375,9 @@ class CleanupHandlers(gateway: Gateway, buckets: BucketRegistry):
       bytes
     val uploadsRoot = decodedOrLeaked("uploads root", b.uploadsRoot)(root)
     val indexRoot = decodedOrLeaked("index root", b.indexRoot)(root)
-    val versionsRoot = decodedOrLeaked("versions root", b.versionsRoot)(root)
+    // A bucket from before there were versions has none: nothing is lost with it
+    val versionsRoot =
+      if b.versionsRoot.isEmpty then None else decodedOrLeaked("versions root", b.versionsRoot)(root)
     val stateObject = decodedOrLeaked("state object", b.stateObject)(KeyValueObjectPointer(_))
     val settingsObject = decodedOrLeaked("settings object", b.settingsObject)(KeyValueObjectPointer(_))
     def freeUploadsEntry(key: Key, vs: ValueState): Future[Unit] =

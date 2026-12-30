@@ -175,10 +175,12 @@ class BucketDeletionTask private (taskPointer: DurableTaskPointer, gateway: Gate
           else holdsVersion(name(state), record).map(found => if found then NotEmpty else Empty)
     .map(outcome => state + (OutcomeKey -> outcome.getBytes(UTF_8)))
 
-  /** Whether the bucket holds an object or any other version. If the index holds none the versions tree should not
-    * either, unless there was damage; but what a client could still list must not go. The versions tree is read only if
-    * the record, read after the mark, says that it has a node, so a bucket that never kept versions costs no read. A
-    * root that does not decode leads to nothing a client could list
+  /** Whether the bucket holds an object or any other version. If the index holds none the versions tree does not
+    * either, unless there was damage: the versions under a key without a current one are not listed, but can be read
+    * and deleted by their ids, and an administrator may bring them back, so they must not go. The versions tree is read
+    * only if the record, read after the mark, says that it has a node, so a bucket that never kept versions costs no
+    * read. A root that does not decode does not keep the bucket: by the index there is no version, and what the root
+    * led to after all is leaked, not freed
     */
   private def holdsVersion(name: String, record: BucketRecord): Future[Boolean] =
     val client = gateway.service.client
