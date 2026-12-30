@@ -256,8 +256,10 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     * never committed: the object is written again, as if the request had come after the delete. When Suspended, another
     * writer's PUT that replaces the late null version has the same effect as its deletion.
     *
-    * A refusal of a later attempt, for its condition or its entry's size, may be due to the object itself, committed
-    * late: it is the answer only if a look does not find that. An attempt may commit even after that look
+    * A refusal of a later attempt, for its condition or its entry's size, or for what a copy finds of its source, may
+    * be due to the object itself, committed late, which a copy onto itself then has as its source; or its cause may
+    * have come after the commit. So any refusal is the answer only if a look does not find that object. An attempt may
+    * commit even after that look
     */
   private[objects] def retriedPut(site: String, name: String, key: String, writeId: UUID)
                                  (attempt: (Long, (BucketRecord, StagedWrite) => Unit) => Future[ObjectInfo])
@@ -321,7 +323,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       // No two alike, even if the clock steps back
       latest = math.max(System.currentTimeMillis(), latest + 1)
       attempt(latest, onceStaged).recoverWith:
-        case refusal @ (_: ConditionFailed | _: S3Error.InvalidRequest) if uncertain.nonEmpty =>
+        case refusal @ (_: ConditionFailed | _: S3Error) if uncertain.nonEmpty =>
           look().flatMap(_.fold(Future.failed(refusal))(Future.successful))
 
     /** Aborts and Unknown outcomes try again; so does a write that found the key, the tree or the bucket's versioning
@@ -359,25 +361,22 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
         lifecycle.withExpiration(name, record, info)
 
   /** Makes the object `request` names a copy of its source (`CopyObjectRequest`'s contract), as `ObjectCopy.run`
-    * says. Fails NotImplemented for a version of the source
+    * says
     */
   def copy(request: CopyObjectRequest): Future[ObjectInfo] =
-    refuseVersion(request.source.versionId):
-      new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
+    new ObjectCopy(this, gateway, buckets).run(request, UUID.randomUUID())
 
-  /** Changes the ACL of the object `request` names, and nothing else of it, as `EntryChanges` says. Answers no version
-    * id. Fails NotImplemented for a version
+  /** Changes the ACL of the object, or of the version, `request` names, and nothing else of it, as `EntryChanges` says.
+    * Answers the id of the version changed, None in a bucket whose versioning was never set
     */
   def putAcl(request: PutObjectAclRequest): Future[Option[String]] =
-    refuseVersion(request.versionId):
-      new EntryChanges(this, gateway, buckets).putAcl(request).map(_ => None)
+    new EntryChanges(this, gateway, buckets).putAcl(request)
 
-  /** Changes the tags of the object `request` names, and nothing else of it, as `EntryChanges` says. Answers no version
-    * id. Fails NotImplemented for a version
+  /** Changes the tags of the object, or of the version, `request` names, and nothing else of it, as `EntryChanges`
+    * says. Answers as `putAcl`
     */
   def putTags(request: PutObjectTagsRequest): Future[Option[String]] =
-    refuseVersion(request.versionId):
-      new EntryChanges(this, gateway, buckets).putTags(request).map(_ => None)
+    new EntryChanges(this, gateway, buckets).putTags(request)
 
   /** Stages `entry` as the current version of `key` in the bucket `record` describes: see `VersionStore.stageWrite` */
   private[amoebas3] def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
@@ -707,17 +706,13 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   /** The object's info and a page of its parts (`ListObjectPartsRequest`'s contract), of one snapshot: the parts are
     * those of the entry the info is read from, its own or in the part table of the root object it names, which no
     * overwrite, copy or rewrite of the data changes. One settled read of the root object, as `get`'s, and none for an
-    * empty page or a refusal by `select`. Fails NotImplemented for a version, NoSuchBucket, with `authorize`'s refusal,
-    * NoSuchKey for an absent or deleted key, with `select`'s error, and as `get` if the root object was freed since the
-    * entry was read
+    * empty page or a refusal by `select`. Fails NoSuchBucket, with `authorize`'s refusal, as `VersionStore.read` if
+    * there is no such object, with `select`'s error, and as `get` if the root object was freed since the entry was read
     */
   def listParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
-    refuseVersion(request.versionId)(partsPage(request))
-
-  /** `listParts`, of the current object */
-  private def partsPage(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
-    readEntry(request.bucket, request.key, new AccessCheck(request.authorize)).flatMap: entry =>
-      val info = IndexEntries.info(request.key, entry)
+    readHeld(request.bucket, request.key, new AccessCheck(request.authorize), request.versionId).flatMap: held =>
+      val entry = held.entry
+      val info = held.info(request.key)
       request.select(info) match
         case Left(err) => Future.failed(err)
         case Right(()) =>
@@ -835,10 +830,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
     else
       Future.delegate(f)
 
-  /** The entry at `key` (settled reads of the record and the key) */
-  private def readEntry(bucket: String, key: String, check: AccessCheck): Future[IndexValue.ObjectEntry] =
-    readHeld(bucket, key, check).map(_.entry)
-
   /** The entry of the version `versionId` names (None: the current one) of `key`, with its place, its revision and the
     * bucket's record, from settled reads of the record and the key. Fails NoSuchBucket, with `check`'s refusal before
     * the key is read, and as `VersionStore.read` if there is no such object
@@ -846,10 +837,6 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
   private[objects] def readHeld(bucket: String, key: String, check: AccessCheck,
                                 versionId: Option[String] = None): Future[HeldEntry] =
     buckets.get(bucket, check).flatMap(versions.read(bucket, _, key, versionId))
-
-  /** `readHeld` of the current version in the bucket `record` describes, which the request was checked on */
-  private[objects] def readHeld(bucket: String, record: BucketRecord, key: String): Future[HeldEntry] =
-    versions.read(bucket, record, key, None)
 
   private def within(range: ByteRange, size: Long): ByteRange =
     if range.first < 0 || range.first > range.last || range.last >= size then

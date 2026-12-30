@@ -139,13 +139,14 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
 
   def putObject(request: PutObjectRequest): Future[ObjectInfo] = answer(objects.put(request))
 
-  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
+  override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] =
+    refuseVersion(request.source.versionId)(answer(objects.copy(request)))
 
   override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] =
-    answer(objects.putAcl(request))
+    refuseVersion(request.versionId)(answer(objects.putAcl(request)))
 
   override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =
-    answer(objects.putTags(request))
+    refuseVersion(request.versionId)(answer(objects.putTags(request)))
 
   def getObject(request: GetObjectRequest): Future[ObjectData] =
     refuseVersion(request.versionId)(answer(objects.get(request)))
@@ -154,7 +155,7 @@ class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
     refuseVersion(request.versionId)(answer(objects.head(request)))
 
   override def listObjectParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
-    answer(objects.listParts(request))
+    refuseVersion(request.versionId)(answer(objects.listParts(request)))
 
   def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] =
     refuseVersion(request.versionId)(answer(objects.delete(request)))

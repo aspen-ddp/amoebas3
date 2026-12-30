@@ -826,11 +826,6 @@ class VersionedWritesSuite extends VersionFixtures:
           if size == OneSegment then versions.flatMap(v => dataOf(v.entry)).distinct should have size 2
           succeed
 
-  /** The counts of the root objects that `versions` name */
-  private def countsOf(versions: Vector[Stored]): Future[Set[Long]] =
-    val roots = versions.flatMap(v => IndexEntries.rootObject(v.entry)).distinct
-    Future.traverse(roots)(RootObjects.read(client, _, client.settledReader)).map(_.map(_.count).toSet)
-
   // -- Conditions --
 
   atest("a condition is judged on the current version, and a delete marker is no object"):

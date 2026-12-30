@@ -26,11 +26,12 @@ enum Place:
 
 private[amoebas3] object VersionStore:
   /** What a write staged at its key: its `entry`, as the index will hold it, and that entry's `info`, the revision of
-    * the key that its transaction requires (`replaced`, None: absent), and the cleanups of what nothing names any more,
-    * with their due times. They are not queued yet: a transaction queues once
+    * the key that its transaction requires (`replaced`, None: absent), the archived versions that it removes, each
+    * required at its revision (`removed`), and the cleanups of what nothing names any more, with their due times. They
+    * are not queued yet: a transaction queues once
     */
   final case class StagedWrite(entry: IndexValue.ObjectEntry, info: ObjectInfo, replaced: Option[ObjectRevision],
-                               cleanups: List[(CleanupEntry, Long)])
+                               removed: Vector[(VersionId, ObjectRevision)], cleanups: List[(CleanupEntry, Long)])
 
   /** The delete marker `id` that an attempt staged, whose transaction requires the index key at `over`, or absent */
   final case class StagedMarker(id: VersionId, over: Option[ObjectRevision])
@@ -338,13 +339,34 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       do
         tx.abortAndThrow(KeyNotAtRevision(insert.key, found.revision))
 
+  /** Whether the index has room for `changed` in place of `held`, a version of `key` in either tree: an archived one
+    * may become current again, and must fit then. As in `stageVersion`, both count with the fields that they may get by
+    * that, in a bucket that keeps versions
+    */
+  private[objects] def roomForChange(record: BucketRecord, key: String, changed: IndexValue,
+                                     held: IndexValue): Either[S3Error, Unit] =
+    def counted(value: IndexValue): IndexValue =
+      if BucketVersioning.of(record).isVersioningNever then value else Versions.atFullLength(value)
+    room(record, key, counted(changed), Some(counted(held).toByteArray))
+
+  /** Stages `value` in place of the version of `key` that a settled read found at `revision` in the tree that `place`
+    * names, which is required (the pin): one found otherwise already fails KeyNotAtRevision. The other tree is not
+    * touched, so `value` must be that version still, with all it says of its place among those of its key
+    */
+  private[objects] def stageChange(name: String, record: BucketRecord, key: String, place: Place, value: IndexValue,
+                                   revision: ObjectRevision)(using Transaction): Future[Unit] =
+    def insert(at: Key) = TKVLInsert(at, Value(value.toByteArray), requiredRevision = Some(revision))
+    place match
+      case Place.Index => store.indexWrite(name, record, insert(IndexEntries.indexKey(key))).map(_ => ())
+      case Place.Archive(id) => stageArchive(name, record, List(insert(VersionId.treeKey(key, id))), Nil)
+
   /** One found archived already means that the view's index value was replaced since: a collision as any other, where
     * KeyAlreadyExists would have the write look for an attempt of its own (`WriteRetries`)
     */
-  private def stageArchive(name: String, record: BucketRecord, archived: List[TKVLInsert],
+  private def stageArchive(name: String, record: BucketRecord, written: List[TKVLInsert],
                            removed: List[(Key, ObjectRevision)])(using Transaction): Future[Unit] =
     archiveWrite().flatMap: _ =>
-      buckets.versionsTree(name, record, settled = false).prepareUpdates(archived, Nil, deletesAtRevision = removed)
+      buckets.versionsTree(name, record, settled = false).prepareUpdates(written, Nil, deletesAtRevision = removed)
     .recoverWith:
       case err: KeyAlreadyExists => Future.failed(KeyNotAtRevision(err.key, ObjectRevision.Null))
 
@@ -402,7 +424,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
     yield
-      StagedWrite(written.getEntry, IndexEntries.info(key, written.getEntry, record), seen.indexRevision, cleanups)
+      StagedWrite(written.getEntry, IndexEntries.info(key, written.getEntry, record), seen.indexRevision, plan.remove,
+        cleanups)
 
   /** `stageWrite` in a bucket whose versioning was never set. One read of the index leaf (`ObjectStore.indexWrite`, a
     * `Checked` insert) reports what the key holds and stages the matching requirement: its revision, or DoesNotExist. A
@@ -458,7 +481,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     yield
       val frees = BulkDelete.frees(freedBy(plan, seen, takesOver).flatMap(_.value.entry), System.currentTimeMillis(),
         gateway.config.dataGracePeriod)
-      StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, frees)
+      StagedWrite(entry, IndexEntries.info(key, entry, record), seen.indexRevision, plan.remove, frees)
 
   /** The plan of `change` by `record`, which says that versioning was never set. A key with a version says that it was,
     * before that version was written, so before `seen` was read: a record read now must say so too, and the caller

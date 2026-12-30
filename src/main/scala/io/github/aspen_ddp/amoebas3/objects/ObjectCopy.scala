@@ -8,7 +8,7 @@ import io.github.aspen_ddp.asyncs3.storage.{CopyObjectRequest, ObjectInfo}
 import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -41,17 +41,18 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
   /** Makes `request`'s key a copy of its source, its entry marked with `writeId`. Each attempt first checks the
     * target's bucket, then the source's, each on a settled read of its record (one read for both, within a bucket), so
     * a caller refused the target learns nothing of the source. It goes on from a settled read of the source's entry,
-    * which `selectSource` judges once and which is what the attempt copies, so a source missing or refused is answered
-    * as such, before anything is said of the target's key. An attempt never goes on to commit once `sourceCheck` was
-    * applied again after `selectSource`: `authorizeSource` may have passed another incarnation of the bucket, leaving
-    * the read to the object's ACL, which only `selectSource` shows (`contentOf` fails the attempt). Then the source's
-    * segment or root object is read, and one transaction holds the target's bucket live
-    * (`BucketRegistry.prepareGuardLive`, which checks a bucket recreated since), stages the target's entry with the
-    * request's precondition (`ObjectStore.stageWrite`) and queues the data it replaces to be freed. By the source's
-    * data:
+    * the version named or the current one, wherever it is by then (`VersionStore.read`). That is what `selectSource`
+    * judges once and what the attempt copies, so a source missing or refused is answered as such, before anything is
+    * said of the target's key. An attempt never goes on to commit once `sourceCheck` was applied again after
+    * `selectSource`: `authorizeSource` may have passed another incarnation of the bucket, leaving the read to the
+    * object's ACL, which only `selectSource` shows (`contentOf` fails the attempt). Then the source's segment or root
+    * object is read, and one transaction holds the target's bucket live (`BucketRegistry.prepareGuardLive`, which
+    * checks a bucket recreated since), stages the target's entry with the request's precondition
+    * (`ObjectStore.stageWrite`) and queues the data it replaces to be freed. By the source's data:
     *  - a root object: the new entry names it, and its count is raised by one under the count key's revision as read
-    *    (the pin). The source's entry is guarded at the revision read, shared, so the reference it holds is still
-    *    there at the commit, and the root object with it
+    *    (the pin). The source's entry is guarded at the revision read, shared, in the tree it was read from, so the
+    *    reference it holds is still there at the commit, and the root object with it. A version that became current or
+    *    was archived since is no longer there, and the attempt starts again
     *  - inline: the new entry holds the bytes
     *  - a segment: its bytes go to a new segment of the target bucket's data allocator; NotImplemented if that cannot
     *    hold them
@@ -61,12 +62,16 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     * Onto itself, the new entry takes over the old one's data whatever it is, if it takes the old one's place
     * (`VersionPlan.replaces`): no count changes, and that data is not queued to be freed. The entry replaced must be
     * the one read, and the bucket's versioning still have it replaced, or the attempt starts again. Where the old entry
-    * is archived, it keeps its data, and the copy is one as any other.
+    * is archived, it keeps its data, and the copy is one as any other. So is a copy of an archived version, by which an
+    * old version is restored, though it be the null version that the write removes: it must then be removed as it was
+    * read, which holds it as a guard would, and its FreeObject drops its reference.
     *
-    * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`): the tags answered are those that the attempt
-    * which committed copied, as `selectSource` judged them, though the copy be tagged anew by then. The count changes
-    * with the entry, so it is raised once if the copy committed, whatever this process learns of it. A tree found gone
-    * (HostEntryGone) is answered for the bucket whose tree it is (`BucketRegistry.answeringGone`)
+    * Retries and unknown outcomes are a PUT's (`ObjectStore.retriedPut`): what refuses an attempt after one of unknown
+    * outcome, the source missing or refused included, is answered only if that one is not found to have committed. The
+    * tags answered are those that the attempt which committed copied, as `selectSource` judged them, though the copy be
+    * tagged anew by then. The count changes with the entry, so it is raised once if the copy committed, whatever this
+    * process learns of it. A tree found gone (HostEntryGone) is answered for the bucket whose tree it is
+    * (`BucketRegistry.answeringGone`)
     */
   def run(request: CopyObjectRequest, writeId: UUID): Future[ObjectInfo] =
     val check = new AccessCheck(request.authorize)
@@ -83,12 +88,13 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
     val ontoItself = from.bucket == request.bucket && from.key == request.key
     val held =
       if from.bucket == request.bucket then
-        store.readHeld(from.bucket, from.key, check.and(sourceCheck))
+        store.readHeld(from.bucket, from.key, check.and(sourceCheck), from.versionId)
       else
-        buckets.get(request.bucket, check).flatMap(_ => store.readHeld(from.bucket, from.key, sourceCheck))
+        buckets.get(request.bucket, check)
+          .flatMap(_ => store.readHeld(from.bucket, from.key, sourceCheck, from.versionId))
     for
       source <- held
-      _ <- request.selectSource(IndexEntries.info(from.key, source.entry)).fold(Future.failed, Future.successful)
+      _ <- request.selectSource(source.info(from.key)).fold(Future.failed, Future.successful)
       _ <- store.copyRead()
       takesOver = ontoItself && isReplaced(source, source.record)
       content <- if takesOver then Future.successful(Content.InEntry) else contentOf(request, source, sourceCheck)
@@ -101,17 +107,17 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
             writeId, now, data)
           written <- buckets.answeringGone(request.bucket, record):
             store.stageWrite(request.bucket, record, request.key, entry, request.precondition, takesOver)
+          required = if ontoItself then requiredBy(written, source.place) else None
           _ =
-            if ontoItself && !written.replaced.contains(source.revision) then
-              tx.abortAndThrow(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
+            if required.exists(!_.contains(source.revision)) then
+              tx.abortAndThrow(KeyNotAtRevision(treeKeyOf(source, from.key), source.revision))
             if takesOver && !isReplaced(source, record) then
               tx.abortAndThrow(new VersionPlan.StaleRecord)
             staged(record, written)
           _ <- content match
             case Content.Shared(rootObject, root) =>
               RootObjects.prepareChangeCount(rootObject, root, 1)
-              // The write itself requires the source's entry, if that is the one it replaces or archives
-              if ontoItself then Future.unit else guardSource(request, source)
+              if required.isDefined then Future.unit else guardSource(request, source)
             case _ =>
               if written.replaced.isEmpty then
                 tx.replaySafe("tombstones: a key is absent only after its replay window closed")
@@ -126,15 +132,28 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         // a shared copy guards its source, and only within a bucket are both entries in one tree: any other conflict
         // is a defect, which trying again would repeat for ever
         case _: ConflictingRequirements if content.isInstanceOf[Content.Shared] && from.bucket == request.bucket =>
-          Future.failed(KeyNotAtRevision(IndexEntries.indexKey(from.key), source.revision))
+          Future.failed(KeyNotAtRevision(treeKeyOf(source, from.key), source.revision))
     yield
       info
 
+  /** What the write `written` over the source's own key requires of the source's entry, found at `place`, as it
+    * replaces, archives or removes it: the revision, or that it be absent. None if it leaves it alone
+    */
+  private def requiredBy(written: StagedWrite, place: Place): Option[Option[ObjectRevision]] = place match
+    case Place.Index => Some(written.replaced)
+    case Place.Archive(id) => written.removed.collectFirst { case (`id`, revision) => Some(revision) }
+
+  /** The key of `source`, a version of the object `key`, in the tree it was read from */
+  private def treeKeyOf(source: HeldEntry, key: String): Key = source.place match
+    case Place.Index => IndexEntries.indexKey(key)
+    case Place.Archive(id) => VersionId.treeKey(key, id)
+
   /** Whether an object written over `source` takes its place, rather than archiving it, in its bucket as `record`
-    * describes it
+    * describes it. An archived version has no place to take
     */
   private def isReplaced(source: HeldEntry, record: BucketRecord): Boolean =
-    VersionPlan.replaces(BucketVersioning.of(record), IndexValue().withEntry(source.entry))
+    source.place == Place.Index &&
+      VersionPlan.replaces(BucketVersioning.of(record), IndexValue().withEntry(source.entry))
 
   /** What the copy takes from `source`, whose data it does not take over. Data found freed means that the source was
     * replaced or deleted since its entry was read, and that the grace period passed: KeyNotAtRevision, so the attempt
@@ -155,9 +174,10 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
         Future.failed(new IllegalStateException("An index entry holds no data"))
     read.recoverWith:
       case err: InvalidObject =>
-        store.readHeld(request.source.bucket, request.source.key, sourceCheck).flatMap: now =>
+        val from = request.source
+        store.readHeld(from.bucket, from.key, sourceCheck, from.versionId).flatMap: now =>
           if now.revision == source.revision then Future.failed(err)
-          else Future.failed(KeyNotAtRevision(IndexEntries.indexKey(request.source.key), source.revision))
+          else Future.failed(KeyNotAtRevision(treeKeyOf(source, from.key), source.revision))
 
   /** The data of the copy's entry, in the bucket `record` describes */
   private def dataOf(content: Content, source: HeldEntry, record: BucketRecord)(using Transaction)
@@ -171,11 +191,13 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
           else
             store.newSegment(record, DataBuffer(bytes))
 
-  /** Holds the source's entry at the revision read until the commit. After the target's entry is staged: both may be
-    * in one node of one tree, whose update the guard then joins
+  /** Holds the source's entry at the revision read, in the tree it was read from, until the commit. After the target's
+    * entry is staged: both may be in one node of one tree, whose update the guard then joins
     */
   private def guardSource(request: CopyObjectRequest, source: HeldEntry)(using Transaction): Future[Unit] =
     val from = request.source
     buckets.answeringGone(from.bucket, source.record):
-      buckets.indexTree(from.bucket, source.record, settled = false)
-        .prepareGuardKeys(List(IndexEntries.indexKey(from.key) -> source.revision), Nil)
+      val tree = source.place match
+        case Place.Index => buckets.indexTree(from.bucket, source.record, settled = false)
+        case Place.Archive(_) => buckets.versionsTree(from.bucket, source.record, settled = false)
+      tree.prepareGuardKeys(List(treeKeyOf(source, from.key) -> source.revision), Nil)

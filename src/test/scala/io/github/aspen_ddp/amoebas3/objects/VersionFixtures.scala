@@ -1,13 +1,17 @@
 package io.github.aspen_ddp.amoebas3.objects
 
+import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketRegistry, BucketSettings, Buckets,
   BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
-import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, DeleteCondition,
-  DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest, ObjectData, ObjectInfo, WritePrecondition}
+import io.github.aspen_ddp.asyncs3.s3.S3Error
+import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, ByteRange, CannedAcl, CopyObjectRequest,
+  CopySource, DeleteCondition, DeleteObjectRequest, DeleteResult, GetObjectRequest, HeadObjectRequest,
+  ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo, ObjectTags, PutObjectAclRequest,
+  PutObjectTagsRequest, WritePrecondition}
 import io.github.aspen_ddp.aspen.PinAudit
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
@@ -83,10 +87,11 @@ trait VersionFixtures extends DeleteFixtures:
   /** An ObjectStore that a test looks into and disturbs: what each write staged, the latest first, and calls before the
     * index is written, once a write's entry is staged, once a PUT or a copy is, before the key is read settled for a
     * write, and before a retry reads what an attempt of unknown outcome did, of a large PUT its root object. A DELETE
-    * calls `atPrepared` too, and one without a version `beforeView`. `betweenTrees` is called when a request that names
-    * a version has read the index, before it reads the versions tree, and `beforeIndexRead` before each of its reads of
-    * the index. `beforeWalk` is called once the index was read, before a walk of the archived versions,
-    * and `beforeArchiveWrite` before the versions tree's update is staged. `indexWalked` is called when a listing of
+    * calls `atPrepared` too, and one without a version `beforeView`. So does a change of tags or an ACL. `atCopyRead`
+    * is called when a copy has read its source's entry. `betweenTrees` is called when a request that names a version
+    * has read the index, before it reads the versions tree, and `beforeIndexRead` before each of its reads of the
+    * index. `beforeWalk` is called once the index was read, before a walk of the archived versions, and
+    * `beforeArchiveWrite` before the versions tree's update is staged. `indexWalked` is called when a listing of
     * versions has read the index first, and `versionsWalked` when it has then read the versions tree, both for a page
     * and for a key by itself. Each is told how often it was called, from 1
     */
@@ -98,6 +103,7 @@ trait VersionFixtures extends DeleteFixtures:
     @volatile var beforeStagingRead: Int => Future[Any] = _ => Future.unit
     @volatile var atPrepared: Int => Future[Any] = _ => Future.unit
     @volatile var beforeRecognition: Int => Future[Any] = _ => Future.unit
+    @volatile var atCopyRead: Int => Future[Any] = _ => Future.unit
     @volatile var betweenTrees: Int => Future[Any] = _ => Future.unit
     @volatile var beforeIndexRead: Int => Future[Any] = _ => Future.unit
     @volatile var beforeWalk: Int => Future[Any] = _ => Future.unit
@@ -114,7 +120,7 @@ trait VersionFixtures extends DeleteFixtures:
     @volatile var inserted: List[List[TKVLInsert]] = Nil
     private val indexWrites, views, stagings, stagingReads, prepares, recognitions = new AtomicInteger
 
-    private val indexReads, walks, archiveWrites = new AtomicInteger
+    private val indexReads, walks, archiveWrites, copyReads = new AtomicInteger
 
     /** How often a request has gone from the index to the versions tree, and how many deletes were staged */
     val rounds, deletes = new AtomicInteger
@@ -170,7 +176,9 @@ trait VersionFixtures extends DeleteFixtures:
 
     private def prepared(): Future[Unit] = atPrepared(prepares.incrementAndGet()).map(_ => ())
     override private[objects] def putPrepared(): Future[Unit] = prepared()
+    override private[objects] def copyRead(): Future[Unit] = atCopyRead(copyReads.incrementAndGet()).map(_ => ())
     override private[objects] def copyPrepared(): Future[Unit] = prepared()
+    override private[objects] def changePrepared(): Future[Unit] = prepared()
     override private[objects] def deletePrepared(): Future[Unit] =
       deletes.incrementAndGet()
       prepared()
@@ -194,6 +202,11 @@ trait VersionFixtures extends DeleteFixtures:
           _ <- body(f)
           _ <- f.holdsItsVersionsData(store.staged.flatMap(write => dataOf(write.entry)).toSet)
         yield succeed
+
+  /** The counts of the root objects that `versions` name */
+  protected def countsOf(versions: Vector[Stored]): Future[Set[Long]] =
+    val roots = versions.flatMap(v => IndexEntries.rootObject(v.entry)).distinct
+    Future.traverse(roots)(RootObjects.read(client, _, client.settledReader)).map(_.map(_.count).toSet)
 
   /** Whether a transaction writes or requires `key` of the index: the commit of a write of it */
   protected def writes(key: String)(txd: TransactionDescription): Boolean =
@@ -314,6 +327,24 @@ trait VersionFixtures extends DeleteFixtures:
     def remove(key: String, id: Option[String] = None, condition: Option[DeleteCondition] = None)
         : Future[DeleteResult] =
       f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, key, id, condition))
+
+    /** Gives the version `id` of `key`, or the current one, the tags `tags`, and answers what the request does */
+    def tagged(key: String, id: Option[String], tags: (String, String)*): Future[Option[String]] =
+      f.store.putTags(PutObjectTagsRequest(Authorize.Always, Bucket, key, ObjectTags.stored(tags), id))
+
+    /** The same of its ACL */
+    def closed(key: String, id: Option[String], acl: CannedAcl): Future[Option[String]] =
+      f.store.putAcl(PutObjectAclRequest(Authorize.Always, Bucket, key, acl, id))
+
+    /** A page of all of its parts */
+    def parts(key: String, id: Option[String] = None): Future[ListObjectPartsResult] =
+      f.store.listParts(ListObjectPartsRequest(Authorize.Always, Bucket, key, versionId = id))
+
+    /** Copies the version `id` of `from`, or the current one, to `to`, with the source's metadata and tags */
+    def copyVersion(from: String, id: Option[String], to: String, bucket: String = Bucket,
+                    select: ObjectInfo => Either[S3Error, Unit] = _ => Right(())): Future[ObjectInfo] =
+      f.store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, bucket, to, CopySource(Bucket, from, id),
+        AmoebaS3Suite.Owner, None, select))
 
     /** Every version of every key that is not a tombstone, the current one first, then the archived ones in the order
       * of their tree. Fails if they are not as they always must be

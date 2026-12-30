@@ -10,9 +10,8 @@ import org.scalatest.Assertion
 import scala.concurrent.{ExecutionContext, Future}
 
 object VersionsConformanceSuite:
-  /** The library's tests of versions that need nothing but PUT, copy, Complete, listings, GET, HEAD and DELETE. The
-    * others need calls that do not take a version yet: tags, ACLs, parts, copies of a version, DeleteObjects and
-    * lifecycle runs
+  /** The library's tests of versions that need neither DeleteObjects nor lifecycle runs, which do not know versions
+    * yet
     */
   private val Run = Set(
     "three PUTs when Enabled are three versions; DELETE puts a marker over them, and removing brings back",
@@ -38,18 +37,17 @@ object VersionsConformanceSuite:
     "a listing of versions groups and skips by prefix and delimiter, a group of many versions once",
     "a version-id marker lists the group of its key again, which a key marker alone skips",
     "a bucket whose versioning was never set lists its objects as null versions, each the latest",
-    "a listing of versions takes no version-id-marker that is no id")
+    "a listing of versions takes no version-id-marker that is no id",
+    "a bucket whose versioning was never set shows no version ids, and its objects are the null version",
+    "tags and ACL of an old version change it alone, and those of a marker are not there",
+    "an old multipart version has its parts, and so has a copy of it",
+    "a copy takes the version named, is a version itself, and restores an object onto itself",
+    "a part is copied of the version named")
 
   /** Those left out, by the task of the plan (2026-12-29-object-versioning) that brings the last call they need, and is
-    * to move them to `Run`: copies, tags, ACLs and parts of a version, then DeleteObjects, then lifecycle runs
+    * to move them to `Run`: DeleteObjects, then lifecycle runs
     */
   private val Later = Map(
-    11 -> Set(
-      "a bucket whose versioning was never set shows no version ids, and its objects are the null version",
-      "tags and ACL of an old version change it alone, and those of a marker are not there",
-      "an old multipart version has its parts, and so has a copy of it",
-      "a copy takes the version named, is a version itself, and restores an object onto itself",
-      "a part is copied of the version named"),
     12 -> Set(
       "a DELETE of a missing key makes a marker, two make two; with a condition it makes none",
       "a conditional DELETE over a current delete marker fails and adds no marker when Enabled",
@@ -72,7 +70,7 @@ object VersionsConformanceSuite:
       "Days, Date and ExpiredObjectDeleteMarker remove a marker alone, and leave one over a version",
       "when Suspended a run replaces the null version with a null marker, and keeps those with an id"))
 
-  /** An AspenBackend whose buckets can keep versions, and whose GET, HEAD and DELETE take one */
+  /** An AspenBackend whose buckets can keep versions, and whose calls but DeleteObjects take one */
   class VersionedBackend(gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore)
       extends AspenBackend(gateway, buckets, objects):
     private given ExecutionContext = gateway.service.client.clientContext
@@ -87,6 +85,12 @@ object VersionsConformanceSuite:
     override def getObject(request: GetObjectRequest): Future[ObjectData] = answer(objects.get(request))
     override def headObject(request: HeadObjectRequest): Future[ObjectInfo] = answer(objects.head(request))
     override def deleteObject(request: DeleteObjectRequest): Future[DeleteResult] = answer(objects.delete(request))
+    override def copyObject(request: CopyObjectRequest): Future[ObjectInfo] = answer(objects.copy(request))
+    override def putObjectAcl(request: PutObjectAclRequest): Future[Option[String]] = answer(objects.putAcl(request))
+    override def putObjectTags(request: PutObjectTagsRequest): Future[Option[String]] =
+      answer(objects.putTags(request))
+    override def listObjectParts(request: ListObjectPartsRequest): Future[ListObjectPartsResult] =
+      answer(objects.listParts(request))
 
 /** The same on trees whose nodes split at `VersionFixtures.SmallNode` bytes once a bucket's versioning is set: a few
   * versions span several

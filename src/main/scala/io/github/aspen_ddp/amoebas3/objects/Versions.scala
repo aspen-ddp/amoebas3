@@ -95,11 +95,12 @@ object Versions:
     withVersion(value, versionOf(value).copy(nullVersion = encode(nullVersion), lastPromotion = promotion,
       noncurrentMillis = 0))
 
-  /** `value`, the current version, with the fields a current version may lack at their full length: as large as it can
-    * get by becoming current again
+  /** `value`, a version, current or archived, as the index would hold it with the fields a current version may lack at
+    * their full length: as large as it can get by becoming current again
     */
   def atFullLength(value: IndexValue): IndexValue =
-    withVersion(value, versionOf(value).copy(nullVersion = encode(Some(VersionId(-1, -1))), lastPromotion = -1))
+    withVersion(value, versionOf(value).copy(nullVersion = encode(Some(VersionId(-1, -1))), lastPromotion = -1,
+      noncurrentMillis = 0))
 
   private def encode(nullVersion: Option[VersionId]): ByteString =
     nullVersion.fold(ByteString.EMPTY)(id => ByteString.copyFrom(id.bytes))

@@ -1138,7 +1138,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
               case err: S3Error => withClue(s"$key, $condition: $err ")(expected(err) shouldBe true)
               case err => fail(err)
         versioned <- f.store.copy(request(A -> "src", B -> "dst")
-          .copy(source = CopySource(A, "src", Some("v1")))).failed
+          .copy(source = CopySource(A, "src", Some("0" * 32)))).failed
         count <- f.count(A, "src")
         queue <- queued(f.gateway)
         _ <- f.holds(B, "dst", old, bytesOf(Small, 5))
@@ -1149,7 +1149,7 @@ class ObjectCopySuite extends AmoebaS3Suite with CleanupFixtures:
         noKey shouldBe S3Error.NoSuchKey("absent")
         refused shouldBe refusal
         calls.get shouldBe 1
-        versioned shouldBe a [S3Error.NotImplemented]
+        versioned shouldBe S3Error.NoSuchVersion("src", "0" * 32)
         count shouldBe Some(1)
         queue shouldBe empty
 

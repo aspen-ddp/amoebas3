@@ -23,7 +23,7 @@ import org.scalatest.Assertion
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.DurationInt
 
 /** The rewrite of one object, from its waiting list entry to the free of the tree it replaced */
@@ -1009,3 +1009,53 @@ class RepackSuite extends RepackFixtures:
       yield
         waiting should have size 3
         left shouldBe empty
+
+  for sourceFirst <- List(true, false) do
+    atest("copies of an archived version made before, during and after its rewrite share its data, and all deleted, " +
+      s"the version ${if sourceFirst then "first" else "last"}, free it once"):
+      audited: audit =>
+        def copyTo(f: RepackFixture, to: String): Future[(String, Option[String])] =
+          f.store.copy(CopyObjectRequest(Authorize.Always, Authorize.Always, Bucket, to,
+            CopySource(Bucket, "source", Some(VersionIds.Null)), Owner, None, _ => Right(()), None))
+            .map(info => to -> info.versionId)
+        for
+          f <- setup(SmallSegment)
+          _ <- f.upload("source", Small*)
+          root <- f.rootOf("source")
+          _ <- new Versioning(f.gateway.service, f.buckets, new BucketSettings(f.gateway.service, f.buckets))
+            .set(Bucket, new AccessCheck(Authorize.Always), BucketVersioning.Enabled)
+          // A marker over it: it is archived
+          _ <- f.delete("source")
+          before <- copyTo(f, "before")
+          entry <- entryOf(f)
+          during = Promise[(String, Option[String])]()
+          outcome <- new SeamedRepack(f, offset =>
+            if offset == SmallOffsets(1) then during.completeWith(copyTo(f, "during")).future.map(_ => ())
+            else Future.unit)
+            .run(entry)
+          copied <- during.future
+          after <- copyTo(f, "after")
+          _ <- isRewritten(f, "after", SmallSize, references = 4)
+          objects <- objectsOf(root)
+          source = "source" -> Some(VersionIds.Null)
+          copies = List(before, copied, after)
+          _ <- (if sourceFirst then source :: copies else copies :+ source).tails.toList.init
+            .foldLeft(Future.unit): (deleted, left) =>
+              for
+                _ <- deleted
+                _ <- left.foldLeft(Future.unit): (done, version) =>
+                  for
+                    _ <- done
+                    data <- f.store.get(GetObjectRequest(Authorize.Always, Bucket, version._1, versionId = version._2))
+                    bytes <- ByteStream.readAll(data.body, 64L * MiB)
+                  yield
+                    withClue(s"$version: ")(java.util.Arrays.equals(bytes, SmallContent) shouldBe true)
+                    ()
+                _ <- f.store.delete(DeleteObjectRequest(Authorize.Always, Bucket, left.head._1,
+                  versionId = left.head._2))
+                _ <- drainAll(f)
+              yield ()
+          _ <- nothingLeft(f, objects)
+        yield
+          outcome shouldBe Repack.Outcome.Rewritten(SmallBefore, SmallAfter)
+          freesOf(audit, root) shouldBe 1
