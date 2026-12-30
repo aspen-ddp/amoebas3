@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.uploads
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketLocks, BucketRegistry}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, PartRecord, RepackEntry,
   StagingState, UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
@@ -40,11 +40,12 @@ object Uploads:
       */
     case Assembled(rootObject: KeyValueObjectPointer, repack: Boolean)
 
-  /** What Complete read of the upload `id` in the bucket `record` describes: its info, its record's revision, every
-    * part record with its revision, and the library's `Completion` of the request
+  /** What Complete read of the upload `id` in the bucket `record` describes: its info, whether its record may hide a
+    * lock (`EntryLocks.mayHideOne`), its record's revision, every part record with its revision, and the library's
+    * `Completion` of the request
     */
   private[uploads] final case class CompleteRead(record: BucketRecord, id: UUID, upload: UploadInfo,
-                                                 uploadRevision: ObjectRevision,
+                                                 mayHideLock: Boolean, uploadRevision: ObjectRevision,
                                                  parts: Map[Int, (PartRecord, ObjectRevision)],
                                                  completion: Completion)
 
@@ -270,15 +271,17 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   private[uploads] def completePrepared(): Future[Unit] = Future.unit
 
   /** Steps 1 and 3 of `complete` in the bucket `record` describes: `None` if the upload is absent or `Ended` (or the
-    * id is not one), else what was read and the library's `Completion`, or its error
+    * id is not one), else what was read and the library's `Completion`, or its error. Fails as `requireLockKnown`
     */
   private def readCompletion(r: CompleteUploadRequest, record: BucketRecord): Future[Option[CompleteRead]] =
     UploadKeys.parseId(r.uploadId) match
       case None => Future.successful(None)
       case Some(id) =>
         buckets.uploadsTree(r.bucket, record).get(UploadKeys.uploadKey(r.key, id)).flatMap:
-          _.map(vs => (UploadRecords.parse(vs.value.bytes).value, vs.revision)) match
-            case Some((UploadRecord.Value.Live(live), revision)) =>
+          _.map(vs => (UploadRecords.parse(vs.value.bytes), vs.revision)) match
+            case Some((held @ UploadRecord(UploadRecord.Value.Live(live), _), revision)) =>
+              val mayHideLock = EntryLocks.mayHideOne(held)
+              requireLockKnown(r, record, mayHideLock)
               EntryLocks.logDamage(live.retentionMode, live.retainUntilMillis, live.legalHold,
                 s"upload ${r.uploadId} of ${r.key} in bucket ${r.bucket}")
               val upload = UploadRecords.info(r.key, id, live)
@@ -286,8 +289,18 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
                 val parts = found.map((n, part, rev) => n -> (part, rev)).toMap
                 val stored = parts.map((n, held) => n -> UploadRecords.partInfo(n, held._1))
                 val completion = Multipart.complete(upload, stored, r).fold(err => throw err, identity)
-                Some(CompleteRead(record, id, upload, revision, parts, completion))
+                Some(CompleteRead(record, id, upload, mayHideLock, revision, parts, completion))
             case _ => Future.successful(None)
+
+  /** Fails IllegalStateException, logged, if the upload's record may hide a lock, and the bucket `record` describes has
+    * Object Lock: the object would lose it silently
+    */
+  private def requireLockKnown(r: CompleteUploadRequest, record: BucketRecord, mayHideLock: Boolean): Unit =
+    if mayHideLock && BucketLocks.isOn(record) then
+      val err = new IllegalStateException(s"The record of upload ${r.uploadId} of ${r.key} in bucket ${r.bucket}, " +
+        "which has Object Lock, has fields that are not known, one of which may be the lock it asked for")
+      scribe.error(err.getMessage)
+      throw err
 
   /** Step 2 of `complete`: the object at `r.key` (a settled read), if it is the one the request's parts produced and
     * agrees with it (`Multipart.retried`); else NoSuchUpload
@@ -331,6 +344,8 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
     *    replaced. The request's precondition false
     *    there aborts the transaction with ConditionFailed, and an entry too large for the index with InvalidRequest
     *
+    * Fails as `requireLockKnown` by `live`: Object Lock may have been turned on since `read`.
+    *
     * Answers the object's info, the part table, the rewrite and the cleanups for the caller's one
     * `prepareQueueAll`: the `FreeUploadRemainder` taking the listed parts (due at once, `now`), which later queues the
     * tombstone's purge, and those of `stageWrite`, of the data that nothing names any more (due after the gateway's
@@ -339,6 +354,7 @@ class Uploads(gateway: Gateway, buckets: BucketRegistry, private[uploads] val ob
   private[uploads] def commitComplete(r: CompleteUploadRequest, live: BucketRecord, read: CompleteRead, endId: UUID,
                                       writeId: UUID, layout: Layout, now: Long)
                                      (using Transaction): Future[StagedRoot.Staged[ObjectInfo]] =
+    requireLockKnown(r, live, read.mayHideLock)
     val name = r.bucket
     val c = read.completion
     val uploadKey = UploadKeys.uploadKey(r.key, read.id)

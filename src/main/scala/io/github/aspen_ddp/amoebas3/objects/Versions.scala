@@ -72,9 +72,10 @@ object Versions:
     IndexValue().withMarker(IndexValue.DeleteMarker(owner = AccountIds.encode(owner), createdMillis = millis,
       writeId = ByteString.copyFrom(uuid2byte(writeId))))
 
+  /** `value` as the version `version`. It keeps fields that are not known: they may be all that is left of its lock */
   def withVersion(value: IndexValue, version: ObjectVersion): IndexValue = value.value match
-    case IndexValue.Value.Entry(entry) => IndexValue().withEntry(entry.withVersion(version))
-    case IndexValue.Value.Marker(marker) => IndexValue().withMarker(marker.withVersion(version))
+    case IndexValue.Value.Entry(entry) => value.withEntry(entry.withVersion(version))
+    case IndexValue.Value.Marker(marker) => value.withMarker(marker.withVersion(version))
     case _ => noVersion()
 
   /** `value`, which has no version yet or another's, as the index holds it as its key's new version `id` */

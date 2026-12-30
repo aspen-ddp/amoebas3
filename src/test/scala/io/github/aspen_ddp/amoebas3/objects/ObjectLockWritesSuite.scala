@@ -13,6 +13,7 @@ import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.Enabled
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.Future
 
 /** The lock that PUT, copy and Complete give a version, what reads show of it, and what it costs */
@@ -122,20 +123,25 @@ class ObjectLockWritesSuite extends VersionFixtures:
         nothing shouldBe empty
         own.lock shouldBe ObjectLock(Some(Asked))
 
-  for (what, write) <- writers.filter((what, _) => !what.contains("Complete") && !what.contains("large")) do
+  for (what, write) <- writers do
     tested(s"a default set between two attempts of $what counts for the second"): f =>
       for
         _ <- f.turn(Enabled)
         _ <- f.turnLocksOn()
         seams = new VersionSeams(f.gateway, f.buckets)
-        // The source of a copy is written first, a large one without a call
-        first = if what.contains("copy") && !what.contains("root object") then 2 else 1
-        _ = seams.atPrepared = n =>
-          if n == first then f.turnLocksOn(Some(Daily)).flatMap(_ => Future.failed(unknown())) else Future.unit
+        isFirst = new AtomicBoolean(true)
+        // The source of a copy is written first
+        _ = seams.beforeIndexWrite = _ =>
+          if seams.stagesNow("k") && isFirst.getAndSet(false) then
+            f.turnLocksOn(Some(Daily)).flatMap(_ => Future.failed(unknown()))
+          else
+            Future.unit
         info <- write(f.through(seams), "k", ObjectLock.None)
         versions <- f.versionsOf("k")
       yield
-        seams.staged.take(2).map(write => lockOf(write.entry).retention.isDefined) shouldBe List(true, false)
+        val attempts = seams.inserted.flatten.filter(_.key == IndexEntries.indexKey("k"))
+          .map(insert => lockOf(IndexEntries.parse(insert.value.bytes).getEntry))
+        attempts shouldBe List(info.lock, ObjectLock.None)
         info.lock shouldBe ObjectLock(daily(info))
         versions.map(v => lockOf(v.entry)) shouldBe Vector(info.lock)
 
@@ -221,13 +227,19 @@ class ObjectLockWritesSuite extends VersionFixtures:
       tooLong <- filled(f, "c", most + 1).failed
       locked <- room("b")(EntryLocks.set(_, lock))
       older <- room("a")(EntryLocks.set(_, lock))
+      // Over one that is larger than any may be, which it archives and does not replace
+      _ <- filled(f, "d", 1)
+      small <- f.versionsOf("d").map(_.head)
+      _ <- f.changeEntry("d", small)(_.withMetadata(codec.Metadata(contentDisposition = Some("d" * (before + 100)))))
+      over <- filled(f, "d", most + 1).failed
+      _ <- filled(f, "d", most)
       // What takes no more than was there is let be
       same <- room("a")(_.copy(tags = Nil))
       grown <- room("a")(_.copy(tags = Seq(codec.Tag("a", "b"))))
     yield
       // Three tags of 2 bytes, two of the values 1 byte and one 9
       before - most should be >= 17
-      tooLong shouldBe a[S3Error.InvalidRequest]
+      List(tooLong, over).foreach(_ shouldBe a[S3Error.InvalidRequest])
       locked shouldBe Right(())
       older.left.toOption.get shouldBe a[S3Error.InvalidRequest]
       same shouldBe Right(())

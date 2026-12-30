@@ -82,21 +82,23 @@ object IndexEntries:
   /** The entry of a copy of the object `source` describes, whose content is `data`: its size, ETag, checksums and parts
     * count are the source's, its metadata `metadata` and its tags `tags` or, with `None`, the source's, as stored. Its
     * ACL is `acl`, never the source's: a copy of a public object would otherwise be public unasked. Nor has it the
-    * source's version, which is one of the source's key: it has none yet. Nor its lock, fields that are not known
-    * included, as one of them may be the lock's (`EntryLocks.mayHideOne`)
+    * source's version, which is one of the source's key: it has none yet. Nor its lock, nor any field that is not
+    * known, as one of them may be the lock's (`EntryLocks.mayHideOne`)
     */
   def copyEntry(source: IndexValue.ObjectEntry, owner: AccountId, metadata: Option[ObjectMetadata], acl: ObjectAcl,
                 tags: Option[ObjectTags], writeId: UUID, millis: Long, data: IndexValue.ObjectEntry.Data)
       : IndexValue.ObjectEntry =
     EntryLocks.set(source, ObjectLock.None).copy(
-      metadata = metadata.map(toProto).orElse(source.metadata),
+      checksum = source.checksum.map(_.discardUnknownFields),
+      partChecksum = source.partChecksum.map(_.discardUnknownFields),
+      metadata = metadata.orElse(source.metadata.map(fromProto)).map(toProto),
       lastModifiedMillis = millis,
       owner = AccountIds.encode(owner),
       writeId = ByteString.copyFrom(uuid2byte(writeId)),
       data = data,
       acl = AclRecords.encode(acl.canned),
       bucketOwnerFullControl = acl.bucketOwnerFullControl,
-      tags = tags.fold(source.tags)(tagsToProto),
+      tags = tags.fold(source.tags.map(_.discardUnknownFields))(tagsToProto),
       version = None,
       unreadable = None,
       unknownFields = UnknownFieldSet.empty)

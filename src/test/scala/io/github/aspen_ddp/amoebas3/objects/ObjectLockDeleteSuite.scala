@@ -8,8 +8,6 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.Enabled
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
-import scalapb.UnknownFieldSet
-
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.Future
@@ -22,7 +20,6 @@ class ObjectLockDeleteSuite extends VersionFixtures:
   private val OnHold = ObjectLock(hold = Some(LegalHold.On))
   private val Unmet = Some(DeleteCondition(etag = Some("other")))
   private val Bypass: BypassGovernance = _ => true
-  private val Unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
 
   private val seeds: Map[Seq[Byte], Int] = (1 to 9).map(seed => bytesOf(10, seed).toSeq -> seed).toMap
 
@@ -204,14 +201,6 @@ class ObjectLockDeleteSuite extends VersionFixtures:
 
   // -- What cannot be read --
 
-  /** The archived versions of all keys, by their tree's order, and their bytes */
-  private def archivedOf(f: Fixture): Future[Vector[(VersionId, Seq[Byte])]] =
-    val found = Vector.newBuilder[(VersionId, Seq[Byte])]
-    f.buckets.versionsTree(Bucket, f.record).foreach: (_, k, vs) =>
-      found += VersionId.keyParts(k)._2 -> vs.value.bytes.toSeq
-      Future.unit
-    .map(_ => found.result())
-
   atest("a PUT over a value that does not parse lists both, and the old one is kept from every DELETE"):
     val key = "unparsable-version"
     audited: _ =>
@@ -226,7 +215,7 @@ class ObjectLockDeleteSuite extends VersionFixtures:
         ids = listed.versions.collect { case ListedVersion.Object(info, _) => info.versionId }
         (denied, lines) <- errorsWith(key)(f.remove(key, ids(1)).failed)
         bypassing <- f.remove(key, ids(1), bypass = Bypass).failed
-        stored <- archivedOf(f)
+        stored <- f.archived
       yield
         ids should have size 2
         ids.head shouldBe made.versionId
@@ -247,30 +236,66 @@ class ObjectLockDeleteSuite extends VersionFixtures:
       lines should have size 1
       lines.head should include(Bucket)
 
-  /** Fields that are not known, where a lock's may have been */
-  private val unknowns = List[(String, IndexValue.ObjectEntry => IndexValue.ObjectEntry)](
-    "its entry" -> (_.copy(unknownFields = Unknown)),
-    "its version message" -> (entry => entry.copy(version = entry.version.map(_.copy(unknownFields = Unknown)))))
-
   for (where, change) <- unknowns do
     tested(s"a version with unknown fields in $where counts as locked in a bucket with Object Lock alone"): f =>
+      val key = "unknown-fields"
       for
         _ <- f.turn(Enabled)
-        _ <- each(1 to 3)(put(f, "k", _))
-        versions <- f.versionsOf("k")
-        _ <- each(versions.tail)(f.changeEntry("k", _)(change))
-        _ <- f.remove("k", shown(versions(2)))
+        _ <- each(1 to 3)(put(f, key, _))
+        versions <- f.versionsOf(key)
+        _ <- each(versions)(f.changeValue(key, _)(change))
+        _ <- f.remove(key, shown(versions(2)))
         _ <- f.turnLocksOn()
-        denied <- f.remove("k", shown(versions(1)), bypass = Bypass).failed
-        head <- f.head("k", shown(versions(1)))
+        head <- f.head(key, shown(versions(1)))
         // A copy has nothing of it
-        copy <- f.copyVersion("k", shown(versions(1)), "copy")
+        copy <- f.copyVersion(key, shown(versions(1)), "copy")
         _ <- f.remove("copy", copy.versionId)
+        (current, ofCurrent) <- errorsWith(key)(f.remove(key, shown(versions(0)), bypass = Bypass).failed)
+        // Archived by a PUT, and current again
+        over <- put(f, key, 4)
+        archived <- each(versions.take(2))(v => f.remove(key, shown(v), bypass = Bypass).failed)
+        _ <- f.remove(key, over.versionId)
+        (again, ofAgain) <- errorsWith(key)(f.remove(key, shown(versions(0)), bypass = Bypass).failed)
+        left <- f.shape(key, seeds)
+      yield
+        head.lock shouldBe ObjectLock.None
+        (current +: again +: archived).foreach(_ shouldBe ObjectLockRules.refusal)
+        for lines <- List(ofCurrent, ofAgain) do
+          lines should have size 1
+          lines.head should (include(Bucket) and include(shown(versions(0)).get))
+        left shouldBe Vector("id" -> 3, "id" -> 2)
+
+    tested(s"a change of the ACL or the tags of a version with unknown fields in $where does not free it"): f =>
+      for
+        _ <- f.turn(Enabled)
+        _ <- each(1 to 2)(put(f, "k", _))
+        versions <- f.versionsOf("k")
+        _ <- each(versions)(f.changeValue("k", _)(change))
+        _ <- f.turnLocksOn()
+        changed <- each(versions.map(shown)): id =>
+          for
+            _ <- f.closed("k", id, CannedAcl.PublicRead)
+            tagged <- f.tagged("k", id, "x" -> "y").transform(scala.util.Success(_))
+            denied <- f.remove("k", id, bypass = Bypass).failed
+          yield (tagged, denied)
         left <- f.shape("k", seeds)
       yield
-        denied shouldBe ObjectLockRules.refusal
-        head.lock shouldBe ObjectLock.None
-        left shouldBe Vector("id" -> 3, "id" -> 2)
+        for (tagged, denied) <- changed do
+          // New tags would leave nothing of what the old ones hide
+          if where == "a tag" then tagged.failed.get shouldBe an[IllegalStateException]
+          else tagged.isSuccess shouldBe true
+          denied shouldBe ObjectLockRules.refusal
+        left shouldBe Vector("id" -> 2, "id" -> 1)
+
+  tested("new tags replace those that have unknown fields in a bucket without Object Lock"): f =>
+    for
+      _ <- put(f, "k", 1)
+      version <- f.versionsOf("k").map(_.head)
+      _ <- f.changeValue("k", version)(unknowns.toMap.apply("a tag"))
+      _ <- f.tagged("k", None, "x" -> "y")
+      head <- f.head("k")
+    yield
+      head.tags.entries shouldBe Seq("x" -> "y")
 
   // 16 KiB nodes have room for entries of 12,800 bytes
   for (size, fits) <- List(3 -> true, 20_000 -> false) do
@@ -285,7 +310,7 @@ class ObjectLockDeleteSuite extends VersionFixtures:
           before <- f.inIndex("k")
           outcome <- f.remove("k", shown(versions(0))).transform(scala.util.Success(_))
           after <- f.inIndex("k")
-          archived <- archivedOf(f)
+          archived <- f.archived
         yield
           if fits then
             outcome.get shouldBe DeleteResult(shown(versions(0)))

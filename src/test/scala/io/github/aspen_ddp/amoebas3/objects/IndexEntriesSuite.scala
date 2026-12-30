@@ -229,10 +229,19 @@ class IndexEntriesSuite extends AnyFunSuite:
 
   test("a copy has nothing of its source's lock, fields that are not known included"):
     val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
-    val source = EntryLocks.atFullLength(entryWith(inline)).copy(unknownFields = unknown)
-    val copy = IndexEntries.copyEntry(source, Owner, None, ObjectAcl(), None, UUID.randomUUID(), 2L, inline)
-    assert(copy == copy.copy(retentionMode = codec.RetentionMode.RETENTION_NONE, retainUntilMillis = 0,
-      legalHold = codec.LegalHold.HOLD_UNSET, unknownFields = UnknownFieldSet.empty))
+    def entryOf(unknown: UnknownFieldSet) =
+      val checksum = codec.Checksum("CRC32", ByteString.copyFrom(new Array[Byte](4)), unknownFields = unknown)
+      entryWith(inline).copy(checksum = Some(checksum), partChecksum = Some(checksum),
+        metadata = Some(codec.Metadata(contentType = Some("x/y"),
+          user = Seq(codec.Metadata.UserMeta("a", "b", unknownFields = unknown)), unknownFields = unknown)),
+        tags = Seq(codec.Tag("c", "d", unknownFields = unknown)), unknownFields = unknown)
+    val source = EntryLocks.atFullLength(entryOf(unknown))
+    val writeId = UUID.randomUUID()
+    def copyOf(entry: IndexValue.ObjectEntry) =
+      IndexEntries.copyEntry(entry, Owner, None, ObjectAcl(), None, writeId, 2L, inline)
+    val copy = copyOf(source)
+    assert(copy == copyOf(entryOf(UnknownFieldSet.empty)))
+    assert(copy.metadata.flatMap(_.contentType).contains("x/y") && copy.tags.map(_.key) == Seq("c"))
     assert(IndexEntries.info("k", reread(copy)).lock == ObjectLock.None)
     assert(IndexEntries.info("k", source).lock.hold.contains(LegalHold.On))
 

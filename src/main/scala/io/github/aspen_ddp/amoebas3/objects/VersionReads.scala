@@ -127,7 +127,7 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
         readIndex(name, record, key).map: held =>
           held.map(vs => (IndexEntries.parse(vs.value.bytes), vs.revision)) match
             case Some((value, revision)) if value.value.isEntry =>
-              HeldEntry(record, value.getEntry, revision, Place.Index)
+              HeldEntry(record, value, revision, Place.Index)
             case Some((value, _)) if value.value.isMarker =>
               throw S3Error.NoSuchKey(key, marker = Some(Versions.shownId(value)))
             case _ => throw S3Error.NoSuchKey(key)
@@ -143,7 +143,7 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
           val value = held.readable
           value.value.marker.foreach: marker =>
             throw S3Error.DeleteMarkerRead(asked, Instant.ofEpochMilli(marker.createdMillis))
-          HeldEntry(record, value.getEntry, held.revision, place)
+          HeldEntry(record, value, held.revision, place)
 
   /** What `look` makes of the version that `named` names, None if there is none. `look` is given what a settled read of
     * the index found, and where the version then is by that, and answers None if it is not there, by settled reads that

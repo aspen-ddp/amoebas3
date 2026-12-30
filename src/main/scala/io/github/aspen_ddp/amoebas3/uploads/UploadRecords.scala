@@ -3,8 +3,7 @@ package io.github.aspen_ddp.amoebas3.uploads
 import com.google.protobuf.{ByteString, InvalidProtocolBufferException}
 import io.github.aspen_ddp.amoebas3.accounts.AccountIds
 import io.github.aspen_ddp.amoebas3.bucket.AclRecords
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, IndexValue, PartRecord,
-  UploadRecord}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, ChecksumKind, CleanupEntry, PartRecord, UploadRecord}
 import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, IndexEntries}
 import io.github.aspen_ddp.asyncs3.body.ChecksumAlgorithm
 import io.github.aspen_ddp.asyncs3.storage.{ChecksumType, ObjectAcl, ObjectMetadata, PartInfo, UploadInfo}
@@ -22,7 +21,7 @@ import scala.util.{Failure, Success, Try}
 /** The formats of the values in a bucket's uploads tree, and the cleanups of what they hold */
 object UploadRecords:
   def live(info: UploadInfo): UploadRecord =
-    val lock = EntryLocks.set(IndexValue.ObjectEntry(), info.lock)
+    val (retentionMode, retainUntilMillis, legalHold) = EntryLocks.encode(info.lock)
     UploadRecord(UploadRecord.Value.Live(UploadRecord.Live(
       initiatedMillis = info.initiated.toEpochMilli,
       owner = AccountIds.encode(info.owner),
@@ -35,9 +34,9 @@ object UploadRecords:
       acl = AclRecords.encode(info.acl.canned),
       bucketOwnerFullControl = info.acl.bucketOwnerFullControl,
       tags = IndexEntries.tagsToProto(info.tags),
-      retentionMode = lock.retentionMode,
-      retainUntilMillis = lock.retainUntilMillis,
-      legalHold = lock.legalHold)))
+      retentionMode = retentionMode,
+      retainUntilMillis = retainUntilMillis,
+      legalHold = legalHold)))
 
   /** The tombstone of an upload ended by the Complete or Abort request `endId`. `taken` are the parts (1 to 10000)
     * whose segments the completed object took

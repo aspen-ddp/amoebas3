@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.objects
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketObjectLock, BucketRegistry,
   BucketSettings, Buckets, BucketVersioning as Versioning}
+import io.github.aspen_ddp.amoebas3.codec
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, BucketState, CleanupEntry, IndexValue, ObjectVersion}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.service.{Service, ServiceTree}
@@ -11,7 +12,8 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, BucketVersioning, BypassGovernance, ByteRange, CannedAcl,
   CopyObjectRequest, CopySource, DefaultRetention, DeleteCondition, DeleteObjectRequest, DeleteResult,
   GetObjectRequest, HeadObjectRequest, ListObjectPartsRequest, ListObjectPartsResult, ObjectData, ObjectInfo,
-  ObjectLock, ObjectLockConfiguration, ObjectTags, PutObjectAclRequest, PutObjectTagsRequest, WritePrecondition}
+  LegalHold, ObjectLock, ObjectLockConfiguration, ObjectRetention, ObjectTags, PutObjectAclRequest,
+  PutObjectTagsRequest, RetentionMode, WritePrecondition}
 import io.github.aspen_ddp.aspen.{LogCapture, PinAudit}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction, TransactionAborted}
@@ -20,8 +22,10 @@ import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, NodeAllocator, R
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, TransactionDescription}
 
-import com.google.protobuf.ByteString
+import com.google.protobuf.{ByteString, CodedOutputStream, WireFormat}
+import scalapb.UnknownFieldSet
 
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -95,6 +99,43 @@ trait VersionFixtures extends DeleteFixtures:
     val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
     LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.objects", handler)(f)
       .map((_, lines.asScala.toList.filter(_.contains(word))))
+
+  /** Fields that are not known */
+  protected val Unknown: UnknownFieldSet = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
+
+  /** `value`, of an entry whose length is `lost` bytes too small: its last fields are then the value's, not known there
+    */
+  protected def shortened(value: IndexValue, lost: Int): IndexValue =
+    val entry = value.getEntry.toByteArray
+    val out = ByteString.newOutput()
+    val coded = CodedOutputStream.newInstance(out)
+    coded.writeTag(IndexValue.ENTRY_FIELD_NUMBER, WireFormat.WIRETYPE_LENGTH_DELIMITED)
+    coded.writeUInt32NoTag(entry.length - lost)
+    coded.writeRawBytes(entry)
+    coded.flush()
+    IndexEntries.parse(out.toByteString.toByteArray)
+
+  /** Where a value can have fields that are not known, by which its lock may be lost, with a change that puts them
+    * there. None leaves a lock that can be read
+    */
+  protected val unknowns: List[(String, IndexValue => IndexValue)] =
+    val held = ObjectLock(Some(ObjectRetention(RetentionMode.Compliance, Instant.parse("2100-01-01T00:00:00Z"))),
+      Some(LegalHold.On))
+    def inEntry(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry)(value: IndexValue): IndexValue =
+      value.withEntry(change(value.getEntry))
+    val checksum = codec.Checksum("CRC32", ByteString.copyFrom(new Array[Byte](4)), unknownFields = Unknown)
+    List(
+      "its value, all of its lock" -> (value => shortened(inEntry(EntryLocks.set(_, held))(value), 14)),
+      "its value, a hold" -> (value => shortened(inEntry(EntryLocks.set(_, held.copy(retention = None)))(value), 3)),
+      "its entry" -> inEntry(_.copy(unknownFields = Unknown)),
+      "its version message" -> inEntry(entry =>
+        entry.copy(version = entry.version.map(_.copy(unknownFields = Unknown)))),
+      "its metadata" -> inEntry(_.withMetadata(codec.Metadata(unknownFields = Unknown))),
+      "its user metadata" -> inEntry(_.withMetadata(codec.Metadata(user =
+        Seq(codec.Metadata.UserMeta("a", "b", unknownFields = Unknown))))),
+      "its checksum" -> inEntry(_.withChecksum(checksum)),
+      "its part's checksum" -> inEntry(_.withPartChecksum(checksum)),
+      "a tag" -> inEntry(_.withTags(Seq(codec.Tag("a", "b"), codec.Tag("c", "d", unknownFields = Unknown)))))
 
   /** A version as one of the two trees holds it. `current`: the index */
   case class Stored(id: VersionId, value: IndexValue, current: Boolean):
@@ -319,6 +360,14 @@ trait VersionFixtures extends DeleteFixtures:
             .prepareUpdates(List(TKVLInsert(treeKey, Value(bytes), requiredRevision = Some(held.revision))), Nil)
       yield ()
 
+    /** The archived versions of all keys, by their tree's order, and their bytes */
+    def archived: Future[Vector[(VersionId, Seq[Byte])]] =
+      val found = Vector.newBuilder[(VersionId, Seq[Byte])]
+      f.buckets.versionsTree(Bucket, f.record).foreach: (_, k, vs) =>
+        found += VersionId.keyParts(k)._2 -> vs.value.bytes.toSeq
+        Future.unit
+      .map(_ => found.result())
+
     def turn(to: BucketVersioning): Future[Unit] =
       val service = f.gateway.service
       new Versioning(service, f.buckets, new BucketSettings(service, f.buckets))
@@ -352,13 +401,17 @@ trait VersionFixtures extends DeleteFixtures:
     /** Makes `change` of the entry of `version`, an object of `key`, past every rule */
     def changeEntry(key: String, version: Stored)(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry)
         : Future[Unit] =
+      f.changeValue(key, version)(value => value.withEntry(change(value.getEntry)))
+
+    /** The same of its whole value */
+    def changeValue(key: String, version: Stored)(change: IndexValue => IndexValue): Future[Unit] =
       val place = if version.current then Place.Index else Place.Archive(version.id)
       val (tree, treeKey) =
         if version.current then (f.buckets.indexTree(Bucket, f.record), IndexEntries.indexKey(key))
         else (f.buckets.versionsTree(Bucket, f.record), VersionId.treeKey(key, version.id))
       for
         held <- tree.get(treeKey).map(_.get)
-        value = IndexValue().withEntry(change(IndexEntries.parse(held.value.bytes).getEntry))
+        value = change(IndexEntries.parse(held.value.bytes))
         _ <- client.transact: tx =>
           given Transaction = tx
           f.store.versions.stageChange(Bucket, f.record, key, place, value, held.revision)

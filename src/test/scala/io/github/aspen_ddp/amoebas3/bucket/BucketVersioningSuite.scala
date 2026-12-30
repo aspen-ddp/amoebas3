@@ -24,6 +24,7 @@ import com.google.protobuf.ByteString
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Future, Promise}
+import scala.jdk.CollectionConverters.*
 
 /** What the suites of the versioning setting share */
 trait VersioningFixtures extends SettingsFixtures:
@@ -124,9 +125,11 @@ class BucketVersioningSuite extends AmoebaS3Suite, VersioningFixtures:
         (service, buckets, _) <- setup()
         versioning = new SeamVersioning(service, buckets)
         _ <- change(service)(_.withVersioning(Versioning.Unrecognized(9)))
+        bucket <- buckets.getUnchecked(Bucket).map(record => Buckets.creationId(record.get).toString)
         damaged <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.bucket", handler):
           versioning.get(Bucket, always)
-        logged = errors.size
+        // Other suites may log at the same time
+        logged = errors.asScala.count(_.contains(bucket))
         _ <- turn(versioning, Enabled)
         now <- recorded(buckets)
       yield

@@ -6,6 +6,8 @@ import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.codec.IndexValue.ObjectEntry
 import io.github.aspen_ddp.asyncs3.storage.{LegalHold, ObjectLock, ObjectLockRules, ObjectRetention, RetentionMode}
 
+import scalapb.{GeneratedMessage, UnknownFieldSet}
+
 import java.time.Instant
 
 /** The lock of a version as its entry holds it. What cannot be read counts as locked. Who reads it for a request logs
@@ -54,11 +56,18 @@ private[amoebas3] object EntryLocks:
         scribe.error(s"The legal hold of $what is damaged, and taken as on: $value is none")
       case _ => ()
 
-  /** Whether `entry` has fields that are not known, itself or in its version message, which may have taken in those
-    * after it. One of them may be the lock's, its tag damaged
+  /** Whether `message`, a whole value of an index or a whole upload record, has fields that are not known, itself or in
+    * any message within it. One of them may be the lock's: its tag is damaged, or the length of a message is, which
+    * then took it in, or left it to the one around it
     */
-  def mayHideOne(entry: ObjectEntry): Boolean =
-    entry.unknownFields.asMap.nonEmpty || entry.version.exists(_.unknownFields.asMap.nonEmpty)
+  def mayHideOne(message: GeneratedMessage): Boolean =
+    // A message is a case class of its fields, those not known the last
+    def isIn(part: Any): Boolean = part match
+      case unknown: UnknownFieldSet => unknown.asMap.nonEmpty
+      case parts: Iterable[?] => parts.exists(isIn)
+      case fields: Product => fields.productIterator.exists(isIn)
+      case _ => false
+    isIn(message)
 
   /** `entry`, a new version in the bucket that `record` describes, with the lock it gets: what the write asked for,
     * else the bucket's default retention, counted from the entry's time. Fails as `BucketLocks.of` if that is needed
@@ -70,19 +79,22 @@ private[amoebas3] object EntryLocks:
 
   /** `entry` with `lock` in place of the one it has */
   def set(entry: ObjectEntry, lock: ObjectLock): ObjectEntry =
-    entry.copy(
-      retentionMode = lock.retention.fold(codec.RetentionMode.RETENTION_NONE)(retention => encode(retention.mode)),
-      retainUntilMillis = lock.retention.fold(0L)(_.until.toEpochMilli),
-      legalHold = lock.hold match
-        case None => codec.LegalHold.HOLD_UNSET
-        case Some(LegalHold.On) => codec.LegalHold.HOLD_ON
-        case Some(LegalHold.Off) => codec.LegalHold.HOLD_OFF)
+    val (mode, untilMillis, hold) = encode(lock)
+    entry.copy(retentionMode = mode, retainUntilMillis = untilMillis, legalHold = hold)
+
+  /** The three fields that hold `lock`: what `decode` reads */
+  def encode(lock: ObjectLock): (codec.RetentionMode, Long, codec.LegalHold) =
+    val mode = lock.retention.map(_.mode) match
+      case None => codec.RetentionMode.RETENTION_NONE
+      case Some(RetentionMode.Governance) => codec.RetentionMode.RETENTION_GOVERNANCE
+      case Some(RetentionMode.Compliance) => codec.RetentionMode.RETENTION_COMPLIANCE
+    val hold = lock.hold match
+      case None => codec.LegalHold.HOLD_UNSET
+      case Some(LegalHold.On) => codec.LegalHold.HOLD_ON
+      case Some(LegalHold.Off) => codec.LegalHold.HOLD_OFF
+    (mode, lock.retention.fold(0L)(_.until.toEpochMilli), hold)
 
   /** `entry` with a lock that takes as many bytes as any can */
   def atFullLength(entry: ObjectEntry): ObjectEntry =
     entry.copy(retentionMode = codec.RetentionMode.RETENTION_COMPLIANCE, retainUntilMillis = Long.MaxValue,
       legalHold = codec.LegalHold.HOLD_ON)
-
-  private def encode(mode: RetentionMode): codec.RetentionMode = mode match
-    case RetentionMode.Governance => codec.RetentionMode.RETENTION_GOVERNANCE
-    case RetentionMode.Compliance => codec.RetentionMode.RETENTION_COMPLIANCE

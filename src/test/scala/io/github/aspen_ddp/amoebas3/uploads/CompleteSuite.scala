@@ -3,7 +3,8 @@ package io.github.aspen_ddp.amoebas3.uploads
 import io.github.aspen_ddp.amoebas3.{AmoebaS3Suite, S3Errors}
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
 import io.github.aspen_ddp.amoebas3.cleanup.CleanupFixtures
-import io.github.aspen_ddp.amoebas3.bucket.{BucketDeletionTask, BucketRegistry, Buckets}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketDeletionTask, BucketObjectLock, BucketRegistry,
+  BucketSettings, Buckets, BucketVersioning as Versioning}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, InFlightEntry, IndexValue, PartRecord,
   UploadRecord}
 import io.github.aspen_ddp.amoebas3.gateway.{Gateway, GatewayConfig, InFlightEntries}
@@ -12,28 +13,30 @@ import io.github.aspen_ddp.asyncs3.body.{BodyDigests, ChecksumAlgorithm}
 import io.github.aspen_ddp.asyncs3.http.{ByteStream, StreamAborted}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
-import io.github.aspen_ddp.aspen.TestNetwork
+import io.github.aspen_ddp.aspen.{LogCapture, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{ObjectAllocator, ReadTimeout, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.internal.allocation.PoolObjectAllocator
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.{DataBuffer, HLCTimestamp}
 import io.github.aspen_ddp.aspen.common.ida.Replication
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Delete, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription,
   TransactionId}
 import io.github.aspen_ddp.aspen.common.util.byte2uuid
 
 import org.scalatest.Assertion
 import org.scalatest.Inspectors.forAll
+import scalapb.UnknownFieldSet
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.{Executors, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import scala.concurrent.{Future, Promise}
+import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Random, Success, Try}
 
 class CompleteSuite extends AmoebaS3Suite:
@@ -147,6 +150,30 @@ class CompleteSuite extends AmoebaS3Suite:
   private def completeRequest(key: String, id: String, parts: PartInfo*): CompleteUploadRequest =
     CompleteUploadRequest(Authorize.Always, Bucket, key, id,
       parts.map(p => CompletedPart(p.partNumber, p.etag)).toVector)
+
+  /** Where an upload's record can have fields that are not known, with a change that puts them there */
+  private val unknownUploads: List[(String, UploadRecord => UploadRecord)] =
+    val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
+    def inLive(change: UploadRecord.Live => UploadRecord.Live)(record: UploadRecord) =
+      record.withLive(change(record.getLive))
+    List(
+      "the record" -> (_.copy(unknownFields = unknown)),
+      "the upload" -> inLive(_.copy(unknownFields = unknown)),
+      "the metadata" -> inLive(live => live.withMetadata(live.getMetadata.copy(unknownFields = unknown))),
+      "a tag" -> inLive(live => live.withTags(live.tags.map(_.copy(unknownFields = unknown)))))
+
+  /** Makes `change` of the record of the upload `id` of `key` */
+  private def changeUpload(f: Fixture, key: String, id: String)(change: UploadRecord => UploadRecord): Future[Unit] =
+    val treeKey = UploadKeys.uploadKey(key, UploadKeys.parseId(id).get)
+    for
+      record <- f.record
+      held <- f.buckets.uploadsTree(Bucket, record).get(treeKey).map(_.get)
+      changed = change(UploadRecords.parse(held.value.bytes))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        f.buckets.uploadsTree(Bucket, record, settled = false).prepareUpdates(
+          List(TKVLInsert(treeKey, Value(changed.toByteArray), requiredRevision = Some(held.revision))), Nil)
+    yield ()
 
   private def markDeleting(f: Fixture): Future[Unit] =
     for
@@ -502,6 +529,60 @@ class CompleteSuite extends AmoebaS3Suite:
           reported() shouldBe true
           List(info.lock, done.lock) shouldBe List(lock, lock)
           List(again, head) shouldBe List(done, done)
+
+    atest(s"an upload whose record has unknown fields makes no object of $what under Object Lock, but can be aborted"):
+      audited: _ =>
+        val lock = ObjectLock(Some(ObjectRetention(RetentionMode.Compliance, Instant.parse("2100-01-01T00:00:00Z"))),
+          Some(LegalHold.On))
+        val racing = new AtomicReference[() => Future[Unit]](() => Future.unit)
+
+        /** The Complete of an upload whose record `change` damages, with the lines that it logs */
+        def completed(f: Fixture, key: String)(change: UploadRecord => UploadRecord)
+            : Future[(CompleteUploadRequest, Try[ObjectInfo], List[String])] =
+          val lines = new ConcurrentLinkedQueue[String]
+          val handler = scribe.handler.LogHandler(scribe.Level.Error)(r => lines.add(r.logOutput.plainText))
+          for
+            info <- f.uploads.create(createRequest(key).copy(lock = lock, tags = ObjectTags.stored(Seq("a" -> "b"))))
+            parts <- Future.sequence(sizes.zipWithIndex.map((size, i) =>
+              f.uploads.uploadPart(partRequest(key, info.uploadId, i + 1, bytesOf(size)))))
+            _ <- changeUpload(f, key, info.uploadId)(change)
+            request = completeRequest(key, info.uploadId, parts*)
+            outcome <- LogCapture.duringFuture("io.github.aspen_ddp.amoebas3.uploads", handler):
+              f.uploads.complete(request).transform(Success(_))
+          yield
+            (request, outcome, lines.asScala.toList.filter(_.contains(info.uploadId)))
+
+        def refused(f: Fixture, key: String)(change: UploadRecord => UploadRecord): Future[Unit] =
+          for
+            allocated <- Future.successful(f.dataAllocations.get)
+            (request, outcome, lines) <- completed(f, key)(change)
+            left <- f.uploadRecord(key, request.uploadId)
+            entry <- f.entry(key)
+            _ <- f.uploads.abort(AbortUploadRequest(Authorize.Always, Bucket, key, request.uploadId))
+          yield
+            outcome.failed.get shouldBe an[IllegalStateException]
+            lines should have size 1
+            lines.head should (include(Bucket) and include(key))
+            left.exists(_.value.isLive) shouldBe true
+            entry shouldBe None
+
+        for
+          f <- setup(() => racing.get()())
+          (_, without, silent) <- completed(f, "without")(unknownUploads.head._2)
+          settings = new BucketSettings(f.gateway.service, f.buckets)
+          _ <- new Versioning(f.gateway.service, f.buckets, settings)
+            .set(Bucket, new AccessCheck(Authorize.Always), BucketVersioning.Enabled)
+          turnOn = () => new BucketObjectLock(f.gateway.service, f.buckets, settings)
+            .set(Bucket, new AccessCheck(Authorize.Always), ObjectLockConfiguration())
+          // Object Lock turned on between the Complete's read and its commit
+          _ = racing.set(turnOn)
+          _ <- refused(f, "raced")(unknownUploads.head._2)
+          _ = racing.set(() => Future.failed(new AssertionError("The Complete went on")))
+          _ <- unknownUploads.foldLeft(Future.unit): (done, unknown) =>
+            done.flatMap(_ => refused(f, s"in ${unknown._1}")(unknown._2))
+        yield
+          without.isSuccess shouldBe true
+          silent shouldBe empty
 
   atest("a complete reported Unknown though it committed, its key overwritten by a PUT before the retry, answers the " +
     "object by its endId, where Multipart.retried alone answers NoSuchUpload"):

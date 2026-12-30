@@ -74,7 +74,7 @@ enum VersionChange:
 /** What a change goes by besides the locks in the entries, which count whatever is here.
   *
   * @param bucketLocks
-  *   whether the bucket's record says that Object Lock is on: a version that cannot be read, or whose entry has fields
+  *   whether the bucket's record says that Object Lock is on: a version that cannot be read, or whose value has fields
   *   that are not known, then counts as locked
   * @param bypass
   *   whether the request bypasses governance. Only a `Remove` can
@@ -159,15 +159,14 @@ object VersionPlan:
       .collect { case (id, held) if ids(id) && isLocked(held, terms, now) => id }.toSet
 
   /** Whether `held` must not be destroyed at `now`: by the lock in its entry, or as that, or all of it, cannot be read.
-    * A delete marker has no lock
+    * A sound delete marker has no lock
     */
   private def isLocked(held: Held, terms: LockTerms, now: Long): Boolean =
     if held.damaged.isDefined then
       terms.bucketLocks
     else
-      held.value.value.entry.exists: entry =>
-        (terms.bucketLocks && EntryLocks.mayHideOne(entry)) ||
-          ObjectLockRules.protects(EntryLocks.of(entry), Instant.ofEpochMilli(now), terms.bypass)
+      (terms.bucketLocks && EntryLocks.mayHideOne(held.value)) || held.value.value.entry.exists: entry =>
+        ObjectLockRules.protects(EntryLocks.of(entry), Instant.ofEpochMilli(now), terms.bypass)
 
   private val Unchanged = VersionPlan(None, None, Vector.empty, Vector.empty, None)
 

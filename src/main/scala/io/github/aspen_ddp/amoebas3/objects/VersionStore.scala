@@ -306,7 +306,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         judge(key, seen.current.map(_.value), precondition).foreach(failed => tx.abortAndThrow(failed))
         // What it may get later, by becoming current again and by a lock, which must not fail then
         val largest = withRoomForLock(record, Versions.atFullLength(written))
-        val replaced = seen.current.map(_.stored.toByteArray)
+        // With Object Lock the value before is archived, and an entry too large for a lock could never be given one
+        val replaced = if BucketLocks.isOn(record) then None else seen.current.map(_.stored.toByteArray)
         room(record, key, largest, replaced).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
       cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
@@ -412,10 +413,9 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
       if held.damaged.isDefined then
         scribe.error(s"The $what is damaged, and kept as if it were locked")
       else
-        held.value.value.entry.foreach: entry =>
-          EntryLocks.logDamage(entry, what)
-          if EntryLocks.mayHideOne(entry) then
-            scribe.error(s"The $what has fields that are not known, and is kept as if it were locked")
+        held.value.value.entry.foreach(EntryLocks.logDamage(_, what))
+        if EntryLocks.mayHideOne(held.value) then
+          scribe.error(s"The $what has fields that are not known, and is kept as if it were locked")
 
   /** The failure of `precondition` on `current`, what a settled read found at `key`: no object if absent, a tombstone
     * or a delete marker, an empty one if damaged (`IndexEntries.parseOrDamaged`)

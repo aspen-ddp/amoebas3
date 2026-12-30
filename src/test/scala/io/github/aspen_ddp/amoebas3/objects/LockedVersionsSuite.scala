@@ -147,23 +147,15 @@ class LockedVersionsSuite extends VersionFixtures:
           _ <- f.overwrite("k", Garbage)
           _ <- request(f)
           index <- f.index
-          stored <- archivedOf(f)
+          stored <- f.archived
           current = index.collectFirst { case ("k", value, _) => value }.get
         yield
-          stored.map((_, bytes) => bytes.toList).head shouldBe Garbage.toList
+          stored.head._2 shouldBe Garbage.toSeq
           stored should have size 2
           val (id, _) = stored.head
           id.ordinal shouldBe Versions.idOf(current).ordinal - 1
           id.ordinal should be > stored(1)._1.ordinal
           Versions.nullVersion(current) shouldBe Some(stored(1)._1)
-
-  /** The archived versions of all keys, by their tree's order, and their bytes */
-  private def archivedOf(f: Fixture): Future[Vector[(VersionId, Array[Byte])]] =
-    val found = Vector.newBuilder[(VersionId, Array[Byte])]
-    f.buckets.versionsTree(Bucket, f.record).foreach: (_, k, vs) =>
-      found += VersionId.keyParts(k)._2 -> vs.value.bytes
-      Future.unit
-    .map(_ => found.result())
 
   // -- Many at once --
 

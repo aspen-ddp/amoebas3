@@ -17,8 +17,10 @@ import java.util.UUID
 import scala.concurrent.Future
 import scala.util.{Failure, Success}
 
-/** What AspenBackend refuses of Object Lock: no bucket gets it over S3 yet, and without it none takes a lock */
-class ObjectLockRefusalSuite extends AmoebaS3Suite:
+/** What AspenBackend takes and refuses of Object Lock: no bucket gets it over S3 yet, and only one that has it takes
+  * locks
+  */
+class ObjectLockBackendSuite extends AmoebaS3Suite:
   private val Bucket = "bucket-a"
   private val Data = "data".getBytes("UTF-8")
   private val Locks = List(ObjectLock(hold = Some(LegalHold.On)), ObjectLock(hold = Some(LegalHold.Off)),

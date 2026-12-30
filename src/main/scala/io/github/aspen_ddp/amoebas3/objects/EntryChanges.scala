@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.RetryCounters
-import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, AclRecords, BucketRegistry, StaleWritePath}
+import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, AclRecords, BucketLocks, BucketRegistry, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.IndexValue
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
@@ -42,7 +42,8 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
     * for an archived version. Fails NoSuchBucket, with `authorize`'s refusal before the key is read, as
     * `VersionReads.read` if there is no such object, IllegalStateException for an entry that HEAD cannot read,
     * InvalidRequest for a change that grows the entry to more than the index takes (`VersionStore.roomForChange`), and
-    * OperationAborted while the bucket is being deleted.
+    * OperationAborted while the bucket is being deleted. In a bucket with Object Lock it also fails
+    * IllegalStateException, logged, for one that would remove the last of the fields that are not known.
     *
     * An entry that is so already is not written. Else one transaction holds the bucket the request was checked on live
     * (`BucketRegistry.prepareGuardSame`) and rewrites the entry where a settled read found it, at that revision (the
@@ -97,14 +98,25 @@ private[objects] final class EntryChanges(store: ObjectStore, gateway: Gateway, 
           else if retry.isOvertaken(found.revision) then
             Future.failed(S3Error.ServiceUnavailable())
           else
-            val before = IndexValue().withEntry(found.entry)
-            val after = IndexValue().withEntry(changed)
+            val before = found.value
+            val after = before.withEntry(changed)
+            if BucketLocks.isOn(found.record) && EntryLocks.mayHideOne(before) && !EntryLocks.mayHideOne(after) then
+              throw hidden(name, key, before)
             store.versions.roomForChange(found.record, key, after, before) match
               case Left(tooLarge) => Future.failed(tooLarge)
               case Right(()) =>
                 attempted = Some(Versions.shownId(before))
                 retry.requiring(found.revision)
                 write(name, key, found, after).map(_ => id)
+
+  /** The failure of a change that would leave none of the fields of `value` that are not known: with them went what
+    * tells that it may be locked (`EntryLocks.mayHideOne`)
+    */
+  private def hidden(name: String, key: String, value: IndexValue): IllegalStateException =
+    val err = new IllegalStateException(s"The change of version ${Versions.shownId(value)} of $key in bucket $name, " +
+      "which has Object Lock, would remove fields that are not known, one of which may be its lock")
+    scribe.error(err.getMessage)
+    err
 
   /** The transaction of `run`: `value` in place of `found` */
   private def write(name: String, key: String, found: HeldEntry, value: IndexValue): Future[Unit] =

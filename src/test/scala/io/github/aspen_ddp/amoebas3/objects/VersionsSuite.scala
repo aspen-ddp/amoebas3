@@ -9,6 +9,7 @@ import io.github.aspen_ddp.asyncs3.storage.{ObjectAcl, ObjectMetadata, ObjectTag
 
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
+import scalapb.UnknownFieldSet
 
 import java.util.{HexFormat, UUID}
 
@@ -56,6 +57,13 @@ class VersionsSuite extends AnyFunSuite:
       assert(Versions.shownId(value) == "null")
       assert(Versions.nullVersion(value).isEmpty)
       assert(Versions.writeId(value) == WriteId)
+
+    test(s"$what keeps fields that are not known as it gets another version"):
+      val unknown = UnknownFieldSet(Map(17 -> UnknownFieldSet.Field(varint = Seq(1L))))
+      val doubtful = Versions.withVersion(value, current).copy(unknownFields = unknown)
+      val archived = Versions.archived(doubtful, 5)
+      for made <- List(archived, Versions.promoted(archived, None, 6), Versions.withoutNullVersion(doubtful)) do
+        assert(made.unknownFields == unknown)
 
     test(s"$what with a version is shown by its id, or as null"):
       val versioned = Versions.withVersion(value, current)

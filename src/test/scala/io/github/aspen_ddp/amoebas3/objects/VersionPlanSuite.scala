@@ -519,15 +519,25 @@ class VersionPlanSuite extends AnyFunSuite:
         terms = Locks) == VersionPlan(Some(NewIndex.AsStored(DamagedBytes)), None, Vector(NullId -> revision(1)),
           Vector(archivedNull.value), None, Set(unknownId)))
 
-  test("where the bucket has Object Lock, a version whose entry has unknown fields counts as locked, bypass or not"):
+  test("where the bucket has Object Lock, a version whose value has unknown fields counts as locked, bypass or not"):
     val unknown = UnknownFieldSet(Map(100 -> UnknownFieldSet.Field(varint = Seq(1L))))
-    def changed(held: Held)(change: IndexValue.ObjectEntry => IndexValue.ObjectEntry): Held =
-      Held(IndexValue().withEntry(change(held.value.getEntry)), held.revision)
-    val cases = List[IndexValue.ObjectEntry => IndexValue.ObjectEntry](
+    def changed(held: Held)(change: IndexValue => IndexValue): Held = held.copy(value = change(held.value))
+    val cases = List[IndexValue => IndexValue](
       _.copy(unknownFields = unknown),
-      entry => entry.copy(version = entry.version.map(_.copy(unknownFields = unknown))))
+      value => value.withEntry(value.getEntry.copy(unknownFields = unknown)),
+      value => value.withEntry(value.getEntry.copy(version =
+        value.getEntry.version.map(_.copy(unknownFields = unknown)))),
+      value => value.withEntry(value.getEntry.withTags(Seq(codec.Tag("a", "b", unknownFields = unknown)))))
     for change <- cases do
       val seen = view(Some(changed(versioned)(change)))
+      // As a write archives it, and as it is current again
+      val (id, stored) = plan(Enabled, seen, VersionChange.Write(entry(9)), terms = Locks).archive.get
+      val archived = Held.read("key", stored.toByteArray, revision(8))
+      val over = view(Some(old), Map(id -> archived))
+      assert(plan(Enabled, over, remove(id), terms = Bypass) == Unchanged.copy(kept = Set(id)))
+      val back = plan(Enabled, view(Some(old), next = Some(id -> archived)), remove(OldId), terms = Locks).index
+      val current = back.collect { case NewIndex.Put(value) => Held(value, revision(9)) }
+      assert(plan(Enabled, view(current), remove(id), terms = Bypass) == Unchanged.copy(kept = Set(id)))
       for terms <- List(Locks, Bypass) do
         assert(plan(Enabled, seen, remove(VersionedId), terms = terms) == Unchanged.copy(kept = Set(VersionedId)))
       assert(plan(Enabled, seen, remove(VersionedId)).index.contains(NewIndex.Tombstone))

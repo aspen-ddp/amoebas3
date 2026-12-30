@@ -87,11 +87,13 @@ object ObjectStore:
     */
   private[amoebas3] final case class ConditionFailed(error: S3Error) extends Exception(error.getMessage)
 
-  /** An object's entry at `revision`, as a settled read found it in the tree that `place` names, through the bucket's
-    * `record`
+  /** The value of an object, an entry, at `revision`, as a settled read found it in the tree that `place` names,
+    * through the bucket's `record`
     */
-  private[objects] final case class HeldEntry(record: BucketRecord, entry: IndexValue.ObjectEntry,
-                                              revision: ObjectRevision, place: Place):
+  private[objects] final case class HeldEntry(record: BucketRecord, value: IndexValue, revision: ObjectRevision,
+                                              place: Place):
+    def entry: IndexValue.ObjectEntry = value.getEntry
+
     /** What S3 reports of it, stored under `key` */
     def info(key: String): ObjectInfo = IndexEntries.info(key, entry, record)
 
