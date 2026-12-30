@@ -349,11 +349,12 @@ class LivenessSuite extends AmoebaS3Suite:
       val exits = Exits()
       val settled = Promise[Long]()
       for
-        gateway <- started(200.millis)
+        // The start must hold the stamp until it settles, also when the JVM pauses for most of an interval
+        gateway <- started(1.second)
         by = UUID.randomUUID()
-        _ <- StampFixtures.foreignStamp(gateway, 200.millis, Some(by))
+        _ <- StampFixtures.foreignStamp(gateway, 1.second, Some(by))
         liveness = Liveness(gateway, StampRole.Own(force = false), exits)
-        _ = beforeFirstStamp(liveness)(StampFixtures.foreignStamp(gateway, 600.millis, Some(by)))
+        _ = beforeFirstStamp(liveness)(StampFixtures.foreignStamp(gateway, 1500.millis, Some(by)))
         t0 = System.nanoTime()
         _ <- liveness.start(() => settled.success(System.nanoTime()))
         stamped <- storedProcess(gateway)
@@ -361,7 +362,7 @@ class LivenessSuite extends AmoebaS3Suite:
       yield
         stamped shouldBe Some(liveness.processId)
         // The longer interval, of the caretaker's second stamp, counts
-        millisBetween(t0, at) should be >= 1800L
+        millisBetween(t0, at) should be >= 4500L
         exits.calls.get shouldBe 0
 
   atest("a start whose first stamp collides with the caretaker's sweep tries again soon, not an interval later"):
