@@ -154,13 +154,12 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
     new WriteRecognition(reads, name, record, key).find(markers.keySet, isOne, current).map(_.map(_.value))
 
   /** The version of `key` that `named` names, with what its permanent delete needs, or None if it is not there.
-    * `check` is given what each read of the index found that the answer may go by, and stops the search by throwing.
-    * Fails as `VersionReads.find`, and as `VersionStore.planned`, at `now`, for an outdated record
+    * `check` is that of `VersionReads.find`. Fails as that, and as `VersionStore.planned`, at `now`, for an outdated
+    * record
     */
   def locate(name: String, record: BucketRecord, key: String, named: Named, now: Long)
             (check: Option[ValueState] => Unit): Future[Option[Removal]] =
-    reads.find(name, record, key, named): (held, target) =>
-      check(held)
+    reads.find(name, record, key, named, check): (held, target) =>
       val id = target match
         case Target.Current(current) => Versions.idOf(current.value)
         case Target.Archived(id) => id

@@ -155,6 +155,23 @@ class PrepareRaceSuite extends TransactFixtures:
     yield
       index shouldBe an [S3Conflict]
 
+  prepares("a null version deleted since its key was read first is S3Conflict"): s =>
+    /** A copy of the null version of `key`, which is deleted once `prepare` has read the key */
+    def raced(key: String): Future[Any] =
+      s.store.beforeIndexRead = _ =>
+        s.store.beforeIndexRead = _ => Future.unit
+        s.f.remove(key, Some("null"))
+      s.transact(Copy(Bucket -> key, Bucket -> "copy", Some("null"))).failed.map: err =>
+        withClue(s"$key: ")(err shouldBe an [S3Conflict])
+    for
+      _ <- s.httpPut(Bucket, "current", Bytes)
+      _ <- s.httpPut(Bucket, "archived", Bytes)
+      _ <- s.f.turn(Enabled)
+      _ <- s.httpPut(Bucket, "archived", Newer)
+      _ <- raced("current")
+      _ <- raced("archived")
+    yield ()
+
   prepares("a version changed between its reads by a copy and another change is S3Conflict"): s =>
     for
       _ <- s.f.turn(Enabled)

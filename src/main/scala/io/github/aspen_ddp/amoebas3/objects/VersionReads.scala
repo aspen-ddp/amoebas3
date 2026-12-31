@@ -135,15 +135,12 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
         throw S3Error.NoSuchKey(key, marker = Some(Versions.shownId(value)))
       case _ => throw S3Error.NoSuchKey(key)
 
-  /** `read` of the version that `asked` names. `check` is given what each read of the index found by which it is looked
-    * for, and stops the search by throwing
-    */
+  /** `read` of the version that `asked` names, `check` being that of `find` */
   private[amoebas3] def readNamed(name: String, record: BucketRecord, key: String, asked: String)
                                  (check: Option[ValueState] => Unit): Future[HeldEntry] =
     for
       named <- Named.parse(asked)
-      found <- find(name, record, key, named): (index, target) =>
-        check(index)
+      found <- find(name, record, key, named, check): (_, target) =>
         target match
           case Target.Current(held) => Future.successful(Some(held -> Place.Index))
           case Target.Archived(id) =>
@@ -166,11 +163,16 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
     *    of it
     *
     * It fails IllegalStateException, and so ends, if the current value is of an unknown version and has not changed: it
-    * may be the version asked for, which nobody can tell, and the client must not be told that there is none
+    * may be the version asked for, which nobody can tell, and the client must not be told that there is none.
+    *
+    * `check` is given what the index read of each start found, also if that alone shows that there is no such version,
+    * and stops the search by throwing
     */
-  private[amoebas3] def find[T](name: String, record: BucketRecord, key: String, named: Named)
+  private[amoebas3] def find[T](name: String, record: BucketRecord, key: String, named: Named,
+                                check: Option[ValueState] => Unit = _ => ())
                                (look: (Option[ValueState], Target) => Future[Option[T]]): Future[Option[T]] =
     readIndex(name, record, key).flatMap: held =>
+      check(held)
       val before = currentOf(key, held)
 
       def movedSince(): Future[Boolean] =
@@ -198,7 +200,7 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
             _ <- if target.isInstanceOf[Target.Archived] then indexRead() else Future.unit
             found <- look(held, target)
             moved <- if found.isEmpty then movedSince() else Future.successful(false)
-            result <- if moved then find(name, record, key, named)(look) else Future.successful(found)
+            result <- if moved then find(name, record, key, named, check)(look) else Future.successful(found)
           yield
             result
 

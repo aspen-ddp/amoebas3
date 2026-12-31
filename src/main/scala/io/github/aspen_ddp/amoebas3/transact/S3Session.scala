@@ -22,6 +22,9 @@ final class S3Session private[amoebas3] (credentials: CredentialProvider, access
     * by then of all that was judged aborts the commit, but for the rights of the account. A transaction whose changes
     * write nothing needs a pin of the application's.
     *
+    * The sources of all copies and moves that are of one segment are read into memory at once, up to 100 of them, and
+    * held until the transaction ended.
+    *
     * Any failure has aborted the transaction: `ChangeRefused` for a change that a rule refuses, `S3Conflict` if
     * something changed meanwhile, so that the block may run again, InvalidAccessKeyId for a key that is unknown or
     * disabled, InvalidRequest if there are no changes, IllegalStateException for a second `prepare`, and anything else

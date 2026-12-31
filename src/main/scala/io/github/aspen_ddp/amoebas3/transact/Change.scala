@@ -23,10 +23,11 @@ final case class Delete(bucket: String, key: String, versionId: Option[String] =
                         condition: Option[DeleteCondition] = None, bypassGovernance: Boolean = false) extends Change
 
 /** Makes the object `to` a copy of the object `from`, or of the version of it that `versionId` names, as a CopyObject
-  * does: each is a bucket and a key. The copy is of the object as it was before the transaction, of any size, and the
-  * transaction commits only if its source is still the same. Without `metadata` or `tags` it has those of the source,
-  * without `acl` it is private, and `condition` is judged on the current version of `to`. It must come before a change
-  * that writes `from`, unless it names a version
+  * does: each is a bucket and a key. The copy is of the object as it was before the transaction, up to 5 GiB, and the
+  * transaction commits only if its source is still the same. A source of one segment is read into memory and held there
+  * until the transaction ended, as the bytes of a `Put` are, while one of several segments shares its data with the
+  * copy. Without `metadata` or `tags` it has those of the source, without `acl` it is private, and `condition` is
+  * judged on the current version of `to`. It must come before a change that writes `from`, unless it names a version
   */
 final case class Copy(from: (String, String), to: (String, String), versionId: Option[String] = None,
                       condition: Option[WritePrecondition] = None, metadata: Option[ObjectMetadata] = None,

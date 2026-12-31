@@ -362,8 +362,21 @@ class CopyMoveSuite extends TransactFixtures:
       _ <- s.f.overwrite("k", Array[Byte](1, 2, 3))
       err <- s.transact(Copy(Bucket -> "k", Bucket -> "copy")).failed
       _ <- s.f.remove("k")
+      _ <- s.f.turn(Enabled)
+      _ <- source(s, "v", 10, 1)
+      _ <- source(s, "v", 10, 2)
+      archived <- s.f.versionsOf("v").map(_(1).id)
+      id = Some(archived.render)
+      _ <- s.f.overwriteArchived("v", archived, Array[Byte](1, 2, 3))
+      before <- s.everything
+      named <- s.transact(Copy(Bucket -> "v", Bucket -> "copy", id),
+        Put(Bucket, "beside", bytesOf(5000, 1))).failed
+      after <- s.everything
+      _ <- s.f.remove("v", id)
     yield
       err shouldBe an [IllegalStateException]
+      named shouldBe an [IllegalStateException]
+      after shouldBe before
 
   prepares("a source segment larger than the target's segments"): s =>
     val store = new NotingStore(s.gateway, s.buckets):

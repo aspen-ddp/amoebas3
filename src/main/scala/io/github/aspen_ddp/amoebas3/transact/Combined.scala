@@ -144,8 +144,8 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
     *  - a bucket's settings object is read before the record that everything goes by, so that no change of its
     *    versioning is missed (`guarded`)
     *  - each key is read once, by which all steps are judged. The update of it, or a guard, requires what was read
-    *  - nothing is staged in a tree before every step was judged, but for the segments of puts, which a transaction
-    *    that is aborted does not allocate
+    *  - nothing is staged in a tree before every step was judged, but for the segments of puts and copies,
+    *    which a transaction that is aborted does not allocate
     *  - the count of each root object that copies share is changed once, by all of them. What the transaction frees of
     *    it is a cleanup, which lowers the count later
     *  - the cleanups come last, all in one update of one queue
