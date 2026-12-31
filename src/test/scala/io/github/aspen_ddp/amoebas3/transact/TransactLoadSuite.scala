@@ -256,7 +256,8 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
       val landed = here.filter((etag, made) => made.isAnswered || seen(etag))
       def counts(etags: Vector[String]): Map[String, Int] = etags.groupMapReduce(identity)(_ => 1)(_ + _)
       val came = counts(landed.map(_._1) ++ arrivals.map(_.etag))
-      val went = counts(landed.flatMap(_._2.replaced) ++ arrivals.flatMap(_.replaced) ++ departures ++ current.get(place))
+      val replaced = landed.flatMap(_._2.replaced) ++ arrivals.flatMap(_.replaced)
+      val went = counts(replaced ++ departures ++ current.get(place))
       withClue(s"came to $place and neither went nor is there, or the reverse: "):
         (came.toSet -- went.toSet, went.toSet -- came.toSet) shouldBe (Set.empty, Set.empty)
       // Or the count tells nothing
