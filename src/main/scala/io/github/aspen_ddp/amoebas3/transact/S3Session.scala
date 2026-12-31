@@ -47,6 +47,9 @@ final class S3Session private[amoebas3] (credentials: CredentialProvider, access
     * 10 s: so it may run several times, and must change nothing but through its transaction. It then fails with the
     * last conflict, TransactionAborted or S3Conflict.
     *
+    * The commit is made here: `body` should not begin it. If it does and then fails, it is not run again, whatever the
+    * failure, as its transaction may have committed.
+    *
     * Any other failure ends it at once, a conflict of the application's own reads too, unless `body` fails with an
     * S3Conflict of it. After TransactionOutcomeUnknown the transaction may have committed, all of it, or not: the
     * application's own data tells. The transaction needs a pin (UnpinnedTransaction), which S3 changes that write
@@ -56,9 +59,11 @@ final class S3Session private[amoebas3] (credentials: CredentialProvider, access
 
   /** `transact` of `changes` alone, as `prepare` makes them. They need not write anything */
   def run(changes: Change*): Future[Vector[ChangeResult]] =
+    // Before the first run, which begins later: a caller's array or buffer may change by then, and between two runs
+    val asked = changes.toVector
     reruns.transact: tx =>
       given Transaction = tx
-      prepared(changes).map: (results, steps) =>
+      prepared(asked).map: (results, steps) =>
         steps.alone()
         results
 

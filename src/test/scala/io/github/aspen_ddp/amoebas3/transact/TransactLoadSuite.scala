@@ -38,6 +38,11 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
   override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
 
   private val Places = for bucket <- Vector(Bucket, OtherBucket); key <- Vector("a", "b", "c") yield (bucket, key)
+  /** The keys of the bucket without versions at which no object is lost unseen: nothing is deleted there but by moves,
+    * and every write says what it replaces, by its condition (`replacedAt`)
+    */
+  private val Counted = Places.filter((bucket, key) => bucket == OtherBucket && key != "c")
+  private val Deletable = Places.filterNot(Counted.contains)
 
   atest("objects moved and recorded by one transaction, at random: every record matches what a reader finds"):
     val seed = sys.env.get(SeedVariable).map(_.toLong).getOrElse(Random.nextLong())
@@ -73,7 +78,7 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
           val (bucket, key) = Places(random.nextInt(Places.size))
           put(s, log, random, bucket, key)
       deleter = looped(until, new Random(seed * 41)): random =>
-        val (bucket, key) = Places(random.nextInt(Places.size))
+        val (bucket, key) = Deletable(random.nextInt(Deletable.size))
         answered(log)(s.f.store.delete(DeleteObjectRequest(Authorize.Always, bucket, key)).map(_ => ()))
           .flatMap(_ => client.after(random.nextInt(20).millis))
       lags = looped(until, new Random(seed * 43))(lag)
@@ -85,7 +90,7 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
     yield
       println(s"TransactLoadSuite, seed $seed: ${records.size} moves recorded, ${log.retries} blocks run again, " +
         s"${log.missing} moves of nothing, ${log.conflicts} given up, ${log.unknown.size} of unknown outcome, " +
-        s"${log.puts.size} puts, ${log.failed} requests failed")
+        s"${log.puts.size} puts, ${log.failed} requests failed, ${log.refused} writes refused by their condition")
       log.wrong.asScala.toList shouldBe empty
       leaked shouldBe empty
       // Or the test tested nothing
@@ -112,15 +117,30 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
     case err => log.wrong.add(s"a request failed with $err")
   .map(_ => ())
 
+  /** The ETag of the object at `place`, which a write there is to replace, None for none, and the condition by which it
+    * replaces nothing else. Of a place that is not `Counted`, neither
+    */
+  private def replacedAt(s: Setup, place: (String, String)): Future[(Option[String], Option[WritePrecondition])] =
+    if !Counted.contains(place) then
+      Future.successful((None, None))
+    else
+      s.head(place._1, place._2).map(info => Some(info.etag)).recover { case _: S3Error.NoSuchKey => None }.map: etag =>
+        (etag, Some(etag.fold(WritePrecondition.IfNoneMatch)(WritePrecondition.IfMatch(_))))
+
   /** An HTTP put of a content that no other put has */
   private def put(s: Setup, log: Log, random: Random, bucket: String, key: String): Future[Unit] =
     val bytes = bytesOf(Sizes(random.nextInt(Sizes.size))._2, log.numbers.incrementAndGet())
     val etag = BodyDigests.of(bytes).md5Hex
-    val made = Made(bucket, key, bytes.toSeq)
-    log.puts(etag) = made
-    answered(log):
-      s.store.put(PutObjectRequest(Authorize.Always, bucket, key, bytes.length, ByteStream(bytes),
-        Future.successful(BodyDigests.of(bytes)), Owner)).map(_ => made.isAnswered = true)
+    replacedAt(s, (bucket, key)).flatMap: (replaced, condition) =>
+      val made = new Made(bucket, key, bytes.toSeq, replaced)
+      log.puts(etag) = made
+      answered(log):
+        s.store.put(PutObjectRequest(Authorize.Always, bucket, key, bytes.length, ByteStream(bytes),
+            Future.successful(BodyDigests.of(bytes)), Owner, precondition = condition))
+          .map(_ => made.isAnswered = true)
+          .recover:
+            case _: (S3Error.PreconditionFailed | S3Error.NoSuchKey) if condition.isDefined =>
+              log.refused.incrementAndGet()
 
   /** One move of whatever is at a random key, recorded in `book` */
   private def move(s: Setup, log: Log, random: Random, writer: Int, book: DataObjectPointer): Future[Unit] =
@@ -134,16 +154,20 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
         log.retries.incrementAndGet()
       for
         held <- client.settledReader.read(book)
-        moved <- s.owner.prepare(Move(from, to))
+        (replaced, condition) <- replacedAt(s, to)
+        moved <- s.owner.prepare(Move(from, to, condition))
       yield moved match
         case Vector(ChangeResult.Moved(info, source)) =>
-          val record = Record(id, from, to, info.etag, info.versionId, source.versionId)
+          val record = Record(id, from, to, info.etag, info.versionId, source.versionId, replaced)
           tx.overwrite(book, held.revision, DataBuffer(held.data.getByteArray ++ record.line.getBytes(UTF_8)))
         case other => fail(s"$other")
     .map(_ => log.done.add(id))
     .recover:
       case refusal: ChangeRefused if refusal.error.isInstanceOf[S3Error.NoSuchKey] =>
         log.missing.incrementAndGet()
+        log.undone.add(id)
+      case refusal: ChangeRefused if refusal.error.isInstanceOf[S3Error.PreconditionFailed] && Counted.contains(to) =>
+        log.refused.incrementAndGet()
         log.undone.add(id)
       case _: (TransactionAborted | S3Conflict) =>
         log.conflicts.incrementAndGet()
@@ -168,7 +192,12 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
     *  - the moves of one content lead from where it was put to one place, and only there can it be a current object
     *  - where versions are kept, a move left the version and the delete marker recorded, and there is no version but
     *    those of puts and of recorded moves
+    *  - at the keys `Counted`, each arrival of a content was moved away, or replaced by a write that says so, or is
+    *    there now (`checkCounted`)
     *  - every object reads as it was put
+    *
+    * A loss at the last key of the bucket without versions is not seen: writes there have no condition and deletes no
+    * record, so an object that is gone may have been replaced or deleted
     */
   private def check(s: Setup, log: Log, records: Vector[Record]): Future[Any] =
     val ids = records.map(_.id)
@@ -198,6 +227,7 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
       withClue("not as it was put: ")(wrong.flatten shouldBe empty)
       for (bucket, info) <- current.flatten do
         withClue(s"$bucket/${info.key} has ${info.etag}: ")(ends(info.etag) shouldBe (bucket, info.key))
+      checkCounted(log, records, current.flatten.map((bucket, info) => (bucket, info.key) -> info.etag).toMap)
       val versions = kept.collect { case ListedVersion.Object(info, _) => (info.key, info.versionId.get, info.etag) }
       val markers = kept.collect { case m: ListedVersion.Marker => (m.key, m.versionId) }.toSet
       val arrived = records.collect { case r if r.to._1 == Bucket => (r.to._2, r.version.get, r.etag) }
@@ -213,6 +243,25 @@ class TransactLoadSuite extends TransactFixtures with LaggingStores:
         val put = log.puts.filter((_, made) => made.isAnswered && made.bucket == Bucket)
         put.map((etag, made) => (etag, made.place)).toSet -- others shouldBe empty
 
+  /** Fails unless at each key of `Counted` every content went as often as it came, or once less if it is the current
+    * one, by `current`. No times are compared, as an attempt takes its time before others that commit first. A put
+    * without an answer came if anybody saw it there
+    */
+  private def checkCounted(log: Log, records: Vector[Record], current: Map[(String, String), String]): Unit =
+    val puts = log.puts.toVector
+    for place <- Counted do
+      val here = puts.filter((_, made) => made.place == place)
+      val (arrivals, departures) = (records.filter(_.to == place), records.filter(_.from == place).map(_.etag))
+      val seen = (here.flatMap(_._2.replaced) ++ arrivals.flatMap(_.replaced) ++ departures ++ current.get(place)).toSet
+      val landed = here.filter((etag, made) => made.isAnswered || seen(etag))
+      def counts(etags: Vector[String]): Map[String, Int] = etags.groupMapReduce(identity)(_ => 1)(_ + _)
+      val came = counts(landed.map(_._1) ++ arrivals.map(_.etag))
+      val went = counts(landed.flatMap(_._2.replaced) ++ arrivals.flatMap(_.replaced) ++ departures ++ current.get(place))
+      withClue(s"came to $place and neither went nor is there, or the reverse: "):
+        (came.toSet -- went.toSet, went.toSet -- came.toSet) shouldBe (Set.empty, Set.empty)
+      // Or the count tells nothing
+      came.values.sum should be > 10
+
 object TransactLoadSuite:
   /** The environment variable that sets the seed */
   private val SeedVariable = "AMOEBAS3_RACE_SEED"
@@ -222,30 +271,29 @@ object TransactLoadSuite:
   /** One in so many of the moves that commit is told that its outcome is unknown */
   private val UnknownOneIn = 20
 
-  /** What an HTTP put stores, and where */
-  private final class Made(val bucket: String, val key: String, val bytes: Seq[Byte]):
+  /** What an HTTP put stores, and where, and what it replaces there if it says so */
+  private final class Made(val bucket: String, val key: String, val bytes: Seq[Byte], val replaced: Option[String]):
     @volatile var isAnswered = false
     def place: (String, String) = (bucket, key)
-  private object Made:
-    def apply(bucket: String, key: String, bytes: Seq[Byte]): Made = new Made(bucket, key, bytes)
 
-  /** What a writer keeps of its move `id`: the content moved, by its ETag, its version at `to`, and the delete marker
-    * at `from`
+  /** What a writer keeps of its move `id`: the content moved, by its ETag, its version at `to`, the delete marker at
+    * `from`, and the ETag of what it replaced, if it says so
     */
   private final case class Record(id: String, from: (String, String), to: (String, String), etag: String,
-                                  version: Option[String], marker: Option[String]):
+                                  version: Option[String], marker: Option[String], replaced: Option[String]):
     def line: String =
-      List(id, from._1, from._2, to._1, to._2, etag, version.getOrElse("-"), marker.getOrElse("-"))
+      List(id, from._1, from._2, to._1, to._2, etag, version.getOrElse("-"), marker.getOrElse("-"),
+          replaced.getOrElse("-"))
         .mkString("", " ", "\n")
 
   private object Record:
     def parse(line: String): Record = line.split(' ') match
-      case Array(id, bucket, key, toBucket, toKey, etag, version, marker) =>
+      case Array(id, bucket, key, toBucket, toKey, etag, version, marker, replaced) =>
         def known(id: String) = Option.when(id != "-")(id)
-        Record(id, bucket -> key, toBucket -> toKey, etag, known(version), known(marker))
+        Record(id, bucket -> key, toBucket -> toKey, etag, known(version), known(marker), known(replaced))
 
   private final class Log:
-    val numbers, retries, missing, conflicts, failed = new AtomicInteger
+    val numbers, retries, missing, conflicts, failed, refused = new AtomicInteger
     /** By ETag, noted before the request is made */
     val puts = TrieMap.empty[String, Made]
     /** The ids of the moves that were answered as made, as not made, and as neither */

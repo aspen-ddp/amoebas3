@@ -62,6 +62,38 @@ class SessionSuite extends TransactFixtures:
       none shouldBe a [S3Error.InvalidRequest]
       stored.size shouldBe 1
 
+  prepares("run makes the changes it was given, whatever becomes of the caller's array"): s =>
+    val changes = Array[Change](Put(Bucket, "k", Bytes))
+    // Scala passes an array as it is, not a copy
+    val done = s.owner.run(changes*)
+    changes(0) = Put(Bucket, "other", Newer)
+    for
+      _ <- done
+      keys <- s.stored(Bucket).map(_.size)
+      read <- s.bytesAt(Bucket, "k")
+      other <- s.head(Bucket, "other").failed
+    yield
+      keys shouldBe 1
+      read shouldBe Bytes.toSeq
+      other shouldBe a [S3Error.NoSuchKey]
+
+  prepares("and makes the same ones when it runs again"): s =>
+    val changes = Array[Change](Put(Bucket, "k", Bytes))
+    @volatile var conflicts = 0
+    s.store.beforeIndexWrite = _ =>
+      s.store.beforeIndexWrite = _ => Future.unit
+      conflicts += 1
+      changes(0) = Put(Bucket, "other", Newer)
+      s.httpPut(Bucket, "k", Newer)
+    for
+      _ <- s.owner.run(changes*)
+      read <- s.bytesAt(Bucket, "k")
+      other <- s.head(Bucket, "other").failed
+    yield
+      conflicts shouldBe 1
+      read shouldBe Bytes.toSeq
+      other shouldBe a [S3Error.NoSuchKey]
+
   // -- transact --
 
   /** `transact` by `s3` of the application's change and what `change` adds in the run of the number it is given, from
