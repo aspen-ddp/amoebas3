@@ -91,8 +91,8 @@ private[transact] object Contribution:
       val hold = if requirement == Requirement.Absent then Hold.Live else Hold.Unheld
       Vector(Use(bucket, key, read.authorize, hold))
 
-/** Judges and plans the steps of `prepare`, each by the code that judges the HTTP request of its kind. This is the one
-  * place that knows the kinds
+/** Judges and plans the steps of `prepare`, each by the code that judges the HTTP request of its kind. What else knows
+  * the kinds is listed at `Combined`
   */
 private[transact] final class Contributions(store: ObjectStore)(using ExecutionContext):
   import Combined.StepResult

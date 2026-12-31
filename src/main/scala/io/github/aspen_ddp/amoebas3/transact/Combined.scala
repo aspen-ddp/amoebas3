@@ -53,7 +53,21 @@ private[amoebas3] object Combined:
 
 /** Makes several S3 changes a part of one transaction of an application's: checks their buckets, reads each of their
   * keys once, has each step judged on that (`Contributions`), and stages all of it, each object of Aspen once. It
-  * knows no kinds of changes. `limit` is how long after its begin the transaction may be committed
+  * looks at no step's kind, but at what each uses and contributes. `limit` is how long after its begin the transaction
+  * may be committed.
+  *
+  * A new kind of change is added
+  *  - to `Change`, with its message in `ChangeRefused`, and to `ChangeResult` if it answers something new
+  *  - to `Step`, and to `Step.stepsOf` and `one`, which make steps of it, and to `Step.checkSource` if it reads what
+  *    another change may write
+  *  - to `Contribution.uses`: the buckets and keys that it reads or writes, its checks and what it needs of the
+  *    buckets. `Contribution.written` follows from that
+  *  - to `Contributions.of`: how it is judged, and what it contributes
+  *  - to `StepResult` and `S3Session.resultOf` if it has a result of a new kind, and to `S3Session.resultsOf` if it is
+  *    more than one step
+  *
+  * The rest is here only if it writes to a tree that none does yet, which `Contribution` must then have a place for:
+  * `createFirstNodes`, as it may be the tree's first entry, and `stageBucket`
   */
 private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore,
                                  limit: FiniteDuration = 1.minute):
