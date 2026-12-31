@@ -15,11 +15,13 @@ final class ChangeRefused(val index: Int, val change: Change, val error: S3Error
 object ChangeRefused:
   /** What a message says of `change`: not its content */
   private def shown(change: Change): String = change match
-    case Put(bucket, key, _, _, _, _, _, _) => s"Put of $bucket/$key"
-    case Copy((from, source), (to, key), _, _, _, _, _, _) => s"Copy of $from/$source to $to/$key"
-    case Move((from, source), (to, key), _, _, _, _, _) => s"Move of $from/$source to $to/$key"
-    case Delete(bucket, key, _, _, _) => s"Delete of $bucket/$key"
-    case Require(bucket, key, requirement) => s"Require of $bucket/$key, $requirement"
+    case put: Put => s"Put of ${put.bucket}/${put.key}"
+    case copy: Copy => s"Copy of ${shown(copy.from)} to ${shown(copy.to)}"
+    case move: Move => s"Move of ${shown(move.from)} to ${shown(move.to)}"
+    case delete: Delete => s"Delete of ${delete.bucket}/${delete.key}"
+    case require: Require => s"Require of ${require.bucket}/${require.key}, ${require.requirement}"
+
+  private def shown(place: (String, String)): String = s"${place._1}/${place._2}"
 
 /** Something that `prepare` read changed before it was done, as an abort of the commit would tell. The transaction is
   * aborted, and its block may be run again
