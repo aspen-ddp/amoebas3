@@ -1,6 +1,6 @@
 # Native transactions
 
-Date: 2026-12-31. Status: proposed.
+Date: 2026-12-31. Status: approved.
 
 "L" is `../async-s3-server`, "Q" is `../aspen-sqlite`, "A" is this repository. "Decided" marks what the user decided,
 "shown" what was proposed to the user, who did not object, "my call" a choice made while writing this, open to
@@ -95,7 +95,9 @@ Names are my call. Everything public is in a new package, `transact`; the rest s
 - **The commit must start within a minute** of `prepare` (my call). After that a timer aborts the transaction, with a
   failure that says so. See "Between `prepare` and the commit"
 - **A key is written by one change at most** (shown); a `Move` writes two keys. Else InvalidRequest. A key that is
-  written may also be the source of copies and have a `Require`
+  written may also be the source of copies and have a `Require`. A copy takes the object as it was before, so it must
+  come before the change that writes its source: `Copy(doc, old)` and then `Put(doc)` keeps the old content, while a
+  copy after the write is InvalidRequest, unless it names a version (my call, made for the plan)
 - **Every change is judged on the objects as they were before the transaction** (shown), and each key is read once, so
   all that is said of it goes by one state
 - **All or nothing**: if any change is refused, `prepare` aborts the transaction and then fails. An application that
@@ -125,6 +127,11 @@ recognition of its own (my call).
 `s3.transact(body: Transaction => Future[T])` (my call) runs `body` in a new transaction and commits it. It runs again
 after an abort or `S3Conflict`, for up to 10 s, and after nothing else: Aspen's `transactUntilSuccessful` would repeat
 a refusal for ever, and rerun after an unknown outcome.
+
+`s3.run(changes*)` (my call, made for the plan) does the same for a transaction of S3 changes alone. If they write
+nothing, as a delete of a missing key, there is nothing for a replay to repeat, so it marks the transaction
+`replaySafe`. Only it can know that: in `transact` such a transaction, without a pin of the application's, is refused
+by Aspen (`UnpinnedTransaction`).
 
 ### Reads
 
@@ -227,8 +234,8 @@ Neither needs a stored format changed, and nor does A.
 
 ## Testing
 
-- **The same rules as HTTP**: a test backend whose puts, copies and deletes each go through `s3.transact` with one
-  change, everything else and larger bodies through `AspenBackend`, passes L's `StorageBackendConformance`
+- **The same rules as HTTP**: a test backend whose puts, copies and deletes each go through the step behind `s3.run`
+  as one change, everything else and larger bodies through `AspenBackend`, passes L's `StorageBackendConformance`
 - Several changes: neighbouring keys of one leaf, several buckets, each versioning state, several copies of one root
   object, moves within and between buckets, moves of every size, a leaf that splits
 - All or nothing: each kind of refusal beside the application's own write, with the failure swallowed too
