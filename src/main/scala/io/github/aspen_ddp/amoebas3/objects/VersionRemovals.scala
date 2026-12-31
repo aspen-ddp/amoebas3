@@ -11,12 +11,19 @@ import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
+private[amoebas3] object VersionRemovals:
+  /** What a DELETE does to its key's versions, not staged yet: its `plan`, made from `seen`, and its answer once that
+    * committed
+    */
+  final case class PlannedDelete(plan: VersionPlan, seen: KeyView, result: DeleteResult)
+
 /** The DELETEs of one key that go by `VersionPlan`: a delete marker put, and a version removed for good. They read
   * through `versions.reads` and stage through `versions`
   */
 private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore,
                                         versions: VersionStore):
   import ObjectStore.UncertainDelete
+  import VersionRemovals.PlannedDelete
   import VersionStore.{removalOf, Named, Removal, StagedMarker, Target}
   import versions.reads
 
@@ -34,6 +41,49 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
       seen <- reads.viewOf(name, record, key, change, Some(held), Some(held.revision))
       _ <- versions.planned(name, record, key, seen, change, System.currentTimeMillis())
     yield ()
+
+  /** What the DELETE of `key` that names no version does, where settled reads found `seen` (`VersionReads.view`, for
+    * this delete). A bucket that keeps versions gets a delete marker of the write id `deleteId`, any other a tombstone.
+    * None if there is nothing to delete, which is success: no object, or, in a bucket that keeps versions, no version
+    * and a condition. It stages nothing.
+    *
+    * Fails with the S3Error of a condition false on the object, with `DeleteCondition.overDeleteMarker` over a delete
+    * marker, and as `VersionStore.planned`: before the condition if versioning was never set, as `ObjectDelete` does,
+    * else after it
+    */
+  def planDelete(name: String, record: BucketRecord, key: String, seen: KeyView, condition: Option[DeleteCondition],
+                 deleteId: UUID, now: Long): Future[Option[PlannedDelete]] =
+    def plan(): Future[VersionPlan] =
+      versions.planned(name, record, key, seen, VersionChange.Delete(Buckets.owner(name, record), deleteId), now)
+
+    val unmet =
+      for
+        asked <- condition
+        held <- seen.current
+        failed <- held.value.value.entry match
+          case Some(entry) => asked.check(IndexEntries.info(key, entry)).left.toOption
+          case None => Some(asked.overDeleteMarker)
+      yield
+        failed
+
+    if BucketVersioning.of(record).isVersioningNever then
+      plan().map: decided =>
+        Option.when(seen.current.exists(_.value.value.isEntry)):
+          unmet.foreach(failed => throw failed)
+          PlannedDelete(decided, seen, DeleteResult())
+    else if condition.isDefined && seen.current.isEmpty then
+      Future.successful(None)
+    else if unmet.isDefined then
+      Future.failed(unmet.get)
+    else
+      plan().map: decided =>
+        decided.index match
+          case Some(VersionPlan.NewIndex.Put(marker)) => Some(PlannedDelete(decided, seen, answerOf(marker)))
+          case other => throw new IllegalStateException(s"A delete marker is planned as $other")
+
+  /** What the DELETE that put `marker` is answered */
+  private def answerOf(marker: IndexValue): DeleteResult =
+    DeleteResult(Some(Versions.shownId(marker)), deleteMarker = true)
 
   /** One attempt at a DELETE that names no version, in a bucket that keeps them: a delete marker of the write id
     * `writeId` becomes the current version, in one transaction that holds the bucket `record` describes live, as the
@@ -54,35 +104,24 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
                (staged: UncertainDelete => Unit): Future[DeleteResult] =
     val change = VersionChange.Delete(Buckets.owner(name, record), writeId)
 
-    def answer(marker: IndexValue): DeleteResult = DeleteResult(Some(Versions.shownId(marker)), deleteMarker = true)
-
     def over(seen: KeyView): Future[DeleteResult] =
       val overtaken = expected.exists(_ != seen.indexRevision)
-      val unmet =
-        for
-          asked <- condition
-          held <- seen.current
-          failed <- held.value.value.entry match
-            case _ if overtaken => Some(S3Error.InternalError())
-            case Some(entry) => asked.check(IndexEntries.info(key, entry)).left.toOption
-            case None => Some(asked.overDeleteMarker)
-        yield
-          failed
-      if condition.isDefined && seen.current.isEmpty then
-        Future.successful(DeleteResult())
-      else if unmet.isDefined then
-        Future.failed(unmet.get)
+      if overtaken && condition.isDefined && seen.current.isDefined then
+        Future.failed(S3Error.InternalError())
       else
         val now = System.currentTimeMillis()
-        versions.planned(name, record, key, seen, change, now).flatMap: plan =>
-          // What is damaged counts too, though the plan frees nothing for it
-          val destroys = plan.remove.nonEmpty || (seen.current.isDefined && plan.archive.isEmpty)
-          if overtaken && destroys then
-            Future.failed(S3Error.InternalError())
-          else
-            commit(seen, plan, now)
+        planDelete(name, record, key, seen, condition, writeId, now).flatMap:
+          case None => Future.successful(DeleteResult())
+          case Some(delete) =>
+            // What is damaged counts too, though the plan frees nothing for it
+            val destroys = delete.plan.remove.nonEmpty || (seen.current.isDefined && delete.plan.archive.isEmpty)
+            if overtaken && destroys then
+              Future.failed(S3Error.InternalError())
+            else
+              commit(delete, now)
 
-    def commit(seen: KeyView, plan: VersionPlan, now: Long): Future[DeleteResult] =
+    def commit(delete: PlannedDelete, now: Long): Future[DeleteResult] =
+      val PlannedDelete(plan, seen, result) = delete
       client.transact: tx =>
         given Transaction = tx
         for
@@ -95,15 +134,13 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
           _ <- store.prepareCleanups(cleanups)
           _ <- store.deletePrepared()
         yield
-          plan.index match
-            case Some(VersionPlan.NewIndex.Put(marker)) => answer(marker)
-            case other => throw new IllegalStateException(s"A delete marker is planned as $other")
+          result
 
     for
       held <- store.confirmHeld(name, record, IndexEntries.indexKey(key))
       made <- markerOf(name, record, key, reads.currentOf(key, held), earlier)
       result <- made match
-        case Some(marker) => Future.successful(answer(marker))
+        case Some(marker) => Future.successful(answerOf(marker))
         case None => reads.viewOver(name, record, key, change, held).flatMap(over)
     yield
       result
@@ -114,6 +151,24 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
     val markers = earlier.flatMap(attempt => attempt.marker.map(_.id -> attempt.writeId)).toMap
     def isOne(value: IndexValue) = value.value.isMarker && markers.values.exists(_ == Versions.writeId(value))
     new WriteRecognition(reads, name, record, key).find(markers.keySet, isOne, current).map(_.map(_.value))
+
+  /** What the permanent delete of `removal`, the version of `key` that `versionId` names, does. It stages nothing.
+    * Fails with the S3Error of a condition false on the version, which a marker is not judged by, as
+    * `VersionStore.planned`, and then with `ObjectLockRules.refusal` for a version that is locked, unless the lock is
+    * governance and `bypass`, asked of the bucket's access, passes it
+    */
+  def planRemoval(name: String, record: BucketRecord, key: String, removal: Removal, versionId: String,
+                  condition: Option[DeleteCondition], bypass: BypassGovernance, now: Long): Future[PlannedDelete] =
+    val unmet = removal.held.value.value.entry.flatMap: entry =>
+      condition.flatMap(_.check(IndexEntries.info(key, entry)).left.toOption)
+    if unmet.isDefined then
+      Future.failed(unmet.get)
+    else
+      versions.planned(name, record, key, removal.view, VersionChange.Remove(Set(removal.id)), now,
+          bypass(Buckets.access(name, record))).map: plan =>
+        if plan.kept.nonEmpty then
+          throw ObjectLockRules.refusal
+        PlannedDelete(plan, removal.view, removal.answer(versionId, record))
 
   /** One attempt at the permanent delete of the version of `key` that `versionId` names, in one transaction: if it is
     * current, the newest one left takes its place. Neither a guard of the bucket, as for any delete that leaves no more
@@ -139,19 +194,17 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
     def commit(removal: Removal): Future[DeleteResult] =
       val now = System.currentTimeMillis()
       for
-        plan <- versions.planned(name, record, key, removal.view, VersionChange.Remove(Set(removal.id)), now,
-          bypass(Buckets.access(name, record)))
-        _ <- if plan.kept.isEmpty then Future.unit else Future.failed(ObjectLockRules.refusal)
+        delete <- planRemoval(name, record, key, removal, versionId, condition, bypass, now)
         _ <- client.transact: tx =>
           given Transaction = tx
           for
-            cleanups <- versions.stage(name, record, Vector((key, removal.view, plan)), deleteId, now)
+            cleanups <- versions.stage(name, record, Vector((key, delete.seen, delete.plan)), deleteId, now)
             _ = staged(removal)
             _ <- store.prepareCleanups(cleanups)
             _ <- store.deletePrepared()
           yield ()
       yield
-        answer(removal)
+        delete.result
 
     for
       named <- Named.parse(versionId)
@@ -179,9 +232,6 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
             Future.failed(S3Error.InternalError())
           else
             Future.successful(answer(gone))
-        case (Some(removal), _) =>
-          val unmet = removal.held.value.value.entry.flatMap: entry =>
-            condition.flatMap(_.check(IndexEntries.info(key, entry)).left.toOption)
-          unmet.fold(commit(removal))(Future.failed)
+        case (Some(removal), _) => commit(removal)
     yield
       result

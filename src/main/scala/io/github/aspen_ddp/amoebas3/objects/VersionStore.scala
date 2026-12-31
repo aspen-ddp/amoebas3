@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebas3.objects
 
 import io.github.aspen_ddp.amoebas3.bucket.{BucketLocks, BucketRegistry, BucketVersioning}
-import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue, Versioning}
+import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.s3.S3Error
@@ -33,6 +33,11 @@ private[amoebas3] object VersionStore:
   final case class StagedWrite(entry: IndexValue.ObjectEntry, info: ObjectInfo, replaced: Option[ObjectRevision],
                                over: Option[VersionId],
                                removed: Vector[(VersionId, ObjectRevision)], cleanups: List[(CleanupEntry, Long)])
+
+  /** What a write does to its key's versions, not staged yet: its `plan`, whose freed values leave out the data that
+    * the write takes over, its `entry`, as the index will hold it, and that entry's `info`
+    */
+  final case class PlannedWrite(plan: VersionPlan, entry: IndexValue.ObjectEntry, info: ObjectInfo)
 
   /** The delete marker `id` that an attempt staged, whose transaction requires the index key at `over`, or absent */
   final case class StagedMarker(id: VersionId, over: Option[ObjectRevision])
@@ -77,14 +82,14 @@ private[amoebas3] object VersionStore:
   private val Unknown = VersionId(0, 0)
 
   /** What the `versionId` of a request names */
-  private[objects] enum Named:
+  private[amoebas3] enum Named:
     /** The key's null version, wherever it is. A current value of an unknown version counts as that while it is there
       */
     case Null
     /** The version of that id, which is not a null version: those have none that a client is shown */
     case Id(id: VersionId)
 
-  private[objects] object Named:
+  private[amoebas3] object Named:
     /** InvalidArgument for what is no id */
     def read(versionId: String): Either[S3Error, Named] =
       if versionId == VersionIds.Null then
@@ -96,7 +101,7 @@ private[amoebas3] object VersionStore:
     def parse(versionId: String): Future[Named] = read(versionId).fold(Future.failed, Future.successful)
 
   /** Where the index says that a version is: it is the current one, or archived under `id` if it is there at all */
-  private[objects] enum Target:
+  private[amoebas3] enum Target:
     case Current(held: Held)
     case Archived(id: VersionId)
 
@@ -132,7 +137,7 @@ private[amoebas3] object VersionStore:
       case Target.Archived(id) => id
 
   /** The version that `named` names, if `view`, read for the removal of what `removedAs` says, has it */
-  private[objects] def removalOf(view: KeyView, named: Named): Option[Removal] =
+  private[amoebas3] def removalOf(view: KeyView, named: Named): Option[Removal] =
     targetOf(view.current, named).flatMap:
       case Target.Current(held) => Some(Removal(Versions.idOf(held.value), held, view))
       case Target.Archived(id) => view.archived.get(id).filter(answers(named, _)).map(Removal(id, _, view))
@@ -143,7 +148,7 @@ private[amoebas3] object VersionStore:
   */
 private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore):
   import ObjectStore.ConditionFailed
-  import VersionStore.{damagedRecord, isLasting, StagedWrite}
+  import VersionStore.{damagedRecord, isLasting, PlannedWrite, StagedWrite}
   import reads.{view, viewOver}
 
   private val client = gateway.service.client
@@ -159,7 +164,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
 
   /** Stages `plans`, each of another key of the bucket `record` describes and made from its view, in one update of each
     * tree. Answers the cleanups to queue, with due times: the purges of the tombstones, marked `deleteId`, and the
-    * frees of what nothing names any more, due the gateway's `dataGracePeriod` after `now`.
+    * frees of what nothing names any more, due the gateway's `dataGracePeriod` after `now`. With `dueFrom`, both are
+    * due as if that were `now`: for a caller whose commit may be long after. The time in a tombstone stays `now`.
     *
     * A plan that writes the index requires its key as the view has it, and every version removed is required at its
     * revision: pins, both, but for a key that is absent. What is archived must not be there. A key found otherwise
@@ -167,7 +173,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     * for a damaged version that becomes current, whose bytes the index has no room for, if the bucket has Object Lock
     */
   def stage(name: String, record: BucketRecord, plans: Vector[(String, KeyView, VersionPlan)], deleteId: UUID,
-            now: Long)(using tx: Transaction): Future[List[(CleanupEntry, Long)]] =
+            now: Long, dueFrom: Option[Long] = None)(using Transaction): Future[List[(CleanupEntry, Long)]] =
     val inserts =
       for
         (key, view, plan) <- plans
@@ -197,8 +203,9 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         if archived.isEmpty && removed.isEmpty then Future.unit
         else stageArchive(name, record, archived.toList, removed.toList)
     yield
-      BulkDelete.purges(name, record, emptied, deleteId, now) ++
-        BulkDelete.frees(plans.flatMap(_._3.freed).flatMap(_.value.entry), now, gateway.config.dataGracePeriod)
+      val from = dueFrom.getOrElse(now)
+      BulkDelete.purges(name, record, emptied, deleteId, from) ++
+        BulkDelete.frees(plans.flatMap(_._3.freed).flatMap(_.value.entry), from, gateway.config.dataGracePeriod)
 
   /** An insert without a revision is of a key that the view found absent: one that the leaf holds was written since */
   private def stageIndex(name: String, record: BucketRecord, inserts: List[TKVLInsert])
@@ -212,7 +219,7 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
         tx.abortAndThrow(KeyNotAtRevision(insert.key, found.revision))
 
   /** Whether the index has room for `changed` in place of `held`, a version of `key` in either tree: an archived one
-    * may become current again, and must fit then. As in `stageVersion`, it counts with the fields that it may get
+    * may become current again, and must fit then. As in `judgedWrite`, it counts with the fields that it may get
     * later, in a bucket that keeps versions. One that takes no more than `held`, each with its own lock, always has
     * room
     */
@@ -275,11 +282,62 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
   def stageWrite(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
                  precondition: Option[WritePrecondition], takesOver: Boolean)
                 (using Transaction): Future[StagedWrite] =
-    val state = BucketVersioning.of(record)
-    if state.isVersioningNever then
+    if BucketVersioning.of(record).isVersioningNever then
       stageUnversioned(name, record, key, entry, precondition, takesOver)
     else
-      stageVersion(name, record, state, key, entry, precondition, takesOver)
+      stageVersion(name, record, key, entry, precondition, takesOver)
+
+  /** What writing `entry` at `key` does, where settled reads found `seen` (`VersionReads.view`, for this write). It
+    * judges `precondition` and the index's room, and plans, as `stageWrite` does, but stages nothing: `stage` takes
+    * the plan. `takesOver` is `stageWrite`'s.
+    *
+    * Fails with the S3Error of a false precondition, InvalidRequest for an entry too large for the index, and as
+    * `planned`. As over HTTP, an outdated record is noticed before the other two in a bucket that keeps versions, and
+    * after them in one whose versioning was never set
+    */
+  def planWrite(name: String, record: BucketRecord, key: String, seen: KeyView, entry: IndexValue.ObjectEntry,
+                precondition: Option[WritePrecondition], takesOver: Boolean): Future[PlannedWrite] =
+    judgedWrite(name, record, key, seen, entry, precondition, takesOver).map:
+      case Right(write) => write
+      case Left(ConditionFailed(err)) => throw err
+      case Left(tooLarge: S3Error) => throw tooLarge
+
+  /** `planWrite`, with what refuses the write, if anything, as `refusal` tells it */
+  private def judgedWrite(name: String, record: BucketRecord, key: String, seen: KeyView,
+                          entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition], takesOver: Boolean)
+      : Future[Either[ConditionFailed | S3Error, PlannedWrite]] =
+    def plan(): Future[VersionPlan] =
+      planned(name, record, key, seen, VersionChange.Write(entry), entry.lastModifiedMillis)
+
+    def writtenBy(plan: VersionPlan): IndexValue = plan.index match
+      case Some(VersionPlan.NewIndex.Put(value)) => value
+      case other => throw new IllegalStateException(s"A write of an object is planned as $other")
+
+    def write(plan: VersionPlan): PlannedWrite =
+      val written = writtenBy(plan).getEntry
+      PlannedWrite(plan.copy(freed = freedBy(plan, seen, takesOver)), written, IndexEntries.info(key, written, record))
+
+    def stored: Option[Array[Byte]] = seen.current.map(_.stored.toByteArray)
+
+    if BucketVersioning.of(record).isVersioningNever then
+      refusal(record, key, seen, IndexValue().withEntry(entry), stored, precondition) match
+        case Some(refused) => Future.successful(Left(refused))
+        case None => plan().map(decided => Right(write(decided)))
+    else
+      plan().map: decided =>
+        // What it may get later, by becoming current again and by a lock, which must not fail then
+        val largest = withRoomForLock(record, Versions.atFullLength(writtenBy(decided)))
+        // With Object Lock the value before is archived, and an entry too large for a lock could never be given one
+        val replaced = if BucketLocks.isOn(record) then None else stored
+        refusal(record, key, seen, largest, replaced, precondition).toLeft(write(decided))
+
+  /** What refuses a write at `key` over `seen`: a false `precondition`, or else that the index has no room for `value`
+    * in place of a value of the bytes `replaced`
+    */
+  private def refusal(record: BucketRecord, key: String, seen: KeyView, value: IndexValue,
+                      replaced: Option[Array[Byte]],
+                      precondition: Option[WritePrecondition]): Option[ConditionFailed | S3Error] =
+    judge(key, seen.current.map(_.value), precondition).orElse(room(record, key, value, replaced).left.toOption)
 
   /** What `plan` frees, but for the current version of `seen` if the write takes its data over */
   private def freedBy(plan: VersionPlan, seen: KeyView, takesOver: Boolean): Vector[IndexValue] =
@@ -292,29 +350,17 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
   /** `stageWrite` in a bucket that keeps versions. The key is read settled first, though it be new, as the version's
     * ordinal depends on what is there
     */
-  private def stageVersion(name: String, record: BucketRecord, state: Versioning, key: String,
-                           entry: IndexValue.ObjectEntry, precondition: Option[WritePrecondition], takesOver: Boolean)
+  private def stageVersion(name: String, record: BucketRecord, key: String, entry: IndexValue.ObjectEntry,
+                           precondition: Option[WritePrecondition], takesOver: Boolean)
                           (using tx: Transaction): Future[StagedWrite] =
-    val change = VersionChange.Write(entry)
     for
-      seen <- view(name, record, key, change)
-      decided <- planned(name, record, key, seen, change, entry.lastModifiedMillis)
-      plan = decided.copy(freed = freedBy(decided, seen, takesOver))
-      written = plan.index match
-        case Some(VersionPlan.NewIndex.Put(value)) => value
-        case other => throw new IllegalStateException(s"A write of an object is planned as $other")
-      _ =
-        judge(key, seen.current.map(_.value), precondition).foreach(failed => tx.abortAndThrow(failed))
-        // What it may get later, by becoming current again and by a lock, which must not fail then
-        val largest = withRoomForLock(record, Versions.atFullLength(written))
-        // With Object Lock the value before is archived, and an entry too large for a lock could never be given one
-        val replaced = if BucketLocks.isOn(record) then None else seen.current.map(_.stored.toByteArray)
-        room(record, key, largest, replaced).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
-      cleanups <- stage(name, record, Vector((key, seen, plan)), IndexEntries.writeId(entry),
+      seen <- view(name, record, key, VersionChange.Write(entry))
+      judged <- judgedWrite(name, record, key, seen, entry, precondition, takesOver)
+      write = judged.fold(refused => tx.abortAndThrow(refused), identity)
+      cleanups <- stage(name, record, Vector((key, seen, write.plan)), IndexEntries.writeId(entry),
         System.currentTimeMillis())
     yield
-      StagedWrite(written.getEntry, IndexEntries.info(key, written.getEntry, record), seen.indexRevision,
-        currentId(seen), plan.remove, cleanups)
+      StagedWrite(write.entry, write.info, seen.indexRevision, currentId(seen), write.plan.remove, cleanups)
 
   /** `stageWrite` in a bucket whose versioning was never set. One read of the index leaf (`ObjectStore.indexWrite`, a
     * `Checked` insert) reports what the key holds and stages the matching requirement: its revision, or DoesNotExist. A
@@ -346,8 +392,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     // Called with what a settled read found
     def refusedOver(held: Option[ValueState]): Future[KeyView] =
       viewOver(name, record, key, change, held).map: seen =>
-        judge(key, seen.current.map(_.value), precondition).foreach(failed => tx.abortAndThrow(failed))
-        room(record, key, value, held.map(_.value.bytes)).left.foreach(tooLarge => tx.abortAndThrow(tooLarge))
+        refusal(record, key, seen, value, held.map(_.value.bytes), precondition)
+          .foreach(refused => tx.abortAndThrow(refused))
         seen
 
     val fits = room(record, key, value, None).isRight

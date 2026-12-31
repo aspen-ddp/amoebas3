@@ -408,7 +408,7 @@ final class Gateway private[gateway] (val service: Service,
 
   @volatile private var stopped = false
 
-  /** The timer of `within`. Its thread exits when no timeout is pending */
+  /** The timer of `within` and `timeout`. Its thread exits when no timeout is pending */
   private val timer =
     val t = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory(s"gateway-$id-timer"))
     t.setRemoveOnCancelPolicy(true)
@@ -418,8 +418,8 @@ final class Gateway private[gateway] (val service: Service,
 
   /** Ends the gateway in this process as a crash would: its executor stops the tasks it runs, which stay enrolled, and
     * `lookup` no longer finds it, so a task enrolled after this does not run here. Its timer stops: a `within` pending
-    * then waits for its future alone. For tests, which restart a gateway within one process: two executors must never
-    * run on one executor object. There is no clean shutdown
+    * then waits for its future alone, and what a `timeout` pending then was to run never runs. For tests, which restart
+    * a gateway within one process: two executors must never run on one executor object. There is no clean shutdown
     */
   private[amoebas3] def stop(): Unit =
     stopped = true
@@ -537,8 +537,20 @@ final class Gateway private[gateway] (val service: Service,
         bounded.future
       catch case _: RejectedExecutionException => f
 
-  /** How many timeouts of `within` the timer holds (for tests) */
-  private[gateway] def pendingTimeouts: Int = timer.getQueue.size
+  /** Runs `f` on the timer's thread after `limit`, unless the function answered is called first, which also drops it
+    * from the timer. `f` must not block; its failure is logged. Fails IllegalStateException on a stopped gateway
+    */
+  private[amoebas3] def timeout(limit: FiniteDuration)(f: => Unit): () => Unit =
+    val run: Runnable = () =>
+      try f
+      catch case err: Exception => scribe.error(s"A timeout of gateway $id failed: $err", err)
+    try
+      val pending = timer.schedule(run, limit.toNanos, TimeUnit.NANOSECONDS)
+      () => pending.cancel(false)
+    catch case _: RejectedExecutionException => throw new IllegalStateException(s"Gateway $id is stopped")
+
+  /** How many timeouts of `within` and `timeout` the timer holds (for tests) */
+  private[amoebas3] def pendingTimeouts: Int = timer.getQueue.size
 
   /** The cleanup queue `queue`, from 0 until `CleanupQueues`: (due time in milliseconds, 8 bytes big-endian; a random
     * UUID, 16 bytes) -> CleanupEntry. The entries of different queues have no order between them. With

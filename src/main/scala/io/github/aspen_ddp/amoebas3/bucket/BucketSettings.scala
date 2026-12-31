@@ -8,6 +8,7 @@ import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, ReadTimeout, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.{DoesNotExist, KeyRevision}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 
 import com.google.protobuf.ByteString
 
@@ -37,6 +38,16 @@ object BucketSettings:
     settings.contents.get(key) match
       case Some(held) => tx.update(settings.pointer, None, None, List(KeyRevision(key, held.revision)), insert)
       case None => tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(key)), insert)
+
+  /** Holds the lifecycle rules' key of `settings` as it was read until the transaction commits: neither the rules nor
+    * the bucket's versioning, whose change writes that key anew, can have changed by then. No pin. Fails
+    * IllegalStateException, having staged nothing, if the key is missing
+    */
+  private[amoebas3] def prepareGuardLifecycle(settings: KeyValueObjectState)(using tx: Transaction): Unit =
+    val key = BucketSetting.Lifecycle.key
+    val held = settings.contents.getOrElse(key,
+      throw new IllegalStateException("The lifecycle rules' key is missing from a bucket's settings"))
+    tx.guardKeys(settings.pointer, None, List(SharedKeyGuard.Item.Present(key, held.revision)))
 
 /** Reads and changes the settings of buckets, each a value under its key of the bucket's settings object
   * (`BucketSetting`). The values are not looked into: what one means, and whether it parses, is the caller's.

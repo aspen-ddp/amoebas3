@@ -29,8 +29,8 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
     store.confirmHeld(name, record, IndexEntries.indexKey(key)).flatMap(viewOver(name, record, key, change, _))
 
   /** `view`, where a settled read of the index found `held` */
-  private[objects] def viewOver(name: String, record: BucketRecord, key: String, change: VersionChange,
-                                held: Option[ValueState]): Future[KeyView] =
+  private[amoebas3] def viewOver(name: String, record: BucketRecord, key: String, change: VersionChange,
+                                 held: Option[ValueState]): Future[KeyView] =
     viewOf(name, record, key, change, currentOf(key, held), held.map(_.revision))
 
   /** `view`, where a settled read of the index found the current version `current`, and `revision` */
@@ -61,7 +61,7 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
     walk(name, record, key, VersionPlan.Needs(Set.empty, next = true), removed(change)).map(_._2)
 
   /** The current version, where a settled read of the index found `held` */
-  private[objects] def currentOf(key: String, held: Option[ValueState]): Option[Held] =
+  private[amoebas3] def currentOf(key: String, held: Option[ValueState]): Option[Held] =
     held.map(vs => Held.read(key, vs.value.bytes, vs.revision)).filterNot(_.value.value.isTombstone)
 
   /** Those of the archived versions `ids` of `key` that are there */
@@ -158,8 +158,8 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
     * It fails IllegalStateException, and so ends, if the current value is of an unknown version and has not changed: it
     * may be the version asked for, which nobody can tell, and the client must not be told that there is none
     */
-  private[objects] def find[T](name: String, record: BucketRecord, key: String, named: Named)
-                              (look: (Option[ValueState], Target) => Future[Option[T]]): Future[Option[T]] =
+  private[amoebas3] def find[T](name: String, record: BucketRecord, key: String, named: Named)
+                               (look: (Option[ValueState], Target) => Future[Option[T]]): Future[Option[T]] =
     readIndex(name, record, key).flatMap: held =>
       val before = currentOf(key, held)
 

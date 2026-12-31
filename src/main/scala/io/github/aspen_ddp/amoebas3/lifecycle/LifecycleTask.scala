@@ -14,7 +14,6 @@ import io.github.aspen_ddp.asyncs3.storage.{LifecycleConfiguration, ObjectExpira
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate.KeyRevision
-import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskEnrollment,
   TaskExecutor, TaskStopped, TaskSuperseded}
@@ -498,9 +497,8 @@ private[amoebas3] class LifecycleTask private (val taskPointer: DurableTaskPoint
             held.contents.get(BucketSetting.Lifecycle.key).exists(_.revision == round.rulesRevision)
 
   /** Holds the rules as `round` read them until the transaction commits */
-  private def guardRules(round: Round)(using tx: Transaction): Unit =
-    tx.guardKeys(round.settings.pointer, None,
-      List(SharedKeyGuard.Item.Present(BucketSetting.Lifecycle.key, round.rulesRevision)))
+  private def guardRules(round: Round)(using Transaction): Unit =
+    BucketSettings.prepareGuardLifecycle(round.settings)
 
   /** Deletes `items`, of a bucket that never had versioning. What it gives up on is logged there, and passed over.
     * Answers whether it was not stopped
