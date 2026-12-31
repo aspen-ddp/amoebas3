@@ -65,7 +65,7 @@ Work in progress. Implemented so far:
 - Native transactions: a Scala application on Aspen changes S3 objects in the same Aspen transaction as its own data
   (see Native transactions below). Validated on three real host processes on 2026-12-31 with `scripts/native.sh`, which
   kills an application 8 times amid transactions over an aspen-sqlite database and objects: each row still had its
-  object, and each object its row
+  object, and each object its row, and no transaction was lost, stored twice, or stored though reported failed
 - Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
   0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
   cycle with small data on three real host processes on 2026-12-29, as did the library's other eight clients. All
