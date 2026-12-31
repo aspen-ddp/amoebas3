@@ -31,8 +31,9 @@ final case class Contract(id: Int, bucket: String, key: String, etag: String, si
   *
   * `run` changes them until it is killed, and prints
   *  - `ready` once its gateway's background work runs. It does not wait for that before it begins its work
-  *  - `begun N` as the block of its transaction N begins, `trying N KEY STATE` as the block ends and the commit
-  *    begins, STATE being that of the row it is to leave, or `none`; both again if the block runs again
+  *  - `begun N KEY STATE` once the block of its transaction N has read its row, STATE being what it read, or `none`,
+  *    and `trying N KEY STATE` as the block ends and the commit begins, STATE being that of the row it is to leave; both
+  *    again if the block runs again. The database's writers take turns, so these lines are in the order of the blocks
   *  - then `committed N KIND`, `failed N WHY` (nothing was stored), `unknown N WHY`, or `broken N WHY` for what must
   *    not happen
   *
@@ -106,6 +107,8 @@ object NativeApp:
         case _: NoSuchDatabase =>
           store.createDatabase(DatabaseName)
             .recoverWith { case _: DatabaseNameInUse => store.openDatabase(DatabaseName) }
+      // This commits also if the table exists. After it no transaction of a killed process can commit any more, as all
+      // write the head of the database: scripts/native.sh relies on that
       _ <- db.transact: (conn, _) =>
         Future(execute(conn, "create table if not exists contracts(id integer primary key, bucket text not null, " +
           "key text not null, etag text not null, size integer not null)"))(using db.sqlContext)
@@ -136,10 +139,10 @@ object NativeApp:
     db.transact: (conn, tx) =>
       given Transaction = tx
       given ExecutionContext = db.sqlContext
-      println(s"begun $n")
-      val row = rowOf(conn, id)
-      judged = row
       val key = f"contract-$id%03d"
+      val row = rowOf(conn, id)
+      println(s"begun $n $key ${stateOf(row)}")
+      judged = row
 
       def put(bucket: String, condition: WritePrecondition): (String, List[Change]) =
         val bytes = Random.nextBytes(Sizes(Random.nextInt(Sizes.size)))
@@ -166,7 +169,7 @@ object NativeApp:
           case (_: Delete, _: ChangeResult.Deleted) => None
           case other => throw IllegalStateException(s"Answered: $other")
         store(conn, id, left)
-        println(s"trying $n $key ${left.fold("none")(_.state)}")
+        println(s"trying $n $key ${stateOf(left)}")
     .transformWith:
       case Success(_) => Future.successful(println(s"committed $n $kind"))
       case Failure(refused: ChangeRefused) =>
@@ -175,6 +178,8 @@ object NativeApp:
         db.read(conn => Future(rowOf(conn, id))(using db.sqlContext)).map: now =>
           println(s"${if now == judged then "broken" else "failed"} $n $refused; the row was $judged, and is $now")
       case Failure(err) => Future.successful(println(s"${verdict(err)} $n $err"))
+
+  private def stateOf(row: Option[Contract]): String = row.fold("none")(_.state)
 
   private def verdict(err: Throwable): String = err match
     case _: DatabaseConflict | _: RequirementFailed | _: WriterTimeout => "failed"

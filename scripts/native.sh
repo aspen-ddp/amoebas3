@@ -13,7 +13,9 @@
 # - the application's own check finds an object for every row and a row for every object, the object with the ETag and
 #   the size that its row has, and with bytes of that MD5: once right after the last kill, and again when the queues of
 #   both gateways are empty, which they must be within 5 minutes (a wrong free comes only then)
-# - each row is as the last transaction of its contract that was answered left it, or one that was not answered after
+# - no transaction was lost, stored twice, or stored though it was reported failed: each row that a transaction read, in
+#   whatever life of the application, and each at the end, is as the last answered transaction of its contract left it,
+#   or one after that which was not answered. Which of the two it was may not change later
 # - over HTTP, through "validation", the buckets list just the objects that the rows have, and each reads back with the
 #   MD5 and size of its row
 # - nothing else failed: no change was refused that its row did not explain, and the application never ended by itself
@@ -21,6 +23,8 @@
 # available: run "sbt publishLocal" in ../aspen-sqlite for that.
 #
 #   scripts/native.sh
+#   scripts/native.sh --replay <directory>        judge only the transactions in the app-<n>.out and the check-1.out
+#                                                 of an earlier run, without a cluster
 #
 # Environment: ASYNC_S3_DIR (default ../async-s3-server), and those of scripts/cluster.sh but AMOEBAS3_SERVE_ARGS, which
 # this script sets. The application's output is in <cluster directory>/app-<n>.out, one file for each start, and that
@@ -36,8 +40,18 @@ if ! command -v uv > /dev/null || ! "${python[@]}" -c 'import boto3'; then
   echo "SKIP native: needs uv and boto3" >&2
   exit 77
 fi
-if ! compgen -G "$HOME/.ivy2/local/io.github.aspen-ddp/aspen-sqlite_3/*/jars/aspen-sqlite_3.jar" > /dev/null; then
-  echo "SKIP native: needs aspen-sqlite's jar: run \"sbt publishLocal\" in a checkout of it" >&2
+
+replay=
+if (( $# > 0 )); then
+  [[ $# == 2 && $1 == --replay && -d $2 ]] || { echo "usage: scripts/native.sh [--replay <directory>]" >&2; exit 2; }
+  replay=$2
+fi
+
+# The version that build.sbt asks for
+sqlite_version=$(sed -n 's/^val aspenSqliteVersion = "\(.*\)"$/\1/p' "$repo_root/build.sbt")
+sqlite_jar="$HOME/.ivy2/local/io.github.aspen-ddp/aspen-sqlite_3/$sqlite_version/jars/aspen-sqlite_3.jar"
+if [[ -z $replay && ! ( -n $sqlite_version && -f $sqlite_jar ) ]]; then
+  echo "SKIP native: needs $sqlite_jar: run \"sbt publishLocal\" in a checkout of aspen-sqlite" >&2
   exit 77
 fi
 
@@ -47,37 +61,48 @@ grace=20s
 take_over=15s
 export AMOEBAS3_SERVE_ARGS="--data-grace-period $grace --take-over-after $take_over"
 
-echo "[native $(date +%T)] building the application" >&2
-built=$(cd "$repo_root" && sbt -batch --error 'export nativeTest/Runtime/fullClasspath' 2>&1) \
-  || { echo "$built" >&2; echo "FAIL native: the application could not be built" >&2; exit 1; }
-app_classpath=$(grep '^/' <<< "$built" | tail -n 1) \
-  || { echo "$built" >&2; echo "FAIL native: sbt exported no classpath" >&2; exit 1; }
-
 # As in scripts/takeover.sh: each step runs in the background and is waited for, so that a signal is acted on at once,
-# and the step is stopped before the cluster is taken down. That also kills an application left over, by its pid file
-child_pid=
+# and the step is stopped before the cluster is taken down. That also kills an application left over, by its pid file.
+# A step is looked up among the jobs, as a signal may come before its pid could be noted
+cluster=
+build_dir=
 cleanup() {
-  if [[ -n $child_pid ]] && kill -0 "$child_pid" 2> /dev/null; then
-    kill "$child_pid" 2> /dev/null || true
-    wait "$child_pid" 2> /dev/null || true
-  fi
-  "$repo_root/scripts/cluster.sh" down
+  local pid
+  for pid in $(jobs -pr); do
+    kill "$pid" 2> /dev/null || true
+    wait "$pid" 2> /dev/null || true
+  done
+  [[ -z $build_dir ]] || rm -rf "$build_dir"
+  # Until this script brings one up, a cluster is somebody else's
+  [[ -z $cluster ]] || "$repo_root/scripts/cluster.sh" down
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY" > /dev/null &
-child_pid=$!
-wait "$child_pid"
-child_pid=
+app_classpath=
+endpoint=
+if [[ -z $replay ]]; then
+  echo "[native $(date +%T)] building the application" >&2
+  build_dir=$(mktemp -d)
+  built="$build_dir/sbt.out"
+  (cd "$repo_root" && exec sbt -batch --error 'export nativeTest/Runtime/fullClasspath') > "$built" 2>&1 &
+  wait $! || { cat "$built" >&2; echo "FAIL native: the application could not be built" >&2; exit 1; }
+  app_classpath=$(grep '^/' "$built" | tail -n 1) \
+    || { cat "$built" >&2; echo "FAIL native: sbt exported no classpath" >&2; exit 1; }
+
+  cluster=1
+  "$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY" > /dev/null &
+  wait $!
+  endpoint=$(cat "$cluster_dir/endpoint")
+fi
 
 # A profile named in the environment would be looked for in the empty files, and fail the client
 unset AWS_PROFILE AWS_DEFAULT_PROFILE
 status=0
 APP_CLASSPATH="$app_classpath" AWS_ACCESS_KEY_ID="$SMOKE_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SMOKE_SECRET_KEY" \
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
-  "${python[@]}" - "$(cat "$cluster_dir/endpoint")" "$cluster_dir" "$repo_root" "$grace" "$take_over" <<'PYTHON' &
+  "${python[@]}" - "$endpoint" "${replay:-$cluster_dir}" "$repo_root" "$grace" "$take_over" "$replay" <<'PYTHON' &
 import hashlib
 import os
 import random
@@ -88,12 +113,13 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 
 import boto3
 from botocore.config import Config
 
-endpoint, cluster_dir, repo_root, grace, take_over = sys.argv[1:6]
+endpoint, cluster_dir, repo_root, grace, take_over, replay_only = sys.argv[1:7]
 BUCKETS = ["drafts", "archive"]
 KILLS = 8
 LEAST_COMMITTED = 200
@@ -109,8 +135,29 @@ CONFIG = os.path.join(cluster_dir, "aspen-client-config.yaml")
 # cluster.sh knows a gateway's process by this file, so that its "down" would kill the application too
 PID_FILE = os.path.join(cluster_dir, "gateway-app.pid")
 
-# A signal ends the script by an exception, so that what it runs is stopped first
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+
+class Stop:
+    """A SIGTERM ends the script by an exception, so that what it runs is stopped first. While `held` it waits: a
+    process is being started, or stopped, and would be left over."""
+
+    held = False
+    asked = False
+
+    @classmethod
+    def signalled(cls, *_):
+        cls.asked = True
+        if not cls.held:
+            sys.exit(143)
+
+    @classmethod
+    def release(cls):
+        cls.held = False
+        if cls.asked:
+            sys.exit(143)
+
+
+signal.signal(signal.SIGTERM, Stop.signalled)
 
 
 def say(message):
@@ -152,19 +199,32 @@ def gateways():
 
 # ---- The application
 
+@contextmanager
 def application(mode, out):
-    """Starts the application, its output going to the file `out`."""
+    """The application, running, its output going to the file `out`. It is killed at the end, if it has not ended."""
     java = os.path.join(os.environ.get("JAVA_HOME", ""), "bin", "java")
-    with open(out, "w") as output:
-        process = subprocess.Popen(
-            [java if os.access(java, os.X_OK) else shutil.which("java"), "--enable-native-access=ALL-UNNAMED", "-Xmx2g",
-             "-cp", os.environ["APP_CLASSPATH"], "io.github.aspen_ddp.amoebas3.nativetest.NativeApp", mode,
-             "--config", CONFIG, "--service", "validation", "--gateway", "app", "--key",
-             os.environ["AWS_ACCESS_KEY_ID"], "--data-grace-period", grace, "--take-over-after", take_over],
-            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-    with open(PID_FILE, "w") as f:
-        f.write(str(process.pid))
-    return process
+    process = None
+    Stop.held = True
+    try:
+        with open(out, "w") as output:
+            process = subprocess.Popen(
+                [java if os.access(java, os.X_OK) else shutil.which("java"), "--enable-native-access=ALL-UNNAMED",
+                 "-Xmx2g", "-cp", os.environ["APP_CLASSPATH"], "io.github.aspen_ddp.amoebas3.nativetest.NativeApp",
+                 mode, "--config", CONFIG, "--service", "validation", "--gateway", "app", "--key",
+                 os.environ["AWS_ACCESS_KEY_ID"], "--data-grace-period", grace, "--take-over-after", take_over],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        with open(PID_FILE, "w") as f:
+            f.write(str(process.pid))
+        Stop.release()
+        yield process
+    finally:
+        Stop.held = True
+        if process:
+            process.kill()
+            process.wait()
+            if os.path.exists(PID_FILE):
+                os.remove(PID_FILE)
+        Stop.release()
 
 
 def lines_of(out):
@@ -173,40 +233,100 @@ def lines_of(out):
         return f.read().split("\n")[:-1]
 
 
+class Attempt:
+    """One run of a transaction's block that read its row, and what became of its commit."""
+
+    def __init__(self, n, key, read):
+        self.n, self.key, self.read = n, key, read
+        self.tried = None  # the state that its commit was to leave; None if the block did not come so far
+        # "committed"; "failed" or "rerun" (the block ran again), after which it can never be stored; "unknown",
+        # "broken", or None (cut off by the kill), after which it may have been, or may yet be
+        self.outcome = None
+
+
 class Life:
     """What the application printed from a start to its kill."""
 
     def __init__(self, out):
-        self.begun, self.trying, self.ended = set(), {}, {}
-        self.states = []  # (key, the state it was to be left in, whether that was answered), in order
+        self.out = os.path.basename(out)
+        self.attempts = []  # in the order in which they ran, one at a time
+        self.ended = {}
+        latest = {}
         for line in lines_of(out):
-            if match := re.fullmatch(r"begun (\d+)", line):
-                self.begun.add(match[1])
-                # The block runs again, so what it tried before was not stored
-                self.trying.pop(match[1], None)
+            if match := re.fullmatch(r"begun (\d+) (contract-\d+) (.+)", line):
+                if match[1] in latest:
+                    latest[match[1]].outcome = "rerun"
+                latest[match[1]] = Attempt(*match.groups())
+                self.attempts.append(latest[match[1]])
             elif match := re.fullmatch(r"trying (\d+) (contract-\d+) (.+)", line):
-                self.trying[match[1]] = (match[2], match[3])
+                latest[match[1]].tried = match[3]
             elif match := re.match(r"(committed|failed|unknown|broken) (\d+) ", line):
                 self.ended[match[2]] = (match[1], line)
-                tried = self.trying.pop(match[2], None)
-                if tried and match[1] in ("committed", "unknown"):
-                    self.states.append((*tried, match[1] == "committed"))
-        # What is left was cut off by the kill, once its commit had begun
-        self.states += [(*tried, False) for tried in self.trying.values()]
+                if match[2] in latest:
+                    latest[match[2]].outcome = match[1]
+        self.under_way = [attempt for attempt in latest.values() if attempt.outcome is None]
+        self.committing = [attempt for attempt in self.under_way if attempt.tried]
 
     def count(self, how):
         return sum(ended == how for ended, _ in self.ended.values())
 
-    def unended(self):
-        return self.begun - set(self.ended)
+
+def replay(lives, rows):
+    """Follows each contract through all attempts of all lives, in their order, to the `rows` found at the end. What
+    does not fit is a transaction that was lost, stored twice, or stored though it was reported failed.
+
+    Every commit writes the head of the database and requires it as its block read it, and a block reads the newest
+    committed state. So an attempt without an answer can still be stored after another has read the state before it,
+    but not once any later one has committed. The application commits one at its start, and one at its check, before
+    it reads a contract."""
+    wrong = []
+    possible = {}  # by contract, the states that it may have
+    late = {}  # by contract, those of them that attempts without an answer may yet store
+    left_in = {}  # by contract, the life whose commit was the last one answered
+    read_later = Counter()  # by life, how many contracts it left were read again in a later one, before another commit
+
+    for number, life in enumerate(lives, 1):
+        late.clear()
+        for attempt in life.attempts:
+            key, read = attempt.key, attempt.read
+            states = possible.get(key, {"none"})
+            if read not in states:
+                wrong.append(f"{life.out}: transaction {attempt.n} read {key} as {read}, "
+                             f"not {' or '.join(sorted(states))}")
+            if left_in.get(key, number) != number:
+                read_later[left_in.pop(key)] += 1
+            if read in late.get(key, ()):
+                del late[key]  # It was stored, and so no other that had read the state before it can be
+            possible[key] = {read} | late.get(key, set())
+            if attempt.outcome == "committed":
+                if attempt.tried is None:
+                    wrong.append(f"{life.out}: transaction {attempt.n} committed without having tried to")
+                    continue
+                possible[key] = {attempt.tried}
+                late.clear()
+                left_in[key] = number
+            elif attempt.tried and attempt.outcome not in ("failed", "rerun"):
+                possible[key].add(attempt.tried)
+                late.setdefault(key, set()).add(attempt.tried)
+
+    for key in sorted(set(possible) | set(rows)):
+        states = possible.get(key, {"none"})
+        if rows.get(key, "none") not in states:
+            wrong.append(f"at the end {key} is {rows.get(key, 'none')}, not {' or '.join(sorted(states))}")
+    for line in wrong[:10]:
+        say(f"wrong: {line}")
+    check(not wrong, f"{len(wrong)} times a contract was not as its transactions left it")
+    say(f"{sum(len(life.attempts) for life in lives)} times a transaction read its contract, and {len(possible)} "
+        "contracts at the end: each was as the transactions before had left it")
+    say("contracts that a life left, and a later one read before it changed them: "
+        + ", ".join(f"{read_later[number]} of life {number}" for number in range(1, len(lives))))
 
 
 def live(n, last):
     """Runs the application until it is killed; what it printed."""
     out = os.path.join(cluster_dir, f"app-{n}.out")
     started = time.time()
-    process = application("run", out)
-    try:
+    with application("run", out) as process:
         def wait_while(condition, seconds, what):
             until = time.time() + seconds
             while condition():
@@ -219,14 +339,10 @@ def live(n, last):
         moment = ready + random.uniform(5, 15)
         wait_while(lambda: time.time() < moment, 0, None)
         check(process.poll() is None, f"the application ended by itself, exit code {process.returncode}: {out}")
-    finally:
-        process.kill()
-        process.wait()
-        os.remove(PID_FILE)
     life = Life(out)
     say(f"{'stopped' if last else 'killed'} the application {moment - ready:.1f} s after it was ready, which took "
         f"{ready - started:.1f} s: {life.count('committed')} transactions committed, {life.count('failed')} failed, "
-        f"{life.count('unknown')} of unknown outcome, {len(life.unended())} under way, {len(life.trying)} of them "
+        f"{life.count('unknown')} of unknown outcome, {len(life.under_way)} under way, {len(life.committing)} of them "
         "committing")
     return life
 
@@ -234,22 +350,21 @@ def live(n, last):
 def app_check(n):
     """Runs the application's check, which must pass; the rows that it found, by key."""
     out = os.path.join(cluster_dir, f"check-{n}.out")
-    process = application("check", out)
-    try:
+    with application("check", out) as process:
         code = process.wait(timeout=600)
-    finally:
-        process.kill()
-        process.wait()
-        os.remove(PID_FILE)
     lines = lines_of(out)
     for line in lines:
         if re.match("wrong: |checked ", line):
             say(f"check: {line}")
     check(code == 0 and any(re.fullmatch(r"checked \d+ rows and \d+ objects: 0 wrong", line) for line in lines),
           f"the application's check exited {code}: {out}")
-    rows = [line.split(" ", 2)[1:] for line in lines if line.startswith("row ")]
+    rows = rows_of(out)
     check(len(rows) >= LEAST_ROWS, f"only {len(rows)} rows, too few to tell anything")
-    return dict(rows)
+    return rows
+
+
+def rows_of(out):
+    return dict(line.split(" ", 2)[1:] for line in lines_of(out) if line.startswith("row "))
 
 
 def wait_for_caretaker():
@@ -259,6 +374,14 @@ def wait_for_caretaker():
         check(time.time() < until, f"validation does not look after app {CARETAKER} s after it was killed")
         time.sleep(1)
 
+
+if replay_only:
+    outs = [name for name in os.listdir(cluster_dir) if re.fullmatch(r"app-\d+\.out", name)]
+    check(outs, f"no app-<n>.out in {cluster_dir}")
+    replay([Life(os.path.join(cluster_dir, f"app-{n}.out")) for n in range(1, len(outs) + 1)],
+           rows_of(os.path.join(cluster_dir, "check-1.out")))
+    print("PASS native --replay", flush=True)
+    sys.exit(0)
 
 s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1", config=Config(signature_version="s3v4"))
 for bucket in BUCKETS:
@@ -272,8 +395,8 @@ for n in range(1, KILLS + 2):
 killed = time.time()
 
 committed = sum(life.count("committed") for life in lives)
-under_way = sum(bool(life.unended()) for life in lives[:KILLS])
-committing = sum(bool(life.trying) for life in lives[:KILLS])
+under_way = sum(bool(life.under_way) for life in lives[:KILLS])
+committing = sum(bool(life.committing) for life in lives[:KILLS])
 say(f"{committed} transactions committed; {under_way} of {KILLS} kills came while one was under way, {committing} of "
     "them during its commit")
 for kind, count in sorted(Counter(line.split()[2] for life in lives for how, line in life.ended.values()
@@ -282,29 +405,16 @@ for kind, count in sorted(Counter(line.split()[2] for life in lives for how, lin
 
 # ---- Rows and objects
 
-rows = app_check(1)
-
 broken = [line for life in lives for how, line in life.ended.values() if how == "broken"]
 for line in broken:
     say(line)
+
+rows = app_check(1)
+
 check(not broken, f"{len(broken)} transactions failed as none may")
 check(committed >= LEAST_COMMITTED, f"fewer than {LEAST_COMMITTED} transactions committed")
 check(under_way > 0, "no kill came while a transaction was under way")
-
-# What each contract may be, by what the application was answered. A transaction without an answer may have committed or
-# not, until a later one of its contract is answered, which came after it
-possible = {}
-for life in lives:
-    for key, state, answered in life.states:
-        possible[key] = {state} if answered else possible.get(key, {"none"}) | {state}
-check(set(rows) <= set(possible), f"rows that no transaction made: {sorted(set(rows) - set(possible))}")
-lost = [f"{key} is {rows.get(key, 'none')}, not {' or '.join(sorted(states))}"
-        for key, states in sorted(possible.items()) if rows.get(key, "none") not in states]
-for line in lost[:10]:
-    say(f"wrong: {line}")
-check(not lost, f"{len(lost)} contracts are not as their last transaction left them")
-say(f"all {len(possible)} contracts used are as their last transaction left them; "
-    f"{sum(len(states) > 1 for states in possible.values())} of them had one without an answer last")
+replay(lives, rows)
 
 # ---- The queues
 
@@ -336,7 +446,5 @@ check(listed == rows, f"over HTTP the buckets list other objects than the rows h
 say(f"read {len(listed)} objects over HTTP, {read // (1024 * 1024)} MiB, each as its row says")
 print("PASS native", flush=True)
 PYTHON
-child_pid=$!
-wait "$child_pid" || status=$?
-child_pid=
+wait $! || status=$?
 exit $status
