@@ -81,7 +81,11 @@ trait TransactFixtures extends VersionFixtures:
     def as(account: AccountId): S3Session = process.as(keyIds(account))
 
     /** A session of `Owner` through `combined` */
-    def through(combined: Combined): S3Session = new S3Session(process.credentials, keyIds(Owner), combined)
+    def through(combined: Combined): S3Session = session(Owner, combined)
+
+    /** A session of `account` through `combined`, whose blocks are run again for up to `limit` */
+    def session(account: AccountId, combined: Combined, limit: FiniteDuration = 10.seconds): S3Session =
+      new S3Session(process.credentials, keyIds(account), combined, process.backend, new Reruns(client, limit))
 
     def seams(limit: FiniteDuration = 1.minute): SeamCombined = new SeamCombined(gateway, buckets, store, limit)
 

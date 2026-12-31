@@ -23,7 +23,11 @@ private[amoebas3] object Combined:
   /** The `results` of the steps, in order, and whether they write anything (`wrote`): if not, the transaction has no
     * pin of theirs, nor a mark that it needs none
     */
-  final case class Prepared(results: Vector[StepResult], wrote: Boolean)
+  final case class Prepared(results: Vector[StepResult], wrote: Boolean):
+    /** Says that the transaction holds nothing but these steps: if they write nothing, neither does a replay */
+    def alone()(using tx: Transaction): Unit =
+      if !wrote then
+        tx.replaySafe("guards alone: a replay writes nothing")
 
   enum StepResult:
     case Written(info: ObjectInfo)

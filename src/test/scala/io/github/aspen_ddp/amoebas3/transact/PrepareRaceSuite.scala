@@ -273,7 +273,7 @@ class PrepareRaceSuite extends TransactFixtures:
         override def prepareGuardLive(name: String, check: AccessCheck)(using Transaction): Future[BucketRecord] =
           Future.failed(S3Error.OperationAborted(name))
       s.transact(changes*)(using
-        new S3Session(s.process.credentials, s.keyIds(Owner), new Combined(s.gateway, registry, s.store)))
+        s.through(new Combined(s.gateway, registry, s.store)))
     for
       _ <- s.httpPut(Bucket, "k", Bytes)
       _ <- marked(Require(Bucket, "k", Requirement.Exists))
@@ -324,7 +324,7 @@ class PrepareRaceSuite extends TransactFixtures:
 
   prepares("a revoked grant and a put of another key do not stop the commit"): s =>
     val combined = s.seams()
-    val writer = new S3Session(s.process.credentials, s.keyIds(Writer), combined)
+    val writer = s.session(Writer, combined)
     combined.atPrepared = () =>
       for
         _ <- new BucketGrants(s.gateway.service).set(Bucket, Writer, Set.empty)
@@ -379,7 +379,7 @@ class PrepareRaceSuite extends TransactFixtures:
       override def getRevised(name: String, check: AccessCheck): Future[(BucketRecord, ObjectRevision)] =
         (if reads.incrementAndGet() == 2 then meanwhile else Future.unit)
           .flatMap(_ => super.getRevised(name, check))
-    new S3Session(s.process.credentials, s.keyIds(account), new Combined(s.gateway, registry, s.store))
+    s.session(account, new Combined(s.gateway, registry, s.store))
 
   prepares("a grant revoked before the record is read that the transaction goes by is refused"): s =>
     given S3Session = beforeLastRecord(s, Writer):

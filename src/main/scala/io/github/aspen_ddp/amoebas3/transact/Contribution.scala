@@ -5,7 +5,6 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, IndexEntries, KeyView, ObjectStore, Place, RootInfo,
   SourceContent, VersionChange, VersionPlan, Versions}
 import io.github.aspen_ddp.amoebas3.objects.VersionStore.Named
-import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, CopyObjectRequest, CopySource, DeleteObjectRequest,
   DeleteResult, ObjectInfo, VersionIds, WritePrecondition}
@@ -82,7 +81,7 @@ private[transact] object Contribution:
 
   /** The keys that `step` uses, whose buckets are to be checked and which are to be read before `Contributions.of` */
   def uses(step: Step): Vector[Use] = step match
-    case Step.Put(_, request, _) => Vector(Use(request.bucket, request.key, request.authorize, Hold.Written))
+    case Step.Put(_, request, _, _) => Vector(Use(request.bucket, request.key, request.authorize, Hold.Written))
     // The target first: who is refused there learns nothing of the source
     case Step.Copy(_, request, _) =>
       Vector(Use(request.bucket, request.key, request.authorize, Hold.Written),
@@ -127,7 +126,7 @@ private[transact] final class Contributions(store: ObjectStore)(using ExecutionC
       most <- store.segmentSize(record)
       _ = if step.bytes.length > most then throw S3Error.EntityTooLarge(step.bytes.length, most)
       // Only now: many contents take a while to hash
-      digests = BodyDigests.of(step.bytes)
+      digests = step.digest(step.bytes)
       data <- store.content(record, step.bytes)
       entry = EntryLocks.onWrite(IndexEntries.objectEntry(key, request.length, digests, request.owner,
         request.metadata, request.acl, request.tags, UUID.randomUUID(), ground.now, data), request.lock, record)

@@ -54,6 +54,8 @@ final class GatewayProcess private[amoebas3] (private[amoebas3] val gateway: Gat
 
   private val combined = new Combined(gateway, buckets, backend.objects)
 
+  private val reruns = new Reruns(gateway.service.client)
+
   /** The port the listener is bound to */
   def port: Option[Int] = server.map(_.port)
 
@@ -61,7 +63,7 @@ final class GatewayProcess private[amoebas3] (private[amoebas3] val gateway: Gat
     * process can read every one: the id must come from the application's configuration, never from its users. The key
     * is looked up at each use, so an unknown one fails only then
     */
-  def as(accessKeyId: String): S3Session = new S3Session(credentials, accessKeyId, combined)
+  def as(accessKeyId: String): S3Session = new S3Session(credentials, accessKeyId, combined, backend, reruns)
 
 object GatewayProcess:
   /** Ends the process at once (crash-only), `message` logged as an error first: the `exit` of `start` unless another is

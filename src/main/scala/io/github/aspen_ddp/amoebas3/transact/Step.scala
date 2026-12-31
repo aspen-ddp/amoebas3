@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebas3.transact
 import io.github.aspen_ddp.amoebas3.objects.BulkDelete
 import io.github.aspen_ddp.amoebas3.transact
 import io.github.aspen_ddp.asyncs3.auth.AccountId
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.{AskedAcl, CopySourceRead, JudgedRead, RequestRules, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{CopyObjectRequest, CopySource, DeleteObjectRequest, ObjectAcl, ObjectLock,
@@ -18,8 +19,11 @@ import scala.concurrent.{ExecutionContext, Future}
 private[amoebas3] enum Step:
   def index: Int
 
-  /** `bytes` is the content: neither the body of `request` is read, nor its digests, which are not computed */
-  case Put(index: Int, request: PutObjectRequest, bytes: Array[Byte])
+  /** `bytes` is the content, and `digest` computes its digests: neither the body of `request` is read, nor its digests,
+    * which are not computed
+    */
+  case Put(index: Int, request: PutObjectRequest, bytes: Array[Byte],
+           digest: Array[Byte] => BodyDigests = BodyDigests.of)
   /** `reading` answers what the read of the source fails with */
   case Copy(index: Int, request: CopyObjectRequest, reading: Step.Reading)
   case Delete(index: Int, request: DeleteObjectRequest)
