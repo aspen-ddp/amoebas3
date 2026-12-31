@@ -1,10 +1,11 @@
 package io.github.aspen_ddp.amoebas3.transact
 
-import io.github.aspen_ddp.amoebas3.bucket.{Buckets, BucketVersioning}
+import io.github.aspen_ddp.amoebas3.bucket.Buckets
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.objects.{EntryLocks, IndexEntries, KeyView, ObjectStore, VersionChange,
   VersionPlan, Versions}
-import io.github.aspen_ddp.amoebas3.objects.VersionStore.{removalOf, Named, Target}
+import io.github.aspen_ddp.amoebas3.objects.VersionStore.Named
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, DeleteObjectRequest, DeleteResult, ObjectInfo, VersionIds,
   WritePrecondition}
@@ -32,8 +33,22 @@ private[transact] object Contribution:
   /** `key`, of a tree of `bucket`, stays at the revision `at`, or absent (None) */
   final case class Guard(bucket: String, key: Key, at: Option[ObjectRevision])
 
-  /** What a step does with `key` of `bucket`: it writes it, or only reads it. `authorize` is its check of the bucket */
-  final case class Use(bucket: String, key: String, authorize: Authorize, writes: Boolean)
+  /** What a step needs of its bucket until the commit */
+  enum Hold:
+    /** Nothing: what the step read there is guarded by itself */
+    case Unheld
+    /** That it is live, and the one that was read. That a key is absent says nothing of a bucket made anew under the
+      * name, though the guard of the old one's tree holds until that is freed
+      */
+    case Live
+    /** To write there: `Live`, and the versioning that was read */
+    case Written
+
+  /** `key` of `bucket`, which a step reads or writes. `authorize` is its check of the bucket, `hold` what it needs of
+    * it. A bucket is held only if need be: a DeleteBucket marks even one that it then finds not empty for a moment, in
+    * which it is not live
+    */
+  final case class Use(bucket: String, key: String, authorize: Authorize, hold: Hold)
 
   /** What all steps of a transaction are judged by: the `records` of their buckets, by name, and what one settled read
     * of the index found at each of their keys, by bucket and key (`held`). `now` is the time of what is written, and
@@ -44,9 +59,11 @@ private[transact] object Contribution:
 
   /** The keys that `step` uses, whose buckets are to be checked and which are to be read before `Contributions.of` */
   def uses(step: Step): Vector[Use] = step match
-    case Step.Put(_, request, _) => Vector(Use(request.bucket, request.key, request.authorize, writes = true))
-    case Step.Delete(_, request) => Vector(Use(request.bucket, request.key, request.authorize, writes = true))
-    case Step.Require(_, bucket, key, read, _) => Vector(Use(bucket, key, read.authorize, writes = false))
+    case Step.Put(_, request, _) => Vector(Use(request.bucket, request.key, request.authorize, Hold.Written))
+    case Step.Delete(_, request) => Vector(Use(request.bucket, request.key, request.authorize, Hold.Written))
+    case Step.Require(_, bucket, key, read, requirement) =>
+      val hold = if requirement == Requirement.Absent then Hold.Live else Hold.Unheld
+      Vector(Use(bucket, key, read.authorize, hold))
 
 /** Judges and plans the steps of `prepare`, each by the code that judges the HTTP request of its kind. This is the one
   * place that knows the kinds
@@ -80,7 +97,8 @@ private[transact] final class Contributions(store: ObjectStore)(using ExecutionC
     for
       most <- store.segmentSize(record)
       _ = if step.bytes.length > most then throw S3Error.EntityTooLarge(step.bytes.length, most)
-      digests <- request.digests
+      // Only now: many contents take a while to hash
+      digests = BodyDigests.of(step.bytes)
       data <- store.content(record, step.bytes)
       entry = EntryLocks.onWrite(IndexEntries.objectEntry(key, request.length, digests, request.owner,
         request.metadata, request.acl, request.tags, UUID.randomUUID(), ground.now, data), request.lock, record)
@@ -115,26 +133,11 @@ private[transact] final class Contributions(store: ObjectStore)(using ExecutionC
     val before = ground.held((bucket, key)).map(_.revision)
     for
       named <- Named.parse(versionId)
-      found <- versions.reads.find(bucket, record, key, named): (held, target) =>
+      found <- versions.removals.locate(bucket, record, key, named, ground.now): held =>
         // It reads the index itself, and again if the version moved. All that is said of a key goes by one state
         val now = held.map(_.revision)
         if now != before then
           throw KeyNotAtRevision(IndexEntries.indexKey(key), before.orElse(now).get)
-        val id = target match
-          case Target.Current(current) => Versions.idOf(current.value)
-          case Target.Archived(id) => id
-        val change = VersionChange.Remove(Set(id))
-        for
-          view <- versions.reads.viewOver(bucket, record, key, change, held)
-          removal = removalOf(view, named)
-          // As `VersionRemovals.remove`: that it was not found tells nothing if the record is outdated
-          _ <-
-            if removal.isEmpty && BucketVersioning.of(record).isVersioningNever then
-              versions.planned(bucket, record, key, view, change, ground.now)
-            else
-              Future.unit
-        yield
-          removal
       contribution <- found match
         case None =>
           Future.successful(Contribution(indexGuards = guardOf(bucket, key, ground),

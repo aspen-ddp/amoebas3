@@ -3,7 +3,6 @@ package io.github.aspen_ddp.amoebas3.transact
 import io.github.aspen_ddp.amoebas3.objects.BulkDelete
 import io.github.aspen_ddp.amoebas3.transact
 import io.github.aspen_ddp.asyncs3.auth.AccountId
-import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.s3.{AskedAcl, JudgedRead, RequestRules, S3Error}
 import io.github.aspen_ddp.asyncs3.storage.{DeleteObjectRequest, ObjectAcl, ObjectLock, ObjectTags, PutObjectRequest}
@@ -18,7 +17,7 @@ import scala.concurrent.Future
 private[amoebas3] enum Step:
   def index: Int
 
-  /** `bytes` is the content: the body of `request` is not read */
+  /** `bytes` is the content: neither the body of `request` is read, nor its digests, which are not computed */
   case Put(index: Int, request: PutObjectRequest, bytes: Array[Byte])
   case Delete(index: Int, request: DeleteObjectRequest)
   /** `read` judges whether the object may be read, and what of it is shown */
@@ -73,8 +72,8 @@ private[amoebas3] object Step:
         yield
           val authorize = RequestRules.ofPut(account, put.bucket, put.key, put.condition, asked, tags, lock)
           val request = PutObjectRequest(authorize, put.bucket, put.key, put.bytes.length, ByteStream.empty,
-            Future.successful(BodyDigests.of(put.bytes)), account, metadata, put.condition,
-            put.acl.getOrElse(ObjectAcl()), tags, lock)
+            Future.failed(new UnsupportedOperationException("The digests of a Put are computed later")), account,
+            metadata, put.condition, put.acl.getOrElse(ObjectAcl()), tags, lock)
           Step.Put(index, request, put.bytes)
       case delete: transact.Delete =>
         RequestRules.checkKey(delete.key).map: _ =>

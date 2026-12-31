@@ -125,6 +125,57 @@ class PrepareRaceSuite extends TransactFixtures:
       owned shouldBe 0
       gone shouldBe a [S3Error.NoSuchBucket]
 
+  prepares("a bucket in which a key must be absent, recreated with that key, aborts the commit"): s =>
+    for
+      // Leaves the index a node, which its guard finds unchanged until the deletion's cleanup frees it
+      _ <- s.httpPut(OtherBucket, "k", Bytes)
+      _ <- s.store.delete(DeleteObjectRequest(Authorize.Always, OtherBucket, "k"))
+      _ <- aborts(s, Require(OtherBucket, "k", Requirement.Absent)):
+        for
+          _ <- s.buckets.delete(OtherBucket, s.gateway, Authorize.Always)
+          _ <- s.buckets.create(OtherBucket, Owner)
+          _ <- s.httpPut(OtherBucket, "k", Bytes)
+        yield ()
+      owned <- s.owned
+    yield
+      owned shouldBe 0
+
+  prepares("a DeleteBucket under way refuses a key that must be absent, not one that must exist"): s =>
+    def marked(changes: Change*): Future[Vector[ChangeResult]] =
+      val registry = new BucketRegistry(s.gateway.service):
+        override def prepareGuardLive(name: String, check: AccessCheck)(using Transaction): Future[BucketRecord] =
+          Future.failed(S3Error.OperationAborted(name))
+      s.transact(changes*)(using
+        new S3Session(s.process.credentials, s.keyIds(Owner), new Combined(s.gateway, registry, s.store)))
+    for
+      _ <- s.httpPut(Bucket, "k", Bytes)
+      _ <- marked(Require(Bucket, "k", Requirement.Exists))
+      _ <- refused(0, "OperationAborted")(marked(Require(Bucket, "a", Requirement.Absent)))
+    yield ()
+
+  prepares("a limit that passes while prepare still runs is CommitTooLate"): s =>
+    val combined = s.seams(100.millis)
+    @volatile var preparing: Option[Throwable] = None
+    for
+      err <- client.transact: tx =>
+        given Transaction = tx
+        // Held until the timer has aborted the transaction, which nothing else does
+        combined.atPrepared = () => tx.result.failed
+        for
+          _ <- s.changeOwn()
+          failure <- s.through(combined).prepare(Put(Bucket, "k", Bytes)).failed
+          _ = preparing = Some(failure)
+        yield ()
+      .failed
+      _ <- waitForTransactionsToComplete()
+      (owned, stored, _) <- s.everything
+    yield
+      preparing.get shouldBe a [CommitTooLate]
+      err shouldBe a [CommitTooLate]
+      owned shouldBe 0
+      stored shouldBe empty
+      s.gateway.transactionsClaimed shouldBe 0
+
   prepares("a commit after the limit is CommitTooLate"): s =>
     val limit = 100.millis
     val s3 = s.through(s.seams(limit))

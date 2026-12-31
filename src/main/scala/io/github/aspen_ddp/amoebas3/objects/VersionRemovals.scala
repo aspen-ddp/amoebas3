@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{BypassGovernance, DeleteCondition, DeleteResult, ObjectLockRules}
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
@@ -152,6 +153,31 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
     def isOne(value: IndexValue) = value.value.isMarker && markers.values.exists(_ == Versions.writeId(value))
     new WriteRecognition(reads, name, record, key).find(markers.keySet, isOne, current).map(_.map(_.value))
 
+  /** The version of `key` that `named` names, with what its permanent delete needs, or None if it is not there.
+    * `check` is given what each read of the index found that the answer may go by, and stops the search by throwing.
+    * Fails as `VersionReads.find`, and as `VersionStore.planned`, at `now`, for an outdated record
+    */
+  def locate(name: String, record: BucketRecord, key: String, named: Named, now: Long)
+            (check: Option[ValueState] => Unit): Future[Option[Removal]] =
+    reads.find(name, record, key, named): (held, target) =>
+      check(held)
+      val id = target match
+        case Target.Current(current) => Versions.idOf(current.value)
+        case Target.Archived(id) => id
+      val change = VersionChange.Remove(Set(id))
+      for
+        view <- reads.viewOver(name, record, key, change, held)
+        removal = removalOf(view, named)
+        // By a record that says Never no archived version is looked up, unless the current value is damaged and all
+        // are walked. That the one asked for was not found tells nothing if the key has versions: the record is stale
+        _ <-
+          if removal.isEmpty && BucketVersioning.of(record).isVersioningNever then
+            versions.planned(name, record, key, view, change, now)
+          else
+            Future.unit
+      yield
+        removal
+
   /** What the permanent delete of `removal`, the version of `key` that `versionId` names, does. It stages nothing.
     * Fails with the S3Error of a condition false on the version, which a marker is not judged by, as
     * `VersionStore.planned`, and then with `ObjectLockRules.refusal` for a version that is locked, unless the lock is
@@ -208,23 +234,7 @@ private[amoebas3] class VersionRemovals(gateway: Gateway, buckets: BucketRegistr
 
     for
       named <- Named.parse(versionId)
-      found <- reads.find(name, record, key, named): (held, target) =>
-        val id = target match
-          case Target.Current(current) => Versions.idOf(current.value)
-          case Target.Archived(id) => id
-        val change = VersionChange.Remove(Set(id))
-        for
-          view <- reads.viewOver(name, record, key, change, held)
-          removal = removalOf(view, named)
-          // By a record that says Never no archived version is looked up, unless the current value is damaged and all
-          // are walked. That the one asked for was not found tells nothing if the key has versions: the record is stale
-          _ <-
-            if removal.isEmpty && BucketVersioning.of(record).isVersioningNever then
-              versions.planned(name, record, key, view, change, System.currentTimeMillis())
-            else
-              Future.unit
-        yield
-          removal
+      found <- locate(name, record, key, named, System.currentTimeMillis())(_ => ())
       result <- (found, earlier) match
         case (None, _) => Future.successful(earlier.fold(DeleteResult())(answer))
         case (Some(other), Some(gone)) if !other.isOf(gone) =>

@@ -1,7 +1,6 @@
 package io.github.aspen_ddp.amoebas3.transact
 
 import io.github.aspen_ddp.amoebas3.AmoebaS3Suite.Owner
-import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.*
 
@@ -71,14 +70,14 @@ class StepSuite extends AnyFunSuite with Matchers:
   test("an empty put is taken, for the session's account"):
     of(Put("bucket-a", "a", Array.emptyByteArray)) match
       case Right(Vector(step: Step.Put)) =>
-        val expected = BodyDigests.of(Array.emptyByteArray)
-        val digests = step.request.digests.value.get.get
         step.request.length shouldBe 0
         step.request.owner shouldBe Owner
         step.request.acl shouldBe ObjectAcl()
-        digests.md5Hex shouldBe expected.md5Hex
-        digests.checksumBase64 shouldBe expected.checksumBase64
-        digests.checksumDefaulted shouldBe true
+      case other => fail(s"$other")
+
+  test("a content is not hashed, as nothing of its put was judged by the bucket"):
+    of(put("a")) match
+      case Right(Vector(step: Step.Put)) => step.request.digests.value.exists(_.isSuccess) shouldBe false
       case other => fail(s"$other")
 
   test("S3Conflict.matches finds a conflict among the causes, and ends on circular ones"):

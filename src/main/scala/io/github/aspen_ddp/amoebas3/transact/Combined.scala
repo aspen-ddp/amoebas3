@@ -51,7 +51,7 @@ private[amoebas3] object Combined:
 private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, store: ObjectStore,
                                  limit: FiniteDuration = 1.minute):
   import Combined.*
-  import Contribution.{Ground, Guard, KeyPlan, Use}
+  import Contribution.{Ground, Guard, Hold, KeyPlan, Use}
 
   private val client = gateway.service.client
 
@@ -172,7 +172,8 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
   /** The record of the bucket `name`, by which all of `uses`, each with its step's index, are judged, once their
     * checks passed it. One that is written is guarded live, and the key of its lifecycle rules as it was before that
     * record was read: a change of its versioning writes that key anew, so neither can have changed as the transaction
-    * commits. Every record read is judged, though the one before it, of the same bucket, was passed
+    * commits. One that is only held is guarded live. Every record read is judged, though the one before it, of the
+    * same bucket, was passed
     */
   private def guarded(name: String, uses: Vector[(Int, Use)])(using Transaction): Future[BucketRecord] =
     @volatile var refused = uses.head._1
@@ -185,7 +186,7 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
       .getOrElse(Right(()))
 
     refusing(refused):
-      if uses.exists(_._2.writes) then
+      if uses.exists(_._2.hold == Hold.Written) then
         for
           before <- buckets.get(name, new AccessCheck(authorize))
           rules <- settings.readObject(name, before, BucketSetting.Lifecycle)
@@ -195,6 +196,8 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
             throw StaleWritePath()
           BucketSettings.prepareGuardLifecycle(rules)
           record
+      else if uses.exists(_._2.hold == Hold.Live) then
+        buckets.prepareGuardLive(name, new AccessCheck(authorize))
       else
         buckets.get(name, new AccessCheck(authorize))
 
