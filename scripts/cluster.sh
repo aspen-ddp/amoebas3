@@ -58,8 +58,11 @@ read -ra serve_args <<< "${AMOEBAS3_SERVE_ARGS:-}"
 jar_version=a8
 service=validation
 gateway=validation
-pool=validation-pool
-data_pool=validation-data
+# Aspen names a pool group's first pool <group>-1
+pool_group=validation-pool
+pool=$pool_group-1
+data_pool_group=validation-data
+data_pool=$data_pool_group-1
 # An FSIF slot holds one object however small: one slot per segment. The data file grows only as slots are used, and
 # each allocation-bitmap key covers 1024 slots, so many slots also spread allocations over many keys (64 here)
 segment_count=65536
@@ -376,12 +379,16 @@ cmd_up() {
   done
 
   log "creating $pool (replication, width 3, read 2, write 2) over the three devices"
-  run_aspen create-pool --config "$client" "$pool" replication 3 2 2 bootstrap || die "create-pool failed"
+  run_aspen create-pool-group --config "$client" "$pool_group" replication 3 2 2 bootstrap \
+    --purpose "amoebas3 validation: the service's metadata" || die "create-pool-group $pool_group failed"
+  run_aspen create-pool --config "$client" "$pool_group" || die "create-pool $pool_group failed"
 
   log "creating $data_pool (random-access-reed-solomon, width 3, read 2, write 2, FSIF,
       $segment_count slots, objects up to 8 MiB)"
-  run_aspen create-pool --config "$client" "$data_pool" random-access-reed-solomon 3 2 2 bootstrap --backend fsif \
-    --max-object-size 8388608 --segment-count "$segment_count" || die "create-pool $data_pool failed"
+  run_aspen create-pool-group --config "$client" "$data_pool_group" random-access-reed-solomon 3 2 2 bootstrap \
+    --backend fsif --max-object-size 8388608 --segment-count "$segment_count" \
+    --purpose "amoebas3 validation: object data" || die "create-pool-group $data_pool_group failed"
+  run_aspen create-pool --config "$client" "$data_pool_group" || die "create-pool $data_pool_group failed"
 
   log "creating service $service"
   run_amoebas3 service-create --config "$client" --data-allocator "$data_pool" "$service" "$pool" \

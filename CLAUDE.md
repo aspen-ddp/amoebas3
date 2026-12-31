@@ -101,7 +101,7 @@ run by hand. They need `../aspen` (`$ASPEN_DIR`) compiled, and `../async-s3-serv
 keys and smoke scripts.
 - `scripts/cluster.sh up [--segment-count N] [--key ID:SECRET ...]` wipes `target/cluster` (`$AMOEBAS3_CLUSTER_DIR`),
   runs `sbt package`, starts three hosts loading amoebas3's jars (`--load-jars=a8`), creates two pools over their
-  devices (`validation-pool`, replication, for metadata; `validation-data`, FSIF with the random-access-reed-solomon
+  devices (`validation-pool-1`, replication, for metadata; `validation-data-1`, FSIF with the random-access-reed-solomon
   IDA, width 3, read/write threshold 2, objects up to 8 MiB and N slots per store, default 65536, for object data),
   service `validation` with, for each `--key`, an account named after the key id (which must be a valid account name)
   and the key, and gateway `validation`, which also takes a bucket from the hostname under `localhost`
