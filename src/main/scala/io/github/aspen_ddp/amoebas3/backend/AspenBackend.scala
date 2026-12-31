@@ -29,8 +29,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * of a bucket's CORS rules for a preflight or a request with an `Origin` header, which the library makes with a check
   * that refuses nothing, as a browser has no account
   */
-class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry, objects: ObjectStore,
-                                      settings: BucketSettings)
+class AspenBackend private[amoebas3] (gateway: Gateway, buckets: BucketRegistry,
+                                      private[amoebas3] val objects: ObjectStore, settings: BucketSettings)
     extends StorageBackend:
   import io.github.aspen_ddp.amoebas3.S3Errors.toS3Error
 

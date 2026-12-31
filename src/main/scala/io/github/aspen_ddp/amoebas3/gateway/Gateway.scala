@@ -337,6 +337,9 @@ final class Gateway private[gateway] (val service: Service,
   /** The ends of the lifecycle runs under way here, by the run's id */
   private val runs = TrieMap.empty[UUID, Future[Any]]
 
+  /** The ids of the transactions that were claimed and have not ended (`claimTransaction`) */
+  private val transactions = TrieMap.empty[UUID, Unit]
+
   /** The names of the buckets this gateway's deletions removed */
   private val deleted = Scaffeine().ticker(ticker).expireAfterWrite(config.deletedBucketMemory).build[String, Unit]()
 
@@ -494,6 +497,19 @@ final class Gateway private[gateway] (val service: Service,
     * in-flight entry whose write id is not here belongs to no running request
     */
   private[amoebas3] def liveWrites: collection.Set[UUID] = live.keySet
+
+  /** Claims `tx` for the S3 changes of one caller: false if it was claimed before, as a transaction updates a cleanup
+    * queue, and a tree, once at most. The claim is kept until `tx` ends, committed or not
+    */
+  private[amoebas3] def claimTransaction(tx: Transaction): Boolean =
+    val id = tx.id.uuid
+    val isFirst = transactions.putIfAbsent(id, ()).isEmpty
+    if isFirst then
+      tx.result.onComplete(_ => transactions.remove(id))
+    isFirst
+
+  /** How many transactions are claimed (for tests) */
+  private[amoebas3] def transactionsClaimed: Int = transactions.size
 
   /** Remembers that a deletion of this gateway removed the bucket `name`. A DeleteBucket of it answered
     * ServiceUnavailable is remembered from the deletion's end, not from that answer

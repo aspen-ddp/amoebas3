@@ -787,8 +787,8 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
         .recoverWith:
           case _: RangeReadNotSupported => whole()
 
-  /** The entry's data: inline, or a new segment holding `bytes` */
-  private def content(record: BucketRecord, bytes: Array[Byte])(using Transaction)
+  /** The entry's data: inline, or a new segment holding `bytes`, which are at most `segmentSize` */
+  private[amoebas3] def content(record: BucketRecord, bytes: Array[Byte])(using Transaction)
       : Future[IndexValue.ObjectEntry.Data] =
     if bytes.length <= IndexEntries.InlineLimit then
       Future.successful(IndexValue.ObjectEntry.Data.Inline(ByteString.copyFrom(bytes)))

@@ -442,8 +442,8 @@ private[amoebas3] class VersionStore(gateway: Gateway, buckets: BucketRegistry, 
     * starts again (StaleRecord). One that does not is damaged, and starting again would never end:
     * IllegalStateException. What the plan keeps as it cannot be read is logged
     */
-  private[objects] def planned(name: String, record: BucketRecord, key: String, seen: KeyView, change: VersionChange,
-                               now: Long, bypass: Boolean = false): Future[VersionPlan] =
+  private[amoebas3] def planned(name: String, record: BucketRecord, key: String, seen: KeyView, change: VersionChange,
+                                now: Long, bypass: Boolean = false): Future[VersionPlan] =
     Future.delegate:
       val plan = planOf(record, seen, change, now, bypass)
       logUnreadable(name, key, seen, plan.kept)

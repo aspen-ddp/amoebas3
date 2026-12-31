@@ -1,0 +1,91 @@
+package io.github.aspen_ddp.amoebas3.transact
+
+import io.github.aspen_ddp.amoebas3.objects.BulkDelete
+import io.github.aspen_ddp.amoebas3.transact
+import io.github.aspen_ddp.asyncs3.auth.AccountId
+import io.github.aspen_ddp.asyncs3.body.BodyDigests
+import io.github.aspen_ddp.asyncs3.http.ByteStream
+import io.github.aspen_ddp.asyncs3.s3.{AskedAcl, JudgedRead, RequestRules, S3Error}
+import io.github.aspen_ddp.asyncs3.storage.{DeleteObjectRequest, ObjectAcl, ObjectLock, ObjectTags, PutObjectRequest}
+
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import scala.concurrent.Future
+
+/** A change of one `prepare`, the one of its `index`, as the request that HTTP would make of it. What can be judged
+  * without a read was
+  */
+private[amoebas3] enum Step:
+  def index: Int
+
+  /** `bytes` is the content: the body of `request` is not read */
+  case Put(index: Int, request: PutObjectRequest, bytes: Array[Byte])
+  case Delete(index: Int, request: DeleteObjectRequest)
+  /** `read` judges whether the object may be read, and what of it is shown */
+  case Require(index: Int, bucket: String, key: String, read: JudgedRead, requirement: Requirement)
+
+private[amoebas3] object Step:
+  /** The most changes that one transaction makes */
+  val MaxChanges: Int = BulkDelete.MaxBatch
+
+  /** The steps of `changes`, made by `account` at `now`. Without a read. Left: the index and error of the first change
+    * that is refused; index 0 if there are none
+    */
+  def of(changes: Seq[Change], account: AccountId, now: Instant): Either[(Int, S3Error), Vector[Step]] =
+    if changes.isEmpty then
+      Left((0, S3Error.InvalidRequest("There are no changes")))
+    else if changes.size > MaxChanges then
+      Left((MaxChanges, S3Error.InvalidRequest(s"A transaction makes at most $MaxChanges changes")))
+    else
+      changes.zipWithIndex.foldLeft[Either[(Int, S3Error), (Vector[Step], Set[(String, String)])]](
+          Right((Vector.empty, Set.empty))):
+        case (Left(refused), _) => Left(refused)
+        case (Right((steps, written)), (change, index)) =>
+          val writes = writtenBy(change)
+          val step =
+            for
+              made <- one(change, index, account, now)
+              _ <- Either.cond(!writes.exists(written), (),
+                S3Error.InvalidRequest("Two changes of one transaction write the same key"))
+            yield
+              made
+          step.map(made => (steps :+ made, written ++ writes)).left.map((index, _))
+      .map(_._1)
+
+  /** The bucket and key that `change` writes, if any */
+  private def writtenBy(change: Change): Option[(String, String)] = change match
+    case put: transact.Put => Some((put.bucket, put.key))
+    case delete: transact.Delete => Some((delete.bucket, delete.key))
+    case _: transact.Require => None
+
+  /** Judges what HTTP does before it calls the backend, in its order */
+  private def one(change: Change, index: Int, account: AccountId, now: Instant): Either[S3Error, Step] =
+    change match
+      case put: transact.Put =>
+        val asked = put.acl.map(AskedAcl.Served(_))
+        val lock = inMillis(put.lock)
+        for
+          _ <- RequestRules.checkKey(put.key)
+          // They may be `ObjectTags.stored`, which nobody judged
+          tags <- ObjectTags.of(put.tags.entries)
+          _ <- RequestRules.checkLock(lock, now)
+          metadata <- RequestRules.metadata(put.metadata)
+        yield
+          val authorize = RequestRules.ofPut(account, put.bucket, put.key, put.condition, asked, tags, lock)
+          val request = PutObjectRequest(authorize, put.bucket, put.key, put.bytes.length, ByteStream.empty,
+            Future.successful(BodyDigests.of(put.bytes)), account, metadata, put.condition,
+            put.acl.getOrElse(ObjectAcl()), tags, lock)
+          Step.Put(index, request, put.bytes)
+      case delete: transact.Delete =>
+        RequestRules.checkKey(delete.key).map: _ =>
+          val authorize = RequestRules.ofDelete(account, delete.bucket, delete.key, delete.versionId, delete.condition)
+          Step.Delete(index, DeleteObjectRequest(authorize, delete.bucket, delete.key, delete.versionId,
+            delete.condition, RequestRules.bypass(account, delete.bypassGovernance)))
+      case require: transact.Require =>
+        RequestRules.checkKey(require.key).map: _ =>
+          Step.Require(index, require.bucket, require.key, new JudgedRead(account, require.key, Nil),
+            require.requirement)
+
+  /** `lock` with its date in whole milliseconds, as it is kept */
+  private def inMillis(lock: ObjectLock): ObjectLock =
+    lock.copy(retention = lock.retention.map(r => r.copy(until = r.until.truncatedTo(ChronoUnit.MILLIS))))

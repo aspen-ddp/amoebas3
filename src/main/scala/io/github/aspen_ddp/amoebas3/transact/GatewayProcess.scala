@@ -52,8 +52,16 @@ final class GatewayProcess private[amoebas3] (private[amoebas3] val gateway: Gat
                                              (using ExecutionContext):
   val settled: Future[Unit] = caretaker.map(_ => ())
 
+  private val combined = new Combined(gateway, buckets, backend.objects)
+
   /** The port the listener is bound to */
   def port: Option[Int] = server.map(_.port)
+
+  /** A session of the account that the access key `accessKeyId` belongs to. The secret is not asked for, as this
+    * process can read every one: the id must come from the application's configuration, never from its users. The key
+    * is looked up at each use, so an unknown one fails only then
+    */
+  def as(accessKeyId: String): S3Session = new S3Session(credentials, accessKeyId, combined)
 
 object GatewayProcess:
   /** Ends the process at once (crash-only), `message` logged as an error first: the `exit` of `start` unless another is

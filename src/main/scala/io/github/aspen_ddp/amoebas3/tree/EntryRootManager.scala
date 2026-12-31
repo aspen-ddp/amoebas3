@@ -157,6 +157,20 @@ class EntryRootManager(client: AspenClient,
             case err: ConflictingRequirements => tx.abortAndThrow(RootAlreadyModified(err.objectPointer))
         yield ()
 
+  /** A guard of the host entry at its revision as read fresh: the first node's creation, like every root change,
+    * rewrites it. So does any other change of that entry (a bucket's grants), which then aborts the transaction too.
+    * It folds into the transaction's own creation of the first node. A gone tree fails HostEntryGone, aborting, for
+    * the reason `createInitialNode` gives
+    */
+  override def prepareGuardEmpty()(using tx: Transaction): Future[Boolean] =
+    readForWrite().flatMap:
+      case None => tx.abortAndThrow(HostEntryGone(hostKey))
+      case Some((vs, root)) =>
+        if root.orootObject.isDefined then
+          Future.successful(false)
+        else
+          writeHostTree.prepareGuardKeys(List(hostKey -> vs.revision), Nil).map(_ => true)
+
   /** The host manager's type UUID and its encoding, the host key, the field id and the owner id: lengths and the
     * field id as 4-byte big-endian integers
     */
