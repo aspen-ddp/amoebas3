@@ -51,13 +51,18 @@ final class S3Session private[amoebas3] (credentials: CredentialProvider, access
     * failure, as its transaction may have committed.
     *
     * Any other failure ends it at once, a conflict of the application's own reads too, unless `body` fails with an
-    * S3Conflict of it. After TransactionOutcomeUnknown the transaction may have committed, all of it, or not: the
-    * application's own data tells. The transaction needs a pin (UnpinnedTransaction), which S3 changes that write
-    * something are
+    * S3Conflict of it. After TransactionOutcomeUnknown the transaction may have committed, all of it, or not, or
+    * may still commit. A record that only it writes proves that it did, but the lack of one proves nothing: a call that
+    * makes the changes again must write the same record, and require that it is absent, so that one of the two commits
+    * at most (`docs/native-transactions.md` has an example). The transaction needs a pin (UnpinnedTransaction), which
+    * S3 changes that write something are
     */
   def transact[T](body: Transaction => Future[T]): Future[T] = reruns.transact(body)
 
-  /** `transact` of `changes` alone, as `prepare` makes them. They need not write anything */
+  /** `transact` of `changes` alone, as `prepare` makes them. They need not write anything. After
+    * TransactionOutcomeUnknown nothing tells whether they were made: where making them twice matters, use `transact`
+    * with a record of the application's
+    */
   def run(changes: Change*): Future[Vector[ChangeResult]] =
     // Before the first run, which begins later: a caller's array or buffer may change by then, and between two runs
     val asked = changes.toVector

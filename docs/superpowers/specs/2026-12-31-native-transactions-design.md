@@ -119,8 +119,11 @@ HTTP retries on the same failures as `S3Conflict` stands for: `KeyNotAtRevision`
 
 A commit that aborts means a conflict too, which whoever commits retries. **After an unknown outcome** nothing here
 runs again by itself, as a put might be made twice. The S3 changes and the application's are stored together or not at
-all, so the application looks at its own data (aspen-sqlite's head remembers its last 64 commits). This API has no
-recognition of its own (my call).
+all, so a record of the application's that the transaction writes, under an id chosen before, proves that it committed
+(aspen-sqlite's head remembers its last 64 commits). That there is none proves nothing, as the transaction may still
+commit: a rerun must write the same record and require that it is absent, so that one of the two commits at most. In an
+aspen-sqlite database what is found is final once a later commit to it succeeded. `run` has no such record; where a
+repeat matters, `transact` with one is used. This API has no recognition of its own (my call).
 
 ### Without aspen-sqlite
 

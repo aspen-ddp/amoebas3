@@ -31,8 +31,9 @@ The application is a gateway of the service, and every change passes the checks 
 key would pass: access, versioning, Object Lock, ACLs, tags, conditions and sizes.
 
 All names are in `io.github.aspen_ddp.amoebas3.transact`. The values they take, such as `ObjectTags`, `ObjectMetadata`,
-`ObjectLock` and `WritePrecondition`, are in `io.github.aspen_ddp.asyncs3.storage`, and `S3Error` is in
-`io.github.aspen_ddp.asyncs3.s3`. `GuideSuite` compiles the examples but those with aspen-sqlite.
+`ObjectLock` and `WritePrecondition`, are in `io.github.aspen_ddp.asyncs3.storage`. `S3Error` is in
+`io.github.aspen_ddp.asyncs3.s3`, and `ByteStream`, the body of a read, in `io.github.aspen_ddp.asyncs3.http`.
+`GuideSuite` compiles the examples but those with aspen-sqlite.
 
 ## What it takes
 
@@ -113,7 +114,19 @@ Aspen access.
 
 `condition` and `acl` are `Option`s, and so are `metadata` and `tags` of a `Copy` or a `Move`: give `Some(...)`. Tags
 are made by `ObjectTags.of(Seq("state" -> "signed"))`, which answers an `Either`, `Left` for tags that S3 does not
-allow.
+allow. Conditions and a lock, each in a change of its own:
+
+```scala
+def onlyIf(pdf: Array[Byte], etag: String, until: Instant): List[Change] = List(
+  Put("contracts", "42/signed.pdf", pdf, condition = Some(WritePrecondition.IfNoneMatch)),   // if none is there
+  Put("contracts", "42/signed.pdf", pdf, condition = Some(WritePrecondition.IfMatch(etag))), // over this one alone
+  Delete("drafts", "42.pdf", condition = Some(DeleteCondition(etag = Some(etag)))),
+  Put("contracts", "42/signed.pdf", pdf,
+    lock = ObjectLock(retention = Some(ObjectRetention(RetentionMode.Governance, until)))))
+```
+
+ETags have no quotes, and `"*"` is any object. A `DeleteCondition` may also name `lastModified` and `size`. All that
+are given must hold. A legal hold is `ObjectLock(hold = Some(LegalHold.On))`.
 
 `Requirement` is one of:
 
@@ -132,7 +145,10 @@ Some things to know:
   whose versions stay. (While versioning is suspended, the `null` version goes, as over HTTP.) In a bucket whose
   versioning was never set the object is gone
 - **A delete that finds nothing succeeds, but holds**: if somebody puts an object there before the commit, the
-  transaction aborts. So the application may record that the object is gone
+  transaction aborts. So the application may record that the object is gone. It writes nothing only if the bucket's
+  versioning was never set, or if the delete has a `versionId` or a `condition`. Else, in a bucket that keeps versions,
+  it puts a delete marker even where there is no object, as over HTTP, and answers the marker's version id. With a
+  `condition` it is refused (`PreconditionFailed`) if the current version is a delete marker
 - **A source is held too**: a copy is of the object as it is at the commit, else the transaction aborts
 - A `Copy` onto itself needs new `metadata`, or a `versionId`, which brings that version back. A `Move` onto itself is
   refused
@@ -230,8 +246,9 @@ Aspen refuses a transaction that a replay could apply twice (`UnpinnedTransactio
 nothing from you: `prepare` adds a pin, or marks the transaction `replaySafe`, and that holds for all of it, your part
 included.
 
-Changes that write nothing do not, such as a `Require`, or the delete of a missing key. Then your part must have a pin.
-`s3.run` needs none, and aspen-sqlite always has one.
+Changes that write nothing do not: a `Require`, or the delete of a missing key in a bucket whose versioning was never
+set, or with a `versionId` or a `condition`. (Where versions are kept, a plain delete writes a delete marker.) If a
+transaction has no other changes, your part must have a pin. `s3.run` needs none, and aspen-sqlite always has one.
 
 ### Failures
 
@@ -260,11 +277,47 @@ The commit fails as every commit in Aspen does:
 | `ConflictingRequirements` | two reads of one Aspen object found different states, which shows only now. Rare. Nothing was stored | yes |
 | `CommitTooLate` | the minute passed. Nothing was stored | no |
 | `TransactionSizeLimitExceeded` | over 32 MiB for a store. Nothing was stored | no |
-| `TransactionOutcomeUnknown` | it may have been stored, all of it, or not | **no**: look first |
+| `TransactionOutcomeUnknown` | it may have been stored, all of it, or not, or may still be | **only if the block excludes the first attempt**, see below |
 
-**After an unknown outcome, look at your own data.** Your changes and the S3 changes are stored together or not at all,
-so one tells of the other. A plain rerun could put an object twice. Write something that only this transaction writes,
-such as a row or a key with an id chosen before the first run, and look for it.
+### After an unknown outcome
+
+Your changes and the S3 changes are stored together or not at all, so one tells of the other. Let the transaction write
+a record under an id that is chosen once, before the first attempt. Then:
+
+- **Finding the record proves that the transaction committed. Not finding it proves nothing**: the transaction may still
+  commit. Who then just runs the block again may have both commit, and the changes made twice
+- **A rerun must exclude the first attempt**: it uses the same id, and the transaction itself requires that the id is
+  absent. In Aspen that is an insert with `DoesNotExist`, in SQL a primary key. At most one of the two then commits,
+  whichever comes first
+
+```scala
+/** Whether this call stored them: false if an earlier call with the same `id` did */
+def signOnce(records: KeyValueObjectPointer, id: Key, pdf: Array[Byte]): Future[Boolean] =
+  s3.transact: tx =>
+    given Transaction = tx
+    client.read(records).flatMap: found =>
+      if found.contents.contains(id) then
+        Future.successful(false)                       // stored by an earlier call: this one changes nothing
+      else
+        tx.update(records, None, None, List(KeyValueUpdate.DoesNotExist(id)), List(Insert(id, Array[Byte]())))
+        s3.prepare(
+          Put("contracts", "42/signed.pdf", pdf),
+          Move("drafts" -> "42.pdf", "archive" -> "42.pdf")).map(_ => true)
+```
+
+Choose the id once, `val id = Key(UUID.randomUUID())`, and after a `TransactionOutcomeUnknown` call `signOnce` again
+with the same `id`. If it answers, the changes are stored, once.
+
+- The requirement does the work. The read before it only ends the rerun when the record is there, as an abort for the
+  record would otherwise be taken for a conflict and repeated for 10 s
+- If the call fails, whatever the failure, the first attempt is as unknown as before. A `ChangeRefused` can even come
+  of it: it committed after the read of `records`, and the draft is gone. Call again, with the same `id`.
+  To give up instead, insert the record alone, under the same requirement, in a transaction marked `replaySafe`: once
+  that committed, the first attempt cannot
+- Do not delete a record while an attempt with its id may be pending or may be made again: without the record, both can
+  commit
+- The object `records` holds only so many keys. For many records use a B+tree of your own, inserting with the
+  requirement that the key does not exist
 
 ## `transact` and `run`: a transaction made for you
 
@@ -305,6 +358,9 @@ def orConflict[T](mine: Future[T]): Future[T] = mine.recoverWith:
 s3.run(Move("drafts" -> "42.pdf", "archive" -> "42.pdf"))
 ```
 
+After an unknown outcome of `s3.run` there is no data of yours to look at. Where making the changes twice matters, use
+`s3.transact` with a record, as in [`signOnce`](#after-an-unknown-outcome).
+
 Do not use `transactUntilSuccessful` of the `AspenClient` around `prepare`: it would repeat a refusal for ever, and run
 again after an unknown outcome.
 
@@ -315,7 +371,7 @@ again after an unknown outcome.
 | `s3.get(bucket, key, versionId, range)` | the object: `info`, `range` and `body` |
 | `s3.head(bucket, key, versionId)` | its info |
 | `s3.list(bucket, prefix, delimiter, after, maxKeys)` | a page of objects, at most 1000. The next begins after `nextAfter` |
-| `s3.listVersions(bucket, prefix, delimiter, afterKey, afterVersionId, maxKeys)` | the same of versions and delete markers |
+| `s3.listVersions(bucket, prefix, delimiter, afterKey, afterVersionId, maxKeys)` | the same of versions and delete markers. For the next page give both `nextAfterKey` and `nextAfterVersionId`: with the key alone, the rest of that key's versions is skipped |
 
 They are requests of their own, judged as the account's, and fail with the `S3Error` that HTTP would answer. The body of
 a `get` streams: read it to its end, or call `cancel()` on it.
@@ -365,12 +421,16 @@ A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. 
 
   | Failure | Is |
   |---|---|
+  | `DatabaseConflict` | other commits kept changing the database until `retryTimeout`. Nothing was stored |
   | `RequirementFailed` | a conflict over the S3 changes, or others of yours, that lasted for `retryTimeout` |
   | `CommitTooLarge` | `TransactionSizeLimitExceeded` |
   | `CommitFailed`, caused by a `CommitTooLate` | the minute passed |
   | `CommitFailed`, caused by a `ConflictingRequirements` | a conflict that is not run again. Nothing was stored, so call it again |
-  | `CommitOutcomeUnknown` | the outcome is not known. Look at the row that the block writes |
+  | `CommitOutcomeUnknown` | the outcome is not known. A row that the block writes under an id chosen before proves that it committed. That there is none is final only once a later commit to this database has succeeded |
 
+- After a `CommitOutcomeUnknown`, call `transact` again with the same id, as the primary key of a row that the block
+  inserts, and let the block first look for that row, and change nothing if it is there. See
+  [above](#after-an-unknown-outcome)
 - While the block runs, no other writer of this process gets at the database. A `prepare` takes several reads, so do
   what you can before `transact`
 - `AspenSqlite.transact` over several databases works the same way. The option is that of the first database's store
