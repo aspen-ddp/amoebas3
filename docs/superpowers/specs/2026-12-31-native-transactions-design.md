@@ -85,7 +85,7 @@ Names are my call. Everything public is in a new package, `transact`; the rest s
   without it. `Version` means that this version is the current one
 - A `Move` in a bucket that keeps versions leaves a delete marker over the source, whose versions stay. Without
   versioning the source is gone
-- A copy's source may be of any size. `Copy` onto itself is allowed only where CopyObject allows it
+- A copy's source may be of up to 5 GiB, CopyObject's own limit, however many segments it has. `Copy` onto itself is allowed only where CopyObject allows it
 
 ### Rules of `prepare`
 
