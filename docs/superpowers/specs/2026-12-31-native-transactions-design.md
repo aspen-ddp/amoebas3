@@ -192,6 +192,13 @@ too: the key stays present, or a tombstone, until the replay window has closed, 
 `prepare` that writes nothing, as it only requires or finds nothing to delete, marks nothing, and the application's part
 must have a pin. aspen-sqlite's always has. A delete marker put at an absent key is a write as a put is, and is marked.
 
+**First nodes** (found while building it). The first entry of a bucket's tree also writes the tree's root into the
+bucket's record, and the records of two buckets may be in one node, which a transaction updates once. So if one
+transaction would make the first nodes of several trees, `prepare` gives all but one of them an empty node beforehand,
+each in a small transaction of its own, once nothing is refused any more. S3 shows nothing of it, and it stays if the
+application's transaction aborts. In a bucket whose tree has no node yet, "nothing is there" is guarded by the bucket's
+record, so until the first object any change of the record, a grant too, makes such a transaction run again.
+
 **Size.** Aspen allows 32 MiB per store and transaction. An erasure-coded data pool gives each store a part of every
 segment, a replicated one all of it. A transaction over that fails as it is committed (`TransactionSizeLimitExceeded`,
 or aspen-sqlite's `CommitTooLarge`). A put over the bucket's segment size is EntityTooLarge.
