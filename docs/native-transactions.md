@@ -162,9 +162,14 @@ Some things to know:
 - **A delete that finds nothing succeeds, but holds**: if somebody puts an object there before the commit, the
   transaction aborts. So the application may record that the object is gone. It writes nothing only if the bucket's
   versioning was never set, or if the delete has a `versionId` or a `condition`. Else, in a bucket that keeps versions,
-  it puts a delete marker even where there is no object, as over HTTP, and answers the marker's version id. With a
-  `condition` it is refused (`PreconditionFailed`) if the current version is a delete marker
+  it puts a delete marker even where there is no object, as over HTTP, and answers the marker's version id
+- **The `condition` of a `Delete`** without a `versionId` is judged on the current version, and refused
+  (`PreconditionFailed`) if that is a delete marker. With a `versionId` it is judged on the version named. If that is a
+  delete marker, the condition is not judged at all, and the marker is deleted
 - **A source is held too**: a copy is of the object as it is at the commit, else the transaction aborts
+- A `Copy` or `Move` of an object with tags that the account may not read is refused with `AccessDenied`. The message
+  says to send the header `x-amz-tagging-directive: REPLACE`. Here that means to give `tags = Some(...)`, which may be
+  `ObjectTags.Empty`
 - A `Copy` onto itself needs new `metadata`, or a `versionId`, which brings that version back. A `Move` onto itself is
   refused
 
@@ -235,7 +240,11 @@ The rules:
   `CommitTooLate`. So do slow work before `prepare`, and wait for no user after it
 - **All or nothing**: any failure of `prepare` has aborted the transaction. If the block swallows the failure, the
   commit fails all the same
-- **Do not block the client's threads.** The futures of a session run on the client's `clientContext`
+- **Do not block the client's threads.** The futures of a session run on the client's `clientContext`. `prepare` itself
+  computes there the MD5 and the CRC64 of each `Put`, which keeps a thread busy, for about 12 ms for 8 MiB on a fast
+  machine. A client made by `ClientSession` has three threads. So a few large puts at once, in one transaction or in
+  several, take all of them for that long, and whatever else the process does with Aspen waits. If that matters, do not
+  make many large puts at the same time
 
 What changes between `prepare` and the commit:
 
@@ -438,7 +447,7 @@ A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. 
 
   | Failure | Is |
   |---|---|
-  | `DatabaseConflict` | other commits kept changing the database until `retryTimeout`. Nothing was stored |
+  | `DatabaseConflict` | until `retryTimeout`, other commits kept changing the database, or, rarely, the freeing of its old pages got in the way, or preparing the commit kept failing. The cause says which. Nothing was stored |
   | `RequirementFailed` | a conflict over the S3 changes, or others of yours, that lasted for `retryTimeout` |
   | `WriterTimeout` | other writers of this process kept the database for longer than `writerTimeout`, 10 s by default. Nothing was stored, so call it again |
   | `CommitTooLarge` | `TransactionSizeLimitExceeded` |
