@@ -13,7 +13,6 @@
 ## Global Constraints
 
 - "L" is `/home/rakis/devel/async-s3-server`, "A" is `/home/rakis/devel/amoebas3`, "Q" is `/home/rakis/devel/aspen-sqlite`. Commit on `main` in each; no branches or worktrees; do not push
-- Q's `README.md` has uncommitted changes of the user's. Never commit, stage or revert them (see Task 9)
 - Commit messages end with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`
 - Scala 3 quiet syntax, indented `if/then/else`, lines up to 120 characters, comments in the style of their file
 - `sbt publishLocal` in L after Task 1, and in Q after Task 8, or A builds against old jars
@@ -472,6 +471,6 @@ sbt publishLocal
 
 - [ ] **Step 4: Run it:** `scripts/native.sh`. Expected: `PASS native`. Then `scripts/s3-tests.sh` and `scripts/versioning.sh`, as HTTP's write path was split. Expected: both pass
 
-- [ ] **Step 5: Document** the script in A's `CLAUDE.md` and the result in `README.md`. In Q's `README.md`, *Reaching outside Aspen* says that an S3 store on Aspen can take part, with a link to the guide. The file has the user's uncommitted text: edit the working tree only, leave it uncommitted, and say so in the report
+- [ ] **Step 5: Document** the script in A's `CLAUDE.md` and the result in `README.md`. In Q's `README.md`, *Reaching outside Aspen* says that an S3 store on Aspen can take part, with a link to the guide.
 
-- [ ] **Step 6: Commit** in A: `git commit -m "test: an application's S3 and SQL changes survive kills together on real hosts"`
+- [ ] **Step 6: Commit** in A: `git commit -m "test: an application's S3 and SQL changes survive kills together on real hosts"`, and in Q: `git commit -m "docs: an S3 store on Aspen can take part in a transaction"`
