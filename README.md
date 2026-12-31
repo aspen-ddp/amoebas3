@@ -62,6 +62,8 @@ Work in progress. Implemented so far:
   Lock below). Validated on three real host processes on 2026-12-30 with `scripts/object-lock.sh`, which kills a gateway
   amid writes, locks and deletes of a few keys, the mc smoke test, and the s3-tests of the library's three lists:
   521 of all 998 passed
+- Native transactions: a Scala application on Aspen changes S3 objects in the same Aspen transaction as its own data
+  (see Native transactions below). Tested on Aspen's in-memory system, not yet on real host processes
 - Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
   0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
   cycle with small data on three real host processes on 2026-12-29, as did the library's other eight clients. All
@@ -512,6 +514,30 @@ Two options of `serve`:
 - `--lifecycle-day <duration>` (default 1 day, at least 1 s): how long a day of a rule lasts. **For tests only**: with
   less, objects are deleted far too soon, and `serve` logs a warning. It must be the same on every gateway of a service.
   Dates, and the `x-amz-expiration` header, do not go by it
+
+## Native transactions
+
+A Scala application on Aspen can put, copy, move and delete S3 objects in the same Aspen transaction as its own changes,
+such as those of an aspen-sqlite database: all of it is stored, or none. The application runs a gateway of the service
+in its own process, with or without the HTTP listener, and acts as the account of an access key, under the rules that
+hold for HTTP requests:
+
+```scala
+s3.transact: tx =>
+  given Transaction = tx
+  for
+    state   <- client.read(counter)
+    results <- s3.prepare(
+      Put("contracts", "42/signed.pdf", pdf),
+      Move("drafts" -> "42.pdf", "archive" -> "42.pdf"))
+  yield
+    tx.overwrite(counter, state.revision, incremented(state.data))
+    results.head
+```
+
+A put is of up to one segment (8 MiB at most), a transaction of up to 100 changes and 32 MiB for each Aspen store.
+[The guide](docs/native-transactions.md) has the details: the changes, the failures and which of them to try again, and
+what an application must take care of.
 
 ## Deploying: amoebas3's jar on the Aspen hosts
 
