@@ -12,8 +12,9 @@ import io.github.aspen_ddp.asyncs3.storage.BucketVersioning.{Enabled, Suspended}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 /** What happens between `prepare` and the commit, or between the reads of `prepare` */
@@ -76,6 +77,115 @@ class PrepareRaceSuite extends TransactFixtures:
       conditional = Delete(Bucket, "none", condition = Some(DeleteCondition(etag = Some("*"))))
       _ <- aborts(s, conditional)(s.httpPut(Bucket, "none", Newer))
     yield ()
+
+  prepares("a change of a copy's source aborts the commit"): s =>
+    def tag(key: String, id: Option[String] = None): Future[Any] = s.f.tagged(key, id, "a" -> "1")
+    val changes = List[String => Future[Any]](s.httpPut(Bucket, _, Newer), s.f.remove(_), tag(_))
+    each(Sizes): (form, size) =>
+      each(changes.zipWithIndex): (change, i) =>
+        val key = s"$form$i"
+        for
+          _ <- s.httpPut(Bucket, key, bytesOf(size, 1))
+          _ <- aborts(s, Copy(Bucket -> key, Bucket -> "copy"))(change(key))
+          _ <- s.httpPut(Bucket, key, bytesOf(size, 1))
+          _ <- aborts(s, Move(Bucket -> key, OtherBucket -> "copy"))(change(key))
+          _ <- s.httpPut(Bucket, key, bytesOf(size, 1))
+          // Its data is taken over
+          _ <- aborts(s, Copy(Bucket -> key, Bucket -> key, metadata = Some(ObjectMetadata())))(change(key))
+        yield ()
+
+  prepares("a copied version deleted, tagged or current again, or archived since, aborts the commit"): s =>
+    each(Sizes): (form, size) =>
+      def versions(name: String): Future[(Option[String], Option[String])] =
+        for
+          a <- s.httpPut(Bucket, name, bytesOf(size, 1))
+          b <- s.httpPut(Bucket, name, bytesOf(size, 2))
+        yield
+          (a.versionId, b.versionId)
+      def raced(name: String)(change: (Option[String], Option[String]) => Future[Any]): Future[Any] =
+        val key = s"$form $name"
+        for
+          (a, b) <- versions(key)
+          _ <- aborts(s, Copy(Bucket -> key, OtherBucket -> "copy", a))(change(a, b))
+        yield ()
+      for
+        _ <- s.f.turn(Enabled)
+        _ <- raced("deleted")((a, _) => s.f.remove(s"$form deleted", a))
+        _ <- raced("tagged")((a, _) => s.f.tagged(s"$form tagged", a, "a" -> "1"))
+        _ <- raced("current again")((_, b) => s.f.remove(s"$form current again", b))
+        (_, b) <- versions(s"$form archived")
+        _ <- aborts(s, Copy(Bucket -> s"$form archived", OtherBucket -> "copy", b)):
+          s.httpPut(Bucket, s"$form archived", Newer)
+      yield ()
+
+  prepares("another copy of a root object aborts the commit of its count"): s =>
+    for
+      _ <- s.httpPut(Bucket, "k", bytesOf(Segment + 10, 1))
+      _ <- aborts(s, Copy(Bucket -> "k", Bucket -> "a"))(s.f.copy("k", "b"))
+      count <- s.countOf(Bucket, "k")
+    yield
+      count shouldBe 2
+
+  prepares("a copy's source deleted and freed before its data is read is S3Conflict"): s =>
+    each(Sizes.tail): (form, size) =>
+      each(List(false, true)): recreated =>
+        val key = s"$form$recreated"
+        for
+          _ <- s.httpPut(Bucket, key, bytesOf(size, 1))
+          _ = s.store.beforeSourceData = () =>
+            s.store.beforeSourceData = () => Future.unit
+            for
+              _ <- s.f.remove(key)
+              _ <- s.f.drain()
+              _ <- if recreated then s.httpPut(Bucket, key, Newer) else Future.unit
+            yield ()
+          err <- s.transact(Copy(Bucket -> key, Bucket -> "copy"), Put(OtherBucket, "a", Bytes)).failed
+        yield
+          err shouldBe an [S3Conflict]
+
+  prepares("versions of one key found otherwise than it was read first are S3Conflict"): s =>
+    for
+      _ <- s.f.turn(Enabled)
+      a <- s.httpPut(Bucket, "k", Bytes)
+      _ <- s.httpPut(Bucket, "k", Newer)
+      _ = s.store.beforeIndexRead = _ =>
+        s.store.beforeIndexRead = _ => Future.unit
+        s.httpPut(Bucket, "k", Bytes)
+      index <- s.transact(Copy(Bucket -> "k", Bucket -> "copy", a.versionId)).failed
+    yield
+      index shouldBe an [S3Conflict]
+
+  prepares("a version changed between its reads by a copy and another change is S3Conflict"): s =>
+    for
+      _ <- s.f.turn(Enabled)
+      a <- s.httpPut(Bucket, "k", Bytes)
+      _ <- s.httpPut(Bucket, "k", Newer)
+      others = List(Copy(Bucket -> "k", Bucket -> "b", a.versionId), Delete(Bucket, "k", a.versionId))
+      failures <- each(others): other =>
+        // The other change waits to read the versions tree until the copy has read it and the version is changed
+        val waits, changed = Promise[Unit]()
+        s.store.betweenTrees = _ => if waits.trySuccess(()) then changed.future else Future.unit
+        val steps = Step.of(List(Copy(Bucket -> "k", Bucket -> "a", a.versionId), other), Owner, Instant.now())
+          .toOption.get
+        val copy = steps.head.asInstanceOf[Step.Copy]
+        val gated = copy.copy(reading = new Step.Reading:
+          def apply[T](read: => Future[T]): Future[T] =
+            for
+              _ <- waits.future
+              found <- copy.reading(read)
+              _ <- s.f.tagged("k", a.versionId, "a" -> other.getClass.getSimpleName)
+            yield
+              changed.success(())
+              found)
+        client.transact: tx =>
+          given Transaction = tx
+          s.changeOwn().flatMap(_ => s.seams().prepare(gated +: steps.tail))
+        .failed
+      _ = s.store.betweenTrees = _ => Future.unit
+      objects <- s.f.objects
+    yield
+      failures.foreach(_ shouldBe an [S3Conflict])
+      objects shouldBe Vector("k")
 
   prepares("a legal hold put on the version that is replaced or deleted aborts the commit"): s =>
     def hold(key: String): Future[Any] =

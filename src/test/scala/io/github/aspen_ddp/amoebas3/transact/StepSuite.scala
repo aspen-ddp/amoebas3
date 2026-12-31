@@ -43,6 +43,58 @@ class StepSuite extends AnyFunSuite with Matchers:
     of(Require("bucket-a", "a", Requirement.Exists), Require("bucket-a", "a", Requirement.Matches("x")))
       .isRight shouldBe true
 
+  test("a move writes both its keys"):
+    val move = Move("bucket-a" -> "a", "bucket-b" -> "b")
+    of(move).map(_.map(_.index)) shouldBe Right(Vector(0, 0))
+    refusal(put("a"), move) shouldBe (1, "InvalidRequest")
+    refusal(move, Put("bucket-b", "b", Some1)) shouldBe (1, "InvalidRequest")
+    refusal(move, Delete("bucket-a", "a")) shouldBe (1, "InvalidRequest")
+    refusal(Move("bucket-a" -> "a", "bucket-a" -> "c"), Move("bucket-a" -> "b", "bucket-a" -> "c")) shouldBe
+      (1, "InvalidRequest")
+    of(move, put("b"), Move("bucket-a" -> "c", "bucket-a" -> "d")).isRight shouldBe true
+
+  test("a move onto itself is refused, with new metadata too"):
+    val onto = Move("bucket-a" -> "a", "bucket-a" -> "a")
+    refusal(put("b"), onto) shouldBe (1, "InvalidRequest")
+    refusal(put("b"), onto.copy(metadata = Some(ObjectMetadata()))) shouldBe (1, "InvalidRequest")
+
+  test("a copy onto itself needs new metadata, or a version"):
+    val onto = Copy("bucket-a" -> "a", "bucket-a" -> "a")
+    refusal(onto) shouldBe (0, "InvalidRequest")
+    refusal(onto.copy(tags = Some(ObjectTags.Empty))) shouldBe (0, "InvalidRequest")
+    of(onto.copy(metadata = Some(ObjectMetadata()))).isRight shouldBe true
+    of(onto.copy(versionId = Some("null"))).isRight shouldBe true
+
+  test("a copy comes before the change that writes its source, unless it names a version"):
+    val copy = Copy("bucket-a" -> "a", "bucket-a" -> "old")
+    of(copy, put("a")).isRight shouldBe true
+    of(copy, Copy("bucket-a" -> "a", "bucket-b" -> "a"), Delete("bucket-a", "a")).isRight shouldBe true
+    of(Put("bucket-b", "a", Some1), Require("bucket-a", "a", Requirement.Exists), copy).isRight shouldBe true
+    refusal(put("a"), copy) shouldBe (1, "InvalidRequest")
+    refusal(Delete("bucket-a", "a"), copy) shouldBe (1, "InvalidRequest")
+    refusal(Move("bucket-a" -> "a", "bucket-a" -> "b"), copy) shouldBe (1, "InvalidRequest")
+    refusal(Move("bucket-b" -> "a", "bucket-a" -> "a"), copy) shouldBe (1, "InvalidRequest")
+    of(put("a"), copy.copy(versionId = Some("null"))).isRight shouldBe true
+
+  test("a copy is judged as a request, and has what a request has"):
+    val copy = Copy("bucket-a" -> "a", "bucket-b" -> "b")
+    refusal(put("x"), copy.copy(from = "bucket-a" -> "")) shouldBe (1, "InvalidArgument")
+    refusal(put("x"), copy.copy(to = "bucket-a" -> "k" * 1025)) shouldBe (1, "KeyTooLongError")
+    refusal(put("x"), copy.copy(tags = Some(ObjectTags.stored(Vector.tabulate(11)(i => s"t$i" -> "v"))))) shouldBe
+      (1, "InvalidTag")
+    refusal(put("x"), copy.copy(metadata = Some(ObjectMetadata(user = Vector("a b" -> "x"))))) shouldBe
+      (1, "InvalidArgument")
+    refusal(put("x"), copy.copy(lock = retention(Now))) shouldBe (1, "InvalidArgument")
+    of(copy.copy(versionId = Some("v"), metadata = Some(ObjectMetadata(user = Vector("Name" -> "x"))),
+        lock = retention(Now.plusNanos(1999999)))) match
+      case Right(Vector(step: Step.Copy)) =>
+        step.request.source shouldBe CopySource("bucket-a", "a", Some("v"))
+        (step.request.bucket, step.request.key, step.request.owner) shouldBe ("bucket-b", "b", Owner)
+        step.request.metadata.map(_.user) shouldBe Some(Vector("name" -> "x"))
+        step.request.tags shouldBe None
+        step.request.lock shouldBe retention(Now.plusMillis(1))
+      case other => fail(s"$other")
+
   test("what a request could not carry is refused, with the index of its change"):
     val tags = ObjectTags.stored(Vector.tabulate(11)(i => s"t$i" -> "v"))
     refusal(put("a"), put("b").copy(tags = tags)) shouldBe (1, "InvalidTag")

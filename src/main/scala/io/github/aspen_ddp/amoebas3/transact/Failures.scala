@@ -16,6 +16,8 @@ object ChangeRefused:
   /** What a message says of `change`: not its content */
   private def shown(change: Change): String = change match
     case Put(bucket, key, _, _, _, _, _, _) => s"Put of $bucket/$key"
+    case Copy((from, source), (to, key), _, _, _, _, _, _) => s"Copy of $from/$source to $to/$key"
+    case Move((from, source), (to, key), _, _, _, _, _) => s"Move of $from/$source to $to/$key"
     case Delete(bucket, key, _, _, _) => s"Delete of $bucket/$key"
     case Require(bucket, key, requirement) => s"Require of $bucket/$key, $requirement"
 

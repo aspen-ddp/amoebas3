@@ -796,7 +796,7 @@ class ObjectStore(gateway: Gateway, buckets: BucketRegistry, private[amoebas3] v
       newSegment(record, DataBuffer(bytes))
 
   /** A new segment holding `bytes`, from the data allocator of the bucket `record` describes */
-  private[objects] def newSegment(record: BucketRecord, bytes: DataBuffer)(using Transaction)
+  private[amoebas3] def newSegment(record: BucketRecord, bytes: DataBuffer)(using Transaction)
       : Future[IndexValue.ObjectEntry.Data] =
     for
       allocator <- dataAllocator(record)

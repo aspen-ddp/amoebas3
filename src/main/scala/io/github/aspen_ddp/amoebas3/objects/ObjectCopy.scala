@@ -188,7 +188,7 @@ private[objects] final class ObjectCopy(store: ObjectStore, gateway: Gateway, bu
       : Future[SourceContent] =
     val from = request.source
     SourceContent.read(store, source, treeKeyOf(source, from.key),
-      () => store.readHeld(from.bucket, from.key, sourceCheck, from.versionId))
+      () => store.readHeld(from.bucket, from.key, sourceCheck, from.versionId), store.rootOf)
 
   /** Holds the source's entry at the revision read, in the tree it was read from, until the commit. After the target's
     * entry is staged: both may be in one node of one tree, whose update the guard then joins

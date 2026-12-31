@@ -28,9 +28,10 @@ private[amoebas3] object SourceContent:
   /** What a copy takes from `source`, at `treeKey` of its tree, whose data it does not take over. Data found freed
     * means that the source was replaced or deleted since its entry was read, and that the grace period passed:
     * KeyNotAtRevision, so the caller starts again. If the entry is still the one read, by `again`, the object is
-    * damaged and the read's failure stands
+    * damaged and the read's failure stands. `rootOf` is `ObjectStore.rootOf`, for a caller that makes several copies
     */
-  def read(store: ObjectStore, source: HeldEntry, treeKey: Key, again: () => Future[HeldEntry])
+  def read(store: ObjectStore, source: HeldEntry, treeKey: Key, again: () => Future[HeldEntry],
+           rootOf: IndexValue.ObjectEntry => Future[Option[(KeyValueObjectPointer, RootInfo)]])
           (using ExecutionContext): Future[SourceContent] =
     val read = source.entry.data match
       case IndexValue.ObjectEntry.Data.Inline(_) => Future.successful(InEntry)
@@ -38,7 +39,7 @@ private[amoebas3] object SourceContent:
         val size = source.entry.size.toInt
         store.readSegment(DataObjectPointer(pointer.toByteArray), 0, size, size).map(Segment(_))
       case IndexValue.ObjectEntry.Data.RootObject(_) =>
-        store.rootOf(source.entry).map: root =>
+        rootOf(source.entry).map: root =>
           val (rootObject, info) = root.get
           Shared(rootObject, info)
       case IndexValue.ObjectEntry.Data.Empty =>

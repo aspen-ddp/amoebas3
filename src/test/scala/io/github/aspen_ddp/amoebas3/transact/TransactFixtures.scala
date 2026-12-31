@@ -7,7 +7,7 @@ import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketGrants, BucketReg
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, IndexValue}
 import io.github.aspen_ddp.amoebas3.credentials.{AccessKeys, AspenCredentialProvider}
 import io.github.aspen_ddp.amoebas3.gateway.{Caretaker, Gateway}
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, Versions, VersionFixtures}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, RootInfo, RootObjects, Versions, VersionFixtures}
 import io.github.aspen_ddp.asyncs3.auth.AccountId
 import io.github.aspen_ddp.asyncs3.body.BodyDigests
 import io.github.aspen_ddp.asyncs3.http.ByteStream
@@ -16,12 +16,13 @@ import io.github.aspen_ddp.asyncs3.storage.*
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
 
 import com.google.protobuf.ByteString
 
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
@@ -36,14 +37,33 @@ trait TransactFixtures extends VersionFixtures:
   val Reader: AccountId = AccountId.hashOf("reader")
   val Writer: AccountId = AccountId.hashOf("writer")
 
-  /** A store that notes the segments allocated through it, by transactions that commit or not */
+  /** A store that notes the segments allocated through it, by transactions that commit or not. `beforeSourceData` is
+    * called before a whole segment is read, and before a root object is, as a copy does once it has read its source's
+    * entry
+    */
   class NotingStore(gateway: Gateway, buckets: BucketRegistry) extends VersionSeams(gateway, buckets):
     val segments = new ConcurrentLinkedQueue[ByteString]
-    override private[amoebas3] def content(record: BucketRecord, bytes: Array[Byte])(using Transaction)
+    @volatile var beforeSourceData: () => Future[Any] = () => Future.unit
+    /** How often a root object was read */
+    val rootReads = new AtomicInteger
+
+    override private[amoebas3] def newSegment(record: BucketRecord, bytes: DataBuffer)(using Transaction)
         : Future[IndexValue.ObjectEntry.Data] =
-      super.content(record, bytes).map: data =>
+      super.newSegment(record, bytes).map: data =>
         data.segment.foreach(segments.add)
         data
+
+    override private[amoebas3] def readSegment(pointer: DataObjectPointer, offset: Int, length: Int,
+                                               segmentBytes: Int): Future[ByteBuffer] =
+      beforeSourceData().flatMap(_ => super.readSegment(pointer, offset, length, segmentBytes))
+
+    override private[amoebas3] def rootOf(entry: IndexValue.ObjectEntry)
+        : Future[Option[(KeyValueObjectPointer, RootInfo)]] =
+      if entry.data.isRootObject then
+        rootReads.incrementAndGet()
+        beforeSourceData().flatMap(_ => super.rootOf(entry))
+      else
+        super.rootOf(entry)
 
   /** A combining step that waits for `atPrepared` once all is staged */
   class SeamCombined(gateway: Gateway, buckets: BucketRegistry, store: NotingStore,
@@ -89,9 +109,9 @@ trait TransactFixtures extends VersionFixtures:
       store.put(PutObjectRequest(Authorize.Always, bucket, key, bytes.length, ByteStream(bytes),
         Future.successful(BodyDigests.of(bytes)), Owner, lock = lock))
 
-    def bytesAt(bucket: String, key: String): Future[Seq[Byte]] =
+    def bytesAt(bucket: String, key: String, versionId: Option[String] = None): Future[Seq[Byte]] =
       for
-        data <- store.get(GetObjectRequest(Authorize.Always, bucket, key, _ => Right(None)))
+        data <- store.get(GetObjectRequest(Authorize.Always, bucket, key, _ => Right(None), versionId))
         bytes <- ByteStream.readAll(data.body, 1L << 24)
       yield
         bytes.toSeq
@@ -124,8 +144,18 @@ trait TransactFixtures extends VersionFixtures:
       yield
         (number, a, b)
 
-    /** The segments, once the cleanup queue is empty, that are there and that no version names. Fails if one that a
-      * version names is gone
+    /** The count of the root object of the current version of `key` */
+    def countOf(bucket: String, key: String): Future[Long] =
+      for
+        record <- buckets.get(bucket, new AccessCheck(Authorize.Always))
+        held <- buckets.indexTree(bucket, record).get(IndexEntries.indexKey(key))
+        root = IndexEntries.rootObject(IndexEntries.parse(held.get.value.bytes).getEntry).get
+        info <- RootObjects.read(client, root, client.settledReader)
+      yield
+        info.count
+
+    /** The segments and root objects, once the cleanup queue is empty, that are there and that no version names. Fails
+      * if one that a version names is gone, and if a root object does not count the versions that name it
       */
     def leaked(): Future[Seq[ObjectPointer]] =
       def isThere(segment: ByteString): Future[Boolean] =
@@ -135,10 +165,15 @@ trait TransactFixtures extends VersionFixtures:
         _ <- f.drain()
         buckets <- Future.traverse(List(Bucket, OtherBucket)): name =>
           stored(name).recover { case _: S3Error.NoSuchBucket => Map.empty }
-        named = buckets.flatMap(_.values).flatMap(bytes => IndexEntries.parse(bytes.toArray).value.entry)
-          .flatMap(_.data.segment).toSet
-        there <- each(store.segments.asScala.toSet.union(named).toSeq)(s => isThere(s).map(s -> _))
+        entries = buckets.flatMap(_.values).flatMap(bytes => IndexEntries.parse(bytes.toArray).value.entry)
+        named = entries.flatMap(dataOf).toSet
+        roots = store.staged.flatMap(_.entry.data.rootObject)
+        there <- each((store.segments.asScala.toSet ++ roots ++ named).toSeq)(s => isThere(s).map(s -> _))
+        naming = entries.flatMap(IndexEntries.rootObject).groupBy(identity)
+        counts <- each(naming.toSeq): (root, all) =>
+          RootObjects.read(client, root, client.settledReader).map(info => (root.id, all.size.toLong, info.count))
       yield
+        counts.filter((_, all, count) => all != count) shouldBe empty
         there.collect { case (segment, false) if named(segment) => segment } shouldBe empty
         there.collect { case (segment, true) if !named(segment) => ObjectPointer(segment.toByteArray) }
 

@@ -43,7 +43,17 @@ final class S3Session private[amoebas3] (credentials: CredentialProvider, access
             case Left((index, error)) => throw refusal(index, error)
             case Right(steps) => steps
 
-    combined.prepare(() => steps(), refusal).map(_.results.map(resultOf))
+    combined.prepare(() => steps(), refusal).map(prepared => resultsOf(asked, prepared.results))
+
+  /** The results of `changes`, by those of their steps, in order: a `Move` has two */
+  private def resultsOf(changes: Vector[Change], results: Vector[Combined.StepResult]): Vector[ChangeResult] =
+    val left = results.iterator.map(resultOf)
+    changes.map:
+      case _: Move =>
+        (left.next(), left.next()) match
+          case (ChangeResult.Written(info), ChangeResult.Deleted(source)) => ChangeResult.Moved(info, source)
+          case other => throw new IllegalStateException(s"A move is answered as $other")
+      case _ => left.next()
 
   private def resultOf(result: Combined.StepResult): ChangeResult = result match
     case Combined.StepResult.Written(info) => ChangeResult.Written(info)

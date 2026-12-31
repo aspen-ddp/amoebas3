@@ -225,6 +225,52 @@ class PlannedChangesSuite extends VersionFixtures:
       .apply: (key, _) =>
         ids(key).flatMap(named => each(named)(id => f.remove(key, Some(id)))).map(shown)
 
+  // -- Data taken over --
+
+  for state <- List(None, Some(Suspended)); (form, size) <- Sizes.tail do
+    tested(s"a planned write that takes the data over frees none of it, versioning ${state.getOrElse("never set")}, " +
+        s"of the $form"): f =>
+      for
+        _ <- state.fold(Future.unit)(_ => f.turn(Enabled))
+        // Of an id, which stays
+        _ <- state.fold(Future.unit)(_ => f.put("k", bytesOf(size, 1)).map(_ => ()))
+        _ <- state.fold(Future.unit)(f.turn)
+        _ <- f.put("k", bytesOf(size, 2))
+        record <- recordOf(f)
+        held <- f.versionsOf("k").map(_.head)
+        entry = IndexEntries.copyEntry(held.entry, Owner, Some(ObjectMetadata(contentType = Some("a/b"))), ObjectAcl(),
+          None, UUID.randomUUID(), System.currentTimeMillis(), held.entry.data)
+        seen <- f.store.versions.reads.view(Bucket, record, "k", VersionChange.Write(entry))
+        freeing <- f.store.versions.planWrite(Bucket, record, "k", seen, entry, None, takesOver = false)
+        write <- f.store.versions.planWrite(Bucket, record, "k", seen, entry, None, takesOver = true)
+        _ <- commit(f, record, "k", seen, write.plan)()
+        _ <- waitForTransactionsToComplete()
+        frees <- f.frees
+        _ <- f.drain()
+        contents <- f.contents("k")
+        head <- f.head("k")
+        counts <- f.versionsOf("k").flatMap(countsOf)
+      yield
+        // The plan would have freed it, so it is the flag that keeps it
+        freeing.plan.freed should have size 1
+        write.plan.freed shouldBe empty
+        frees shouldBe empty
+        contents shouldBe (2 :: state.toList.map(_ => 1)).map(bytesOf(size, _).toSeq).toVector
+        head.metadata.contentType shouldBe Some("a/b")
+        counts shouldBe (if form == "root object" then Set(1L) else Set.empty)
+
+  tested("a planned write over a version that it archives leaves its data to that version"): f =>
+    for
+      _ <- f.turn(Enabled)
+      _ <- f.put("k", bytesOf(5000, 1))
+      record <- recordOf(f)
+      (seen, write) <- planWrite(f, record, "k", entryOf(bytesOf(10, 2)))
+      held <- f.versionsOf("k").map(_.head)
+    yield
+      write.plan.freed shouldBe empty
+      SourceContent.isReplaced(ObjectStore.HeldEntry(record, held.value, seen.indexRevision.get, Place.Index),
+        record) shouldBe false
+
   // -- What plans refuse --
 
   tested("a planned removal of a locked version fails as ObjectLockRules.refusal, after its condition"): f =>

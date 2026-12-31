@@ -123,27 +123,37 @@ private[amoebas3] class VersionReads(gateway: Gateway, buckets: BucketRegistry, 
     */
   def read(name: String, record: BucketRecord, key: String, versionId: Option[String]): Future[HeldEntry] =
     versionId match
-      case None =>
-        readIndex(name, record, key).map: held =>
-          held.map(vs => (IndexEntries.parse(vs.value.bytes), vs.revision)) match
-            case Some((value, revision)) if value.value.isEntry =>
-              HeldEntry(record, value, revision, Place.Index)
-            case Some((value, _)) if value.value.isMarker =>
-              throw S3Error.NoSuchKey(key, marker = Some(Versions.shownId(value)))
-            case _ => throw S3Error.NoSuchKey(key)
-      case Some(asked) =>
-        for
-          named <- Named.parse(asked)
-          found <- find(name, record, key, named):
-            case (_, Target.Current(held)) => Future.successful(Some(held -> Place.Index))
-            case (_, Target.Archived(id)) =>
-              lookUp(name, record, key, Set(id)).map(_.get(id).filter(answers(named, _)).map(_ -> Place.Archive(id)))
-        yield
-          val (held, place) = found.getOrElse(throw S3Error.NoSuchVersion(key, asked))
-          val value = held.readable
-          value.value.marker.foreach: marker =>
-            throw S3Error.DeleteMarkerRead(asked, Instant.ofEpochMilli(marker.createdMillis))
-          HeldEntry(record, value, held.revision, place)
+      case None => readIndex(name, record, key).map(currentObject(record, key, _))
+      case Some(asked) => readNamed(name, record, key, asked)(_ => ())
+
+  /** `read` of the current version, where a settled read of the index found `held` */
+  private[amoebas3] def currentObject(record: BucketRecord, key: String, held: Option[ValueState]): HeldEntry =
+    held.map(vs => (IndexEntries.parse(vs.value.bytes), vs.revision)) match
+      case Some((value, revision)) if value.value.isEntry =>
+        HeldEntry(record, value, revision, Place.Index)
+      case Some((value, _)) if value.value.isMarker =>
+        throw S3Error.NoSuchKey(key, marker = Some(Versions.shownId(value)))
+      case _ => throw S3Error.NoSuchKey(key)
+
+  /** `read` of the version that `asked` names. `check` is given what each read of the index found by which it is looked
+    * for, and stops the search by throwing
+    */
+  private[amoebas3] def readNamed(name: String, record: BucketRecord, key: String, asked: String)
+                                 (check: Option[ValueState] => Unit): Future[HeldEntry] =
+    for
+      named <- Named.parse(asked)
+      found <- find(name, record, key, named): (index, target) =>
+        check(index)
+        target match
+          case Target.Current(held) => Future.successful(Some(held -> Place.Index))
+          case Target.Archived(id) =>
+            lookUp(name, record, key, Set(id)).map(_.get(id).filter(answers(named, _)).map(_ -> Place.Archive(id)))
+    yield
+      val (held, place) = found.getOrElse(throw S3Error.NoSuchVersion(key, asked))
+      val value = held.readable
+      value.value.marker.foreach: marker =>
+        throw S3Error.DeleteMarkerRead(asked, Instant.ofEpochMilli(marker.createdMillis))
+      HeldEntry(record, value, held.revision, place)
 
   /** What `look` makes of the version that `named` names, None if there is none. `look` is given what a settled read of
     * the index found, and where the version then is by that, and answers None if it is not there, by settled reads that

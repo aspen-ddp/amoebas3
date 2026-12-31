@@ -22,6 +22,24 @@ final case class Put(bucket: String, key: String, bytes: Array[Byte], condition:
 final case class Delete(bucket: String, key: String, versionId: Option[String] = None,
                         condition: Option[DeleteCondition] = None, bypassGovernance: Boolean = false) extends Change
 
+/** Makes the object `to` a copy of the object `from`, or of the version of it that `versionId` names, as a CopyObject
+  * does: each is a bucket and a key. The copy is of the object as it was before the transaction, of any size, and the
+  * transaction commits only if its source is still the same. Without `metadata` or `tags` it has those of the source,
+  * without `acl` it is private, and `condition` is judged on the current version of `to`. It must come before a change
+  * that writes `from`, unless it names a version
+  */
+final case class Copy(from: (String, String), to: (String, String), versionId: Option[String] = None,
+                      condition: Option[WritePrecondition] = None, metadata: Option[ObjectMetadata] = None,
+                      tags: Option[ObjectTags] = None, acl: Option[ObjectAcl] = None,
+                      lock: ObjectLock = ObjectLock.None) extends Change
+
+/** A `Copy` of the current version of `from` and a `Delete` of `from`, which writes both keys: in a bucket that keeps
+  * versions those of `from` stay, under a delete marker
+  */
+final case class Move(from: (String, String), to: (String, String), condition: Option[WritePrecondition] = None,
+                      metadata: Option[ObjectMetadata] = None, tags: Option[ObjectTags] = None,
+                      acl: Option[ObjectAcl] = None, lock: ObjectLock = ObjectLock.None) extends Change
+
 /** Changes nothing: the transaction commits only if the current version of `key` is as `requirement` says, and still
   * the one that was judged. It needs the right to read the object, as a HeadObject does
   */
@@ -43,6 +61,8 @@ enum ChangeResult:
   /** The object written, without its expiration */
   case Written(info: ObjectInfo)
   case Deleted(result: DeleteResult)
+  /** The object written by a `Move`, without its expiration, and what the delete of its `source` did */
+  case Moved(info: ObjectInfo, source: DeleteResult)
   /** The object that a `Require` found, as far as the account may see it, without its expiration; None: there is none
     */
   case Found(info: Option[ObjectInfo])

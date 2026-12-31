@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebas3.transact
 import io.github.aspen_ddp.amoebas3.bucket.{AccessCheck, BucketRegistry, BucketSetting, BucketSettings, StaleWritePath}
 import io.github.aspen_ddp.amoebas3.codec.{BucketRecord, CleanupEntry}
 import io.github.aspen_ddp.amoebas3.gateway.Gateway
-import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, VersionId, VersionPlan}
+import io.github.aspen_ddp.amoebas3.objects.{IndexEntries, ObjectStore, RootObjects, VersionId, VersionPlan}
 import io.github.aspen_ddp.amoebas3.tree.{HostEntryGone, RootField}
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage.{Authorize, DeleteResult, ObjectInfo}
@@ -11,7 +11,7 @@ import io.github.aspen_ddp.aspen.client.{AbortAfterCommit, ConflictingRequiremen
   TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAbsent, KeyNotAtRevision,
   RootAlreadyModified, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,10 +33,13 @@ private[amoebas3] object Combined:
   /** `error` refuses the step `index` */
   final case class StepRefused(index: Int, error: S3Error) extends Exception(error.getMessage, error)
 
-  /** `f`, an error of it that is a refusal, and not a failure of the service, being the one of the step `index` */
+  /** `f`, an error of it that is a refusal, and not a failure of the service, being the one of the step `index`.
+    * NotImplemented is one: of a copy whose target has too small segments
+    */
   private def refusing[T](index: => Int)(f: => Future[T])(using ExecutionContext): Future[T] =
     Future.delegate(f).recoverWith:
-      case err: S3Error if err.status < 500 => Future.failed(StepRefused(index, err))
+      case err: S3Error if err.status < 500 || err.isInstanceOf[S3Error.NotImplemented] =>
+        Future.failed(StepRefused(index, err))
 
   /** What `f` makes of each of `values`, all at once. Fails once all are done, with the failure of the first that has
     * one: nothing is then under way in the transaction any more, and which failure it is does not depend on timing
@@ -143,6 +146,8 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
     *  - each key is read once, by which all steps are judged. The update of it, or a guard, requires what was read
     *  - nothing is staged in a tree before every step was judged, but for the segments of puts, which a transaction
     *    that is aborted does not allocate
+    *  - the count of each root object that copies share is changed once, by all of them. What the transaction frees of
+    *    it is a cleanup, which lowers the count later
     *  - the cleanups come last, all in one update of one queue
     */
   private def stage(steps: Vector[Step])(using tx: Transaction): Future[Prepared] =
@@ -157,10 +162,12 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
       recordOf = records.toMap
       held <- together(keys): (bucket, key) =>
         store.confirmHeld(bucket, recordOf(bucket), IndexEntries.indexKey(key)).map((bucket, key) -> _)
-      ground = Ground(recordOf, held.toMap, now, UUID.randomUUID())
+      ground = Ground(recordOf, held.toMap, now, UUID.randomUUID(), new Contribution.Roots(store))
       made <- together(steps)(step => refusing(step.index)(contributions.of(step, ground)))
       plans = made.flatMap(_.plans)
       _ <- createFirstNodes(plans, recordOf)
+      _ = made.flatMap(_.references).groupBy(_.pointer.id).values.foreach: same =>
+        RootObjects.prepareChangeCount(same.head.pointer, same.head.info, same.size)
       cleanups <- together(names): (name, first) =>
         refusing(first)(stageBucket(name, recordOf(name), made, ground))
       _ <- if cleanups.exists(_.nonEmpty) then gateway.prepareQueueAll(cleanups.flatten.toList) else Future.unit
@@ -239,13 +246,22 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
   private def stageBucket(name: String, record: BucketRecord, made: Vector[Contribution], ground: Ground)
                          (using Transaction): Future[List[(CleanupEntry, Long)]] =
     val plans = made.flatMap(_.plans).filter(_.bucket == name)
-    val written = plans.filter(_.plan.index.isDefined).map(change => IndexEntries.indexKey(change.key)).toSet
+    // What the plans require of the keys that they write or remove
+    val written = plans.filter(_.plan.index.isDefined)
+      .map(change => IndexEntries.indexKey(change.key) -> change.seen.indexRevision).toMap
     val archived = plans.flatMap: change =>
-      (change.plan.archive.map(_._1) ++ change.plan.remove.map(_._1)).map(VersionId.treeKey(change.key, _))
-    .toSet
+      (change.plan.archive.map(_._1 -> None) ++ change.plan.remove.map((id, revision) => id -> Some(revision)))
+        .map((id, required) => VersionId.treeKey(change.key, id) -> required)
+    .toMap
 
-    def guard(guards: Vector[Guard], isWritten: Key => Boolean)(tree: => TieredKeyValueList): Future[Unit] =
-      val needed = guards.filter(g => g.bucket == name && !isWritten(g.key)).distinct.toList
+    // Of a key that was read more than once, as a version named by its id may be, all must have found the same
+    def guard(guards: Vector[Guard], required: Map[Key, Option[ObjectRevision]])
+             (tree: => TieredKeyValueList): Future[Unit] =
+      val asked = guards.filter(_.bucket == name).distinct
+      val expected = asked.map(g => g.key -> g.at).toMap ++ required
+      asked.find(g => expected(g.key) != g.at).foreach: g =>
+        throw KeyNotAtRevision(g.key, g.at.orElse(expected(g.key)).get)
+      val needed = asked.filterNot(g => required.contains(g.key)).toList
       if needed.isEmpty then
         Future.unit
       else
