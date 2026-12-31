@@ -33,16 +33,28 @@ key would pass: access, versioning, Object Lock, ACLs, tags, conditions and size
 All names are in `io.github.aspen_ddp.amoebas3.transact`. The values they take, such as `ObjectTags`, `ObjectMetadata`,
 `ObjectLock` and `WritePrecondition`, are in `io.github.aspen_ddp.asyncs3.storage`. `S3Error` is in
 `io.github.aspen_ddp.asyncs3.s3`, and `ByteStream`, the body of a read, in `io.github.aspen_ddp.asyncs3.http`.
-`GuideSuite` compiles the examples but those with aspen-sqlite.
+`GuideSuite` compiles the examples, but not that of making a client, nor those with aspen-sqlite. A whole application
+that has both, small and in use, is
+[`NativeApp`](../native-test/src/main/scala/io/github/aspen_ddp/amoebas3/nativetest/NativeApp.scala), which
+`scripts/native.sh` runs on real hosts and kills.
 
 ## What it takes
 
 - amoebas3 on the class path. It is not in a public repository yet: run `sbt publishLocal` in a checkout of it, after
   the same in Aspen and async-s3-server, and depend on `"io.github.aspen-ddp" %% "amoebas3" % "0.1-SNAPSHOT"`
-- An `AspenClient` made with amoebas3's types, `StaticTypeRegistry.factories`, among its `userTypeFactories`
+- An `AspenClient` made with amoebas3's types, `StaticTypeRegistry.factories`, among its `userTypeFactories`:
+
+  ```scala
+  val session = ClientSession.open(os.Path("/etc/my-app/aspen-client-config.yaml"), None)
+  val (client, network, _) = ClientSession.createAspenClient(session, None, StaticTypeRegistry.factories)
+  network.startIoThread(client)
+  ```
+
+  `ClientSession` is in `io.github.aspen_ddp.aspen.cmdline`, the toolkit of Aspen's own programs, and may still change.
+  Aspen's usage guide says how to do without it
 - Aspen hosts that load amoebas3's jar, as for `serve`: see
   [Deploying](../README.md#deploying-amoebas3s-jar-on-the-aspen-hosts). If the application has types of its own for the
-  hosts, its jars go into the same version directory
+  hosts, its jars go into the same version directory. aspen-sqlite has none, so its jar is not needed there
 - A service, an account, an access key and the buckets. `./amoebas3 service-create`, `account-create` and `key-create`
   make the first three. Buckets are created over S3, by any client
 
@@ -60,8 +72,8 @@ replace, runs bucket deletions and lifecycle rules, and looks after gateways of 
   it. Give a process the same name each time, rather than a new one. A second process of a name that is in use ends
   itself. `gateway-remove` retires a gateway that will not return
 - `start` completes once the gateway is loaded, and changes can be made from then on. `process.liveness` completes once
-  the process has taken the gateway's liveness stamp, and `process.settled` once its background work runs. Nothing needs
-  to wait for them
+  the process has taken the gateway's liveness stamp, and `process.settled` once its background work runs, which takes
+  up to half a minute with the default settings. Nothing needs to wait for them
 - **The process ends at once if it loses its stamp**, or cannot start its background work: by default the JVM is halted
   with exit code 3, without shutdown hooks. To do something else first, such as to log it your way, give `start` a third
   argument, `exit: String => Unit`. It must end the process: another may be running the gateway by then
@@ -77,6 +89,9 @@ replace, runs bucket deletions and lifecycle rules, and looks after gateways of 
 ```scala
 val s3: S3Session = process.as(config.accessKeyId)
 ```
+
+Reads need a session too, so a program that only reads S3 objects this way, such as one that checks them against a
+database, is also a gateway, under a name that no running process has.
 
 A session acts as the account that the access key belongs to, with that account's rights in each bucket. One can be used
 by any number of threads, and an application may have several, for several keys.
@@ -286,6 +301,8 @@ a record under an id that is chosen once, before the first attempt. Then:
 
 - **Finding the record proves that the transaction committed. Not finding it proves nothing**: the transaction may still
   commit. Who then just runs the block again may have both commit, and the changes made twice
+- **A process that was killed leaves the same behind**: a commit that it had begun may still be made after its next
+  start has read the old state
 - **A rerun must exclude the first attempt**: it uses the same id, and the transaction itself requires that the id is
   absent. In Aspen that is an insert with `DoesNotExist`, in SQL a primary key. At most one of the two then commits,
   whichever comes first
@@ -423,6 +440,7 @@ A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. 
   |---|---|
   | `DatabaseConflict` | other commits kept changing the database until `retryTimeout`. Nothing was stored |
   | `RequirementFailed` | a conflict over the S3 changes, or others of yours, that lasted for `retryTimeout` |
+  | `WriterTimeout` | other writers of this process kept the database for longer than `writerTimeout`, 10 s by default. Nothing was stored, so call it again |
   | `CommitTooLarge` | `TransactionSizeLimitExceeded` |
   | `CommitFailed`, caused by a `CommitTooLate` | the minute passed |
   | `CommitFailed`, caused by a `ConflictingRequirements` | a conflict that is not run again. Nothing was stored, so call it again |
@@ -431,6 +449,12 @@ A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. 
 - After a `CommitOutcomeUnknown`, call `transact` again with the same id, as the primary key of a row that the block
   inserts, and let the block first look for that row, and change nothing if it is there. See
   [above](#after-an-unknown-outcome)
+- A block that chooses its changes by a row, such as a `Move` from the bucket that the row names, can meet a
+  `ChangeRefused` though row and object never differ: an earlier transaction of unknown outcome, or of a process killed
+  since, committed after the block had read the row. Read the row again. If it has changed, so may the block run again.
+  If not, the refusal stands
+- To compare a database with its objects after a crash, first commit something to the database. From then on no earlier
+  transaction can commit, and what is read is final
 - While the block runs, no other writer of this process gets at the database. A `prepare` takes several reads, so do
   what you can before `transact`
 - `AspenSqlite.transact` over several databases works the same way. The option is that of the first database's store

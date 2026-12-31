@@ -2,6 +2,8 @@
 // (normally ../aspen and ../async-s3-server), and again after every change to them that should be seen here
 val aspenVersion   = "0.6-SNAPSHOT"
 val asyncS3Version = "0.1-SNAPSHOT"
+// Likewise ../aspen-sqlite, but only nativeTest needs it
+val aspenSqliteVersion = "0.1-SNAPSHOT"
 
 lazy val root = (project in file(".")).
   settings(
@@ -32,4 +34,20 @@ lazy val root = (project in file(".")).
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
     // Aspen's test fixtures: silences logging
     Test / testOptions += Tests.Setup(cl => cl.loadClass("io.github.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null)),
+  )
+
+// The application that scripts/native.sh runs on real hosts: a user of amoebas3 and of aspen-sqlite. root does not
+// aggregate it, so nothing but that script needs aspen-sqlite
+lazy val nativeTest = (project in file("native-test")).
+  dependsOn(root).
+  settings(
+    name           := "amoebas3-native-test",
+    version        := "0.1-SNAPSHOT",
+    scalaVersion   := "3.7.3",
+    organization   := "io.github.aspen-ddp",
+    publish / skip := true,
+
+    scalacOptions ++= Seq("-feature", "-deprecation"),
+
+    libraryDependencies += "io.github.aspen-ddp" %% "aspen-sqlite" % aspenSqliteVersion,
   )
