@@ -6,12 +6,13 @@ import io.github.aspen_ddp.amoebas3.codec.BucketRecord
 import io.github.aspen_ddp.amoebas3.service.Service
 import io.github.aspen_ddp.amoebas3.tree.RevisionRetry
 import io.github.aspen_ddp.asyncs3.s3.S3Error
-import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.common.objects.ObjectRevision
 
 import com.google.protobuf.ByteString
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
 
 private[amoebas3] object RecordChanges:
   /** `setting` set to `value` in the settings object, as `held` was read */
@@ -51,6 +52,22 @@ private[amoebas3] class RecordChanges(service: Service, buckets: BucketRegistry,
           else
             incarnation = Some(record.creationId)
             attempt(record, revision, retry)
+
+  /** The key of the lifecycle rules written anew, to the value held, or to none if it is missing: for `commit`, with a
+    * change of the versioning or of Object Lock. What goes by these, and commits later, guards that key
+    * (`BucketSettings.prepareGuardLifecycle`), and so aborts, while content writes over HTTP do not collide with it.
+    * `None` if the settings object is proven deleted, or its pointer damaged. One that merely cannot be read fails
+    */
+  def rulesAsHeld(bucket: String, record: BucketRecord): Future[Option[SettingChange]] =
+    val setting = BucketSetting.Lifecycle
+    settings.readObject(bucket, record, setting).map(Some(_)).recover:
+      case err: InvalidObject if err.provesDeletion => None
+      case _ if Try(Buckets.settingsObject(record)).isFailure => None
+    .flatMap:
+      case None => Future.successful(None)
+      case Some(held) =>
+        val value = held.contents.get(setting.key).fold(Array.emptyByteArray)(_.value.bytes)
+        settings.checkRoom(held, setting, value).map(_ => Some(SettingChange(held, setting, value)))
 
   /** The transaction of an attempt: `changed` in place of `record`, the record of `bucket` at `revision`, and with it
     * `setting`, if any, at the revision of its key: its pins. It guards the bucket live, or one that `closes` it not

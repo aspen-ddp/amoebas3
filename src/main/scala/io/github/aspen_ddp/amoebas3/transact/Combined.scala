@@ -146,7 +146,7 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
 
   /** All of `prepare` that reads and stages. The order matters:
     *  - a bucket's settings object is read before the record that everything goes by, so that no change of its
-    *    versioning is missed (`guarded`)
+    *    versioning or Object Lock settings is missed (`guarded`)
     *  - each key is read once, by which all steps are judged. The update of it, or a guard, requires what was read
     *  - nothing is staged in a tree before every step was judged, but for the segments of puts and copies,
     *    which a transaction that is aborted does not allocate
@@ -182,9 +182,9 @@ private[amoebas3] class Combined(gateway: Gateway, buckets: BucketRegistry, stor
 
   /** The record of the bucket `name`, by which all of `uses`, each with its step's index, are judged, once their
     * checks passed it. One that is written is guarded live, and the key of its lifecycle rules as it was before that
-    * record was read: a change of its versioning writes that key anew, so neither can have changed as the transaction
-    * commits. One that is only held is guarded live. Every record read is judged, though the one before it, of the
-    * same bucket, was passed
+    * record was read: a change of its versioning, or of its Object Lock settings, writes that key anew, so none of
+    * these can have changed as the transaction commits. One that is only held is guarded live. Every record read is
+    * judged, though the one before it, of the same bucket, was passed
     */
   private def guarded(name: String, uses: Vector[(Int, Use)])(using Transaction): Future[BucketRecord] =
     @volatile var refused = uses.head._1

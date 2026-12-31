@@ -216,8 +216,11 @@ Over HTTP that is a moment. Here the application decides, so what `prepare` went
   it. `prepare` does so too, at the revision read before the bucket's record is read. A change of versioning or of
   lifecycle rules then aborts the transaction, a conflict. Other content writes do not collide with it. A bucket whose
   settings object is lost or cannot be read fails `prepare`, as it could not be guarded (my call); HTTP still serves it
-- **Access, policy, ACL settings and default retention** are judged at `prepare`, and changes made after it do not stop
-  the commit, as HTTP lets a request that passed finish (my call). So a revoked grant can still be used for a minute
+- **Object Lock settings** are held the same way: turning Object Lock on, or changing the default retention, writes that
+  key anew too. Else a version could be stored without the retention that was in force by then, and without the room
+  for a lock
+- **Access, policy and ACL settings** are judged at `prepare`, and changes made after it do not stop the commit, as HTTP
+  lets a request that passed finish (my call). So a revoked grant can still be used for a minute
 - **Locks of versions** are in their entries, whose revision the transaction requires
 - **Times** are those of `prepare`: last-modified, retention dates, and when cleanup is due. The due times of freed data
   get the minute added, so that no reader loses any of `dataGracePeriod`

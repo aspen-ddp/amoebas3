@@ -23,10 +23,14 @@ class BucketObjectLock(service: Service, buckets: BucketRegistry, settings: Buck
     * so already are not written again. Fails as `BucketRegistry.get`, OperationAborted while the bucket is being
     * deleted, and InvalidBucketState unless its versioning is `Enabled`.
     *
-    * One transaction guards the bucket live and rewrites the record at the revision read, its pin. The versioning is
-    * judged at every attempt, on the very record that the transaction requires, as `BucketVersioning.set` judges Object
-    * Lock: neither change can pass the other. Settings found as wanted after an attempt of unknown outcome are success.
-    * The rest is as `RecordChanges.retrying` says
+    * One transaction guards the bucket live, rewrites the record at the revision read, its pin, and writes the key of
+    * the lifecycle rules anew, its value as it was (`RecordChanges.rulesAsHeld`), as `BucketVersioning.set` does. The
+    * changes of an application's transaction (`transact`) guard that key, so none that was judged by the settings of
+    * before commits after this. A bucket whose settings object is lost has its record changed alone.
+    *
+    * The versioning is judged at every attempt, on the very record that the transaction requires, as
+    * `BucketVersioning.set` judges Object Lock: neither change can pass the other. Settings found as wanted after an
+    * attempt of unknown outcome are success. The rest is as `RecordChanges.retrying` says
     */
   def set(bucket: String, check: AccessCheck, to: ObjectLockConfiguration): Future[Unit] =
     changes.retrying("bucket.objectLock", bucket, check): (record, revision, retry) =>
@@ -41,7 +45,9 @@ class BucketObjectLock(service: Service, buckets: BucketRegistry, settings: Buck
         ObjectLockRules.takesConfiguration(BucketVersioning.shown(record)) match
           case Left(refusal) => Future.failed(refusal)
           case Right(()) if changed == record => Future.unit
-          case Right(()) => changes.commit(bucket, record, revision, retry, changed, closes = false)(prepared())
+          case Right(()) =>
+            changes.rulesAsHeld(bucket, record).flatMap: rules =>
+              changes.commit(bucket, record, revision, retry, changed, closes = false, rules)(prepared())
 
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit

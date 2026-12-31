@@ -59,7 +59,7 @@ private[transact] object Contribution:
       * name, though the guard of the old one's tree holds until that is freed
       */
     case Live
-    /** To write there: `Live`, and the versioning that was read */
+    /** To write there: `Live`, and the versioning, the Object Lock settings and the lifecycle rules that were read */
     case Written
 
   /** `key` of `bucket`, which a step reads or writes. `authorize` is its check of the bucket, `hold` what it needs of

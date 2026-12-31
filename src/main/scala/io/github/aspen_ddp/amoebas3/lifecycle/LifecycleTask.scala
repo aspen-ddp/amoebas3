@@ -136,9 +136,9 @@ private[amoebas3] object LifecycleTask extends DurableTaskFactory:
   * once, and lost progress does no harm. Between the calls that delete, the record and the settings are read again; the
   * round ends if anything changed, if the gateway stops or if the cleanup is behind.
   *
-  * Setting the bucket's versioning writes the rules' key anew, too. A round reads the record once more after the
-  * settings object, so it knows of any versioning set before the revision it guards: none that takes the bucket for one
-  * without versions deletes anything once versioning was set.
+  * Setting the bucket's versioning or Object Lock writes the rules' key anew, too. A round reads the record once more
+  * after the settings object, so it knows of any versioning set before the revision it guards: none that takes the
+  * bucket for one without versions deletes anything once versioning was set.
   *
   * A round that fails, as when a read does, is made again after a backoff as the drainer's (`CleanupDrainer`). Once
   * rounds have failed for `giveUpAfter` with no progress between, the run is given up, logged, and is over: the next

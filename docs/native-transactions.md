@@ -243,9 +243,9 @@ What changes between `prepare` and the commit:
 |---|---|
 | An object that a change read or wrote, its tags, ACL or lock included | aborts |
 | A key found without an object | aborts if there is one now |
-| The versioning or lifecycle rules of a bucket that is written | aborts |
+| The versioning, the Object Lock settings (the default retention too) or the lifecycle rules of a bucket that is written | aborts |
 | A bucket that is written, or has an `Absent`, is being deleted | aborts |
-| Grants, policy, ACL settings, the default retention, the access key | commits: they were judged by `prepare` |
+| Grants, policy, ACL settings, the access key | commits: they were judged by `prepare` |
 | Other keys of the buckets | commits |
 
 A transaction may also abort without any of this, as two that are made at once can collide inside Aspen.

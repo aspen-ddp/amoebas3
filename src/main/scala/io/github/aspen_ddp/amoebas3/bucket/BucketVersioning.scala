@@ -6,13 +6,12 @@ import io.github.aspen_ddp.amoebas3.tree.EntryRoom
 import io.github.aspen_ddp.asyncs3.s3.S3Error
 import io.github.aspen_ddp.asyncs3.storage
 import io.github.aspen_ddp.asyncs3.storage.ObjectLockRules
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
+import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.aspen.client.tkvl.Root
 
 import com.google.protobuf.ByteString
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Try
 
 /** Reads and changes whether buckets keep the versions of their objects, which their records say */
 class BucketVersioning(service: Service, buckets: BucketRegistry, settings: BucketSettings):
@@ -35,9 +34,10 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
     * write ever finds that it cannot archive what it replaces.
     *
     * One transaction guards the bucket live, rewrites the record at the revision read, its pin, and writes the key of
-    * the lifecycle rules anew, its value as it was. The deletions of a lifecycle run guard that key at the revision
-    * they judged by, so none that took the bucket for one without versions commits after this. A bucket whose settings
-    * object is lost has its record changed alone, as no run can then read rules. The rest is as
+    * the lifecycle rules anew, its value as it was (`RecordChanges.rulesAsHeld`). The deletions of a lifecycle run
+    * guard that key at the revision they judged by, and so do the changes of an application's transaction
+    * (`transact`), so none that took the bucket for one without versions commits after this. A bucket whose settings
+    * object is lost has its record changed alone, as neither can then guard the key. The rest is as
     * `RecordChanges.retrying` says
     */
   def set(bucket: String, check: AccessCheck, to: storage.BucketVersioning): Future[Unit] =
@@ -54,27 +54,13 @@ class BucketVersioning(service: Service, buckets: BucketRegistry, settings: Buck
         for
           _ <- Future.fromTry(ObjectLockRules.takesVersioning(BucketLocks.isOn(record), to).toTry)
           _ <- checkRoom(client, bucket, record)
-          rules <- rulesAsHeld(bucket, record)
+          rules <- changes.rulesAsHeld(bucket, record)
           _ <- changes.commit(bucket, record, revision, retry, record.withVersioning(wanted), closes = false, rules):
             prepared()
         yield ()
 
   /** Called when a change is prepared, before its transaction commits: a seam for tests */
   private[bucket] def prepared(): Future[Unit] = Future.unit
-
-  /** The key of the lifecycle rules written anew, to the value held, or to none if it is missing. `None` if the
-    * settings object is proven deleted, or its pointer damaged. One that merely cannot be read fails
-    */
-  private def rulesAsHeld(bucket: String, record: BucketRecord): Future[Option[RecordChanges.SettingChange]] =
-    val setting = BucketSetting.Lifecycle
-    settings.readObject(bucket, record, setting).map(Some(_)).recover:
-      case err: InvalidObject if err.provesDeletion => None
-      case _ if Try(Buckets.settingsObject(record)).isFailure => None
-    .flatMap:
-      case None => Future.successful(None)
-      case Some(held) =>
-        val value = held.contents.get(setting.key).fold(Array.emptyByteArray)(_.value.bytes)
-        settings.checkRoom(held, setting, value).map(_ => Some(RecordChanges.SettingChange(held, setting, value)))
 
 object BucketVersioning:
   /** What an entry of the index can grow by in the versions tree: its key by up to 1,042 bytes, its version by a few */

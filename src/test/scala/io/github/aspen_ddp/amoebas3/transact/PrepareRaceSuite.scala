@@ -226,6 +226,37 @@ class PrepareRaceSuite extends TransactFixtures:
       _ <- aborts(s, Delete(Bucket, "k"))(s.f.turn(Enabled))
     yield ()
 
+  // A bucket is locked for good, so each case has a bucket of its own
+  for (what, before) <- List("turned on" -> None, "whose default retention changes" ->
+      Some(DefaultRetention(RetentionMode.Governance, RetentionPeriod.Days(1)))) do
+    prepares(s"Object Lock $what aborts the commit, and the block run again goes by it"): s =>
+      val default = DefaultRetention(RetentionMode.Compliance, RetentionPeriod.Days(30))
+      val runs = new AtomicInteger
+      val combined = s.seams()
+      combined.atPrepared = () =>
+        if runs.incrementAndGet() == 1 then s.f.turnLocksOn(Some(default)) else Future.unit
+      for
+        _ <- s.f.turn(Enabled)
+        _ <- before.fold(Future.unit)(old => s.f.turnLocksOn(Some(old)))
+        // With a first node in the index, whose creation would write the bucket's record, as Object Lock does. The
+        // keys put below are new, so that none is archived, which would create the first node of the versions tree
+        _ <- s.httpPut(Bucket, "k", Bytes)
+        // The same settings again write nothing
+        _ <- racing(s, Put(Bucket, "same", Bytes))(before.fold(Future.unit)(old => s.f.turnLocksOn(Some(old))))
+        started = Instant.now()
+        _ <- s.through(combined).transact: tx =>
+          given Transaction = tx
+          s.through(combined).prepare(Put(Bucket, "new", Newer))
+        retention <- s.head(Bucket, "new").map(_.lock.retention)
+        versions <- idsOf(s.f, "new")
+        other = DefaultRetention(RetentionMode.Compliance, RetentionPeriod.Days(60))
+        _ <- aborts(s, Put(Bucket, "once", Newer))(s.f.turnLocksOn(Some(other)))
+      yield
+        runs.get shouldBe 2
+        versions should have size 1
+        retention.map(_.mode) shouldBe Some(RetentionMode.Compliance)
+        retention.get.until.isBefore(started.plusSeconds(30L * 24 * 3600 - 1)) shouldBe false
+
   prepares("new lifecycle rules abort the commit"): s =>
     val rules = LifecycleConfiguration(Vector(LifecycleRule("one", enabled = true, LifecycleFilter(),
       Some(LifecycleExpiration.Days(1)))))

@@ -40,8 +40,8 @@ object BucketSettings:
       case None => tx.update(settings.pointer, Some(settings.revision), None, List(DoesNotExist(key)), insert)
 
   /** Holds the lifecycle rules' key of `settings` as it was read until the transaction commits: neither the rules nor
-    * the bucket's versioning, whose change writes that key anew, can have changed by then. No pin. Fails
-    * IllegalStateException, having staged nothing, if the key is missing
+    * the bucket's versioning or Object Lock settings, whose changes write that key anew (`RecordChanges.rulesAsHeld`),
+    * can have changed by then. No pin. Fails IllegalStateException, having staged nothing, if the key is missing
     */
   private[amoebas3] def prepareGuardLifecycle(settings: KeyValueObjectState)(using tx: Transaction): Unit =
     val key = BucketSetting.Lifecycle.key
