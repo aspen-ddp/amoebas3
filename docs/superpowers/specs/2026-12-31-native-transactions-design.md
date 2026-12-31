@@ -163,7 +163,8 @@ plus the listener. An application may ask for the listener too, and then serves 
 1. Validate every change without a read: names, key length, metadata and tag sizes, retention dates, the number of
    changes, keys written twice, copies of what is written here
 2. Guard each written bucket live, once (`prepareGuardLive`), with a check that applies those of all its changes. A
-   bucket that is only read from is read and checked (`BucketRegistry.get`)
+   bucket that is only read from is read and checked (`BucketRegistry.get`), but one with an `Absent` is guarded live
+   too: else it could be deleted and created again, and the key put into the new one, before the commit
 3. Read each key once, settled, and what its plan needs (`VersionReads`); of copy sources, the segment or root object
 4. Judge conditions and `Require`s on that state, and have `VersionPlan` plan every write and delete. Locks, stale
    records and room in the index are judged as `VersionStore` does it
