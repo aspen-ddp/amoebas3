@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, T
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, CommandSupport}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{DeleteCondition, ObjectInfo, WritePrecondition}
-import io.github.aspen_ddp.sqlite.{AmoebaSqlite, CommitFailed, CommitOutcomeUnknown, Database, DatabaseConflict,
+import io.github.aspen_ddp.amoebasqlite.{AmoebaSqlite, CommitFailed, CommitOutcomeUnknown, Database, DatabaseConflict,
   DatabaseNameInUse, NoSuchDatabase, NoSuchStore, RequirementFailed, SqliteOptions, SqliteStore, StoreConfig,
   StoreNameInUse, WriterTimeout}
 

@@ -21,7 +21,7 @@
 - Every transaction is pinned or marked `replaySafe`; one update per object; `prepareQueueAll` once per transaction
 - No stored format changes. No code under `io.github.aspen_ddp.aspen`. Q does not learn of S3, nor A's main code of Q
 - Requests reach a bucket's record only through `BucketRegistry.get` or `prepareGuardLive` (`UncheckedReadsSuite`)
-- Package roots: L `core/src/main/scala/io/github/aspen_ddp/asyncs3/`, A `src/main/scala/io/github/aspen_ddp/amoebas3/`, Q `src/main/scala/io/github/aspen_ddp/sqlite/`; tests in the same packages under `src/test/scala`
+- Package roots: L `core/src/main/scala/io/github/aspen_ddp/asyncs3/`, A `src/main/scala/io/github/aspen_ddp/amoebas3/`, Q `src/main/scala/io/github/aspen_ddp/amoebasqlite/`; tests in the same packages under `src/test/scala`
 
 ## Review Focus
 
