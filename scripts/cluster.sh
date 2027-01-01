@@ -35,10 +35,14 @@
 # first copies the last run's logs and heap dumps, not its storage, to <cluster directory>.prev.
 #
 # The hosts run Aspen from the classpath its ./aspen launcher caches (from $ASPEN_DIR's compiled classes); amoebas3's
-# jars reach them through --load-jars. Ports: the hosts use 7750-7752, 7760-7762 and 7770-7772.
+# jars reach them through --load-jars. The gateways run from copies that "up" makes of the jars and classes that a build
+# may overwrite (gateway-classpath, and its jars under gateway-jars/), so "sbt publishLocal" and "sbt compile" do not
+# disturb them, and "gateway-start" starts the build that "up" found. Ports: the hosts use 7750-7752, 7760-7762 and
+# 7770-7772.
 set -euo pipefail
 
 repo_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$repo_root/scripts/lib/classpath.sh"
 dir=${AMOEBAS3_CLUSTER_DIR:-$repo_root/target/cluster}
 [[ $dir == /* ]] || dir="$PWD/$dir"
 aspen_dir=${ASPEN_DIR:-$repo_root/../aspen}
@@ -227,7 +231,7 @@ start_gateway() {
   out="$dir/$process.out"
   rm -f "$(endpoint_file "$name")"
   [[ ! -f $out ]] || mv "$out" "$dir/$process.before.out"
-  local cp; cp=$(cat "$repo_root/target/amoebas3-classpath")
+  local cp; cp=$(cat "$dir/gateway-classpath")
   "$(java_bin)" --enable-native-access=ALL-UNNAMED -XX:+UseG1GC -Xmx2g \
     -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$dir/$process.hprof" -cp "$cp" \
     io.github.aspen_ddp.amoebas3.cmdline.Main serve --config "$client" --host 127.0.0.1 --port 0 \
@@ -264,7 +268,7 @@ gateway_cleanup() {
 cmd_gateway_start() {
   (( $# == 1 )) && valid_gateway_name "$1" || die "gateway-start needs a gateway's name"
   local process; process=$(gateway_process "$1")
-  [[ -f $client && -s $repo_root/target/amoebas3-classpath ]] || die "no cluster in $dir: run \"$0 up\" first"
+  [[ -f $client && -s $dir/gateway-classpath ]] || die "no cluster in $dir: run \"$0 up\" first"
   ! cluster_pid "$process" > /dev/null || die "gateway $1 already runs"
   trap gateway_cleanup EXIT
   started_process=$process
@@ -350,6 +354,9 @@ cmd_up() {
   "$aspen_dir/aspen" --help > /dev/null 2>&1 || die "$aspen_dir/aspen --help failed"
   [[ -s $aspen_dir/target/aspen-classpath ]] || die "no classpath cache at $aspen_dir/target/aspen-classpath"
   [[ -s $repo_root/target/amoebas3-classpath ]] || die "no classpath cache at $repo_root/target/amoebas3-classpath"
+
+  private_classpath "$(cat "$repo_root/target/amoebas3-classpath")" "$dir/gateway-jars" > "$dir/gateway-classpath" \
+    || die "cannot copy the gateways' jars to $dir/gateway-jars"
 
   local host_jar_list
   host_jar_list=$(host_jars)

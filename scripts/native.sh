@@ -34,6 +34,7 @@ set -euo pipefail
 repo_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 async_s3_dir=$(cd "${ASYNC_S3_DIR:-$repo_root/../async-s3-server}" && pwd)
 source "$async_s3_dir/scripts/lib/keys.sh"
+source "$repo_root/scripts/lib/classpath.sh"
 
 python=(uv run --no-project --quiet --with boto3 python -I)
 if ! command -v uv > /dev/null || ! "${python[@]}" -c 'import boto3'; then
@@ -90,6 +91,7 @@ if [[ -z $replay ]]; then
   wait $! || { cat "$built" >&2; echo "FAIL native: the application could not be built" >&2; exit 1; }
   app_classpath=$(grep '^/' "$built" | tail -n 1) \
     || { cat "$built" >&2; echo "FAIL native: sbt exported no classpath" >&2; exit 1; }
+  app_classpath=$(private_classpath "$app_classpath" "$build_dir/jars")
 
   cluster=1
   "$repo_root/scripts/cluster.sh" up --key "$SMOKE_ACCESS_KEY:$SMOKE_SECRET_KEY" > /dev/null &
