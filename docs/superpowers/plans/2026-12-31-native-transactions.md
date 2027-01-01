@@ -4,15 +4,15 @@
 
 **Goal:** A Scala application can put, copy, move, delete and require S3 objects in the same Aspen transaction as its own changes, under every rule an HTTP request obeys.
 
-**Architecture:** async-s3-server makes its request rules callable with values instead of headers. amoebas3 gets a public package `transact`: a gateway process without a listener, a session per access key, and a combining step that judges all changes on one state, plans them with `VersionPlan` and stages each Aspen object once. aspen-sqlite gets an option by which a block's own conflict makes it run again.
+**Architecture:** async-s3-server makes its request rules callable with values instead of headers. amoebas3 gets a public package `transact`: a gateway process without a listener, a session per access key, and a combining step that judges all changes on one state, plans them with `VersionPlan` and stages each Aspen object once. amoebasqlite gets an option by which a block's own conflict makes it run again.
 
-**Tech Stack:** Scala 3.7.3, ScalaTest, Aspen, async-s3-server, aspen-sqlite, bash and boto3 (through `uv`) for real hosts.
+**Tech Stack:** Scala 3.7.3, ScalaTest, Aspen, async-s3-server, amoebasqlite, bash and boto3 (through `uv`) for real hosts.
 
 **Spec:** `docs/superpowers/specs/2026-12-31-native-transactions-design.md` (approved). Read it with every task: its rules and tables are not repeated here.
 
 ## Global Constraints
 
-- "L" is `/home/rakis/devel/async-s3-server`, "A" is `/home/rakis/devel/amoebas3`, "Q" is `/home/rakis/devel/aspen-sqlite`. Commit on `main` in each; no branches or worktrees; do not push
+- "L" is `/home/rakis/devel/async-s3-server`, "A" is `/home/rakis/devel/amoebas3`, "Q" is `/home/rakis/devel/amoebasqlite`. Commit on `main` in each; no branches or worktrees; do not push
 - Commit messages end with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`
 - Scala 3 quiet syntax, indented `if/then/else`, lines up to 120 characters, comments in the style of their file
 - `sbt publishLocal` in L after Task 1, and in Q after Task 8, or A builds against old jars
@@ -416,8 +416,8 @@ def listVersions(bucket: String, prefix: String = "", delimiter: Option[String] 
 - Create: A `docs/native-transactions.md`
 - Modify: A `README.md`, `CLAUDE.md`; L `CLAUDE.md`
 
-- [ ] **Step 1: Write `docs/native-transactions.md`** for an application's author: starting a process and naming it, `as` (an id from configuration, never from users), the five changes, what `prepare` promises, the failure table, waiting for `prepare` before the commit, the minute, the pin, `run` and `transact`, what reads leave out, use with aspen-sqlite (`isConflict = S3Conflict.matches`), and that hosts need amoebas3's jars as for `serve`. Its first example is the spec's
-- [ ] **Step 2: Compile its examples** as `transact/GuideSuite.scala`, the aspen-sqlite one excepted (Task 9 runs that). Run `sbt 'testOnly *GuideSuite'`: PASS
+- [ ] **Step 1: Write `docs/native-transactions.md`** for an application's author: starting a process and naming it, `as` (an id from configuration, never from users), the five changes, what `prepare` promises, the failure table, waiting for `prepare` before the commit, the minute, the pin, `run` and `transact`, what reads leave out, use with amoebasqlite (`isConflict = S3Conflict.matches`), and that hosts need amoebas3's jars as for `serve`. Its first example is the spec's
+- [ ] **Step 2: Compile its examples** as `transact/GuideSuite.scala`, the amoebasqlite one excepted (Task 9 runs that). Run `sbt 'testOnly *GuideSuite'`: PASS
 - [ ] **Step 3: Update** A's `README.md` (status, a short section with a link), A's `CLAUDE.md` (a row for `transact`, the changed classes, "every change goes by `VersionPlan`, through `VersionStore`" now with three callers) and L's `CLAUDE.md` (`RequestRules`)
 - [ ] **Step 4: Commit** in A and L: `git commit -m "docs: native transactions"`
 
@@ -454,7 +454,7 @@ sbt publishLocal
 
 ---
 
-### Task 9: Real hosts, and aspen-sqlite's README
+### Task 9: Real hosts, and amoebasqlite's README
 
 **Files:**
 - Create: A `scripts/native.sh`, `native-test/src/main/scala/io/github/aspen_ddp/amoebas3/nativetest/NativeApp.scala`
@@ -463,11 +463,11 @@ sbt publishLocal
 **Interfaces:**
 - Consumes: `scripts/cluster.sh up --key`, `gateway-list`; Tasks 2 to 8
 
-- [ ] **Step 1: Add the project** `nativeTest` (`in file("native-test")`, `dependsOn(root)`, aspen-sqlite `0.1-SNAPSHOT`), which `root` does not aggregate. Check: `sbt 'show Test/allDependencies'` does not list aspen-sqlite
+- [ ] **Step 1: Add the project** `nativeTest` (`in file("native-test")`, `dependsOn(root)`, amoebasqlite `0.1-SNAPSHOT`), which `root` does not aggregate. Check: `sbt 'show Test/allDependencies'` does not list amoebasqlite
 
 - [ ] **Step 2: Write `NativeApp`**: `run --config F --service S --gateway G --key ID` and `check`. Table `contracts(id, bucket, key, etag, size)`. 8 workers over 200 ids; each step is one `db.transact` that does one of: put (1 KiB, 64 KiB, 5 MiB) and insert or update the row; `Move` between buckets `drafts` and `archive` and update the row; delete object and row. `isConflict = S3Conflict.matches`. It prints `ready` once settled and one line per commit. `check` reads every row and both listings: each row's object is there with its ETag and size, its bytes have that MD5, and each object has a row
 
-- [ ] **Step 3: Write `scripts/native.sh`** in the shape of `scripts/takeover.sh`: a cluster with `--data-grace-period 20s --take-over-after 15s`; the app as gateway `app`, killed with `kill -9` at a random moment 5 to 15 s after `ready` and started again, 8 times; then `check`, a wait of at most 5 minutes until both queues are empty by `gateway-list`, `check` again, and a full read of every listed object over HTTP with boto3. It fails if fewer than 200 transactions committed or no kill came while one was under way. It prints both numbers. Exit 77 without `uv`, boto3 or aspen-sqlite's jar
+- [ ] **Step 3: Write `scripts/native.sh`** in the shape of `scripts/takeover.sh`: a cluster with `--data-grace-period 20s --take-over-after 15s`; the app as gateway `app`, killed with `kill -9` at a random moment 5 to 15 s after `ready` and started again, 8 times; then `check`, a wait of at most 5 minutes until both queues are empty by `gateway-list`, `check` again, and a full read of every listed object over HTTP with boto3. It fails if fewer than 200 transactions committed or no kill came while one was under way. It prints both numbers. Exit 77 without `uv`, boto3 or amoebasqlite's jar
 
 - [ ] **Step 4: Run it:** `scripts/native.sh`. Expected: `PASS native`. Then `scripts/s3-tests.sh` and `scripts/versioning.sh`, as HTTP's write path was split. Expected: both pass
 

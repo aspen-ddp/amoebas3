@@ -4,7 +4,7 @@ A Scala application on Aspen can change S3 objects in the same Aspen transaction
 or none. This guide is for the author of such an application. It assumes that you know Aspen's transactions
 ([Aspen's usage guide](../../aspen/docs/UsageGuide.md)), but nothing of amoebas3's inside.
 
-Here an [aspen-sqlite](https://github.com/aspen-ddp/aspen-sqlite) database, the system event log and three objects
+Here an [amoebasqlite](https://github.com/aspen-ddp/amoebasqlite) database, the system event log and three objects
 change together:
 
 ```scala
@@ -25,7 +25,7 @@ db.transact: (conn, tx) =>
 ```
 
 The signed contract is stored, the draft moved to the archive, the event logged and the row updated, but only if the
-terms are still those that were signed. aspen-sqlite needs one option for this, see [below](#with-aspen-sqlite).
+terms are still those that were signed. amoebasqlite needs one option for this, see [below](#with-amoebasqlite).
 
 The application is a gateway of the service, and every change passes the checks that a request signed with its access
 key would pass: access, versioning, Object Lock, ACLs, tags, conditions and sizes.
@@ -33,7 +33,7 @@ key would pass: access, versioning, Object Lock, ACLs, tags, conditions and size
 All names are in `io.github.aspen_ddp.amoebas3.transact`. The values they take, such as `ObjectTags`, `ObjectMetadata`,
 `ObjectLock` and `WritePrecondition`, are in `io.github.aspen_ddp.asyncs3.storage`. `S3Error` is in
 `io.github.aspen_ddp.asyncs3.s3`, and `ByteStream`, the body of a read, in `io.github.aspen_ddp.asyncs3.http`.
-`GuideSuite` compiles the examples, but not that of making a client, nor those with aspen-sqlite. A whole application
+`GuideSuite` compiles the examples, but not that of making a client, nor those with amoebasqlite. A whole application
 that has both, small and in use, is
 [`NativeApp`](../native-test/src/main/scala/io/github/aspen_ddp/amoebas3/nativetest/NativeApp.scala), which
 `scripts/native.sh` runs on real hosts and kills.
@@ -54,7 +54,7 @@ that has both, small and in use, is
   Aspen's usage guide says how to do without it
 - Aspen hosts that load amoebas3's jar, as for `serve`: see
   [Deploying](../README.md#deploying-amoebas3s-jar-on-the-aspen-hosts). If the application has types of its own for the
-  hosts, its jars go into the same version directory. aspen-sqlite has none, so its jar is not needed there
+  hosts, its jars go into the same version directory. amoebasqlite has none, so its jar is not needed there
 - A service, an account, an access key and the buckets. `./amoebas3 service-create`, `account-create` and `key-create`
   make the first three. Buckets are created over S3, by any client
 
@@ -272,7 +272,7 @@ included.
 
 Changes that write nothing do not: a `Require`, or the delete of a missing key in a bucket whose versioning was never
 set, or with a `versionId` or a `condition`. (Where versions are kept, a plain delete writes a delete marker.) If a
-transaction has no other changes, your part must have a pin. `s3.run` needs none, and aspen-sqlite always has one.
+transaction has no other changes, your part must have a pin. `s3.run` needs none, and amoebasqlite always has one.
 
 ### Failures
 
@@ -429,21 +429,21 @@ def archive(): Future[ObjectInfo] =
 If the draft was replaced between the two, this fails with `ChangeRefused`: a requirement that does not hold is a
 refusal, no conflict. To have the block run again, fail with an `S3Conflict` instead.
 
-## With aspen-sqlite
+## With amoebasqlite
 
-aspen-sqlite makes the transaction and commits it, as in the first example. It runs a block again if the commit is
+amoebasqlite makes the transaction and commits it, as in the first example. It runs a block again if the commit is
 refused. That the block itself met a conflict it cannot know, as `S3Conflict` is nothing of its own. Tell it, as the
 store is opened:
 
 ```scala
-val opened = AspenSqlite.open(client, "my-app", SqliteOptions(isConflict = S3Conflict.matches))
+val opened = AmoebaSqlite.open(client, "my-app", SqliteOptions(isConflict = S3Conflict.matches))
 ```
 
 A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. Without this the call fails with the
 `S3Conflict`. `S3Conflict.matches` also finds one among the causes of a failure.
 
 - `given ExecutionContext = db.sqlContext`, as SQL must not run on the client's threads
-- aspen-sqlite tells of the commit in its own terms:
+- amoebasqlite tells of the commit in its own terms:
 
   | Failure | Is |
   |---|---|
@@ -466,4 +466,4 @@ A block that fails with an `S3Conflict` then runs again, within `retryTimeout`. 
   transaction can commit, and what is read is final
 - While the block runs, no other writer of this process gets at the database. A `prepare` takes several reads, so do
   what you can before `transact`
-- `AspenSqlite.transact` over several databases works the same way. The option is that of the first database's store
+- `AmoebaSqlite.transact` over several databases works the same way. The option is that of the first database's store

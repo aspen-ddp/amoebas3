@@ -64,7 +64,7 @@ Work in progress. Implemented so far:
   521 of all 998 passed
 - Native transactions: a Scala application on Aspen changes S3 objects in the same Aspen transaction as its own data
   (see Native transactions below). Validated on three real host processes on 2026-12-31 with `scripts/native.sh`, which
-  kills an application 8 times amid transactions over an aspen-sqlite database and objects: each row still had its
+  kills an application 8 times amid transactions over an amoebasqlite database and objects: each row still had its
   object, and each object its row, and no transaction was lost, stored twice, or stored though reported failed
 - Applications: DuckDB 2.0.1, PyArrow 27.0.0, Delta Lake (delta-rs 1.7.0, eight writers at once), Iceberg (PyIceberg
   0.12.0), Spark 4.3.0 over `s3a`, Loki 3.7.11 and Thanos 0.42.5 with Prometheus 3.17.0 each went through their life
@@ -520,7 +520,7 @@ Two options of `serve`:
 ## Native transactions
 
 A Scala application on Aspen can put, copy, move and delete S3 objects in the same Aspen transaction as its own changes,
-such as those of an aspen-sqlite database: all of it is stored, or none. The application runs a gateway of the service
+such as those of an amoebasqlite database: all of it is stored, or none. The application runs a gateway of the service
 in its own process, with or without the HTTP listener, and acts as the account of an access key, under the rules that
 hold for HTTP requests:
 
@@ -584,7 +584,7 @@ scripts/versioning.sh                         # every version kept that nobody d
 scripts/object-lock.sh                        # no locked version lost, and no other kept, though a gateway is killed
                                               # amid writes, locks and deletes of a few keys (needs uv)
 scripts/native.sh                             # an application's SQL rows and S3 objects change together, though it is
-                                              # killed 8 times (needs uv, and aspen-sqlite published locally)
+                                              # killed 8 times (needs uv, and amoebasqlite published locally)
 scripts/bench.sh rising-keys --duration 5s    # the collision benchmarks (amoebas3 bench) on a fresh cluster
 ```
 

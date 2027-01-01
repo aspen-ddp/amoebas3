@@ -172,8 +172,8 @@ keys and smoke scripts.
   `object-lock.log` in the cluster's directory. Exit 77 means `uv` or boto3 is not available
 - `scripts/native.sh` checks native transactions on such a cluster, with a grace period of 20 s and `--take-over-after
   15s`: the application in `native-test/` (the sbt project `nativeTest`, which `root` does not aggregate, so only it
-  needs aspen-sqlite), as gateway `app`, has 8 workers put, move and delete objects of 1 KiB, 64 KiB and 5 MiB together
-  with their rows in an aspen-sqlite database, one transaction each. It is killed 8 times, 5 to 15 s after its
+  needs amoebasqlite), as gateway `app`, has 8 workers put, move and delete objects of 1 KiB, 64 KiB and 5 MiB together
+  with their rows in an amoebasqlite database, one transaction each. It is killed 8 times, 5 to 15 s after its
   background work began, and started again, every other time once `validation` looks after it; a ninth kill, which does
   not count, stops it. Then each row must have its object and each object its row, with the ETag, size and MD5 of the
   row, right after that last kill and again once both queues are empty, within 5 minutes; and each object read back the
@@ -182,7 +182,7 @@ keys and smoke scripts.
   twice, or stored though reported failed; `--replay <directory>` judges just that from the logs of an earlier run. It
   also fails if fewer than 200 transactions committed, if no kill came while one was under way, or if one failed as none
   may. The application's output is in `app-<n>.out` and `check-<n>.out` in the cluster's directory. Exit 77 means `uv`,
-  boto3 or aspen-sqlite's jar (`sbt publishLocal` in `../aspen-sqlite`) is not available
+  boto3 or amoebasqlite's jar (`sbt publishLocal` in `../amoebasqlite`) is not available
 - `scripts/warp.sh` runs MinIO's warp (`put` and `get` of 1 KiB objects, then `multipart`; 16 concurrent, 60 s each;
   `DURATION`, `CONCURRENT` override) against such a cluster, which it takes down on exit; warp creates its bucket
   `warp` itself. Summaries are in `target/warp/<benchmark>.txt`, warp's data files beside them. Exit 77 means warp

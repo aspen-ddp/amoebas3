@@ -2,7 +2,7 @@
 #
 # Checks on three real Aspen hosts that an application's SQL rows and S3 objects change together or not at all, also
 # when it is killed: brings up scripts/cluster.sh and runs, as its gateway "app", the application in native-test/. That
-# has 8 workers on 200 contracts, each a row of an aspen-sqlite database and an object of 1 KiB, 64 KiB or 5 MiB, put,
+# has 8 workers on 200 contracts, each a row of an amoebasqlite database and an object of 1 KiB, 64 KiB or 5 MiB, put,
 # moved between two buckets or deleted together with its row, by one transaction each. It is killed with -9 at a random
 # moment 5 to 15 s after its background work began, and started again, 8 times, then stopped by one more kill. Half the
 # time it is started again at once, else once the gateway "validation" looks after "app", which it takes back then.
@@ -19,8 +19,8 @@
 # - over HTTP, through "validation", the buckets list just the objects that the rows have, and each reads back with the
 #   MD5 and size of its row
 # - nothing else failed: no change was refused that its row did not explain, and the application never ended by itself
-# Exits 77 when boto3 (through uv, as async-s3-server's boto3 smoke test runs it) or aspen-sqlite's jar is not
-# available: run "sbt publishLocal" in ../aspen-sqlite for that.
+# Exits 77 when boto3 (through uv, as async-s3-server's boto3 smoke test runs it) or amoebasqlite's jar is not
+# available: run "sbt publishLocal" in ../amoebasqlite for that.
 #
 #   scripts/native.sh
 #   scripts/native.sh --replay <directory>        judge only the transactions in the app-<n>.out and the check-1.out
@@ -49,10 +49,10 @@ if (( $# > 0 )); then
 fi
 
 # The version that build.sbt asks for
-sqlite_version=$(sed -n 's/^val aspenSqliteVersion = "\(.*\)"$/\1/p' "$repo_root/build.sbt")
-sqlite_jar="$HOME/.ivy2/local/io.github.aspen-ddp/aspen-sqlite_3/$sqlite_version/jars/aspen-sqlite_3.jar"
+sqlite_version=$(sed -n 's/^val amoebaSqliteVersion = "\(.*\)"$/\1/p' "$repo_root/build.sbt")
+sqlite_jar="$HOME/.ivy2/local/io.github.aspen-ddp/amoebasqlite_3/$sqlite_version/jars/amoebasqlite_3.jar"
 if [[ -z $replay && ! ( -n $sqlite_version && -f $sqlite_jar ) ]]; then
-  echo "SKIP native: needs $sqlite_jar: run \"sbt publishLocal\" in a checkout of aspen-sqlite" >&2
+  echo "SKIP native: needs $sqlite_jar: run \"sbt publishLocal\" in a checkout of amoebasqlite" >&2
   exit 77
 fi
 

@@ -2,14 +2,14 @@
 
 Date: 2026-12-31. Status: approved.
 
-"L" is `../async-s3-server`, "Q" is `../aspen-sqlite`, "A" is this repository. "Decided" marks what the user decided,
+"L" is `../async-s3-server`, "Q" is `../amoebasqlite`, "A" is this repository. "Decided" marks what the user decided,
 "shown" what was proposed to the user, who did not object, "my call" a choice made while writing this, open to
 correction.
 
 ## Intent
 
-A Scala application on Aspen can change S3 objects in the same Aspen transaction as its own data: update an aspen-sqlite
-database, log a system event and put an object, all stored or none. Today aspen-sqlite's README has to recommend a
+A Scala application on Aspen can change S3 objects in the same Aspen transaction as its own data: update an amoebasqlite
+database, log a system event and put an object, all stored or none. Today amoebasqlite's README has to recommend a
 durable task that uploads after the commit. The HTTP interface cannot do better, as a request is a transaction of its
 own.
 
@@ -20,7 +20,7 @@ S3 change it makes passes the same checks as a request signed by its access key.
 
 - Puts, deletes and copies, several in one transaction, over any keys and buckets (decided)
 - The access, versioning, Object Lock, ACL, tag, condition and size rules of HTTP, by the same code
-- Works in any Aspen transaction, whoever creates and commits it: aspen-sqlite's, or the application's own
+- Works in any Aspen transaction, whoever creates and commits it: amoebasqlite's, or the application's own
 - More kinds of change can be added without changing the API or the combining step's shape (decided)
 - HTTP requests behave and cost as they do now
 
@@ -46,7 +46,7 @@ S3 change it makes passes the same checks as a request signed by its access key.
    together. It shares the rules with HTTP, whose retry code stays as it is. The price is a second caller of the rules
 2. **One engine for both.** One path to maintain, but tested retry and recognition code is rewritten before anything new
    works
-3. **amoebas3 owns the transaction and calls the application.** Ruled out: aspen-sqlite creates its transaction too, so
+3. **amoebas3 owns the transaction and calls the application.** Ruled out: amoebasqlite creates its transaction too, so
    the two could not be combined
 
 ## What the application writes
@@ -120,12 +120,12 @@ HTTP retries on the same failures as `S3Conflict` stands for: `KeyNotAtRevision`
 A commit that aborts means a conflict too, which whoever commits retries. **After an unknown outcome** nothing here
 runs again by itself, as a put might be made twice. The S3 changes and the application's are stored together or not at
 all, so a record of the application's that the transaction writes, under an id chosen before, proves that it committed
-(aspen-sqlite's head remembers its last 64 commits). That there is none proves nothing, as the transaction may still
+(amoebasqlite's head remembers its last 64 commits). That there is none proves nothing, as the transaction may still
 commit: a rerun must write the same record and require that it is absent, so that one of the two commits at most. In an
-aspen-sqlite database what is found is final once a later commit to it succeeded. `run` has no such record; where a
+amoebasqlite database what is found is final once a later commit to it succeeded. `run` has no such record; where a
 repeat matters, `transact` with one is used. This API has no recognition of its own (my call).
 
-### Without aspen-sqlite
+### Without amoebasqlite
 
 `s3.transact(body: Transaction => Future[T])` (my call) runs `body` in a new transaction and commits it. It runs again
 after an abort or `S3Conflict`, for up to 10 s, and after nothing else: Aspen's `transactUntilSuccessful` would repeat
@@ -194,7 +194,7 @@ is changed once, by the copy; the drop is the cleanup's, later.
 put at an absent key, `prepare` marks the transaction `replaySafe`, as PUT does. That holds for the application's part
 too: the key stays present, or a tombstone, until the replay window has closed, so a replay of the whole fails. A
 `prepare` that writes nothing, as it only requires or finds nothing to delete, marks nothing, and the application's part
-must have a pin. aspen-sqlite's always has. A delete marker put at an absent key is a write as a put is, and is marked.
+must have a pin. amoebasqlite's always has. A delete marker put at an absent key is a write as a put is, and is marked.
 
 **First nodes** (found while building it). The first entry of a bucket's tree also writes the tree's root into the
 bucket's record, and the records of two buckets may be in one node, which a transaction updates once. So if one
@@ -205,7 +205,7 @@ record, so until the first object any change of the record, a grant too, makes s
 
 **Size.** Aspen allows 32 MiB per store and transaction. An erasure-coded data pool gives each store a part of every
 segment, a replicated one all of it. A transaction over that fails as it is committed (`TransactionSizeLimitExceeded`,
-or aspen-sqlite's `CommitTooLarge`). A put over the bucket's segment size is EntityTooLarge.
+or amoebasqlite's `CommitTooLarge`). A put over the bucket's segment size is EntityTooLarge.
 
 ### Between `prepare` and the commit
 
@@ -260,8 +260,8 @@ Neither needs a stored format changed, and nor does A.
 - No leaks: once the queue is drained, no object is left that nothing names
 - Q: reruns, `retryTimeout`, and the default
 - Real hosts: `scripts/native.sh` runs a small test application on `scripts/cluster.sh`, which moves and puts objects
-  and updates an aspen-sqlite database in one transaction, is killed at random and started again. Every row must then
-  match its object, both ways. aspen-sqlite is a dependency of that test only
+  and updates an amoebasqlite database in one transaction, is killed at random and started again. Every row must then
+  match its object, both ways. amoebasqlite is a dependency of that test only
 
 ## Order of work
 
@@ -271,7 +271,7 @@ Neither needs a stored format changed, and nor does A.
 4. A: `Copy` and `Move`
 5. A: `s3.transact`, the reads, and the conformance suite over them
 6. Q: `isConflict`
-7. The validation script, `README.md`, a guide to using the API, both `CLAUDE.md` files and aspen-sqlite's README
+7. The validation script, `README.md`, a guide to using the API, both `CLAUDE.md` files and amoebasqlite's README
 
 ## Later
 

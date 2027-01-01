@@ -22,7 +22,7 @@ import scala.concurrent.duration.DurationInt
 import scala.util.Success
 
 /** The examples of `docs/native-transactions.md`, compiled, and run as one application would. The two are kept in step
-  * by hand: a change of an example here belongs there too, and the other way round. Those with aspen-sqlite are not
+  * by hand: a change of an example here belongs there too, and the other way round. Those with amoebasqlite are not
   * here, as amoebas3 does not depend on it: the first one stands here with an object in place of the database
   */
 class GuideSuite extends AmoebaS3Suite:

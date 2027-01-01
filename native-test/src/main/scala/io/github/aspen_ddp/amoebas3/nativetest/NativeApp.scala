@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, T
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, CommandSupport}
 import io.github.aspen_ddp.asyncs3.http.ByteStream
 import io.github.aspen_ddp.asyncs3.storage.{DeleteCondition, ObjectInfo, WritePrecondition}
-import io.github.aspen_ddp.sqlite.{AspenSqlite, CommitFailed, CommitOutcomeUnknown, Database, DatabaseConflict,
+import io.github.aspen_ddp.sqlite.{AmoebaSqlite, CommitFailed, CommitOutcomeUnknown, Database, DatabaseConflict,
   DatabaseNameInUse, NoSuchDatabase, NoSuchStore, RequirementFailed, SqliteOptions, SqliteStore, StoreConfig,
   StoreNameInUse, WriterTimeout}
 
@@ -26,7 +26,7 @@ final case class Contract(id: Int, bucket: String, key: String, etag: String, si
 
   override def toString: String = s"$bucket/$key (ETag $etag, size $size)"
 
-/** The application that `scripts/native.sh` runs on real hosts and kills: contracts, each a row of an aspen-sqlite
+/** The application that `scripts/native.sh` runs on real hosts and kills: contracts, each a row of an amoebasqlite
   * database and an S3 object, which one transaction changes together.
   *
   * `run` changes them until it is killed, and prints
@@ -94,12 +94,12 @@ object NativeApp:
 
   private def openStore(client: AspenClient, pool: String)(using ExecutionContext): Future[SqliteStore] =
     val options = SqliteOptions(isConflict = S3Conflict.matches)
-    AspenSqlite.open(client, StoreName, options).recoverWith:
+    AmoebaSqlite.open(client, StoreName, options).recoverWith:
       case _: NoSuchStore =>
         CommandSupport.allocatorId(client, pool)
-          .flatMap(id => AspenSqlite.create(client, StoreName, StoreConfig(metadata = id, pages = id), options))
+          .flatMap(id => AmoebaSqlite.create(client, StoreName, StoreConfig(metadata = id, pages = id), options))
           // By a process killed meanwhile, whose transaction committed all the same
-          .recoverWith { case _: StoreNameInUse => AspenSqlite.open(client, StoreName, options) }
+          .recoverWith { case _: StoreNameInUse => AmoebaSqlite.open(client, StoreName, options) }
 
   private def openDatabase(store: SqliteStore)(using ExecutionContext): Future[Database] =
     for
